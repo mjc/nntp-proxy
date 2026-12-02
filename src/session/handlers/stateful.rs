@@ -96,17 +96,33 @@ impl std::ops::Deref for StatefulLoopResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitState {
+    Active,
+    Forwarded,
+}
+
+impl QuitState {
+    const fn backend_eof_exit(self) -> StatefulSessionExit {
+        match self {
+            Self::Active => StatefulSessionExit::BackendDisconnected,
+            Self::Forwarded => StatefulSessionExit::BackendClosedAfterQuit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatefulSessionExit {
     ClientDisconnected,
     ClientReadError,
     BackendDisconnected,
+    BackendClosedAfterQuit,
     BackendReadError,
 }
 
 impl StatefulSessionExit {
     fn disposition(self) -> StatefulConnectionDisposition {
         match self {
-            Self::ClientDisconnected | Self::ClientReadError => {
+            Self::ClientDisconnected | Self::ClientReadError | Self::BackendClosedAfterQuit => {
                 StatefulConnectionDisposition::RetireClient
             }
             Self::BackendDisconnected | Self::BackendReadError => {
@@ -248,6 +264,7 @@ impl ClientSession {
         client_write: &mut W,
         backend_write: &mut BW,
         state: &mut crate::session::state::SessionLoopState,
+        quit_state: &mut QuitState,
     ) -> std::result::Result<(), StatefulLoopError>
     where
         W: tokio::io::AsyncWrite + Unpin,
@@ -261,6 +278,9 @@ impl ClientSession {
                     .map_err(|error| StatefulLoopError::backend(error.into()))?;
                 state.add_client_to_backend(request.request_wire_len().get());
                 state.mark_backend_request_sent(request.kind());
+                if request.kind() == RequestKind::Quit {
+                    *quit_state = QuitState::Forwarded;
+                }
             }
             AuthenticatedStatefulAction::RejectAuthAlreadyAuthenticated => {
                 use crate::protocol::AUTH_ALREADY_AUTHENTICATED;
@@ -444,6 +464,7 @@ impl ClientSession {
         BW: tokio::io::AsyncWrite + Unpin,
     {
         let mut command_reader = StatefulCommandReader::new();
+        let mut quit_state = QuitState::Active;
         // Keep a small upstream window open while the client is producing
         // commands. Replies are still consumed and ordered by the framer below;
         // this counter only controls when buffered request bytes are flushed.
@@ -490,7 +511,7 @@ impl ClientSession {
                         .await?;
                         continue;
                     }
-                    Ok(None) => break StatefulSessionExit::BackendDisconnected,
+                    Ok(None) => break quit_state.backend_eof_exit(),
                     Err(e) => {
                         warn!(client = %self.client_addr, error = %e, "Backend read error");
                         break StatefulSessionExit::BackendReadError;
@@ -535,6 +556,7 @@ impl ClientSession {
                                     &mut client_write,
                                     &mut backend_write,
                                     &mut state,
+                                    &mut quit_state,
                                 )
                                 .await?;
                                 pending_backend_writes =
@@ -588,7 +610,7 @@ impl ClientSession {
                             )
                             .await?;
                         }
-                        Ok(None) => break StatefulSessionExit::BackendDisconnected,
+                        Ok(None) => break quit_state.backend_eof_exit(),
                         Err(e) => {
                             warn!(client = %self.client_addr, error = %e, "Backend read error");
                             break StatefulSessionExit::BackendReadError;
@@ -859,7 +881,15 @@ mod tests {
             super::StatefulConnectionDisposition::RetireClient
         );
         assert_eq!(
+            super::StatefulSessionExit::BackendClosedAfterQuit.disposition(),
+            super::StatefulConnectionDisposition::RetireClient
+        );
+        assert_eq!(
             super::StatefulSessionExit::BackendDisconnected.disposition(),
+            super::StatefulConnectionDisposition::RetireBackend
+        );
+        assert_eq!(
+            super::StatefulSessionExit::BackendReadError.disposition(),
             super::StatefulConnectionDisposition::RetireBackend
         );
     }
@@ -1644,5 +1674,203 @@ mod tests {
             "b2c should include at least initial bytes: {}",
             result.backend_to_client.as_u64()
         );
+    }
+
+    #[tokio::test]
+    async fn forwarded_quit_followed_by_backend_205_and_eof_retires_client() {
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend = tokio::spawn(async move {
+            let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+            let mut reader = BufReader::new(backend_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "QUIT\r\n");
+            backend_write
+                .write_all(b"205 closing connection\r\n")
+                .await
+                .unwrap();
+            backend_write.flush().await.unwrap();
+            // Drop both halves so the backend closes TCP before the client does.
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let client_reader = BufReader::new(proxy_client_read);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    client_reader,
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        client_end.write_all(b"QUIT\r\n").await.unwrap();
+        let mut client_reader = BufReader::new(client_end);
+        let mut reply = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_reader.read_line(&mut reply),
+        )
+        .await
+        .expect("timed out reading 205 reply")
+        .unwrap();
+        assert_eq!(reply, "205 closing connection\r\n");
+
+        // Keep client open while verifying proxy exits on backend EOF with RetireClient.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("stateful proxy did not exit after backend closed following QUIT")
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed");
+        backend.await.unwrap();
+
+        assert_eq!(
+            result.disposition(),
+            super::StatefulConnectionDisposition::RetireClient
+        );
+        drop(client_reader);
+    }
+
+    #[tokio::test]
+    async fn unexpected_backend_eof_without_quit_retires_backend() {
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend = tokio::spawn(async move {
+            let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+            let mut reader = BufReader::new(backend_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATE\r\n");
+            backend_write
+                .write_all(b"111 20260526101010\r\n")
+                .await
+                .unwrap();
+            backend_write.flush().await.unwrap();
+            // Unexpected EOF without QUIT.
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let client_reader = BufReader::new(proxy_client_read);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    client_reader,
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        client_end.write_all(b"DATE\r\n").await.unwrap();
+        let mut client_reader = BufReader::new(client_end);
+        let mut reply = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_reader.read_line(&mut reply),
+        )
+        .await
+        .expect("timed out reading DATE reply")
+        .unwrap();
+        assert_eq!(reply, "111 20260526101010\r\n");
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("stateful proxy did not exit on backend EOF")
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed");
+        backend.await.unwrap();
+
+        assert_eq!(
+            result.disposition(),
+            super::StatefulConnectionDisposition::RetireBackend
+        );
+        drop(client_reader);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_quit_not_forwarded_retires_backend_on_backend_eof() {
+        let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let buffer_pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 4);
+        let auth_handler =
+            Arc::new(AuthHandler::new(Some("user".to_string()), Some("pass".to_string())).unwrap());
+        let metrics = MetricsCollector::new(1);
+        let session = ClientSession::builder(
+            ClientAddress::from(addr),
+            buffer_pool,
+            auth_handler,
+            metrics,
+        )
+        .build();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(true);
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let client_reader = BufReader::new(proxy_client_read);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    client_reader,
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        client_end.write_all(b"QUIT\r\n").await.unwrap();
+        let mut client_reader = BufReader::new(client_end);
+        let mut reply = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_reader.read_line(&mut reply),
+        )
+        .await
+        .expect("timed out reading auth rejection")
+        .unwrap();
+        assert_eq!(reply, "480 Authentication required\r\n");
+
+        // Backend closes unexpectedly without ever receiving a forwarded QUIT.
+        drop(backend_end);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("stateful proxy did not exit on backend EOF")
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed");
+
+        assert_eq!(
+            result.disposition(),
+            super::StatefulConnectionDisposition::RetireBackend
+        );
+        drop(client_reader);
     }
 }
