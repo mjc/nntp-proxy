@@ -678,6 +678,13 @@ impl BackendResponseOrder {
     }
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum TestReaderHealth {
+    #[default]
+    Healthy,
+    Failed,
+}
+
 /// Drive response reading for integration tests strictly through the framer.
 #[doc(hidden)]
 #[derive(Default, Debug)]
@@ -685,6 +692,7 @@ pub struct TestResponseReader {
     tracker: BackendReplyTracker,
     completed: VecDeque<Vec<u8>>,
     current: Vec<u8>,
+    health: TestReaderHealth,
 }
 
 impl TestResponseReader {
@@ -715,6 +723,21 @@ impl TestResponseReader {
     /// # Errors
     /// Returns any stream read, timeout, or UTF-8 decoding error.
     pub async fn read_responses<S: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+        kinds: &[crate::protocol::RequestKind],
+    ) -> anyhow::Result<Vec<String>> {
+        if self.health == TestReaderHealth::Failed {
+            anyhow::bail!("TestResponseReader cannot continue after a previous error");
+        }
+        let result = self.read_responses_inner(stream, kinds).await;
+        if result.is_err() {
+            self.health = TestReaderHealth::Failed;
+        }
+        result
+    }
+
+    async fn read_responses_inner<S: tokio::io::AsyncRead + Unpin>(
         &mut self,
         stream: &mut S,
         kinds: &[crate::protocol::RequestKind],
@@ -1331,7 +1354,9 @@ impl ClassifiedResponse {
             }) => (*status, *status_line_end),
             Err(_) => return,
         };
-        if !has_valid_status_line_separator(&self.buffer[..status_line_end.get()]) {
+        if status_line_end.get() > crate::constants::buffer::COMMAND
+            || !has_valid_status_line_separator(&self.buffer[..status_line_end.get()])
+        {
             self.frame = Err(ResponseReadError::Invalid(smallvec::smallvec![
                 ResponseWarning::InvalidResponse
             ]));
@@ -6701,6 +6726,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn borrowed_overlong_status_lines_are_rejected_before_normalization() {
+        let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 4);
+
+        let article_request =
+            crate::protocol::RequestContext::parse(b"ARTICLE <a@b>\r\n").expect("valid request");
+        // Prefix "220 " (4) + suffix " <a@b>\r\n" (8) = 12 bytes, so 501 digits -> 513 octets (> 512)
+        // which would shrink below 512 if normalized to "220 0 <a@b>\r\n".
+        let mut overlong_article = Vec::with_capacity(530);
+        overlong_article.extend_from_slice(b"220 ");
+        overlong_article.extend(std::iter::repeat_n(b'9', 501));
+        overlong_article.extend_from_slice(b" <a@b>\r\nBody\r\n.\r\n");
+
+        let mut cursor = std::io::Cursor::new(overlong_article);
+        let mut response =
+            ClassifiedResponse::read_for_test(&mut cursor, &article_request, pool.acquire())
+                .await
+                .expect("classified response");
+        response.finalize_borrowed_stateful(&article_request);
+        assert_eq!(response.status_code(), None);
+        assert!(matches!(response.frame, Err(ResponseReadError::Invalid(_))));
+
+        // Exact 512-octet status line remains valid and normalizes article number to 0.
+        let mut boundary_article = Vec::with_capacity(530);
+        boundary_article.extend_from_slice(b"220 ");
+        boundary_article.extend(std::iter::repeat_n(b'9', 500));
+        boundary_article.extend_from_slice(b" <a@b>\r\nBody\r\n.\r\n");
+        let mut cursor = std::io::Cursor::new(boundary_article);
+        let mut response =
+            ClassifiedResponse::read_for_test(&mut cursor, &article_request, pool.acquire())
+                .await
+                .expect("classified response");
+        response.finalize_borrowed_stateful(&article_request);
+        assert_eq!(response.status_code().map(|s| s.as_u16()), Some(220));
+
+        // Overlong single-line 111 status line (> 512 octets) is also rejected.
+        let date_request =
+            crate::protocol::RequestContext::parse(b"DATE\r\n").expect("valid request");
+        let mut overlong_date = Vec::with_capacity(520);
+        overlong_date.extend_from_slice(b"111 ");
+        overlong_date.extend(std::iter::repeat_n(b'1', 507));
+        overlong_date.extend_from_slice(b"\r\n");
+        let mut cursor = std::io::Cursor::new(overlong_date);
+        let mut response =
+            ClassifiedResponse::read_for_test(&mut cursor, &date_request, pool.acquire())
+                .await
+                .expect("classified response");
+        response.finalize_borrowed_stateful(&date_request);
+        assert_eq!(response.status_code(), None);
+        assert!(matches!(response.frame, Err(ResponseReadError::Invalid(_))));
+    }
+
+    #[tokio::test]
     async fn test_response_reader_rejects_unsolicited_trailing_bytes() {
         use tokio::io::AsyncWriteExt;
 
@@ -6719,6 +6796,17 @@ mod tests {
         assert!(
             err.to_string().contains("Malformed or unsolicited"),
             "unexpected error: {err}"
+        );
+
+        let follow_up_err = reader
+            .read_response(&mut client, crate::protocol::RequestKind::Date)
+            .await
+            .expect_err("subsequent calls after error must fail immediately without returning stale queued replies");
+        assert!(
+            follow_up_err
+                .to_string()
+                .contains("cannot continue after a previous error"),
+            "unexpected error: {follow_up_err}"
         );
     }
 }

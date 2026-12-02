@@ -460,6 +460,35 @@ impl StatefulLoanRegistry {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_owner_waiting_to_reclaim(&self) -> bool {
+        self.with_inner(|inner| {
+            inner.slots.iter().any(|record| {
+                record.entry.as_ref().is_some_and(|entry| {
+                    matches!(
+                        entry.phase,
+                        SlotPhase::Borrowed(OwnerWaitState::WaitingToReclaim)
+                    )
+                })
+            })
+        })
+    }
+
+    #[cfg(test)]
+    fn is_parked_socket_closed(&self, key: SlotKey) -> bool {
+        self.with_inner(|inner| {
+            let Some(entry) = inner.slot_mut(key) else {
+                return false;
+            };
+            let (SlotPhase::ParkedLendable(conn) | SlotPhase::ParkedForOwner(conn)) = &entry.phase
+            else {
+                return false;
+            };
+            let mut buf = [0u8; 1];
+            matches!(conn.underlying_tcp_stream().try_read(&mut buf), Ok(0))
+        })
+    }
+
     pub(super) fn has_parked_lendable(&self) -> bool {
         self.parked_lendable_count.load(Ordering::SeqCst) > 0
     }
@@ -1199,6 +1228,25 @@ impl StatefulConnectionSession {
 
     pub(crate) fn finish(mut self, disposition: StatefulExitDisposition) {
         self.exit(disposition);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_parked_socket_closed(
+        &self,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let SessionState::Parked { key } = self.state else {
+            panic!("stateful session must be parked");
+        };
+        let provider = self.provider.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while !provider.stateful_loans().is_parked_socket_closed(key) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("parked socket did not observe backend EOF before deadline");
+        }
     }
 
     fn exit(&mut self, disposition: StatefulExitDisposition) {

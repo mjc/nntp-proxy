@@ -676,6 +676,11 @@ impl DeadpoolConnectionProvider {
         &self.stateful_loans
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_owner_waiting_to_reclaim(&self) -> bool {
+        self.stateful_loans.has_owner_waiting_to_reclaim()
+    }
+
     pub(super) fn can_borrow_parked_stateful(&self) -> bool {
         let status = self.pool.status();
         !self.pool.is_closed()

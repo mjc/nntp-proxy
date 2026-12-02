@@ -280,6 +280,11 @@ async fn execute_backend_query(
                 }
             };
 
+            if status_code.is_continuation() {
+                exchange.into_connection_after_failure().fail_backend();
+                return Err(());
+            }
+
             let result = classify_precheck_result(deps, backend, status_code, timings, response);
 
             exchange.into_connection().complete_success();
@@ -1141,6 +1146,75 @@ mod tests {
         assert!(
             cache.get(&msg_id).await.is_none(),
             "availability-only index should persist negatives, not optimistic positive hits"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_backend_query_rejects_340_and_retires_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    if reader.get_mut().write_all(b"200 mock\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut command = Vec::new();
+                    loop {
+                        command.clear();
+                        match reader.read_until(b'\n', &mut command).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let response = match RequestContext::parse(&command)
+                                    .map(|request| request.kind())
+                                {
+                                    Some(crate::protocol::RequestKind::Article) => {
+                                        b"340 Send more input\r\n".as_slice()
+                                    }
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        b"111 20260526120000\r\n".as_slice()
+                                    }
+                                    _ => b"200 mock setup complete\r\n".as_slice(),
+                                };
+                                if reader.get_mut().write_all(response).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let (selector, backend_id) = selector_with_backend(addr, 1);
+        let provider = selector.backend_provider(backend_id).unwrap().clone();
+        let deps = OwnedDeps {
+            router: Arc::new(selector),
+            cache: Arc::new(UnifiedCache::memory(100, Duration::from_secs(60))),
+            buffer_pool: BufferPool::new(BufferSize::try_new(4096).unwrap(), 2),
+            metrics: MetricsCollector::new(1),
+        };
+        let request =
+            RequestContext::parse(b"ARTICLE <test340@example.com>\r\n").expect("valid request");
+
+        let result = execute_backend_query(&deps, &provider, &eligible(backend_id), &request).await;
+        assert!(result.is_err(), "340 continuation reply must fail precheck");
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "340 precheck reply must retire the backend connection"
         );
     }
 }

@@ -389,6 +389,12 @@ impl IdleConnection {
     pub fn release(self) {
         self.guard.release_idle();
     }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn is_borrowed_stateful(&self) -> bool {
+        self.guard.is_borrowed_stateful()
+    }
 }
 
 impl Drop for ConnectionGuard {
@@ -480,6 +486,7 @@ mod tests {
     struct GreetingServerOptions {
         second_conn_greeting_delay: Option<std::time::Duration>,
         close_first_conn: Option<tokio::sync::oneshot::Receiver<()>>,
+        first_conn_closed: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
     /// Spawn a minimal mock NNTP greeting server (no auth, no compression).
@@ -498,6 +505,7 @@ mod tests {
         let GreetingServerOptions {
             second_conn_greeting_delay,
             mut close_first_conn,
+            mut first_conn_closed,
         } = options;
 
         tokio::spawn(async move {
@@ -505,6 +513,11 @@ mod tests {
                 let conn_id = count.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut close_rx = if conn_id == 1 {
                     close_first_conn.take()
+                } else {
+                    None
+                };
+                let closed_tx = if conn_id == 1 {
+                    first_conn_closed.take()
                 } else {
                     None
                 };
@@ -552,6 +565,11 @@ mod tests {
                                 }
                             }
                         }
+                    }
+                    drop(reader);
+                    drop(write_half);
+                    if let Some(tx) = closed_tx {
+                        let _ = tx.send(());
                     }
                 });
             }
@@ -932,6 +950,7 @@ mod tests {
             // Delay greeting on connection #2 so pooled_fut yields mid-create while slot #1 is parked.
             second_conn_greeting_delay: Some(std::time::Duration::from_millis(40)),
             close_first_conn: None,
+            first_conn_closed: None,
         })
         .await;
 
@@ -945,6 +964,7 @@ mod tests {
         .await
         .expect("checkout must not spin/starve pooled_fut")
         .unwrap();
+        assert!(!pooled.is_borrowed_stateful());
         pooled.release();
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
 
@@ -957,9 +977,11 @@ mod tests {
         use crate::pool::ReclaimError;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
         let (port, _accept_count) = spawn_greeting_server_with(GreetingServerOptions {
             second_conn_greeting_delay: None,
             close_first_conn: Some(close_rx),
+            first_conn_closed: Some(closed_tx),
         })
         .await;
 
@@ -967,7 +989,11 @@ mod tests {
 
         // Backend closes the idle socket while no borrower touches it.
         let _ = close_tx.send(());
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), closed_rx)
+            .await
+            .expect("mock backend did not close socket")
+            .expect("mock close signal dropped");
+        session.wait_for_parked_socket_closed().await;
         assert_eq!(session.reclaim().await.err(), Some(ReclaimError::Retired));
     }
 

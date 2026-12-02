@@ -614,6 +614,23 @@ impl ClientSession {
         .map_err(|error| crate::session::SessionError::from(error.into_source()))
     }
 
+    async fn wait_for_client_disconnect_during_reclaim<R>(
+        &self,
+        client_reader: &mut BufReader<R>,
+    ) -> StatefulSessionExit
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        match client_reader.fill_buf().await {
+            Ok([]) => StatefulSessionExit::ClientDisconnected,
+            Ok(_) => std::future::pending::<StatefulSessionExit>().await,
+            Err(e) => {
+                warn!(client = %self.client_addr, error = %e, "Client read error");
+                StatefulSessionExit::ClientReadError
+            }
+        }
+    }
+
     async fn run_parked_wait<R, W>(
         &self,
         session_conn: &mut crate::pool::StatefulConnectionSession,
@@ -660,12 +677,19 @@ impl ClientSession {
         };
 
         match action {
-            ParkedWaitOutcome::Forward(request) => match session_conn.reclaim().await {
-                Ok(()) => Ok(ParkedWaitOutcome::Forward(request)),
-                Err(crate::pool::ReclaimError::Retired) => Ok(ParkedWaitOutcome::Exit(
-                    StatefulSessionExit::BackendDisconnected,
-                )),
-            },
+            ParkedWaitOutcome::Forward(request) => {
+                tokio::select! {
+                    result = session_conn.reclaim() => match result {
+                        Ok(()) => Ok(ParkedWaitOutcome::Forward(request)),
+                        Err(crate::pool::ReclaimError::Retired) => Ok(ParkedWaitOutcome::Exit(
+                            StatefulSessionExit::BackendDisconnected,
+                        )),
+                    },
+                    exit = self.wait_for_client_disconnect_during_reclaim(&mut ctx.client_reader) => {
+                        Ok(ParkedWaitOutcome::Exit(exit))
+                    }
+                }
+            }
             ParkedWaitOutcome::Exit(exit) => Ok(ParkedWaitOutcome::Exit(exit)),
         }
     }
@@ -2429,7 +2453,7 @@ mod tests {
         drop(client_reader);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pending_backend_bytes_prevent_parking_spin_and_allow_client_quit() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2692,5 +2716,242 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(session.username(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_disconnect_during_reclaim_exits_without_waiting_for_borrower() {
+        use crate::protocol::RequestContext;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+        let backend = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Mock Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        b"111 20260526101010\r\n".as_slice()
+                                    }
+                                    Some(crate::protocol::RequestKind::Quit) => {
+                                        let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    _ => b"200 OK\r\n".as_slice(),
+                                };
+                                if write_half.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let session = test_session();
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        // Borrow the parked stateful socket before the owner receives a command.
+        let date_req = RequestContext::parse(b"DATE\r\n").unwrap();
+        let mut borrowed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            provider.checkout_connection_guard_for_request(&date_req),
+        )
+        .await
+        .expect("timed out borrowing parked stateful socket")
+        .unwrap()
+        .activate();
+        assert!(borrowed.is_borrowed_stateful());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        // Send a command so the owner transitions from parked idle into reclaim().
+        client_end.write_all(b"DATE\r\n").await.unwrap();
+        client_end.flush().await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !provider.has_owner_waiting_to_reclaim() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("owner did not enter reclaim wait");
+
+        // Owner disconnects while borrower still holds the backend socket.
+        drop(client_end);
+
+        let metrics = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect(
+                "owner must exit immediately on EOF during reclaim without waiting for borrower",
+            )
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed cleanly on client EOF");
+        assert_eq!(metrics.backend_to_client, 0.into());
+
+        // Borrower still owns the socket cleanly until its exchange completes, then retires it.
+        borrowed.stream_mut().write_all(b"DATE\r\n").await.unwrap();
+        borrowed.stream_mut().flush().await.unwrap();
+        let response = crate::session::TestResponseReader::new()
+            .read_response(borrowed.stream_mut(), crate::protocol::RequestKind::Date)
+            .await
+            .unwrap();
+        assert_eq!(response, "111 20260526101010\r\n");
+        borrowed.mark_response_complete();
+        borrowed.complete_success();
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        backend.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipelined_client_bytes_during_reclaim_are_preserved_and_forwarded() {
+        use crate::protocol::RequestContext;
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Mock Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        b"111 20260526101010\r\n".as_slice()
+                                    }
+                                    Some(crate::protocol::RequestKind::Quit) => {
+                                        let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    _ => b"200 OK\r\n".as_slice(),
+                                };
+                                if write_half.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let session = test_session();
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        let date_req = RequestContext::parse(b"DATE\r\n").unwrap();
+        let borrowed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            provider.checkout_connection_guard_for_request(&date_req),
+        )
+        .await
+        .expect("timed out borrowing parked stateful socket")
+        .unwrap();
+
+        client_write.write_all(b"DATE\r\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !provider.has_owner_waiting_to_reclaim() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("owner did not enter reclaim wait");
+
+        // Send a pipelined command while reclaim is blocked; it must remain buffered, not lost.
+        client_write.write_all(b"DATE\r\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        borrowed.release();
+
+        let expected = b"111 20260526101010\r\n111 20260526101010\r\n";
+        let mut actual = vec![0u8; expected.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_read.read_exact(&mut actual),
+        )
+        .await
+        .expect("timed out reading pipelined DATE replies after reclaim")
+        .unwrap();
+        assert_eq!(actual, expected);
+
+        client_write.write_all(b"QUIT\r\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("proxy did not exit after QUIT")
+            .unwrap()
+            .unwrap();
+        backend.abort();
     }
 }

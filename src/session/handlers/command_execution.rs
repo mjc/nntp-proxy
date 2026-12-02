@@ -849,13 +849,16 @@ async fn complete_stat_probe(
 ) -> Option<StatusCode> {
     let status_code = exchange.status_code();
     let conn = exchange.observe_and_reuse().await.ok()?;
-    let valid_stat_status = status_code.is_some_and(|status| matches!(status.as_u16(), 223 | 430));
-    if conn.has_pending_bytes() || !valid_stat_status {
+    let Some(status) = status_code.filter(|status| !status.is_continuation()) else {
+        conn.fail_backend();
+        return None;
+    };
+    if conn.has_pending_bytes() {
         conn.fail_backend();
         return None;
     }
     conn.complete_success();
-    status_code
+    Some(status)
 }
 
 impl ClientSession {
@@ -1251,10 +1254,17 @@ impl ClientSession {
                 return Ok(probe);
             }
 
+            let probe_status = probe.exchange.status_code();
             let guard = probe.observe().await?;
             if guard.has_pending_bytes() {
                 guard.fail_backend();
                 anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
+            }
+            if probe_status.is_none_or(|status| status.is_continuation()) {
+                guard.fail_backend();
+                anyhow::bail!(
+                    "STAT miss probe returned unexpected status ({probe_status:?}) before ARTICLE send"
+                );
             }
             let attempt = self
                 .execute_and_read_response(guard, backend, request)
@@ -3539,6 +3549,162 @@ mod tests {
         assert_eq!(
             stateful_session.reclaim().await.err(),
             Some(ReclaimError::Retired)
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_stat_probe_reuses_403_and_retires_340() {
+        let (port, accept_count) = spawn_greeting_server().await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let pool = BufferPool::new(BufferSize::try_new(4096).unwrap(), 2);
+        let stat_req = request_context(b"STAT <probe@example.com>\r\n");
+
+        let conn_403 = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut cursor_403 = std::io::Cursor::new(b"403 Service unavailable\r\n".as_slice());
+        let response_403 = crate::session::backend::ClassifiedResponse::read_for_test(
+            &mut cursor_403,
+            &stat_req,
+            pool.acquire(),
+        )
+        .await
+        .unwrap();
+        let exchange_403 = crate::session::backend::BackendResponseExchange::new_for_test(
+            conn_403,
+            response_403,
+            &pool,
+            BackendId::from_index(0),
+        );
+        assert_eq!(
+            super::complete_stat_probe(exchange_403).await,
+            Some(StatusCode::new(403))
+        );
+
+        let conn_340 = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "403 STAT reply must return the clean connection to the pool"
+        );
+        let mut cursor_340 = std::io::Cursor::new(b"340 Send more input\r\n".as_slice());
+        let response_340 = crate::session::backend::ClassifiedResponse::read_for_test(
+            &mut cursor_340,
+            &stat_req,
+            pool.acquire(),
+        )
+        .await
+        .unwrap();
+        let exchange_340 = crate::session::backend::BackendResponseExchange::new_for_test(
+            conn_340,
+            response_340,
+            &pool,
+            BackendId::from_index(0),
+        );
+        assert_eq!(super::complete_stat_probe(exchange_340).await, None);
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "340 STAT reply must retire the connection instead of reusing it"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_retry_stat_probe_rejects_340_and_retires_connection() {
+        use crate::protocol::RequestKind;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let body_commands = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+        let bodies = Arc::clone(&body_commands);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                let bodies = Arc::clone(&bodies);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                    Some(RequestKind::Stat) => {
+                                        b"340 Send more input\r\n".as_slice()
+                                    }
+                                    Some(RequestKind::Body | RequestKind::Article) => {
+                                        bodies.fetch_add(1, Ordering::SeqCst);
+                                        b"222 0 <found@example.com> body follows\r\npayload\r\n.\r\n"
+                                            .as_slice()
+                                    }
+                                    Some(RequestKind::Date) => b"111 20260526120000\r\n".as_slice(),
+                                    Some(RequestKind::Quit) => {
+                                        let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    _ => b"200 OK\r\n".as_slice(),
+                                };
+                                if write_half.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .stat_missing(true)
+            .build()
+            .unwrap();
+        let backend = crate::router::ArticleBackend::from_availability(
+            BackendId::from_index(0),
+            &ArticleAvailability::new(),
+        )
+        .unwrap();
+        let request = request_context(b"BODY <probe340@example.com>\r\n");
+        let mut backend_connection = None;
+
+        let err = session
+            .execute_backend_attempt(&provider, &backend, &request, &mut backend_connection, true)
+            .await
+            .err()
+            .expect("340 STAT probe reply must fail before sending BODY");
+        assert!(
+            err.to_string().contains("STAT miss probe"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(body_commands.load(Ordering::SeqCst), 0);
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "340 direct STAT probe must retire the connection"
         );
     }
 }
