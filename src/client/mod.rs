@@ -197,7 +197,7 @@ impl NntpClient {
     async fn fetch_response(&self, request: RequestContext) -> Result<FramedArticle> {
         let conn = self
             .conn_pool
-            .checkout_connection_guard_for_request(&request)
+            .checkout_connection_guard()
             .await
             .context("Failed to get connection from pool")?
             .activate();

@@ -465,9 +465,10 @@ impl ClientSession {
                 };
 
                 let status_code = exchange.status_code();
-                if exchange.observe_and_reuse().await.is_err() {
+                let Ok(conn) = exchange.observe_and_reuse().await else {
                     return RetryStatProbeOutcome::Unavailable(backend_id);
-                }
+                };
+                let _ = conn.complete_success();
 
                 if status_code.is_some_and(|status| status.as_u16() == 430) {
                     RetryStatProbeOutcome::Missing(backend_id)
@@ -588,9 +589,10 @@ impl ClientSession {
                         Err(_) => return,
                     };
                     let status_code = exchange.status_code();
-                    if exchange.observe_and_reuse().await.is_err() {
+                    let Ok(conn) = exchange.observe_and_reuse().await else {
                         return;
-                    }
+                    };
+                    let _ = conn.complete_success();
 
                     if status_code.is_some_and(|status| status.as_u16() == 430)
                         && let Ok(msg_id) = crate::types::MessageId::new(msg_id_text)
@@ -838,13 +840,46 @@ impl ClientSession {
             usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
         ))
     }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PipelineReusePolicy {
+    SingleInFlight,
+    MultipleInFlight,
+}
+
+pub(super) struct AlreadySentRequestContext<'a> {
+    pub backend: &'a ArticleBackend,
+    pub request: &'a mut RequestContext,
+    pub availability: &'a mut crate::cache::ArticleAvailability,
+    pub backend_to_client_bytes: &'a mut BackendToClientBytes,
+    pub reuse_policy: PipelineReusePolicy,
+}
+
+impl ClientSession {
     pub(super) fn handle_response_transfer_error(
+        &self,
+        conn: crate::pool::ConnectionGuard,
+        backend_id: BackendId,
+        request: &RequestContext,
+        error: ResponseTransferError,
+    ) -> SessionError {
+        self.handle_response_transfer_error_with_policy(
+            conn,
+            backend_id,
+            request,
+            error,
+            PipelineReusePolicy::SingleInFlight,
+        )
+    }
+
+    fn handle_response_transfer_error_with_policy(
         &self,
         mut conn: crate::pool::ConnectionGuard,
         backend_id: BackendId,
         request: &RequestContext,
         error: ResponseTransferError,
+        reuse_policy: PipelineReusePolicy,
     ) -> SessionError {
         let reuse = crate::session::response_transfer::connection_reuse_after_response(&conn);
         match error.pool_fate(reuse) {
@@ -874,14 +909,24 @@ impl ClientSession {
                 conn.fail_client();
             }
             BackendConnectionOutcome::BackendHealthy => {
-                debug!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    "Response write error left backend connection reusable; releasing it back to pool"
-                );
-                conn.mark_response_complete();
-                let _ = conn.complete_success();
+                if matches!(reuse_policy, PipelineReusePolicy::MultipleInFlight) {
+                    debug!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        "Response write error leaves pipelined requests in flight; retiring connection"
+                    );
+                    conn.fail_client();
+                } else {
+                    debug!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        "Response write error left backend connection reusable; releasing it back to pool"
+                    );
+                    conn.mark_response_complete();
+                    let _ = conn.complete_success();
+                }
             }
         }
 
@@ -1276,14 +1321,18 @@ impl ClientSession {
         &self,
         conn: crate::pool::ConnectionGuard,
         client_write: &mut W,
-        backend: &ArticleBackend,
-        request: &mut RequestContext,
-        availability: &mut crate::cache::ArticleAvailability,
-        backend_to_client_bytes: &mut BackendToClientBytes,
+        context: AlreadySentRequestContext<'_>,
     ) -> Result<crate::pool::ConnectionGuard, AlreadySentResponseError>
     where
         W: AsyncWrite + Unpin,
     {
+        let AlreadySentRequestContext {
+            backend,
+            request,
+            availability,
+            backend_to_client_bytes,
+            reuse_policy,
+        } = context;
         let backend_id = backend.backend_id();
         let mut exchange = backend::read_exchange_for_already_sent_request(
             conn,
@@ -1319,7 +1368,13 @@ impl ClientSession {
             if let Err(error) = response.observe().await {
                 let conn = exchange.into_connection_after_failure();
                 return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error(conn, backend_id, request, error),
+                    self.handle_response_transfer_error_with_policy(
+                        conn,
+                        backend_id,
+                        request,
+                        error,
+                        reuse_policy,
+                    ),
                 ));
             }
             let conn = exchange.into_connection();
@@ -1328,21 +1383,23 @@ impl ClientSession {
                 .await
             {
                 return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error(
+                    self.handle_response_transfer_error_with_policy(
                         conn,
                         backend_id,
                         request,
                         classify_response_write_err(error),
+                        reuse_policy,
                     ),
                 ));
             }
             if let Err(error) = client_write.flush().await {
                 return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error(
+                    self.handle_response_transfer_error_with_policy(
                         conn,
                         backend_id,
                         request,
                         classify_response_write_err(error),
+                        reuse_policy,
                     ),
                 ));
             }
@@ -1364,7 +1421,13 @@ impl ClientSession {
             Err(error) => {
                 let conn = exchange.into_connection_after_failure();
                 return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error(conn, backend_id, request, error),
+                    self.handle_response_transfer_error_with_policy(
+                        conn,
+                        backend_id,
+                        request,
+                        error,
+                        reuse_policy,
+                    ),
                 ));
             }
         };
@@ -1375,11 +1438,12 @@ impl ClientSession {
         let conn = exchange.into_connection();
         if let Err(error) = client_write.flush().await {
             return Err(AlreadySentResponseError::Transfer(
-                self.handle_response_transfer_error(
+                self.handle_response_transfer_error_with_policy(
                     conn,
                     backend_id,
                     request,
                     classify_response_write_err(error),
+                    reuse_policy,
                 ),
             ));
         }

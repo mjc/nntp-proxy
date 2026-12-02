@@ -114,11 +114,12 @@ impl StatefulLoanSlot {
                 LoanSlotPhase::Active => {
                     state.phase = LoanSlotPhase::Available;
                     state.conn = Some(conn);
+                    provider.enqueue_stateful_loan(self);
                 }
                 _ => unreachable!("stateful slot must be Active before parking"),
             }
         }
-        provider.enqueue_stateful_loan(self);
+        provider.notify_stateful_borrower();
     }
 
     fn try_take_for_borrow(&self) -> Option<PooledConnection> {
@@ -144,8 +145,8 @@ impl StatefulLoanSlot {
         provider: &DeadpoolConnectionProvider,
     ) {
         enum ReturnAction {
-            WakeOwner,
-            EnqueueForBorrowers,
+            None,
+            NotifyBorrower,
             RetireDetached,
         }
 
@@ -157,14 +158,16 @@ impl StatefulLoanSlot {
                     state.conn = Some(conn);
                     self.notify_watchers();
                     let action = if owner_waiting {
-                        ReturnAction::WakeOwner
+                        ReturnAction::None
                     } else {
-                        ReturnAction::EnqueueForBorrowers
+                        provider.enqueue_stateful_loan(self);
+                        ReturnAction::NotifyBorrower
                     };
                     (action, None)
                 }
                 LoanSlotPhase::OwnerExitedWhileBorrowed => {
                     state.phase = LoanSlotPhase::Retired;
+                    provider.remove_stateful_loan_slot(self);
                     self.notify_watchers();
                     (ReturnAction::RetireDetached, Some(conn))
                 }
@@ -173,8 +176,8 @@ impl StatefulLoanSlot {
         };
 
         match action {
-            ReturnAction::WakeOwner => {}
-            ReturnAction::EnqueueForBorrowers => provider.enqueue_stateful_loan(self),
+            ReturnAction::None => {}
+            ReturnAction::NotifyBorrower => provider.notify_stateful_borrower(),
             ReturnAction::RetireDetached => {
                 if let Some(conn) = detached_conn {
                     provider.remove_without_cooldown(conn);
@@ -210,18 +213,65 @@ impl StatefulLoanSlot {
         }
     }
 
-    pub(crate) async fn wait_for_retirement(&self) {
+    fn check_parked_liveness(
+        self: &Arc<Self>,
+        provider: &DeadpoolConnectionProvider,
+    ) -> LoanSlotPhase {
+        let (phase, dead_conn) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let LoanSlotPhase::Available = state.phase {
+                let live = state
+                    .conn
+                    .as_mut()
+                    .is_some_and(|conn| crate::pool::health_check::check_tcp_alive(conn).is_ok());
+                if !live {
+                    let conn = state.conn.take();
+                    state.phase = LoanSlotPhase::Retired;
+                    provider.remove_stateful_loan_slot(self);
+                    self.notify_watchers();
+                    (LoanSlotPhase::Retired, conn)
+                } else {
+                    (LoanSlotPhase::Available, None)
+                }
+            } else {
+                (state.phase, None)
+            }
+        };
+        if let Some(conn) = dead_conn {
+            provider.remove_with_cooldown(conn);
+        }
+        phase
+    }
+
+    pub(crate) async fn wait_for_retirement(
+        self: &Arc<Self>,
+        provider: &DeadpoolConnectionProvider,
+    ) {
+        const IDLE_LIVENESS_POLL_INTERVAL: std::time::Duration =
+            std::time::Duration::from_millis(250);
+
         let mut rx = self.watch_tx.subscribe();
         loop {
-            {
-                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let LoanSlotPhase::Retired = state.phase {
-                    return;
+            let phase = self.check_parked_liveness(provider);
+            match phase {
+                LoanSlotPhase::Retired => return,
+                LoanSlotPhase::Available => {
+                    let _ = rx.borrow_and_update();
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
+                        () = tokio::time::sleep(IDLE_LIVENESS_POLL_INTERVAL) => {}
+                    }
                 }
-                let _ = rx.borrow_and_update();
-            }
-            if rx.changed().await.is_err() {
-                return;
+                _ => {
+                    let _ = rx.borrow_and_update();
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -241,21 +291,24 @@ impl StatefulLoanSlot {
                 if !self.active {
                     return;
                 }
-                let should_enqueue = {
+                let should_notify = {
                     let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
                     match &mut state.phase {
                         LoanSlotPhase::Borrowed { owner_waiting } => {
                             *owner_waiting = false;
                             false
                         }
-                        LoanSlotPhase::Available => true,
+                        LoanSlotPhase::Available => {
+                            self.provider.enqueue_stateful_loan(self.slot);
+                            true
+                        }
                         LoanSlotPhase::Active
                         | LoanSlotPhase::Retired
                         | LoanSlotPhase::OwnerExitedWhileBorrowed => false,
                     }
                 };
-                if should_enqueue {
-                    self.provider.enqueue_stateful_loan(self.slot);
+                if should_notify {
+                    self.provider.notify_stateful_borrower();
                 }
             }
         }
@@ -267,7 +320,8 @@ impl StatefulLoanSlot {
             active: true,
         };
         loop {
-            let wait_future = {
+            let mut wait_conn: Option<PooledConnection> = None;
+            {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 match state.phase {
                     LoanSlotPhase::Available => {
@@ -276,15 +330,13 @@ impl StatefulLoanSlot {
                             .take()
                             .expect("Available slot must hold a connection");
                         state.phase = LoanSlotPhase::Active;
-                        guard.active = false;
-                        drop(state);
                         provider.remove_stateful_loan_slot(self);
-                        return Ok(conn);
+                        guard.active = false;
+                        wait_conn = Some(conn);
                     }
                     LoanSlotPhase::Retired => {
-                        guard.active = false;
-                        drop(state);
                         provider.remove_stateful_loan_slot(self);
+                        guard.active = false;
                         return Err(ReclaimError::Retired);
                     }
                     LoanSlotPhase::Borrowed { .. } => {
@@ -292,12 +344,30 @@ impl StatefulLoanSlot {
                             owner_waiting: true,
                         };
                         let _ = rx.borrow_and_update();
-                        true
                     }
                     _ => unreachable!("invalid slot state during owner reclaim"),
                 }
-            };
-            if wait_future && rx.changed().await.is_err() {
+            }
+            if let Some(mut conn) = wait_conn {
+                return match crate::pool::health_check::check_tcp_alive(&mut conn) {
+                    Ok(()) => Ok(conn),
+                    Err(err) => {
+                        debug!(
+                            pool = %provider.name,
+                            error = %err,
+                            "Parked stateful connection failed reclaim liveness check; retiring"
+                        );
+                        {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.phase = LoanSlotPhase::Retired;
+                            self.notify_watchers();
+                        }
+                        provider.remove_with_cooldown(conn);
+                        Err(ReclaimError::Retired)
+                    }
+                };
+            }
+            if rx.changed().await.is_err() {
                 guard.active = false;
                 return Err(ReclaimError::Retired);
             }
@@ -309,9 +379,9 @@ impl StatefulLoanSlot {
         provider: &DeadpoolConnectionProvider,
         disposition: StatefulExitDisposition,
     ) {
-        provider.remove_stateful_loan_slot(self);
         let parked_conn = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            provider.remove_stateful_loan_slot(self);
             match state.phase {
                 LoanSlotPhase::Available => {
                     state.phase = LoanSlotPhase::Retired;
@@ -348,9 +418,11 @@ impl StatefulLoanRegistry {
         if !slot.in_queue.load(Ordering::Relaxed) {
             slot.in_queue.store(true, Ordering::Relaxed);
             queue.push_back(Arc::clone(slot));
-            drop(queue);
-            self.borrower_notify.notify_one();
         }
+    }
+
+    fn notify_borrower(&self) {
+        self.borrower_notify.notify_one();
     }
 
     fn pop_available(&self) -> Option<Arc<StatefulLoanSlot>> {
@@ -366,14 +438,6 @@ impl StatefulLoanRegistry {
             queue.retain(|entry| !Arc::ptr_eq(entry, slot));
             slot.in_queue.store(false, Ordering::Relaxed);
         }
-    }
-
-    fn has_available(&self) -> bool {
-        !self
-            .available
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
     }
 }
 
@@ -864,7 +928,13 @@ impl DeadpoolConnectionProvider {
         // pool. A setup that starts after the wait, including one that takes
         // the slot as the wait timer elapses, keeps the setup timeout.
         let err = match self.pool.get().await {
-            Ok(connection) => return Ok(connection),
+            Ok(connection) => {
+                let status = self.pool.status();
+                if status.available == 0 && status.size >= status.max_size {
+                    self.stateful_loans.borrower_notify.notify_waiters();
+                }
+                return Ok(connection);
+            }
             Err(error) => match error {
                 deadpool::managed::PoolError::Backend(conn_err) => conn_err,
                 deadpool::managed::PoolError::Timeout(managed::TimeoutType::Wait) => {
@@ -993,6 +1063,10 @@ impl DeadpoolConnectionProvider {
         self.stateful_loans.enqueue(slot);
     }
 
+    pub(super) fn notify_stateful_borrower(&self) {
+        self.stateful_loans.notify_borrower();
+    }
+
     pub(super) fn remove_stateful_loan_slot(&self, slot: &Arc<StatefulLoanSlot>) {
         self.stateful_loans.remove(slot);
     }
@@ -1036,12 +1110,11 @@ impl DeadpoolConnectionProvider {
             notified.as_mut().enable();
 
             let status = self.pool.status();
-            if status.available == 0 && status.size >= status.max_size {
-                if let Some(conn) = self.try_borrow_stateful_connection() {
-                    return conn;
-                }
-            } else if self.stateful_loans.has_available() {
-                self.stateful_loans.borrower_notify.notify_one();
+            if status.available == 0
+                && status.size >= status.max_size
+                && let Some(conn) = self.try_borrow_stateful_connection()
+            {
+                return conn;
             }
 
             notified.await;

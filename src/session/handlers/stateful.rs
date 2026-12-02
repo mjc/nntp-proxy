@@ -160,6 +160,10 @@ impl StatefulCommandReader {
         self.parsed_request.take()
     }
 
+    const fn has_pending_input(&self) -> bool {
+        self.line_len > 0 || self.draining_oversized || self.parsed_request.is_some()
+    }
+
     async fn read_next<R>(
         &mut self,
         reader: &mut BufReader<R>,
@@ -504,7 +508,9 @@ impl ClientSession {
                 && quit_state == QuitState::Active
                 && !state.has_pending_backend_replies()
                 && !state.has_deferred_replies()
-                && !client_reader.buffer().contains(&b'\n')
+                && !state.has_malformed_backend_replies()
+                && client_reader.buffer().is_empty()
+                && !command_reader.has_pending_input()
                 && session_conn.can_park()
             {
                 session_conn.park();
@@ -811,8 +817,10 @@ impl ClientSession {
                 && *quit_state == QuitState::Active
                 && !state.has_pending_backend_replies()
                 && !state.has_deferred_replies()
+                && !state.has_malformed_backend_replies()
                 && pending_backend_writes == 0
-                && !client_reader.buffer().contains(&b'\n')
+                && client_reader.buffer().is_empty()
+                && !command_reader.has_pending_input()
             {
                 return Ok(ActiveBurstExit::Idle);
             }

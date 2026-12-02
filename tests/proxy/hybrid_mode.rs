@@ -298,6 +298,8 @@ async fn spawn_stateful_cursor_mock(
                                 b"222 42 <one@example.com>\r\nBody One\r\n.\r\n"
                             } else if upper == "ARTICLE <ONE@EXAMPLE.COM>" {
                                 b"220 42 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
+                            } else if upper == "ARTICLE <TWO@EXAMPLE.COM>" {
+                                b"220 77 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
                             } else if upper == "LIST" {
                                 b"215 list of newsgroups follows\r\nalt.test 100 1 y\r\n.\r\n"
                             } else if upper == "DATE" {
@@ -370,6 +372,29 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     assert!(
         greeting.starts_with("200 ") || greeting.starts_with("201 "),
         "unexpected greeting: {greeting:?}"
+    );
+
+    // Pipelined batch of message-ID article requests falls back safely from multi-command
+    // window reuse to single-command sequential borrows.
+    client_b
+        .write_all(b"ARTICLE <one@example.com>\r\nARTICLE <two@example.com>\r\n")
+        .await?;
+    let pipelined_first = read_nntp_response(&mut client_b, true).await?;
+    let pipelined_second = if let Some(rest) = pipelined_first
+        .strip_prefix("220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n")
+        && !rest.is_empty()
+    {
+        rest.to_string()
+    } else {
+        assert_eq!(
+            pipelined_first,
+            "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
+        );
+        read_nntp_response(&mut client_b, true).await?
+    };
+    assert_eq!(
+        pipelined_second,
+        "220 0 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
     );
 
     for (cmd, multiline, expected) in [

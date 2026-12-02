@@ -222,6 +222,13 @@ impl SessionLoopState {
         self.backend_replies.has_deferred_replies()
     }
 
+    /// Whether any tracked backend reply completed via malformed/overlong framing.
+    #[inline]
+    #[must_use]
+    pub const fn has_malformed_backend_replies(&self) -> bool {
+        self.backend_replies.has_malformed_reply()
+    }
+
     /// Reading mode for the stateful loop.
     #[must_use]
     pub fn read_mode(&self) -> StatefulReadMode {

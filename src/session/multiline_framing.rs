@@ -492,6 +492,7 @@ impl FramedSingleLineChunk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FramedResponseForRequest {
     response: BackendChunkRange,
+    malformed: bool,
 }
 
 impl FramedResponseForRequest {
@@ -633,6 +634,12 @@ impl BackendResponseOrder {
         replies
     }
 
+    /// Whether any tracked backend reply completed via malformed/overlong framing.
+    #[inline]
+    pub(crate) const fn has_malformed_reply(&self) -> bool {
+        self.inner.saw_malformed_reply
+    }
+
     /// Convert raw backend bytes into ordered client writes.
     ///
     /// Returned borrowed slices are already complete responses for their
@@ -672,6 +679,7 @@ impl BackendResponseOrder {
 #[derive(Default, Debug)]
 struct BackendReplyTracker {
     pending: VecDeque<PendingRequestFrame>,
+    saw_malformed_reply: bool,
 }
 
 #[derive(Debug)]
@@ -2264,6 +2272,9 @@ impl BackendReplyTracker {
             };
 
             offset = framed.end();
+            if framed.malformed {
+                self.saw_malformed_reply = true;
+            }
             output.push(BackendReplyBytes::CompletedTrackedReply(
                 framed.backend_bytes(chunk),
             ));
@@ -2303,6 +2314,7 @@ impl PendingRequestFrame {
                 {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
+                        malformed: true,
                     });
                 }
                 self.status_line
@@ -2311,11 +2323,13 @@ impl PendingRequestFrame {
                 else {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
+                        malformed: true,
                     });
                 };
                 if !crate::protocol::request_kind_has_response_body(self.kind, status) {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
+                        malformed: false,
                     });
                 }
 
@@ -2329,6 +2343,7 @@ impl PendingRequestFrame {
                             offset,
                             end.after(ChunkConsumed(consumed)),
                         ),
+                        malformed: false,
                     }),
                     None => {
                         self.state = PendingRequestFrameState::ReadingMultiline { framer };
@@ -2339,12 +2354,14 @@ impl PendingRequestFrame {
             PendingRequestFrameState::DiscardingOverlongStatusLine => {
                 memchr::memchr(b'\n', offset_bytes).map(|pos| FramedResponseForRequest {
                     response: BackendChunkRange::new(offset, offset.after(ChunkConsumed(pos + 1))),
+                    malformed: true,
                 })
             }
             PendingRequestFrameState::ReadingMultiline { framer } => framer
                 .advance_to_next_terminator_end(offset_bytes)
                 .map(|consumed| FramedResponseForRequest {
                     response: BackendChunkRange::new(offset, offset.after(ChunkConsumed(consumed))),
+                    malformed: false,
                 }),
         }
     }
@@ -6442,6 +6459,19 @@ mod tests {
                 assert_eq!(status_line_end.get(), first_crlf);
             }
         }
+    }
+
+    #[test]
+    fn backend_response_order_flags_malformed_status_lines() {
+        let mut valid_order = BackendResponseOrder::default();
+        valid_order.push_request(crate::protocol::RequestKind::Date);
+        let _ = valid_order.client_writes_for_backend_read(b"111 20260520120000\r\n");
+        assert!(!valid_order.has_malformed_reply());
+
+        let mut malformed_order = BackendResponseOrder::default();
+        malformed_order.push_request(crate::protocol::RequestKind::Date);
+        let _ = malformed_order.client_writes_for_backend_read(b"NOT_A_CODE\r\n");
+        assert!(malformed_order.has_malformed_reply());
     }
 }
 

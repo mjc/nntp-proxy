@@ -78,6 +78,7 @@ const _SALVAGE_NO_LOOP: () = {
 /// dirty sockets that should not throttle backend replacement.
 ///
 /// Follows the same pattern as `CommandGuard` from `src/router/mod.rs`.
+#[must_use]
 pub struct ConnectionGuard {
     conn: Option<PooledConnection>,
     provider: DeadpoolConnectionProvider,
@@ -138,6 +139,15 @@ impl ConnectionGuard {
                 slot.return_borrowed(conn, &self.provider);
             }
         }
+    }
+
+    /// Release an untouched borrowed stateful connection back to its parked owner.
+    pub(crate) fn release_unused_borrowed_stateful(self) {
+        assert!(
+            self.is_borrowed_stateful(),
+            "release_unused_borrowed_stateful() requires a borrowed stateful connection"
+        );
+        self.release_idle();
     }
 
     /// Return connection to pool after a successful exchange.
@@ -326,11 +336,10 @@ impl ConnectionGuard {
 
     /// Transfer ownership to the bounded health-check path without claiming success.
     pub(crate) fn into_connection_for_health_check(mut self) -> PooledConnection {
-        if let ConnectionOrigin::BorrowedStateful(slot) =
-            std::mem::replace(&mut self.origin, ConnectionOrigin::Pool)
-        {
-            slot.retire_borrowed();
-        }
+        assert!(
+            !self.is_borrowed_stateful(),
+            "borrowed stateful connections must never enter deadpool salvage"
+        );
         self.conn
             .take()
             .expect("ConnectionGuard::into_connection_for_health_check() called on consumed guard")
@@ -447,8 +456,9 @@ impl StatefulConnectionSession {
         &self,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let slot = Arc::clone(&self.slot);
+        let provider = self.provider.clone();
         async move {
-            slot.wait_for_retirement().await;
+            slot.wait_for_retirement(&provider).await;
         }
     }
 
@@ -620,7 +630,7 @@ mod tests {
                                 let cmd = line.trim().to_ascii_uppercase();
                                 if cmd == "COMPRESS DEFLATE" {
                                     let _ = write_half.write_all(b"500 Not supported\r\n").await;
-                                } else if cmd.starts_with("MODE") {
+                                } else if cmd == "MODE READER" {
                                     let _ = write_half.write_all(b"200 Posting allowed\r\n").await;
                                 } else if cmd.starts_with("QUIT") {
                                     let _ = write_half.write_all(b"205 Goodbye\r\n").await;
@@ -1018,6 +1028,132 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         let _fresh = provider.get_pooled_connection().await.unwrap();
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn parked_stateful_connection_does_not_spin_when_spare_capacity_is_connecting() {
+        use super::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::protocol::RequestContext;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accept_count);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let conn_id = count.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if conn_id > 1 {
+                        // Delay greeting on connection #2 so pooled_fut yields mid-create while slot #1 is parked.
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    }
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                        let cmd = line.trim().to_ascii_uppercase();
+                        if cmd == "COMPRESS DEFLATE" {
+                            let _ = write_half.write_all(b"500 Not supported\r\n").await;
+                        } else if cmd == "MODE READER" {
+                            let _ = write_half.write_all(b"200 Posting allowed\r\n").await;
+                        } else {
+                            let _ = write_half.write_all(b"111 20240101000000\r\n").await;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let provider = make_provider_with_size(port, 2);
+        let guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut session = StatefulConnectionSession::new(guard);
+        session.park();
+
+        let article_req = RequestContext::parse(b"ARTICLE <a@b>\r\n").unwrap();
+        let pooled = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            provider.checkout_connection_guard_for_request(&article_req),
+        )
+        .await
+        .expect("checkout must not spin/starve pooled_fut")
+        .unwrap();
+        pooled.release();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        session.reclaim().await.unwrap();
+        session.finish(StatefulExitDisposition::RetireClient);
+    }
+
+    #[tokio::test]
+    async fn parked_stateful_reclaim_detects_idle_backend_close() {
+        use super::StatefulConnectionSession;
+        use crate::pool::ReclaimError;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let mut close_rx = Some(close_rx);
+            while let Ok((stream, _)) = listener.accept().await {
+                let rx = close_rx.take();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let Some(mut close_rx) = rx else {
+                        return;
+                    };
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        tokio::select! {
+                            res = reader.read_line(&mut line) => {
+                                match res {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        let cmd = line.trim().to_ascii_uppercase();
+                                        if cmd == "COMPRESS DEFLATE" {
+                                            let _ = write_half.write_all(b"500 Not supported\r\n").await;
+                                        } else if cmd == "MODE READER" {
+                                            let _ = write_half.write_all(b"200 Posting allowed\r\n").await;
+                                        }
+                                    }
+                                }
+                            }
+                            _ = &mut close_rx => {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = make_provider_with_size(port, 1);
+        let guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut session = StatefulConnectionSession::new(guard);
+        session.park();
+
+        // Backend closes the idle socket while no borrower touches it.
+        let _ = close_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(session.reclaim().await.err(), Some(ReclaimError::Retired));
     }
 
     // ─── salvage_with_health_check notes ────────────────────────────────────
