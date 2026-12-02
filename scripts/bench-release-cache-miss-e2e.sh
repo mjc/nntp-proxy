@@ -76,20 +76,14 @@ HOST=${HOST:-127.0.0.1}
 UPSTREAM_TASKSET=${UPSTREAM_TASKSET:-""}
 MEASURED_TASKSET=${MEASURED_TASKSET:-""}
 CLIENT_TASKSET=${CLIENT_TASKSET:-""}
+BENCH_CCD_PLACEMENT=${BENCH_CCD_PLACEMENT:-custom}
+METADATA_FILE=${METADATA_FILE:-""}
+
+BENCH_SYSFS_CPU_DIR=${BENCH_SYSFS_CPU_DIR:-"/sys/devices/system/cpu"}
+BENCH_PROC_CMDLINE_PATH=${BENCH_PROC_CMDLINE_PATH:-"/proc/cmdline"}
+BENCH_PROC_CONFIG_GZ_PATH=${BENCH_PROC_CONFIG_GZ_PATH:-"/proc/config.gz"}
 
 CARGO_PROFILE=${CARGO_PROFILE:-profiling}
-
-if [ "$TARGET_ARTICLE_BYTES" -le 0 ]; then
-    echo "TARGET_ARTICLE_BYTES must be greater than zero" >&2
-    exit 1
-fi
-
-if [ "$TRANSFER_REPEAT_FACTOR" -le 0 ]; then
-    echo "TRANSFER_REPEAT_FACTOR must be greater than zero" >&2
-    exit 1
-fi
-
-mkdir -p "$RESULT_DIR" "$WORK_DIR"
 
 UPSTREAM_LOG="$WORK_DIR/upstream.log"
 MEASURED_LOG="$WORK_DIR/measured.log"
@@ -528,8 +522,6 @@ cleanup() {
     fi
 }
 
-trap cleanup EXIT
-
 write_measured_config() {
     local threads="$1"
     local backend_connections="$2"
@@ -851,6 +843,7 @@ run_direct_upstream_matrix() {
     done
 
     echo "Results: $RESULT_FILE"
+    echo "Metadata: $METADATA_FILE"
     echo "Logs: $WORK_DIR"
 }
 
@@ -928,45 +921,1076 @@ PY
     stop_measured_processes
 }
 
-UPSTREAM_PORT=""
-MEASURED_PORT="$(reserve_port)"
-SCENARIO_TRANSFER_BYTES="$(resolve_transfer_bytes_per_scenario)"
+resolve_metadata_file() {
+    if [ -n "$METADATA_FILE" ]; then
+        echo "$METADATA_FILE"
+    elif [[ "$RESULT_FILE" == *.csv ]]; then
+        echo "${RESULT_FILE%.csv}.meta.json"
+    else
+        echo "${RESULT_FILE}.meta.json"
+    fi
+}
 
-echo "Scenario target: requests=${REQUESTS_PER_SCENARIO:-0} transfer_bytes=$SCENARIO_TRANSFER_BYTES repeat_factor=$TRANSFER_REPEAT_FACTOR"
-echo "nntpbench_verification_policy=$NNTPBENCH_VERIFICATION_POLICY client_pipeline_depth=$CLIENT_PIPELINE_DEPTH"
+discover_l3_topology_json() {
+    local lscpu_output=""
+    if [ "${BENCH_LSCPU_OUTPUT+set}" = "set" ]; then
+        lscpu_output="$BENCH_LSCPU_OUTPUT"
+    elif command -v lscpu >/dev/null 2>&1; then
+        lscpu_output=$(lscpu -e=CPU,CORE,SOCKET,NODE,CACHE 2>/dev/null || true)
+    fi
 
-build_proxy_binary
-build_nntpbench_binary
-ensure_nntpbench_segments_file
-start_upstream
+    python3 - "$lscpu_output" "$BENCH_SYSFS_CPU_DIR" <<'PY'
+import json
+import pathlib
+import re
+import sys
 
-echo "Writing results to $RESULT_FILE"
-echo "threads,backend_connections,clients,repeat,requests,response_bytes,elapsed_s,client_cpu_s,client_rss_kib,measured_proxy_cpu_s,measured_proxy_rss_kib,mib_s,articles_s" > "$RESULT_FILE"
+lscpu_output = sys.argv[1]
+sysfs_cpu_dir = pathlib.Path(sys.argv[2])
 
-if [ "$DIRECT_UPSTREAM" = "1" ]; then
-    run_direct_upstream_matrix "$REQUESTS_PER_SCENARIO" "$SCENARIO_TRANSFER_BYTES"
-    exit 0
-fi
 
-read -r -a threads_values <<<"$THREADS_MATRIX"
-read -r -a backend_values <<<"$CONNECTIONS_MATRIX"
-read -r -a client_values <<<"$CLIENTS_MATRIX"
+def expand_cpu_list(cpu_list: str) -> list[int]:
+    cpus: list[int] = []
+    seen: set[int] = set()
+    for raw_part in cpu_list.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        match = re.fullmatch(r"(\d+)-(\d+)(?::(\d+))?", part)
+        if match:
+            start = int(match.group(1))
+            end = int(match.group(2))
+            step = int(match.group(3) or "1")
+            if step <= 0:
+                continue
+            seq = range(start, end + 1, step) if start <= end else range(start, end - 1, -step)
+            for cpu in seq:
+                if cpu not in seen:
+                    seen.add(cpu)
+                    cpus.append(cpu)
+        elif part.isdigit():
+            cpu = int(part)
+            if cpu not in seen:
+                seen.add(cpu)
+                cpus.append(cpu)
+    return cpus
 
-for threads in "${threads_values[@]}"; do
-    for backend_connections in "${backend_values[@]}"; do
-        for clients in "${client_values[@]}"; do
-            for repeat_index in $(seq 1 "$REPEAT_COUNT"); do
-                run_measured_scenario \
-                    "$threads" \
-                    "$backend_connections" \
-                    "$clients" \
-                    "$repeat_index" \
-                    "$REQUESTS_PER_SCENARIO" \
-                    "$SCENARIO_TRANSFER_BYTES"
+
+def parse_lscpu(text: str):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+
+    headers = lines[0].split()
+    header_map = {name.upper(): idx for idx, name in enumerate(headers)}
+    cpu_idx = header_map.get("CPU")
+    core_idx = header_map.get("CORE")
+    socket_idx = header_map.get("SOCKET")
+    node_idx = header_map.get("NODE")
+    cache_idx = header_map.get("CACHE")
+    l3_sub_idx = 3
+
+    if cache_idx is None:
+        for idx, name in enumerate(headers):
+            if ":" in name or "L3" in name.upper():
+                cache_idx = idx
+                parts = [p.upper() for p in name.split(":")]
+                if "L3" in parts:
+                    l3_sub_idx = parts.index("L3")
+                break
+
+    if cpu_idx is None:
+        return None
+
+    rows = []
+    for line in lines[1:]:
+        parts = line.split()
+        if cpu_idx >= len(parts) or not parts[cpu_idx].isdigit():
+            continue
+        cpu = int(parts[cpu_idx])
+        core = parts[core_idx] if core_idx is not None and core_idx < len(parts) and parts[core_idx] != "-" else str(cpu)
+        socket = parts[socket_idx] if socket_idx is not None and socket_idx < len(parts) and parts[socket_idx] != "-" else "0"
+        node = parts[node_idx] if node_idx is not None and node_idx < len(parts) else "-"
+        l3 = ""
+        if cache_idx is not None and cache_idx < len(parts):
+            cache_parts = parts[cache_idx].split(":")
+            if l3_sub_idx < len(cache_parts) and cache_parts[l3_sub_idx] not in ("", "-"):
+                l3 = cache_parts[l3_sub_idx]
+        rows.append((cpu, core, socket, node, l3))
+
+    if not rows:
+        return None
+
+    l3_rows = [row for row in rows if row[4] != ""]
+    if not l3_rows:
+        return {
+            "logical_cpu_count": len({row[0] for row in rows}),
+            "physical_core_count": len({(row[2], row[1]) for row in rows}),
+            "domains": [],
+        }
+
+    domain_groups: dict[tuple[str, str], dict] = {}
+    for cpu, core, socket, node, l3 in l3_rows:
+        key = (socket, l3)
+        entry = domain_groups.setdefault(
+            key,
+            {"socket": socket, "l3": l3, "nodes": set(), "cores": {}, "logical": set()},
+        )
+        if node and node != "-":
+            entry["nodes"].add(node)
+        entry["cores"].setdefault((socket, core), set()).add(cpu)
+        entry["logical"].add(cpu)
+
+    domains = []
+    for key, entry in sorted(domain_groups.items(), key=lambda kv: min(kv[1]["logical"])):
+        physical_cores = sorted(min(cpus) for cpus in entry["cores"].values())
+        logical_cpus = sorted(entry["logical"])
+        nodes = sorted(entry["nodes"], key=lambda v: (0, int(v)) if v.isdigit() else (1, v))
+        domains.append(
+            {
+                "id": f"socket{entry['socket']}:l3_{entry['l3']}",
+                "socket": entry["socket"],
+                "l3": entry["l3"],
+                "node": ",".join(nodes) if nodes else "-",
+                "physical_cores": physical_cores,
+                "logical_cpus": logical_cpus,
+            }
+        )
+
+    return {
+        "logical_cpu_count": len({row[0] for row in rows}),
+        "physical_core_count": len({(row[2], row[1]) for row in rows}),
+        "domains": domains,
+    }
+
+
+def parse_sysfs(cpu_root: pathlib.Path):
+    if not cpu_root.is_dir():
+        return None
+
+    cpu_dirs = []
+    for entry in cpu_root.iterdir():
+        match = re.fullmatch(r"cpu(\d+)", entry.name)
+        if match and entry.is_dir():
+            cpu_dirs.append((int(match.group(1)), entry))
+    cpu_dirs.sort(key=lambda item: item[0])
+
+    online_cpus = []
+    siblings_by_cpu: dict[int, set[int]] = {}
+    socket_by_cpu: dict[int, str] = {}
+    node_by_cpu: dict[int, str] = {}
+    l3_shared_by_cpu: dict[int, frozenset[int]] = {}
+
+    for cpu, cpu_dir in cpu_dirs:
+        online_file = cpu_dir / "online"
+        if online_file.is_file():
+            try:
+                if online_file.read_text(encoding="utf-8").strip() == "0":
+                    continue
+            except OSError:
+                pass
+        online_cpus.append(cpu)
+
+        siblings_text = ""
+        for rel in ("topology/thread_siblings_list", "topology/core_cpus_list"):
+            path = cpu_dir / rel
+            if path.is_file():
+                try:
+                    siblings_text = path.read_text(encoding="utf-8").strip()
+                    if siblings_text:
+                        break
+                except OSError:
+                    pass
+        siblings = set(expand_cpu_list(siblings_text)) if siblings_text else {cpu}
+        siblings_by_cpu[cpu] = siblings or {cpu}
+
+        socket_val = "0"
+        pkg_path = cpu_dir / "topology/physical_package_id"
+        if pkg_path.is_file():
+            try:
+                raw_pkg = pkg_path.read_text(encoding="utf-8").strip()
+                if raw_pkg:
+                    socket_val = raw_pkg
+            except OSError:
+                pass
+        socket_by_cpu[cpu] = socket_val
+
+        node_val = "-"
+        try:
+            for sub in cpu_dir.iterdir():
+                m = re.fullmatch(r"node(\d+)", sub.name)
+                if m:
+                    node_val = m.group(1)
+                    break
+        except OSError:
+            pass
+        node_by_cpu[cpu] = node_val
+
+        cache_dir = cpu_dir / "cache"
+        if cache_dir.is_dir():
+            for idx_dir in sorted(cache_dir.glob("index*")):
+                level_file = idx_dir / "level"
+                shared_file = idx_dir / "shared_cpu_list"
+                if level_file.is_file() and shared_file.is_file():
+                    try:
+                        if level_file.read_text(encoding="utf-8").strip() == "3":
+                            shared = frozenset(expand_cpu_list(shared_file.read_text(encoding="utf-8").strip()))
+                            if shared:
+                                l3_shared_by_cpu[cpu] = shared
+                                break
+                    except OSError:
+                        pass
+
+    if not online_cpus:
+        return None
+
+    online_set = set(online_cpus)
+    core_groups: set[frozenset[int]] = {
+        frozenset(siblings_by_cpu[cpu] & online_set) or frozenset({cpu}) for cpu in online_cpus
+    }
+
+    if not l3_shared_by_cpu:
+        return {
+            "logical_cpu_count": len(online_cpus),
+            "physical_core_count": len(core_groups),
+            "domains": [],
+        }
+
+    domains_map: dict[frozenset[int], list[int]] = {}
+    for cpu, shared in l3_shared_by_cpu.items():
+        active_shared = frozenset(shared & online_set)
+        if active_shared:
+            domains_map.setdefault(active_shared, []).append(cpu)
+
+    domains = []
+    socket_l3_counters: dict[str, int] = {}
+    for _, cpus in sorted(domains_map.items(), key=lambda kv: min(kv[1])):
+        logical_cpus = sorted(set(cpus))
+        domain_set = set(logical_cpus)
+        domain_core_groups: set[frozenset[int]] = {
+            frozenset(siblings_by_cpu[cpu] & domain_set) or frozenset({cpu}) for cpu in logical_cpus
+        }
+        physical_cores = sorted(min(group) for group in domain_core_groups)
+        socket = socket_by_cpu.get(logical_cpus[0], "0")
+        l3_num = socket_l3_counters.get(socket, 0)
+        socket_l3_counters[socket] = l3_num + 1
+        nodes = sorted(
+            {node_by_cpu[cpu] for cpu in logical_cpus if node_by_cpu.get(cpu, "-") != "-"},
+            key=lambda v: (0, int(v)) if v.isdigit() else (1, v),
+        )
+        domains.append(
+            {
+                "id": f"socket{socket}:l3_{l3_num}",
+                "socket": socket,
+                "l3": str(l3_num),
+                "node": ",".join(nodes) if nodes else "-",
+                "physical_cores": physical_cores,
+                "logical_cpus": logical_cpus,
+            }
+        )
+
+    return {
+        "logical_cpu_count": len(online_cpus),
+        "physical_core_count": len(core_groups),
+        "domains": domains,
+    }
+
+
+lscpu_parsed = parse_lscpu(lscpu_output)
+source = "unavailable"
+logical_cpu_count = 0
+physical_core_count = 0
+domains = []
+
+if lscpu_parsed and lscpu_parsed["domains"]:
+    source = "lscpu"
+    logical_cpu_count = lscpu_parsed["logical_cpu_count"]
+    physical_core_count = lscpu_parsed["physical_core_count"]
+    domains = lscpu_parsed["domains"]
+else:
+    sysfs_parsed = parse_sysfs(sysfs_cpu_dir)
+    if sysfs_parsed and sysfs_parsed["domains"]:
+        source = "sysfs"
+        logical_cpu_count = sysfs_parsed["logical_cpu_count"]
+        physical_core_count = sysfs_parsed["physical_core_count"]
+        domains = sysfs_parsed["domains"]
+    elif lscpu_parsed:
+        logical_cpu_count = lscpu_parsed["logical_cpu_count"]
+        physical_core_count = lscpu_parsed["physical_core_count"]
+    elif sysfs_parsed:
+        logical_cpu_count = sysfs_parsed["logical_cpu_count"]
+        physical_core_count = sysfs_parsed["physical_core_count"]
+
+print(
+    json.dumps(
+        {
+            "source": source,
+            "logical_cpu_count": logical_cpu_count,
+            "physical_core_count": physical_core_count,
+            "l3_domain_count": len(domains),
+            "domains": domains,
+            "lscpu_extended": lscpu_output.strip() or None,
+        }
+    )
+)
+PY
+}
+
+resolve_ccd_placement() {
+    case "$BENCH_CCD_PLACEMENT" in
+        custom)
+            return 0
+            ;;
+        same-ccd|cross-ccd)
+            ;;
+        *)
+            echo "BENCH_CCD_PLACEMENT must be one of: custom, same-ccd, cross-ccd (got '$BENCH_CCD_PLACEMENT')" >&2
+            return 1
+            ;;
+    esac
+
+    local topology_json="${1:-}"
+    if [ -z "$topology_json" ]; then
+        topology_json=$(discover_l3_topology_json)
+    fi
+
+    local resolved
+    if ! resolved=$(python3 - "$BENCH_CCD_PLACEMENT" "$UPSTREAM_TASKSET" "$CLIENT_TASKSET" "$MEASURED_TASKSET" "$DIRECT_UPSTREAM" "$topology_json" <<'PY'
+import json
+import re
+import sys
+
+placement = sys.argv[1]
+explicit_upstream = sys.argv[2].strip()
+explicit_client = sys.argv[3].strip()
+explicit_measured = sys.argv[4].strip()
+direct_upstream = sys.argv[5] == "1"
+topology = json.loads(sys.argv[6])
+
+domains = topology.get("domains", [])
+if not domains:
+    sys.stderr.write(
+        f"Error: BENCH_CCD_PLACEMENT='{placement}' requires Linux L3/CCD topology, "
+        "but no L3 cache domains were detected (use BENCH_CCD_PLACEMENT=custom or set *_TASKSET explicitly).\n"
+    )
+    raise SystemExit(1)
+
+
+def expand_cpu_list(cpu_list: str) -> list[int]:
+    cpus: list[int] = []
+    seen: set[int] = set()
+    for raw_part in cpu_list.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        match = re.fullmatch(r"(\d+)-(\d+)(?::(\d+))?", part)
+        if match:
+            start = int(match.group(1))
+            end = int(match.group(2))
+            step = int(match.group(3) or "1")
+            if step <= 0:
+                raise ValueError(f"Invalid step in CPU list '{cpu_list}'")
+            seq = range(start, end + 1, step) if start <= end else range(start, end - 1, -step)
+            for cpu in seq:
+                if cpu not in seen:
+                    seen.add(cpu)
+                    cpus.append(cpu)
+        elif part.isdigit():
+            cpu = int(part)
+            if cpu not in seen:
+                seen.add(cpu)
+                cpus.append(cpu)
+        else:
+            raise ValueError(f"Invalid CPU list entry '{part}' in '{cpu_list}'")
+    return cpus
+
+
+def format_cpu_list(cpus: list[int]) -> str:
+    return ",".join(str(cpu) for cpu in cpus)
+
+
+# Map each physical core representative in each domain to its SMT siblings so
+# explicit sibling tasksets also count as occupying that physical core.
+domain_core_siblings: list[dict[int, set[int]]] = []
+for dom in domains:
+    phys = sorted(dom["physical_cores"])
+    logical = sorted(dom["logical_cpus"])
+    stride = len(phys)
+    sib_map: dict[int, set[int]] = {c: {c} for c in phys}
+    if stride > 0 and len(logical) % stride == 0:
+        # Fallback if logical order matches phys modulo stride, though exact
+        # sibling membership is refined below by lscpu/sysfs core order.
+        for idx, cpu in enumerate(logical):
+            sib_map[phys[idx % stride]].add(cpu)
+    else:
+        for cpu in logical:
+            owner = max((p for p in phys if p <= cpu), default=phys[0])
+            sib_map[owner].add(cpu)
+    domain_core_siblings.append(sib_map)
+
+
+def touched_domain_indices(cpus: set[int]) -> list[int]:
+    return [i for i, dom in enumerate(domains) if cpus & set(dom["logical_cpus"])]
+
+
+def used_physical_cores_in_domain(dom_idx: int, cpus: set[int]) -> set[int]:
+    used = set()
+    for phys_core, sibs in domain_core_siblings[dom_idx].items():
+        if cpus & sibs:
+            used.add(phys_core)
+    # Also exclude any physical core ID present directly in cpus
+    used |= cpus & set(domains[dom_idx]["physical_cores"])
+    return used
+
+
+explicit_map = {
+    "upstream": explicit_upstream,
+    "client": explicit_client,
+    "measured": explicit_measured,
+}
+parsed_explicit: dict[str, set[int]] = {}
+for role, raw in explicit_map.items():
+    if raw:
+        try:
+            parsed_explicit[role] = set(expand_cpu_list(raw))
+        except ValueError as exc:
+            sys.stderr.write(f"Error: invalid {role.upper()}_TASKSET '{raw}': {exc}\n")
+            raise SystemExit(1)
+    else:
+        parsed_explicit[role] = set()
+
+active_roles = ["upstream", "client"] if direct_upstream else ["upstream", "client", "measured"]
+unset_roles = [role for role in active_roles if not explicit_map[role]]
+
+if not unset_roles:
+    if placement == "cross-ccd" and not direct_upstream:
+        up_doms = set(touched_domain_indices(parsed_explicit["upstream"]))
+        cl_doms = set(touched_domain_indices(parsed_explicit["client"]))
+        ms_doms = set(touched_domain_indices(parsed_explicit["measured"]))
+        if ms_doms & (up_doms | cl_doms):
+            sys.stderr.write(
+                "Warning: explicit *_TASKSET variables share L3 domain(s) between traffic and measured proxy; "
+                "BENCH_CCD_PLACEMENT=cross-ccd will not override explicit tasksets.\n"
+            )
+    elif placement == "same-ccd":
+        all_doms = set()
+        for role in active_roles:
+            all_doms.update(touched_domain_indices(parsed_explicit[role]))
+        if len(all_doms) > 1:
+            sys.stderr.write(
+                "Warning: explicit *_TASKSET variables span multiple L3 domains; "
+                "BENCH_CCD_PLACEMENT=same-ccd will not override explicit tasksets.\n"
+            )
+    raise SystemExit(0)
+
+assigned: dict[str, str] = {}
+
+if placement == "same-ccd":
+    explicit_dom_indices: list[int] = []
+    for role in ("measured", "upstream", "client"):
+        for idx in touched_domain_indices(parsed_explicit[role]):
+            if idx not in explicit_dom_indices:
+                explicit_dom_indices.append(idx)
+
+    if len(explicit_dom_indices) > 1:
+        sys.stderr.write(
+            "Warning: explicit *_TASKSET variables span multiple L3 domains; "
+            "BENCH_CCD_PLACEMENT=same-ccd will not override explicit tasksets and will place unset roles on "
+            f"{domains[explicit_dom_indices[0]]['id']}.\n"
+        )
+        target_idx = explicit_dom_indices[0]
+    elif len(explicit_dom_indices) == 1:
+        target_idx = explicit_dom_indices[0]
+    else:
+        target_idx = max(range(len(domains)), key=lambda i: (len(domains[i]["physical_cores"]), -i))
+
+    target_dom = domains[target_idx]
+    target_cores = list(target_dom["physical_cores"])
+    if not target_cores:
+        sys.stderr.write(f"Error: L3 domain {target_dom['id']} has no online physical cores.\n")
+        raise SystemExit(1)
+
+    explicit_all_cpus = set().union(*(parsed_explicit[r] for r in active_roles))
+    used_cores = used_physical_cores_in_domain(target_idx, explicit_all_cpus)
+    free_cores = [c for c in target_cores if c not in used_cores]
+
+    if len(free_cores) >= len(unset_roles):
+        if set(unset_roles) == {"upstream", "client", "measured"}:
+            n = len(free_cores)
+            measured_n = max(1, n // 2)
+            rest_n = n - measured_n
+            upstream_n = max(1, rest_n // 2)
+            client_n = rest_n - upstream_n
+            assigned["upstream"] = format_cpu_list(free_cores[:upstream_n])
+            assigned["client"] = format_cpu_list(free_cores[upstream_n : upstream_n + client_n])
+            assigned["measured"] = format_cpu_list(free_cores[upstream_n + client_n :])
+        elif "measured" in unset_roles and len(unset_roles) == 2:
+            other = [r for r in unset_roles if r != "measured"][0]
+            n = len(free_cores)
+            measured_n = (n + 1) // 2
+            other_n = n - measured_n
+            assigned[other] = format_cpu_list(free_cores[:other_n])
+            assigned["measured"] = format_cpu_list(free_cores[other_n:])
+        elif len(unset_roles) == 2:
+            n = len(free_cores)
+            first_n = n // 2
+            assigned[unset_roles[0]] = format_cpu_list(free_cores[:first_n])
+            assigned[unset_roles[1]] = format_cpu_list(free_cores[first_n:])
+        else:
+            assigned[unset_roles[0]] = format_cpu_list(free_cores)
+    else:
+        sys.stderr.write(
+            f"Warning: L3 domain {target_dom['id']} has only {len(free_cores)} available physical core(s) "
+            f"for {len(unset_roles)} unset role(s); sharing cores within {target_dom['id']}.\n"
+        )
+        if len(target_cores) == 2 and set(unset_roles) == {"upstream", "client", "measured"}:
+            assigned["upstream"] = format_cpu_list([target_cores[0]])
+            assigned["client"] = format_cpu_list([target_cores[1]])
+            assigned["measured"] = format_cpu_list(target_cores)
+        elif len(target_cores) >= len(unset_roles):
+            for idx, role in enumerate(unset_roles):
+                assigned[role] = format_cpu_list([target_cores[idx % len(target_cores)]])
+        else:
+            for role in unset_roles:
+                assigned[role] = format_cpu_list(target_cores)
+
+elif placement == "cross-ccd":
+    if len(domains) < 2:
+        sys.stderr.write(
+            f"Error: BENCH_CCD_PLACEMENT=cross-ccd requires at least 2 L3/CCD domains, "
+            f"but only {len(domains)} was detected.\n"
+        )
+        raise SystemExit(1)
+
+    if direct_upstream:
+        sys.stderr.write(
+            "Warning: DIRECT_UPSTREAM=1 does not run a measured proxy; "
+            "BENCH_CCD_PLACEMENT=cross-ccd places upstream and client on the first L3 domain.\n"
+        )
+
+    up_doms = touched_domain_indices(parsed_explicit["upstream"])
+    cl_doms = touched_domain_indices(parsed_explicit["client"])
+    ms_doms = touched_domain_indices(parsed_explicit["measured"])
+
+    if explicit_measured:
+        if set(ms_doms) >= set(range(len(domains))):
+            sys.stderr.write(
+                f"Error: explicit MEASURED_TASKSET '{explicit_measured}' spans all available L3 domains; "
+                "cannot isolate upstream/client on a separate L3/CCD domain for cross-ccd.\n"
+            )
+            raise SystemExit(1)
+        traffic_candidates = [i for i in range(len(domains)) if i not in ms_doms]
+        if not traffic_candidates:
+            sys.stderr.write(
+                "Error: could not find an L3 domain separate from explicit MEASURED_TASKSET.\n"
+            )
+            raise SystemExit(1)
+        explicit_traffic_doms = [i for i in (up_doms + cl_doms) if i in traffic_candidates]
+        traffic_idx = (
+            explicit_traffic_doms[0]
+            if explicit_traffic_doms
+            else max(traffic_candidates, key=lambda i: (len(domains[i]["physical_cores"]), -i))
+        )
+        if set(ms_doms) & set(up_doms + cl_doms):
+            sys.stderr.write(
+                "Warning: explicit UPSTREAM_TASKSET/CLIENT_TASKSET overlaps MEASURED_TASKSET's L3 domain; "
+                "BENCH_CCD_PLACEMENT=cross-ccd will not override explicit tasksets.\n"
+            )
+    else:
+        explicit_traffic_doms = []
+        for idx in up_doms + cl_doms:
+            if idx not in explicit_traffic_doms:
+                explicit_traffic_doms.append(idx)
+        if len(explicit_traffic_doms) > 1:
+            sys.stderr.write(
+                "Warning: explicit UPSTREAM_TASKSET/CLIENT_TASKSET span multiple L3 domains; "
+                "BENCH_CCD_PLACEMENT=cross-ccd will not override explicit tasksets.\n"
+            )
+        traffic_idx = explicit_traffic_doms[0] if explicit_traffic_doms else 0
+        measured_candidates = [i for i in range(len(domains)) if i != traffic_idx]
+        if not measured_candidates:
+            sys.stderr.write("Error: could not find a second L3 domain for MEASURED_TASKSET.\n")
+            raise SystemExit(1)
+        measured_idx = max(measured_candidates, key=lambda i: (len(domains[i]["physical_cores"]), -i))
+        measured_cores = list(domains[measured_idx]["physical_cores"])
+        if not measured_cores:
+            sys.stderr.write(f"Error: L3 domain {domains[measured_idx]['id']} has no online physical cores.\n")
+            raise SystemExit(1)
+        if not direct_upstream:
+            assigned["measured"] = format_cpu_list(measured_cores)
+
+    traffic_dom = domains[traffic_idx]
+    traffic_cores = list(traffic_dom["physical_cores"])
+    if not traffic_cores:
+        sys.stderr.write(f"Error: L3 domain {traffic_dom['id']} has no online physical cores.\n")
+        raise SystemExit(1)
+
+    used_traffic = used_physical_cores_in_domain(
+        traffic_idx, parsed_explicit["upstream"] | parsed_explicit["client"]
+    )
+    free_traffic = [c for c in traffic_cores if c not in used_traffic]
+    unset_traffic = [r for r in ("upstream", "client") if not explicit_map[r]]
+
+    if len(unset_traffic) == 2:
+        if len(free_traffic) >= 2:
+            up_n = len(free_traffic) // 2
+            assigned["upstream"] = format_cpu_list(free_traffic[:up_n])
+            assigned["client"] = format_cpu_list(free_traffic[up_n:])
+        else:
+            sys.stderr.write(
+                f"Warning: traffic L3 domain {traffic_dom['id']} has only {len(traffic_cores)} physical core(s); "
+                f"upstream and client will share cores on {traffic_dom['id']}.\n"
+            )
+            assigned["upstream"] = format_cpu_list(traffic_cores)
+            assigned["client"] = format_cpu_list(traffic_cores)
+    elif len(unset_traffic) == 1:
+        role = unset_traffic[0]
+        if free_traffic:
+            assigned[role] = format_cpu_list(free_traffic)
+        else:
+            sys.stderr.write(
+                f"Warning: no unallocated physical cores left on {traffic_dom['id']} for {role}; "
+                f"sharing cores on {traffic_dom['id']}.\n"
+            )
+            assigned[role] = format_cpu_list(traffic_cores)
+
+for role in ("upstream", "client", "measured"):
+    if role in assigned:
+        print(f"{role.upper()}_TASKSET\t{assigned[role]}")
+PY
+    ); then
+        return 1
+    fi
+
+    local key val
+    while IFS=$'\t' read -r key val; do
+        case "$key" in
+            UPSTREAM_TASKSET)
+                if [ -z "$UPSTREAM_TASKSET" ]; then
+                    UPSTREAM_TASKSET="$val"
+                fi
+                ;;
+            CLIENT_TASKSET)
+                if [ -z "$CLIENT_TASKSET" ]; then
+                    CLIENT_TASKSET="$val"
+                fi
+                ;;
+            MEASURED_TASKSET)
+                if [ -z "$MEASURED_TASKSET" ]; then
+                    MEASURED_TASKSET="$val"
+                fi
+                ;;
+        esac
+    done <<<"$resolved"
+}
+
+detect_kernel_memory_init_json() {
+    python3 - "$BENCH_PROC_CMDLINE_PATH" "$BENCH_PROC_CONFIG_GZ_PATH" <<'PY'
+import gzip
+import json
+import os
+import pathlib
+import sys
+
+cmdline_path = pathlib.Path(sys.argv[1])
+config_gz_path = pathlib.Path(sys.argv[2])
+
+cmdline = ""
+cmdline_readable = False
+try:
+    cmdline = cmdline_path.read_text(encoding="utf-8", errors="replace").strip()
+    cmdline_readable = True
+except OSError:
+    pass
+
+cmdline_init_on_alloc = None
+for token in cmdline.split():
+    if token.startswith("init_on_alloc="):
+        val = token.split("=", 1)[1]
+        if val in ("0", "1"):
+            cmdline_init_on_alloc = val
+        elif val in ("on", "true", "yes"):
+            cmdline_init_on_alloc = "1"
+        elif val in ("off", "false", "no"):
+            cmdline_init_on_alloc = "0"
+        else:
+            cmdline_init_on_alloc = val
+
+config_default = "unknown"
+try:
+    with gzip.open(config_gz_path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if stripped == "CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y":
+                config_default = "y"
+                break
+            if stripped in ("# CONFIG_INIT_ON_ALLOC_DEFAULT_ON is not set", "CONFIG_INIT_ON_ALLOC_DEFAULT_ON=n"):
+                config_default = "n"
+                break
+except OSError:
+    config_default = "unknown"
+
+if not cmdline_readable:
+    effective = "unknown"
+    source = "unknown"
+elif cmdline_init_on_alloc in ("0", "1"):
+    effective = cmdline_init_on_alloc
+    source = "cmdline"
+elif cmdline_init_on_alloc is None and config_default == "y":
+    effective = "1"
+    source = "kernel_config"
+elif cmdline_init_on_alloc is None and config_default == "n":
+    effective = "0"
+    source = "kernel_config"
+else:
+    effective = "unknown"
+    source = "unknown"
+
+uname_info = os.uname()
+uname_str = f"{uname_info.sysname} {uname_info.nodename} {uname_info.release} {uname_info.version} {uname_info.machine}"
+
+print(
+    json.dumps(
+        {
+            "uname": uname_str,
+            "cmdline": cmdline if cmdline_readable else None,
+            "init_on_alloc": effective,
+            "init_on_alloc_source": source,
+            "init_on_alloc_cmdline": cmdline_init_on_alloc,
+            "config_init_on_alloc_default_on": config_default,
+        }
+    )
+)
+PY
+}
+
+evaluate_l3_sharing_json() {
+    local topology_json="${1:-}"
+    if [ -z "$topology_json" ]; then
+        topology_json=$(discover_l3_topology_json)
+    fi
+
+    python3 - "$topology_json" "$UPSTREAM_TASKSET" "$MEASURED_TASKSET" "$CLIENT_TASKSET" "$DIRECT_UPSTREAM" <<'PY'
+import json
+import re
+import sys
+
+topology = json.loads(sys.argv[1])
+upstream_ts = sys.argv[2].strip()
+measured_ts = sys.argv[3].strip()
+client_ts = sys.argv[4].strip()
+direct_upstream = sys.argv[5] == "1"
+
+
+def expand_cpu_list(cpu_list: str) -> set[int]:
+    cpus: set[int] = set()
+    for raw_part in cpu_list.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        match = re.fullmatch(r"(\d+)-(\d+)(?::(\d+))?", part)
+        if match:
+            start = int(match.group(1))
+            end = int(match.group(2))
+            step = int(match.group(3) or "1")
+            if step <= 0:
+                continue
+            seq = range(start, end + 1, step) if start <= end else range(start, end - 1, -step)
+            cpus.update(seq)
+        elif part.isdigit():
+            cpus.add(int(part))
+    return cpus
+
+
+domains = topology.get("domains", [])
+if not domains:
+    print(
+        json.dumps(
+            {
+                "l3_sharing_status": "unknown",
+                "all_roles_single_shared_l3": None,
+                "upstream_l3_domains": [],
+                "measured_l3_domains": [],
+                "client_l3_domains": [],
+                "upstream_proxy_client_l3_intersection": [],
+                "upstream_proxy_share_l3": None,
+                "proxy_client_share_l3": None,
+                "upstream_client_share_l3": None,
+            }
+        )
+    )
+    raise SystemExit(0)
+
+all_domain_ids = [d["id"] for d in domains]
+tasksets = {
+    "upstream": upstream_ts,
+    "measured": measured_ts,
+    "client": client_ts,
+}
+role_domains: dict[str, list[str]] = {}
+role_pinned: dict[str, bool] = {}
+
+for role, ts in tasksets.items():
+    if not ts:
+        role_domains[role] = list(all_domain_ids)
+        role_pinned[role] = False
+    else:
+        cpus = expand_cpu_list(ts)
+        role_domains[role] = [d["id"] for d in domains if cpus & set(d["logical_cpus"])]
+        role_pinned[role] = True
+
+active_roles = ["upstream", "client"] if direct_upstream else ["upstream", "measured", "client"]
+all_pinned = all(role_pinned[r] for r in active_roles)
+all_single = all(len(role_domains[r]) == 1 for r in active_roles)
+common = [
+    dom_id
+    for dom_id in all_domain_ids
+    if all(dom_id in role_domains[r] for r in active_roles)
+]
+
+all_roles_single_shared_l3 = bool(all_single and len(common) == 1)
+upstream_client_share = bool(set(role_domains["upstream"]) & set(role_domains["client"]))
+if direct_upstream:
+    upstream_proxy_share = None
+    proxy_client_share = None
+else:
+    upstream_proxy_share = bool(set(role_domains["upstream"]) & set(role_domains["measured"]))
+    proxy_client_share = bool(set(role_domains["measured"]) & set(role_domains["client"]))
+
+if all_roles_single_shared_l3:
+    status = "same-domain" if all_pinned else "same-domain-unpinned"
+elif not all_pinned:
+    status = "unpinned"
+elif direct_upstream and not upstream_client_share:
+    status = "disjoint"
+elif not direct_upstream and not (set(role_domains["measured"]) & (set(role_domains["upstream"]) | set(role_domains["client"]))):
+    status = "disjoint"
+else:
+    status = "partial-overlap"
+
+print(
+    json.dumps(
+        {
+            "l3_sharing_status": status,
+            "all_roles_single_shared_l3": all_roles_single_shared_l3,
+            "upstream_l3_domains": role_domains["upstream"],
+            "measured_l3_domains": [] if direct_upstream else role_domains["measured"],
+            "client_l3_domains": role_domains["client"],
+            "upstream_proxy_client_l3_intersection": common,
+            "upstream_proxy_share_l3": upstream_proxy_share,
+            "proxy_client_share_l3": proxy_client_share,
+            "upstream_client_share_l3": upstream_client_share,
+        }
+    )
+)
+PY
+}
+
+write_benchmark_metadata() {
+    local metadata_path="$1"
+    local topology_json="$2"
+    local kernel_json="$3"
+    local sharing_json="$4"
+
+    mkdir -p "$(dirname "$metadata_path")"
+
+    python3 - \
+        "$metadata_path" \
+        "$TIMESTAMP" \
+        "$RESULT_FILE" \
+        "$WORK_DIR" \
+        "$BENCH_CCD_PLACEMENT" \
+        "$UPSTREAM_TASKSET" \
+        "$MEASURED_TASKSET" \
+        "$CLIENT_TASKSET" \
+        "$DIRECT_UPSTREAM" \
+        "$SHARDED_MEASURED_INSTANCES" \
+        "$CARGO_PROFILE" \
+        "$THREADS_MATRIX" \
+        "$CONNECTIONS_MATRIX" \
+        "$CLIENTS_MATRIX" \
+        "$CLIENT_PROCESSES" \
+        "$CLIENT_THREADS" \
+        "$CLIENT_PIPELINE_DEPTH" \
+        "$CLIENT_COMMAND_MIX" \
+        "$NNTPBENCH_ARTICLE_BYTES" \
+        "$NNTPBENCH_BODY_BYTES" \
+        "$NNTPBENCH_VERIFICATION_POLICY" \
+        "$REPEAT_COUNT" \
+        "$topology_json" \
+        "$kernel_json" \
+        "$sharing_json" <<'PY'
+import json
+import pathlib
+import sys
+
+(
+    metadata_path,
+    timestamp,
+    result_file,
+    work_dir,
+    placement_preset,
+    upstream_ts,
+    measured_ts,
+    client_ts,
+    direct_upstream,
+    sharded_instances,
+    cargo_profile,
+    threads_matrix,
+    connections_matrix,
+    clients_matrix,
+    client_processes,
+    client_threads,
+    client_pipeline_depth,
+    client_command_mix,
+    article_bytes,
+    body_bytes,
+    verification_policy,
+    repeat_count,
+    topology_raw,
+    kernel_raw,
+    sharing_raw,
+) = sys.argv[1:]
+
+topology = json.loads(topology_raw)
+kernel = json.loads(kernel_raw)
+sharing = json.loads(sharing_raw)
+
+placement = {
+    "bench_ccd_placement": placement_preset,
+    "upstream_taskset": upstream_ts or None,
+    "measured_taskset": measured_ts or None,
+    "client_taskset": client_ts or None,
+    "direct_upstream": direct_upstream == "1",
+    "sharded_measured_instances": int(sharded_instances),
+}
+placement.update(sharing)
+
+manifest = {
+    "timestamp": timestamp,
+    "result_file": result_file,
+    "work_dir": work_dir,
+    "placement": placement,
+    "topology": topology,
+    "kernel": kernel,
+    "benchmark_config": {
+        "cargo_profile": cargo_profile,
+        "threads_matrix": threads_matrix,
+        "connections_matrix": connections_matrix,
+        "clients_matrix": clients_matrix,
+        "client_processes": int(client_processes),
+        "client_threads": int(client_threads),
+        "client_pipeline_depth": int(client_pipeline_depth),
+        "client_command_mix": client_command_mix,
+        "nntpbench_article_bytes": int(article_bytes),
+        "nntpbench_body_bytes": int(body_bytes),
+        "nntpbench_verification_policy": verification_policy,
+        "repeat_count": int(repeat_count),
+    },
+}
+
+pathlib.Path(metadata_path).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+domains_desc = ", ".join(
+    f"{d['id']}=phys[{','.join(str(c) for c in d['physical_cores'])}]"
+    for d in topology.get("domains", [])
+) or "none"
+print(
+    f"Placement: preset={placement_preset} "
+    f"upstream={upstream_ts or 'unpinned'} "
+    f"measured={measured_ts or 'unpinned'} "
+    f"client={client_ts or 'unpinned'} "
+    f"l3_sharing={sharing['l3_sharing_status']}"
+)
+print(
+    f"Topology: source={topology['source']} "
+    f"logical_cpus={topology['logical_cpu_count']} "
+    f"physical_cores={topology['physical_core_count']} "
+    f"l3_domains={topology['l3_domain_count']} ({domains_desc})"
+)
+print(
+    f"Kernel: init_on_alloc={kernel['init_on_alloc']} "
+    f"(source={kernel['init_on_alloc_source']}, config_default={kernel['config_init_on_alloc_default_on']}) "
+    f"cmdline={json.dumps(kernel['cmdline'])}"
+)
+print(f"Metadata: {metadata_path}")
+PY
+}
+
+main() {
+    if [ "$TARGET_ARTICLE_BYTES" -le 0 ]; then
+        echo "TARGET_ARTICLE_BYTES must be greater than zero" >&2
+        exit 1
+    fi
+
+    if [ "$TRANSFER_REPEAT_FACTOR" -le 0 ]; then
+        echo "TRANSFER_REPEAT_FACTOR must be greater than zero" >&2
+        exit 1
+    fi
+
+    mkdir -p "$RESULT_DIR" "$WORK_DIR"
+    trap cleanup EXIT
+
+    METADATA_FILE=$(resolve_metadata_file)
+
+    local topology_json
+    local kernel_json
+    local sharing_json
+    topology_json=$(discover_l3_topology_json)
+    resolve_ccd_placement "$topology_json"
+    kernel_json=$(detect_kernel_memory_init_json)
+    sharing_json=$(evaluate_l3_sharing_json "$topology_json")
+
+    UPSTREAM_PORT=""
+    MEASURED_PORT="$(reserve_port)"
+    SCENARIO_TRANSFER_BYTES="$(resolve_transfer_bytes_per_scenario)"
+
+    echo "Scenario target: requests=${REQUESTS_PER_SCENARIO:-0} transfer_bytes=$SCENARIO_TRANSFER_BYTES repeat_factor=$TRANSFER_REPEAT_FACTOR"
+    echo "nntpbench_verification_policy=$NNTPBENCH_VERIFICATION_POLICY client_pipeline_depth=$CLIENT_PIPELINE_DEPTH"
+    write_benchmark_metadata "$METADATA_FILE" "$topology_json" "$kernel_json" "$sharing_json"
+
+    build_proxy_binary
+    build_nntpbench_binary
+    ensure_nntpbench_segments_file
+    start_upstream
+
+    echo "Writing results to $RESULT_FILE"
+    echo "threads,backend_connections,clients,repeat,requests,response_bytes,elapsed_s,client_cpu_s,client_rss_kib,measured_proxy_cpu_s,measured_proxy_rss_kib,mib_s,articles_s" > "$RESULT_FILE"
+
+    if [ "$DIRECT_UPSTREAM" = "1" ]; then
+        run_direct_upstream_matrix "$REQUESTS_PER_SCENARIO" "$SCENARIO_TRANSFER_BYTES"
+        exit 0
+    fi
+
+    local -a threads_values=()
+    local -a backend_values=()
+    local -a client_values=()
+    read -r -a threads_values <<<"$THREADS_MATRIX"
+    read -r -a backend_values <<<"$CONNECTIONS_MATRIX"
+    read -r -a client_values <<<"$CLIENTS_MATRIX"
+
+    local threads backend_connections clients repeat_index
+    for threads in "${threads_values[@]}"; do
+        for backend_connections in "${backend_values[@]}"; do
+            for clients in "${client_values[@]}"; do
+                for repeat_index in $(seq 1 "$REPEAT_COUNT"); do
+                    run_measured_scenario \
+                        "$threads" \
+                        "$backend_connections" \
+                        "$clients" \
+                        "$repeat_index" \
+                        "$REQUESTS_PER_SCENARIO" \
+                        "$SCENARIO_TRANSFER_BYTES"
+                done
             done
         done
     done
-done
 
-echo "Results: $RESULT_FILE"
-echo "Logs: $WORK_DIR"
+    echo "Results: $RESULT_FILE"
+    echo "Metadata: $METADATA_FILE"
+    echo "Logs: $WORK_DIR"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
