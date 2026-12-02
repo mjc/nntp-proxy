@@ -508,18 +508,20 @@ impl ClientSession {
         let mut state = PerCommandLoopState::new(AuthenticationAccess::from_auth_enabled(
             self.auth_handler.is_enabled(),
         ));
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
 
         loop {
-            let Some(mut batch) = self
+            if !self
                 .read_next_batch(
                     &mut client_reader,
                     &mut command_buf,
+                    &mut batch,
                     state.transfer_metrics(),
                 )
                 .await
-            else {
+            {
                 break;
-            };
+            }
 
             match self
                 .handle_command_batch(router, &mut client_writer, &mut state, &mut batch)
@@ -528,6 +530,7 @@ impl ClientSession {
                 BatchLoopAction::Continue => {}
                 BatchLoopAction::Break => break,
                 BatchLoopAction::SwitchToStateful(initial_request) => {
+                    drop(batch);
                     let client_write = client_writer.into_inner();
                     return self
                         .switch_to_stateful_mode(
@@ -549,10 +552,14 @@ impl ClientSession {
         &self,
         client_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
         command_buf: &mut [u8; crate::protocol::MAX_COMMAND_LINE_OCTETS],
+        batch: &mut crate::session::handlers::pipeline::RequestBatch,
         metrics: TransferMetrics,
-    ) -> Option<crate::session::handlers::pipeline::RequestBatch> {
-        match self.read_command_batch(client_reader, command_buf).await {
-            Ok(batch) => Some(batch),
+    ) -> bool {
+        match self
+            .read_command_batch(client_reader, command_buf, batch)
+            .await
+        {
+            Ok(()) => true,
             Err(e) => {
                 if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
                     connection::log_client_error(
@@ -564,7 +571,7 @@ impl ClientSession {
                 } else {
                     debug!("Client {} read error: {}", self.client_addr, e);
                 }
-                None
+                false
             }
         }
     }
@@ -1562,6 +1569,15 @@ mod tests {
                 crate::session::SessionError::Backend(_)
             ),
             "Other errors should NOT be classified as client disconnect"
+        );
+    }
+
+    #[test]
+    fn batch_backend_connection_size_stays_compact() {
+        let size = std::mem::size_of::<super::BatchBackendConnection>();
+        assert!(
+            size <= 448,
+            "BatchBackendConnection grew to {size} bytes; keep guarded connection compact"
         );
     }
 }

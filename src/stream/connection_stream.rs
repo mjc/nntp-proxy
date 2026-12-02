@@ -3,20 +3,16 @@
 //! This module provides abstractions for handling different stream types (TCP, TLS, etc.)
 //! in a unified way. This is preparation for adding SSL/TLS support to backend connections.
 
-use smallvec::SmallVec;
-
 use crate::compression::DecompressStream;
 use crate::constants::buffer::MAX_PENDING_BACKEND_BYTES;
 use crate::tls::TlsStream;
+use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-
-const PENDING_BACKEND_INLINE_BYTES: usize = 1024;
-const PENDING_BACKEND_INLINE_SEGMENTS: usize = 2;
 
 #[derive(Clone, Copy)]
 enum PendingByteOrder {
@@ -25,10 +21,9 @@ enum PendingByteOrder {
 }
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 enum PendingBackendInput {
     Copied {
-        bytes: SmallVec<[u8; PENDING_BACKEND_INLINE_BYTES]>,
+        bytes: Box<[u8]>,
         pos: usize,
     },
     Pooled {
@@ -40,13 +35,9 @@ enum PendingBackendInput {
 
 impl PendingBackendInput {
     fn copied(bytes: &[u8]) -> Self {
-        let mut copied = SmallVec::new();
-        if bytes.len() > PENDING_BACKEND_INLINE_BYTES {
-            crate::pool::buffer::record_pending_backend_byte_heap_fallback();
-        }
-        copied.extend_from_slice(bytes);
+        crate::pool::buffer::record_pending_backend_byte_heap_fallback();
         Self::Copied {
-            bytes: copied,
+            bytes: Box::from(bytes),
             pos: 0,
         }
     }
@@ -131,7 +122,7 @@ impl std::fmt::Debug for TestStream {
 #[derive(Debug)]
 pub struct ConnectionStream {
     transport: ConnectionTransport,
-    pending_input: SmallVec<[PendingBackendInput; PENDING_BACKEND_INLINE_SEGMENTS]>,
+    pending_input: VecDeque<PendingBackendInput>,
 }
 
 fn ensure_pending_bytes_capacity(current: usize, additional: usize) -> anyhow::Result<()> {
@@ -177,7 +168,7 @@ impl ConnectionStream {
     fn new(transport: ConnectionTransport) -> Self {
         Self {
             transport,
-            pending_input: SmallVec::new(),
+            pending_input: VecDeque::new(),
         }
     }
 
@@ -334,15 +325,10 @@ impl ConnectionStream {
 
         ensure_pending_bytes_capacity(self.pending_bytes_len(), bytes.len())?;
 
-        if self.pending_input.spilled()
-            || self.pending_input.len() >= PENDING_BACKEND_INLINE_SEGMENTS
-        {
-            crate::pool::buffer::record_pending_backend_byte_heap_fallback();
-        }
         let segment = PendingBackendInput::copied(bytes);
         match order {
-            PendingByteOrder::Back => self.pending_input.push(segment),
-            PendingByteOrder::Front => self.pending_input.insert(0, segment),
+            PendingByteOrder::Back => self.pending_input.push_back(segment),
+            PendingByteOrder::Front => self.pending_input.push_front(segment),
         }
         Ok(())
     }
@@ -370,13 +356,8 @@ impl ConnectionStream {
         // A pipelined read may contain an arbitrarily large prefix of the next
         // response. Unlike copied pending bytes, this retains one already
         // pool-bounded allocation and does not grow memory with the range size.
-        if self.pending_input.spilled()
-            || self.pending_input.len() >= PENDING_BACKEND_INLINE_SEGMENTS
-        {
-            crate::pool::buffer::record_pending_backend_byte_heap_fallback();
-        }
         self.pending_input
-            .insert(0, PendingBackendInput::pooled(buffer, range));
+            .push_front(PendingBackendInput::pooled(buffer, range));
         Ok(())
     }
 
@@ -385,12 +366,15 @@ impl ConnectionStream {
         &mut self,
     ) -> Option<(crate::pool::PooledBuffer, Range<usize>)> {
         if !matches!(
-            self.pending_input.first(),
+            self.pending_input.front(),
             Some(PendingBackendInput::Pooled { .. })
         ) {
             return None;
         }
-        let PendingBackendInput::Pooled { buffer, range, pos } = self.pending_input.remove(0)
+        let PendingBackendInput::Pooled { buffer, range, pos } = self
+            .pending_input
+            .pop_front()
+            .expect("leading pending input was checked as pooled")
         else {
             unreachable!("leading pending input was checked as pooled")
         };
@@ -422,12 +406,12 @@ impl AsyncRead for ConnectionStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if let Some(front) = self.pending_input.first_mut()
+        if let Some(front) = self.pending_input.front_mut()
             && buf.remaining() > 0
         {
             front.read_into(buf);
             if front.is_empty() {
-                self.pending_input.remove(0);
+                self.pending_input.pop_front();
             }
             return Poll::Ready(Ok(()));
         }
@@ -1126,6 +1110,15 @@ mod tests {
         assert!(
             debug_str.contains("Plain"),
             "Debug output should indicate Plain TCP"
+        );
+    }
+
+    #[test]
+    fn connection_stream_size_stays_compact() {
+        let size = std::mem::size_of::<ConnectionStream>();
+        assert!(
+            size <= 128,
+            "ConnectionStream grew to {size} bytes; keep cold pending buffers off the inline layout"
         );
     }
 }
