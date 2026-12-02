@@ -185,60 +185,6 @@ async fn test_hybrid_mode_command_error_in_stateful_mode() -> Result<()> {
     Ok(())
 }
 
-async fn read_buffered_nntp_response<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    multiline: bool,
-) -> Result<String> {
-    use tokio::io::AsyncBufReadExt;
-    let mut out = String::new();
-    let n = timeout(Duration::from_secs(2), reader.read_line(&mut out))
-        .await
-        .map_err(|_| anyhow::anyhow!("Timed out reading NNTP status line"))??;
-    if n == 0 {
-        anyhow::bail!("Unexpected EOF reading NNTP status line");
-    }
-    if multiline {
-        loop {
-            let start = out.len();
-            let n = timeout(Duration::from_secs(2), reader.read_line(&mut out))
-                .await
-                .map_err(|_| anyhow::anyhow!("Timed out reading NNTP body line"))??;
-            if n == 0 {
-                anyhow::bail!("Unexpected EOF inside NNTP multiline body (partial={out:?})");
-            }
-            if &out[start..] == ".\r\n" {
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-async fn read_nntp_response(client: &mut TcpStream, multiline: bool) -> Result<String> {
-    let mut out = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    loop {
-        let n = timeout(Duration::from_secs(2), client.read(&mut chunk))
-            .await
-            .map_err(|_| anyhow::anyhow!("Timed out reading NNTP response"))??;
-        if n == 0 {
-            anyhow::bail!(
-                "Unexpected EOF reading NNTP response (partial={:?})",
-                String::from_utf8_lossy(&out)
-            );
-        }
-        out.extend_from_slice(&chunk[..n]);
-        let complete = if multiline {
-            out.ends_with(b"\r\n.\r\n") || out == b".\r\n"
-        } else {
-            out.ends_with(b"\r\n")
-        };
-        if complete {
-            return Ok(String::from_utf8(out)?);
-        }
-    }
-}
-
 async fn spawn_stateful_cursor_mock(
     drop_on_boom: bool,
 ) -> Result<(
@@ -357,6 +303,8 @@ async fn spawn_stateful_cursor_mock(
 #[tokio::test]
 async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_preserves_cursor()
 -> Result<()> {
+    use nntp_proxy::protocol::RequestKind;
+    use nntp_proxy::session::TestResponseReader;
     use std::sync::atomic::Ordering;
 
     let (mock_port, accept_count, group_count, mode_count) =
@@ -381,14 +329,19 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
 
     // Client A connects and enters stateful mode with GROUP alt.test.
     let mut client_a = TcpStream::connect(&proxy_addr).await?;
-    let greeting = read_nntp_response(&mut client_a, false).await?;
+    let mut reader_a = TestResponseReader::new();
+    let greeting = reader_a
+        .read_response(&mut client_a, RequestKind::Date)
+        .await?;
     assert!(
         greeting.starts_with("200 ") || greeting.starts_with("201 "),
         "unexpected greeting: {greeting:?}"
     );
     client_a.write_all(b"GROUP alt.test\r\n").await?;
     assert_eq!(
-        read_nntp_response(&mut client_a, false).await?,
+        reader_a
+            .read_response(&mut client_a, RequestKind::Group)
+            .await?,
         "211 100 1 100 alt.test\r\n"
     );
     assert_eq!(accept_count.load(Ordering::SeqCst), 1);
@@ -397,7 +350,10 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     // Client B uses the single backend connection via idle stateful lending for all
     // cursor-preserving pooled commands, with non-zero backend article numbers normalized to 0.
     let mut client_b = TcpStream::connect(&proxy_addr).await?;
-    let greeting = read_nntp_response(&mut client_b, false).await?;
+    let mut reader_b = TestResponseReader::new();
+    let greeting = reader_b
+        .read_response(&mut client_b, RequestKind::Date)
+        .await?;
     assert!(
         greeting.starts_with("200 ") || greeting.starts_with("201 "),
         "unexpected greeting: {greeting:?}"
@@ -408,59 +364,66 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     client_b
         .write_all(b"ARTICLE <one@example.com>\r\nARTICLE <two@example.com>\r\n")
         .await?;
-    {
-        let mut reader = tokio::io::BufReader::new(&mut client_b);
-        let pipelined_first = read_buffered_nntp_response(&mut reader, true).await?;
-        assert_eq!(
-            pipelined_first,
-            "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
-        );
-        let pipelined_second = read_buffered_nntp_response(&mut reader, true).await?;
-        assert_eq!(
-            pipelined_second,
-            "220 0 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
-        );
-    }
+    let pipelined = reader_b
+        .read_responses(&mut client_b, &[RequestKind::Article, RequestKind::Article])
+        .await?;
+    assert_eq!(
+        pipelined[0],
+        "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
+    );
+    assert_eq!(
+        pipelined[1],
+        "220 0 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
+    );
 
-    for (cmd, multiline, expected) in [
+    for (cmd, kind, expected) in [
         (
             "STAT <one@example.com>\r\n",
-            false,
+            RequestKind::Stat,
             "223 0 <one@example.com>\r\n",
         ),
         (
             "HEAD <one@example.com>\r\n",
-            true,
+            RequestKind::Head,
             "221 0 <one@example.com>\r\nSubject: One\r\n.\r\n",
         ),
         (
             "BODY <one@example.com>\r\n",
-            true,
+            RequestKind::Body,
             "222 0 <one@example.com>\r\nBody One\r\n.\r\n",
         ),
         (
             "ARTICLE <one@example.com>\r\n",
-            true,
+            RequestKind::Article,
             "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n",
         ),
         (
             "LIST\r\n",
-            true,
+            RequestKind::List,
             "215 list of newsgroups follows\r\nalt.test 100 1 y\r\n.\r\n",
         ),
-        ("DATE\r\n", false, "111 20260520120000\r\n"),
-        ("HELP\r\n", true, "100 help text follows\r\nHELP\r\n.\r\n"),
+        ("DATE\r\n", RequestKind::Date, "111 20260520120000\r\n"),
+        (
+            "HELP\r\n",
+            RequestKind::Help,
+            "100 help text follows\r\nHELP\r\n.\r\n",
+        ),
     ] {
         client_b.write_all(cmd.as_bytes()).await?;
-        let response = read_nntp_response(&mut client_b, multiline).await?;
+        let response = reader_b.read_response(&mut client_b, kind).await?;
         assert_eq!(response, expected, "command={cmd:?}");
     }
     client_b.write_all(b"QUIT\r\n").await?;
-    let _ = read_nntp_response(&mut client_b, false).await?;
+    let _ = reader_b
+        .read_response(&mut client_b, RequestKind::Quit)
+        .await?;
 
     // Client C sends NEWGROUPS (non-cursor-preserving): it must NOT borrow Client A's socket.
     let mut client_c = TcpStream::connect(&proxy_addr).await?;
-    let greeting = read_nntp_response(&mut client_c, false).await?;
+    let mut reader_c = TestResponseReader::new();
+    let greeting = reader_c
+        .read_response(&mut client_c, RequestKind::Date)
+        .await?;
     assert!(
         greeting.starts_with("200 ") || greeting.starts_with("201 "),
         "unexpected greeting: {greeting:?}"
@@ -468,11 +431,8 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     client_c
         .write_all(b"NEWGROUPS 20260101 000000 GMT\r\n")
         .await?;
-    let blocked = timeout(
-        Duration::from_millis(80),
-        read_nntp_response(&mut client_c, true),
-    )
-    .await;
+    let mut newgroups_fut = Box::pin(reader_c.read_response(&mut client_c, RequestKind::NewGroups));
+    let blocked = timeout(Duration::from_millis(80), &mut newgroups_fut).await;
     assert!(
         blocked.is_err(),
         "NEWGROUPS must wait rather than borrowing an idle stateful socket"
@@ -483,12 +443,16 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     // Client A reclaims its exact backend socket and continues with its cursor intact (no extra GROUP!).
     client_a.write_all(b"NEXT\r\n").await?;
     assert_eq!(
-        read_nntp_response(&mut client_a, false).await?,
+        reader_a
+            .read_response(&mut client_a, RequestKind::Next)
+            .await?,
         "223 2 <two@example.com>\r\n"
     );
     client_a.write_all(b"ARTICLE 2\r\n").await?;
     assert_eq!(
-        read_nntp_response(&mut client_a, true).await?,
+        reader_a
+            .read_response(&mut client_a, RequestKind::Article)
+            .await?,
         "220 2 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
     );
     assert_eq!(accept_count.load(Ordering::SeqCst), 1);
@@ -497,26 +461,35 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     // Client A quits, retiring its stateful backend socket so Client C unblocks with a fresh socket
     // and no newsgroup cursor leaks to a later client.
     client_a.write_all(b"QUIT\r\n").await?;
-    let _ = read_nntp_response(&mut client_a, false).await?;
+    let _ = reader_a
+        .read_response(&mut client_a, RequestKind::Quit)
+        .await?;
 
     assert_eq!(
-        read_nntp_response(&mut client_c, true).await?,
+        newgroups_fut.await?,
         "231 list of newsgroups follows\r\n.\r\n"
     );
     assert_eq!(mode_count.load(Ordering::SeqCst), 1);
     assert_eq!(accept_count.load(Ordering::SeqCst), 2);
     client_c.write_all(b"QUIT\r\n").await?;
-    let _ = read_nntp_response(&mut client_c, false).await?;
+    let _ = reader_c
+        .read_response(&mut client_c, RequestKind::Quit)
+        .await?;
 
     let mut client_d = TcpStream::connect(&proxy_addr).await?;
-    let greeting = read_nntp_response(&mut client_d, false).await?;
+    let mut reader_d = TestResponseReader::new();
+    let greeting = reader_d
+        .read_response(&mut client_d, RequestKind::Date)
+        .await?;
     assert!(
         greeting.starts_with("200 ") || greeting.starts_with("201 "),
         "unexpected greeting: {greeting:?}"
     );
     client_d.write_all(b"NEXT\r\n").await?;
     assert_eq!(
-        read_nntp_response(&mut client_d, false).await?,
+        reader_d
+            .read_response(&mut client_d, RequestKind::Next)
+            .await?,
         "412 no newsgroup selected\r\n"
     );
 
@@ -525,6 +498,8 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
 
 #[tokio::test]
 async fn test_borrowed_stateful_backend_disconnect_retires_slot_and_recovers_pool() -> Result<()> {
+    use nntp_proxy::protocol::RequestKind;
+    use nntp_proxy::session::TestResponseReader;
     use std::sync::atomic::Ordering;
 
     let (mock_port, accept_count, _, _) = spawn_stateful_cursor_mock(true).await?;
@@ -547,20 +522,28 @@ async fn test_borrowed_stateful_backend_disconnect_retires_slot_and_recovers_poo
     wait_for_server(&proxy_addr, 20).await?;
 
     let mut client_a = TcpStream::connect(&proxy_addr).await?;
-    let greeting = read_nntp_response(&mut client_a, false).await?;
+    let mut reader_a = TestResponseReader::new();
+    let greeting = reader_a
+        .read_response(&mut client_a, RequestKind::Date)
+        .await?;
     assert!(
         greeting.starts_with("200 ") || greeting.starts_with("201 "),
         "unexpected greeting: {greeting:?}"
     );
     client_a.write_all(b"GROUP alt.test\r\n").await?;
     assert_eq!(
-        read_nntp_response(&mut client_a, false).await?,
+        reader_a
+            .read_response(&mut client_a, RequestKind::Group)
+            .await?,
         "211 100 1 100 alt.test\r\n"
     );
 
     // Borrower triggers backend EOF on the borrowed stateful socket.
     let mut client_b = TcpStream::connect(&proxy_addr).await?;
-    let greeting = read_nntp_response(&mut client_b, false).await?;
+    let mut reader_b = TestResponseReader::new();
+    let greeting = reader_b
+        .read_response(&mut client_b, RequestKind::Date)
+        .await?;
     assert!(
         greeting.starts_with("200 ") || greeting.starts_with("201 "),
         "unexpected greeting: {greeting:?}"
@@ -581,14 +564,19 @@ async fn test_borrowed_stateful_backend_disconnect_retires_slot_and_recovers_poo
 
     // Pool capacity is restored cleanly for new requests.
     let mut client_c = TcpStream::connect(&proxy_addr).await?;
-    let greeting = read_nntp_response(&mut client_c, false).await?;
+    let mut reader_c = TestResponseReader::new();
+    let greeting = reader_c
+        .read_response(&mut client_c, RequestKind::Date)
+        .await?;
     assert!(
         greeting.starts_with("200 ") || greeting.starts_with("201 "),
         "unexpected greeting: {greeting:?}"
     );
     client_c.write_all(b"DATE\r\n").await?;
     assert_eq!(
-        read_nntp_response(&mut client_c, false).await?,
+        reader_c
+            .read_response(&mut client_c, RequestKind::Date)
+            .await?,
         "111 20260520120000\r\n"
     );
     assert!(accept_count.load(Ordering::SeqCst) >= 2);

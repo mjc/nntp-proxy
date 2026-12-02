@@ -207,6 +207,8 @@ pub use backend::format_hex_preview;
 pub use core::{ClientSession, ClientSessionBuilder};
 pub use metrics_ext::MetricsRecorder;
 pub use mode_state::{ModeState, ModeTransition, SessionMode};
+#[doc(hidden)]
+pub use multiline_framing::TestResponseReader;
 pub use session_error::SessionError;
 pub(crate) use shared_client_writer::ClientWriter;
 pub use state::SessionLoopState;

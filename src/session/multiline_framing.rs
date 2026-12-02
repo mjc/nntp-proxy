@@ -676,6 +676,89 @@ impl BackendResponseOrder {
     }
 }
 
+/// Drive response reading for integration tests strictly through the framer.
+#[doc(hidden)]
+#[derive(Default, Debug)]
+pub struct TestResponseReader {
+    tracker: BackendReplyTracker,
+    completed: VecDeque<Vec<u8>>,
+    current: Vec<u8>,
+}
+
+impl TestResponseReader {
+    /// Construct a new framer-backed test response reader.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read one complete response for `kind` from `stream`.
+    ///
+    /// # Errors
+    /// Returns any stream read, timeout, or UTF-8 decoding error.
+    pub async fn read_response<S: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+        kind: crate::protocol::RequestKind,
+    ) -> anyhow::Result<String> {
+        let mut responses = self.read_responses(stream, &[kind]).await?;
+        Ok(responses
+            .pop()
+            .expect("read_responses returns one response per request kind"))
+    }
+
+    /// Read one complete response per request kind while preserving coalesced
+    /// bytes inside the same chunk across pipelined replies.
+    ///
+    /// # Errors
+    /// Returns any stream read, timeout, or UTF-8 decoding error.
+    pub async fn read_responses<S: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+        kinds: &[crate::protocol::RequestKind],
+    ) -> anyhow::Result<Vec<String>> {
+        use tokio::io::AsyncReadExt;
+
+        for &kind in kinds {
+            self.tracker.push_request(kind);
+        }
+
+        let mut buf = [0_u8; 4096];
+        while self.completed.len() < kinds.len() {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .map_err(|_| anyhow::anyhow!("Timed out reading NNTP response"))??;
+            if n == 0 {
+                anyhow::bail!(
+                    "Unexpected EOF reading NNTP response (partial={:?})",
+                    String::from_utf8_lossy(&self.current)
+                );
+            }
+            for item in self.tracker.accept_backend_bytes(&buf[..n]) {
+                match item {
+                    BackendReplyBytes::ForwardUntracked(bytes) => {
+                        self.current.extend_from_slice(bytes);
+                    }
+                    BackendReplyBytes::CompletedTrackedReply(bytes) => {
+                        self.current.extend_from_slice(bytes);
+                        self.completed.push_back(std::mem::take(&mut self.current));
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(kinds.len());
+        for _ in kinds {
+            let raw = self
+                .completed
+                .pop_front()
+                .expect("completed queue matches requested count");
+            out.push(String::from_utf8(raw)?);
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Default, Debug)]
 struct BackendReplyTracker {
     pending: VecDeque<PendingRequestFrame>,
@@ -2320,8 +2403,10 @@ impl PendingRequestFrame {
                 }
                 self.status_line
                     .extend_from_slice(&chunk[offset.get()..end.get()]);
-                let has_valid_separator =
-                    matches!(self.status_line.get(3), Some(b' ' | b'\t' | b'\r' | b'\n'));
+                let has_valid_separator = matches!(
+                    self.status_line.get(3..),
+                    Some([b' ' | b'\t', ..] | [b'\r', b'\n'] | [b'\n'])
+                );
                 let Some(status) = crate::protocol::StatusCode::parse(self.status_line.as_slice())
                     .filter(|_| has_valid_separator)
                 else {
@@ -6481,6 +6566,11 @@ mod tests {
         bad_separator.push_request(crate::protocol::RequestKind::Date);
         let _ = bad_separator.client_writes_for_backend_read(b"111garbage\r\n");
         assert!(bad_separator.has_malformed_reply());
+
+        let mut bare_cr = BackendResponseOrder::default();
+        bare_cr.push_request(crate::protocol::RequestKind::Date);
+        let _ = bare_cr.client_writes_for_backend_read(b"111\rgarbage\r\n");
+        assert!(bare_cr.has_malformed_reply());
 
         let mut unsolicited = BackendResponseOrder::default();
         let _ = unsolicited.client_writes_for_backend_read(b"400 unexpected\r\n");
