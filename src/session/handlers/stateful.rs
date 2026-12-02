@@ -183,14 +183,14 @@ impl StatefulCommandReader {
     }
 }
 
-enum AuthenticatedStatefulAction {
+enum AuthenticatedStatefulAction<'a> {
     Forward,
+    InterceptAuth(crate::command::AuthAction<'a>),
     Local(LocalStatefulAction),
     Quit,
 }
 
 enum LocalStatefulAction {
-    RejectAuthAlreadyAuthenticated,
     InterceptCapabilities,
     Reject(RejectResponse),
 }
@@ -198,7 +198,6 @@ enum LocalStatefulAction {
 impl LocalStatefulAction {
     fn response_bytes(self) -> &'static [u8] {
         match self {
-            Self::RejectAuthAlreadyAuthenticated => crate::protocol::AUTH_ALREADY_AUTHENTICATED,
             Self::InterceptCapabilities => {
                 crate::session::backend::capabilities_without_authinfo_response()
             }
@@ -210,7 +209,7 @@ impl LocalStatefulAction {
 fn classify_authenticated_stateful_action(
     request: &RequestContext,
     auth_access: AuthenticationAccess,
-) -> AuthenticatedStatefulAction {
+) -> AuthenticatedStatefulAction<'_> {
     if request.kind() == RequestKind::Quit {
         return AuthenticatedStatefulAction::Quit;
     }
@@ -219,8 +218,8 @@ fn classify_authenticated_stateful_action(
         auth_access,
         crate::config::RoutingMode::Stateful,
     ) {
-        CommandPlan::InterceptAuth(_) if auth_access.auth_enabled() => {
-            AuthenticatedStatefulAction::Local(LocalStatefulAction::RejectAuthAlreadyAuthenticated)
+        CommandPlan::InterceptAuth(auth_action) => {
+            AuthenticatedStatefulAction::InterceptAuth(auth_action)
         }
         CommandPlan::InterceptCapabilities => {
             AuthenticatedStatefulAction::Local(LocalStatefulAction::InterceptCapabilities)
@@ -326,6 +325,11 @@ impl ClientSession {
                         AuthenticatedStatefulAction::Forward => {
                             Ok(NextStatefulCommand::Forward(request))
                         }
+                        AuthenticatedStatefulAction::InterceptAuth(auth_action) => {
+                            self.handle_stateful_auth_command(auth_action, client_write, state)
+                                .await?;
+                            Ok(NextStatefulCommand::Handled)
+                        }
                         AuthenticatedStatefulAction::Local(action) => {
                             Self::deliver_local_stateful_reply(
                                 action.response_bytes(),
@@ -399,6 +403,43 @@ impl ClientSession {
             .map_err(|error| StatefulLoopError::backend(error.into()))?;
         state.add_client_to_backend(request.request_wire_len().get());
         state.mark_backend_request_sent(request.kind());
+        Ok(())
+    }
+
+    async fn handle_stateful_auth_command<W>(
+        &self,
+        auth_action: crate::command::AuthAction<'_>,
+        client_write: &mut W,
+        state: &mut crate::session::state::SessionLoopState,
+    ) -> std::result::Result<(), StatefulLoopError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let decision = common::decide_auth_command(
+            &self.auth_handler,
+            auth_action,
+            &state.auth_username,
+            &self.auth_state,
+        )
+        .map_err(StatefulLoopError::client)?;
+
+        Self::deliver_local_stateful_reply(decision.response, client_write, state).await?;
+
+        if let Some(next_state) = decision.next_state {
+            state.auth_username = next_state;
+        }
+        if decision.authenticated {
+            common::on_authentication_success(
+                self.client_id(),
+                self.client_addr,
+                state.auth_username.username().map(str::to_owned),
+                crate::config::RoutingMode::Stateful,
+                self.connection_stats(),
+                |username| self.set_username(username),
+            );
+            state.mark_authenticated();
+        }
+
         Ok(())
     }
 
@@ -1643,35 +1684,63 @@ mod tests {
 
     #[tokio::test]
     async fn test_auth_disabled_skips_auth_check() {
+        use tokio::io::AsyncReadExt;
+
         let session = test_session(); // auth disabled by default (None, None)
         let backend_id = BackendId::from_index(0);
         let state = SessionLoopState::new(false); // auth disabled
 
-        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
         let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
 
-        // Backend: just read and discard
-        let echo = tokio::spawn(async move {
+        let backend = tokio::spawn(async move {
             let mut backend_end = backend_end;
             let mut buf = [0u8; 4096];
+            let mut total = 0usize;
             loop {
-                match tokio::io::AsyncReadExt::read(&mut backend_end, &mut buf).await {
+                match backend_end.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {} // Just consume, don't respond
+                    Ok(n) => total += n,
                 }
             }
+            total
         });
 
-        // Client sends AUTHINFO command (should be forwarded directly since auth is disabled)
-        client_end
-            .write_all(b"AUTHINFO USER test\r\n")
-            .await
-            .unwrap();
-        drop(client_end);
-
+        let (client_read, mut client_write) = tokio::io::split(client_end);
         let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
         let client_reader = BufReader::new(proxy_client_read);
         let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let expected = [
+            crate::protocol::AUTH_OUT_OF_SEQUENCE,
+            crate::protocol::AUTH_UNKNOWN_SUBCOMMAND,
+            crate::protocol::AUTH_REQUIRED,
+            crate::protocol::AUTH_ACCEPTED,
+            crate::protocol::AUTH_ALREADY_AUTHENTICATED,
+        ]
+        .concat();
+
+        let expected_len = expected.len();
+        let client_task = tokio::spawn(async move {
+            client_write
+                .write_all(
+                    b"AUTHINFO PASS anything\r\n\
+                      AUTHINFO GENERIC plain\r\n\
+                      AUTHINFO USER test\r\n\
+                      AUTHINFO PASS anything\r\n\
+                      AUTHINFO USER other\r\n",
+                )
+                .await
+                .unwrap();
+            client_write.shutdown().await.unwrap();
+
+            let mut client_read = client_read;
+            let mut actual = vec![0u8; expected_len];
+            client_read.read_exact(&mut actual).await.unwrap();
+            let mut trailing = [0u8; 1];
+            assert_eq!(client_read.read(&mut trailing).await.unwrap(), 0);
+            actual
+        });
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1688,14 +1757,111 @@ mod tests {
         .expect("test timed out")
         .unwrap();
 
-        echo.abort();
+        let actual = tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .expect("client read timed out")
+            .unwrap();
 
-        // When auth is disabled, the AUTHINFO command is forwarded directly to backend
-        assert_eq!(
-            result.client_to_backend.as_u64(),
-            b"AUTHINFO USER test\r\n".len() as u64,
-            "AUTHINFO should be forwarded when auth is disabled"
-        );
+        assert_eq!(actual, expected);
+        assert_eq!(backend.await.unwrap(), 0);
+        assert_eq!(result.client_to_backend.as_u64(), 0);
+        assert_eq!(result.backend_to_client.as_u64(), expected.len() as u64);
+        assert_eq!(session.username(), Some("test"));
+    }
+
+    #[tokio::test]
+    async fn stateful_auth_disabled_orders_pipelined_auth_and_capabilities_after_backend_reply() {
+        use tokio::io::AsyncReadExt;
+
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend = tokio::spawn(async move {
+            let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+            let mut reader = BufReader::new(backend_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATE\r\n");
+
+            // Give the proxy time to process the pipelined local commands before replying.
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            backend_write
+                .write_all(b"111 20260526101010\r\n")
+                .await
+                .unwrap();
+            backend_write.flush().await.unwrap();
+
+            let mut unexpected = String::new();
+            reader.read_line(&mut unexpected).await.unwrap();
+            assert!(
+                unexpected.is_empty(),
+                "local AUTHINFO/CAPABILITIES must not reach backend: {unexpected:?}"
+            );
+        });
+
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let expected = [
+            b"111 20260526101010\r\n".as_slice(),
+            crate::protocol::AUTH_REQUIRED,
+            crate::protocol::AUTH_ACCEPTED,
+            crate::protocol::AUTH_ALREADY_AUTHENTICATED,
+            crate::session::backend::capabilities_without_authinfo_response(),
+        ]
+        .concat();
+        let expected_len = expected.len();
+
+        let client_task = tokio::spawn(async move {
+            client_write
+                .write_all(
+                    b"DATE\r\n\
+                      AUTHINFO USER test\r\n\
+                      AUTHINFO PASS anything\r\n\
+                      AUTHINFO USER bob\r\n\
+                      CAPABILITIES\r\n",
+                )
+                .await
+                .unwrap();
+            client_write.shutdown().await.unwrap();
+
+            let mut actual = vec![0u8; expected_len];
+            client_read.read_exact(&mut actual).await.unwrap();
+            let mut trailing = [0u8; 1];
+            assert_eq!(client_read.read(&mut trailing).await.unwrap(), 0);
+            actual
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run_stateful_proxy_loop(
+                BufReader::new(proxy_client_read),
+                proxy_client_write,
+                backend_read,
+                backend_write,
+                state,
+                backend_id,
+            ),
+        )
+        .await
+        .expect("test timed out")
+        .unwrap();
+
+        backend.await.unwrap();
+        let actual = tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .expect("client read timed out")
+            .unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(result.client_to_backend.as_u64(), b"DATE\r\n".len() as u64);
+        assert_eq!(result.backend_to_client.as_u64(), expected.len() as u64);
+        assert_eq!(session.username(), Some("test"));
     }
 
     #[tokio::test]

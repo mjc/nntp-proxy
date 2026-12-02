@@ -188,6 +188,7 @@ async fn test_hybrid_mode_command_error_in_stateful_mode() -> Result<()> {
 #[derive(Clone, Default)]
 struct StatefulCursorMockOptions {
     drop_on_boom: bool,
+    reject_authinfo: bool,
     slow_article_gate: Option<(
         std::sync::Arc<tokio::sync::Notify>,
         std::sync::Arc<tokio::sync::Notify>,
@@ -204,6 +205,7 @@ struct StatefulCursorMock {
     group_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     mode_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     quit_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    auth_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 async fn spawn_stateful_cursor_mock(
@@ -219,11 +221,13 @@ async fn spawn_stateful_cursor_mock(
     let group_count = Arc::new(AtomicUsize::new(0));
     let mode_count = Arc::new(AtomicUsize::new(0));
     let quit_count = Arc::new(AtomicUsize::new(0));
+    let auth_count = Arc::new(AtomicUsize::new(0));
 
     let accepts = Arc::clone(&accept_count);
     let groups = Arc::clone(&group_count);
     let modes = Arc::clone(&mode_count);
     let quits = Arc::clone(&quit_count);
+    let auths = Arc::clone(&auth_count);
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -231,6 +235,7 @@ async fn spawn_stateful_cursor_mock(
             let groups = Arc::clone(&groups);
             let modes = Arc::clone(&modes);
             let quits = Arc::clone(&quits);
+            let auths = Arc::clone(&auths);
             let options = options.clone();
             tokio::spawn(async move {
                 let (read_half, mut write_half) = stream.into_split();
@@ -244,6 +249,7 @@ async fn spawn_stateful_cursor_mock(
                 }
                 let mut selected_group: Option<String> = None;
                 let mut cursor: usize = 0;
+                let mut auth_poisoned = false;
                 let mut line = String::new();
                 loop {
                     line.clear();
@@ -254,6 +260,17 @@ async fn spawn_stateful_cursor_mock(
                             let upper = trimmed.to_ascii_uppercase();
                             let reply: &[u8] = if upper == "COMPRESS DEFLATE" {
                                 b"500 Not supported\r\n"
+                            } else if upper.starts_with("AUTHINFO") {
+                                auths.fetch_add(1, Ordering::SeqCst);
+                                if options.reject_authinfo {
+                                    auth_poisoned = true;
+                                    selected_group = None;
+                                    b"502 Authentication rejected by backend\r\n"
+                                } else {
+                                    b"500 unknown command\r\n"
+                                }
+                            } else if auth_poisoned {
+                                b"480 Backend connection poisoned by AUTHINFO\r\n"
                             } else if upper.starts_with("MODE ") {
                                 b"200 Posting allowed\r\n"
                             } else if upper.starts_with("NEWGROUPS ") {
@@ -337,6 +354,7 @@ async fn spawn_stateful_cursor_mock(
         group_count,
         mode_count,
         quit_count,
+        auth_count,
     })
 }
 
@@ -346,6 +364,7 @@ struct SingleSocketProxy {
     group_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     mode_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     quit_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    auth_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 async fn spawn_cursor_proxy_with(
@@ -380,6 +399,7 @@ async fn spawn_cursor_proxy_with(
         group_count: mock.group_count,
         mode_count: mock.mode_count,
         quit_count: mock.quit_count,
+        auth_count: mock.auth_count,
     })
 }
 
@@ -622,6 +642,7 @@ async fn test_parked_stateful_quit_while_borrowed_completes_borrow_without_coold
         Some(Duration::from_secs(30)),
         StatefulCursorMockOptions {
             drop_on_boom: false,
+            reject_authinfo: false,
             slow_article_gate: Some((Arc::clone(&started), Arc::clone(&release))),
             hold_article_gate: Some((Arc::clone(&hold_started), Arc::clone(&hold_release))),
         },
@@ -699,6 +720,84 @@ async fn test_parked_stateful_quit_while_borrowed_completes_borrow_without_coold
             .read_response(&mut client_hold, RequestKind::Article)
             .await?,
         "220 88 <hold@example.com>\r\nSubject: Hold\r\n\r\nBody Hold\r\n.\r\n"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_stateful_auth_disabled_never_forwards_authinfo_on_shared_pooled_socket() -> Result<()>
+{
+    use nntp_proxy::protocol::RequestKind;
+    use std::sync::atomic::Ordering;
+
+    let proxy = spawn_cursor_proxy_with(
+        1,
+        None,
+        StatefulCursorMockOptions {
+            reject_authinfo: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    // Client A enters stateful mode on the single pooled backend socket.
+    let (mut client_a, mut reader_a) = connect_client(&proxy.addr).await?;
+    client_a.write_all(b"GROUP alt.test\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Group)
+            .await?,
+        "211 100 1 100 alt.test\r\n"
+    );
+
+    // Client A sends AUTHINFO while proxy auth is disabled; the proxy handles it locally
+    // and never forwards AUTHINFO to the backend socket.
+    client_a.write_all(b"AUTHINFO USER alice\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::AuthInfo)
+            .await?,
+        "381 Password required\r\n"
+    );
+    client_a.write_all(b"AUTHINFO PASS secret\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::AuthInfo)
+            .await?,
+        "281 Authentication accepted\r\n"
+    );
+    client_a.write_all(b"AUTHINFO USER bob\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::AuthInfo)
+            .await?,
+        "502 Already authenticated\r\n"
+    );
+    assert_eq!(proxy.auth_count.load(Ordering::SeqCst), 0);
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+
+    // Client A parks idle and Pooled Client B borrows the parked socket for ARTICLE <id>.
+    let (mut client_b, mut reader_b) = connect_client(&proxy.addr).await?;
+    client_b.write_all(b"ARTICLE <one@example.com>\r\n").await?;
+    assert_eq!(
+        timeout(
+            Duration::from_secs(2),
+            reader_b.read_response(&mut client_b, RequestKind::Article),
+        )
+        .await??,
+        "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
+    );
+    assert_eq!(proxy.auth_count.load(Ordering::SeqCst), 0);
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+
+    // Client A reclaims the exact socket with its cursor intact.
+    client_a.write_all(b"NEXT\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Next)
+            .await?,
+        "223 2 <two@example.com>\r\n"
     );
 
     Ok(())
