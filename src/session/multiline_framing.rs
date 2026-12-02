@@ -6809,6 +6809,15 @@ mod tests {
             "unexpected error: {follow_up_err}"
         );
     }
+
+    #[test]
+    fn backend_response_exchange_size_stays_compact() {
+        let size = std::mem::size_of::<BackendResponseExchange<'_>>();
+        assert!(
+            size <= 600,
+            "BackendResponseExchange grew to {size} bytes; keep connection and response state compact"
+        );
+    }
 }
 
 #[cfg(response_contract)]

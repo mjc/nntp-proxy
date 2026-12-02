@@ -1028,4 +1028,13 @@ mod tests {
     // indirectly through the command_execution integration tests.
     //
     // The constituent part check_date_response has its own tests in health_check.rs.
+
+    #[test]
+    fn connection_guard_size_stays_compact() {
+        let size = std::mem::size_of::<super::ConnectionGuard>();
+        assert!(
+            size <= 448,
+            "ConnectionGuard grew to {size} bytes; keep large stream/pool state compact"
+        );
+    }
 }

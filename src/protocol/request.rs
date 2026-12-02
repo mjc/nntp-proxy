@@ -12,6 +12,12 @@ use crate::types::{BackendId, MessageId};
 /// Maximum accepted length of an NNTP command line, including its terminator.
 pub const MAX_COMMAND_LINE_OCTETS: usize = 512;
 
+/// Inline byte capacity for parsed command arguments.
+///
+/// Typical NNTP message-IDs fit well within 128 bytes; unusually long
+/// argument lists spill to the heap instead of inflating every `RequestContext`.
+const REQUEST_ARGS_INLINE_CAPACITY: usize = 128;
+
 /// Classified NNTP command verbs understood by the proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
@@ -309,7 +315,7 @@ enum RequestCompletion {
 pub struct RequestContext {
     kind: RequestKind,
     verb: SmallVec<[u8; 16]>,
-    args: SmallVec<[u8; 512]>,
+    args: SmallVec<[u8; REQUEST_ARGS_INLINE_CAPACITY]>,
     message_id: Option<(usize, usize)>,
     cache_status: Option<RequestCacheStatus>,
     cache_entry: Option<RequestCacheEntryMetadata>,
@@ -513,7 +519,8 @@ impl RequestContext {
     pub(crate) fn from_verb_arg_slices(verb: &[u8], args: &[&[u8]]) -> Self {
         let verb = SmallVec::from_slice(verb);
         let arg_len = args.iter().map(|part| part.len()).sum();
-        let mut joined_args = SmallVec::<[u8; 512]>::with_capacity(arg_len);
+        let mut joined_args =
+            SmallVec::<[u8; REQUEST_ARGS_INLINE_CAPACITY]>::with_capacity(arg_len);
         for part in args {
             joined_args.extend_from_slice(part);
         }
@@ -526,7 +533,7 @@ impl RequestContext {
     const fn from_parts(
         kind: RequestKind,
         verb: SmallVec<[u8; 16]>,
-        args: SmallVec<[u8; 512]>,
+        args: SmallVec<[u8; REQUEST_ARGS_INLINE_CAPACITY]>,
         message_id: Option<(usize, usize)>,
     ) -> Self {
         Self {
@@ -1834,5 +1841,47 @@ mod tests {
                 "expected {cmd:?} NOT to borrow an idle stateful connection"
             );
         }
+    }
+
+    #[test]
+    fn request_context_size_stays_compact() {
+        let size = std::mem::size_of::<RequestContext>();
+        assert!(
+            size <= 320,
+            "RequestContext grew to {size} bytes; keep inline argument storage bounded"
+        );
+    }
+
+    #[test]
+    fn typical_message_ids_stay_inline_without_heap_spill() {
+        for (verb, msg_id) in [
+            ("ARTICLE", "<abc123@news.example.com>"),
+            (
+                "BODY",
+                "<part12of99.0123456789abcdef0123456789abcdef@usenet.example.net>",
+            ),
+            (
+                "HEAD",
+                "<1234567890abcdef1234567890abcdef1234567890abcdef@long-provider.example.org>",
+            ),
+            ("STAT", &format!("<{}@example.com>", "a".repeat(100))),
+        ] {
+            let line = format!("{verb} {msg_id}\r\n");
+            let ctx = request_context(line.as_bytes());
+            assert!(
+                !ctx.args.spilled(),
+                "expected {verb} args ({} bytes) to stay inline",
+                ctx.args.len()
+            );
+            assert_eq!(ctx.message_id(), Some(msg_id));
+            assert_eq!(wire(&ctx), line.as_bytes());
+        }
+
+        let long_id = format!("<{}@example.com>", "x".repeat(140));
+        let long_line = format!("ARTICLE {long_id}\r\n");
+        let long_ctx = request_context(long_line.as_bytes());
+        assert!(long_ctx.args.spilled());
+        assert_eq!(long_ctx.message_id(), Some(long_id.as_str()));
+        assert_eq!(wire(&long_ctx), long_line.as_bytes());
     }
 }
