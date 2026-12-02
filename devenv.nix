@@ -33,6 +33,7 @@ in
       cargo-shear
       cargo-vet
       cargo-nextest
+      cargo-msrv
       cargo-mutants
       cargo-careful
       cargo-outdated
