@@ -18,8 +18,8 @@ use deadpool::managed;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use tokio::sync::broadcast;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::{Notify, broadcast};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +44,12 @@ impl From<bool> for StatMissingPolicy {
     }
 }
 
+#[derive(Debug, Default)]
+struct CheckoutWaiters {
+    count: AtomicUsize,
+    notify: Notify,
+}
+
 /// Connection provider using deadpool for connection pooling
 #[derive(Debug, Clone)]
 pub struct DeadpoolConnectionProvider {
@@ -58,14 +64,18 @@ pub struct DeadpoolConnectionProvider {
     pub health_check_metrics: Arc<HealthCheckMetrics>,
     /// Original max pool size (before any cooldown reductions)
     original_max_size: usize,
+    /// Current effective max pool size (mirrored atomically to avoid `pool.status()` locks)
+    current_max_size: Arc<AtomicUsize>,
     /// Number of active cooldown timers reducing pool size
-    active_cooldowns: Arc<std::sync::atomic::AtomicUsize>,
+    active_cooldowns: Arc<AtomicUsize>,
     /// Connection replacement cooldown duration (None = disabled)
     replacement_cooldown: Option<std::time::Duration>,
     /// Set once process shutdown begins so teardown doesn't look like backend damage.
     is_shutting_down: Arc<std::sync::atomic::AtomicBool>,
     /// Registry of idle stateful sockets available to cursor-preserving pooled callers.
     stateful_loans: Arc<StatefulLoanRegistry>,
+    /// Waiter count and wakeup signal for idle retained batch leases.
+    checkout_waiters: Arc<CheckoutWaiters>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,10 +431,12 @@ impl DeadpoolConnectionProvider {
             shutdown_tx: None,
             health_check_metrics: Arc::new(HealthCheckMetrics::new()),
             original_max_size: max_size,
-            active_cooldowns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            current_max_size: Arc::new(AtomicUsize::new(max_size)),
+            active_cooldowns: Arc::new(AtomicUsize::new(0)),
             replacement_cooldown: None, // Default: no cooldown
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
+            checkout_waiters: Arc::new(CheckoutWaiters::default()),
         }
     }
 
@@ -509,10 +521,12 @@ impl DeadpoolConnectionProvider {
             shutdown_tx,
             health_check_metrics: metrics,
             original_max_size: max_size,
-            active_cooldowns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            current_max_size: Arc::new(AtomicUsize::new(max_size)),
+            active_cooldowns: Arc::new(AtomicUsize::new(0)),
             replacement_cooldown: server.replacement_cooldown,
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
+            checkout_waiters: Arc::new(CheckoutWaiters::default()),
         })
     }
 
@@ -532,11 +546,27 @@ impl DeadpoolConnectionProvider {
 
         impl Drop for StatefulLoanWakeGuard<'_> {
             fn drop(&mut self) {
-                if self.provider.stateful_loans.has_parked_lendable()
+                let loans = &self.provider.stateful_loans;
+                if (loans.has_parked_lendable() || loans.has_waiting_borrowers())
                     && self.provider.can_borrow_parked_stateful()
                 {
-                    self.provider.stateful_loans.notify_waiters();
+                    if loans.has_parked_lendable() {
+                        loans.notify_waiters();
+                    }
+                    if loans.has_waiting_borrowers() {
+                        loans.notify_borrower_arrived();
+                    }
                 }
+            }
+        }
+
+        struct CheckoutWaitGuard<'a> {
+            waiters: &'a CheckoutWaiters,
+        }
+
+        impl Drop for CheckoutWaitGuard<'_> {
+            fn drop(&mut self) {
+                self.waiters.count.fetch_sub(1, Ordering::SeqCst);
             }
         }
 
@@ -548,7 +578,21 @@ impl DeadpoolConnectionProvider {
         // timer starts then. A checkout that never takes a slot is an empty
         // pool. A setup that starts after the wait, including one that takes
         // the slot as the wait timer elapses, keeps the setup timeout.
-        let err = match self.pool.get().await {
+        let get_fut = self.pool.get();
+        tokio::pin!(get_fut);
+        let pool_result = match futures::poll!(&mut get_fut) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => {
+                self.checkout_waiters.count.fetch_add(1, Ordering::SeqCst);
+                let _checkout_wait_guard = CheckoutWaitGuard {
+                    waiters: &self.checkout_waiters,
+                };
+                self.checkout_waiters.notify.notify_waiters();
+                get_fut.await
+            }
+        };
+
+        let err = match pool_result {
             Ok(connection) => return Ok(connection),
             Err(error) => match error {
                 deadpool::managed::PoolError::Backend(conn_err) => conn_err,
@@ -651,7 +695,8 @@ impl DeadpoolConnectionProvider {
                 ))
             }
             CheckoutPolicy::AllowIdleStatefulBorrow => {
-                if self.can_borrow_parked_stateful()
+                if self.stateful_loans.has_parked_lendable()
+                    && self.can_borrow_parked_stateful()
                     && let Some(borrowed) = self.stateful_loans.try_borrow(self)
                 {
                     return Ok(borrowed);
@@ -674,6 +719,19 @@ impl DeadpoolConnectionProvider {
 
     pub(super) fn stateful_loans(&self) -> &StatefulLoanRegistry {
         &self.stateful_loans
+    }
+
+    pub(crate) fn stateful_loans_arc(&self) -> Arc<StatefulLoanRegistry> {
+        Arc::clone(&self.stateful_loans)
+    }
+
+    #[must_use]
+    pub(crate) fn has_checkout_waiters(&self) -> bool {
+        self.checkout_waiters.count.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn idle_lease_release_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.checkout_waiters.notify.notified()
     }
 
     #[cfg(test)]
@@ -719,6 +777,7 @@ impl DeadpoolConnectionProvider {
             self.pool.resize(0);
             // Resize back to target allows new connections
             self.pool.resize(target_max);
+            self.current_max_size.store(target_max, Ordering::Release);
         }
     }
 
@@ -778,7 +837,7 @@ impl DeadpoolConnectionProvider {
         // making it a compile error to drop conn before resize.
         let cooldowns = self.active_cooldowns.fetch_add(1, Ordering::AcqRel) + 1;
         let new_max = self.original_max_size.saturating_sub(cooldowns).max(1);
-        resize_then_drop(&self.pool, conn, new_max);
+        resize_then_drop(&self.pool, &self.current_max_size, conn, new_max);
 
         warn!(
             pool = %self.name,
@@ -791,13 +850,15 @@ impl DeadpoolConnectionProvider {
 
         // Schedule restoration with Drop guard to ensure fetch_sub runs
         let active_cooldowns = self.active_cooldowns.clone();
+        let current_max_size = self.current_max_size.clone();
         let pool = self.pool.clone();
         let original_max = self.original_max_size;
         let name = self.name.clone();
         tokio::spawn(async move {
             // Drop guard ensures fetch_sub runs even if task is cancelled
             struct CooldownGuard {
-                active_cooldowns: Arc<std::sync::atomic::AtomicUsize>,
+                active_cooldowns: Arc<AtomicUsize>,
+                current_max_size: Arc<AtomicUsize>,
                 pool: Pool,
                 original_max: usize,
                 name: Arc<str>,
@@ -807,6 +868,7 @@ impl DeadpoolConnectionProvider {
                     let remaining = self.active_cooldowns.fetch_sub(1, Ordering::AcqRel) - 1;
                     let restored_max = self.original_max.saturating_sub(remaining);
                     self.pool.resize(restored_max);
+                    self.current_max_size.store(restored_max, Ordering::Release);
                     debug!(
                         pool = %self.name,
                         restored_max_size = restored_max,
@@ -817,6 +879,7 @@ impl DeadpoolConnectionProvider {
             }
             let _guard = CooldownGuard {
                 active_cooldowns,
+                current_max_size,
                 pool,
                 original_max,
                 name,
@@ -830,7 +893,7 @@ impl DeadpoolConnectionProvider {
     #[must_use]
     #[inline]
     pub fn max_size(&self) -> usize {
-        self.pool.status().max_size
+        self.current_max_size.load(Ordering::Acquire)
     }
 
     /// Get the name/identifier of this connection pool
@@ -1039,8 +1102,14 @@ where
 /// The ordering matters: if we dropped first, waiters would see
 /// `pool.size < pool.max_size` and immediately create a replacement,
 /// defeating the cooldown.
-fn resize_then_drop(pool: &Pool, conn: PooledConnection, new_max: usize) {
+fn resize_then_drop(
+    pool: &Pool,
+    current_max_size: &AtomicUsize,
+    conn: PooledConnection,
+    new_max: usize,
+) {
     pool.resize(new_max);
+    current_max_size.store(new_max, Ordering::Release);
     shutdown_and_drop(conn);
 }
 
@@ -1781,10 +1850,12 @@ mod tests {
             shutdown_tx: None,
             health_check_metrics: Arc::new(crate::pool::health_check::HealthCheckMetrics::new()),
             original_max_size: max_size,
-            active_cooldowns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            current_max_size: Arc::new(AtomicUsize::new(max_size)),
+            active_cooldowns: Arc::new(AtomicUsize::new(0)),
             replacement_cooldown: cooldown,
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
+            checkout_waiters: Arc::new(CheckoutWaiters::default()),
         }
     }
 
@@ -1813,6 +1884,7 @@ mod tests {
             max_size - 1,
             status.max_size
         );
+        assert_eq!(provider.max_size(), max_size - 1);
         assert_eq!(provider.active_cooldowns.load(Ordering::Acquire), 1);
     }
 

@@ -300,16 +300,25 @@ impl ClientSession {
         state: &mut ArticleAttemptState<'_>,
         is_retry_attempt: bool,
     ) -> Result<BackendAttemptResult, SessionError> {
-        if let Some(delay) = router
-            .queue_backpressure_delay_for_article(state.availability, *state.unavailable_backends)
-        {
-            tokio::time::sleep(delay).await;
-        }
         let route_request = crate::router::RouteRequest::new(self.client_id)
             .with_availability(state.availability)
             .suppressing_backends(*state.unavailable_backends);
-        let backend = match router.route(route_request) {
-            Ok(backend) => backend,
+        let backend = match router.route_article_or_delay(&route_request) {
+            Ok(crate::router::ArticleRouteDecision::Selected(backend)) => backend,
+            Ok(crate::router::ArticleRouteDecision::BackpressureDelay(delay)) => {
+                tokio::time::sleep(delay).await;
+                match router.route(route_request) {
+                    Ok(backend) => backend,
+                    Err(err) => {
+                        debug!(
+                            client = %self.client_addr,
+                            error = %err,
+                            "No eligible backend available for article retry"
+                        );
+                        return Ok(BackendAttemptResult::NoRetryableBackend);
+                    }
+                }
+            }
             Err(err) => {
                 debug!(
                     client = %self.client_addr,
@@ -995,21 +1004,23 @@ impl ClientSession {
                     && slot.is_none()
                     && !conn.is_borrowed_stateful()
                 {
-                    let status = conn.provider_status_counts();
-                    debug!(
-                        client = %self.client_addr,
-                        backend = backend_id.as_index(),
-                        command_verb = ?request.verb(),
-                        msg_id = ?request.message_id_value(),
-                        connection_type = conn.connection_type(),
-                        pending_bytes = conn.pending_bytes_len(),
-                        pool = %conn.provider_name(),
-                        pool_available = status.available,
-                        pool_size = status.size,
-                        pool_max_size = status.max_size,
-                        pool_waiting = status.waiting,
-                        "Direct per-command response finished cleanly; keeping backend connection for this client batch"
-                    );
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        let status = conn.provider_status_counts();
+                        debug!(
+                            client = %self.client_addr,
+                            backend = backend_id.as_index(),
+                            command_verb = ?request.verb(),
+                            msg_id = ?request.message_id_value(),
+                            connection_type = conn.connection_type(),
+                            pending_bytes = conn.pending_bytes_len(),
+                            pool = %conn.provider_name(),
+                            pool_available = status.available,
+                            pool_size = status.size,
+                            pool_max_size = status.max_size,
+                            pool_waiting = status.waiting,
+                            "Direct per-command response finished cleanly; keeping backend connection for this client batch"
+                        );
+                    }
                     *slot = Some(BackendLease::new(backend_id, conn));
                 } else {
                     debug!(
@@ -1044,38 +1055,42 @@ impl ClientSession {
         request: &RequestContext,
         reason: &'static str,
     ) -> Result<crate::pool::ConnectionGuard> {
-        let checkout_status = provider.status_counts();
-        trace!(
-            client = %self.client_addr,
-            backend = backend_id.as_index(),
-            command_verb = ?request.verb(),
-            msg_id = ?request.message_id_value(),
-            pool = %provider.name(),
-            pool_available = checkout_status.available,
-            pool_size = checkout_status.size,
-            pool_max_size = checkout_status.max_size,
-            pool_waiting = checkout_status.waiting,
-            "{reason}"
-        );
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let checkout_status = provider.status_counts();
+            trace!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                msg_id = ?request.message_id_value(),
+                pool = %provider.name(),
+                pool_available = checkout_status.available,
+                pool_size = checkout_status.size,
+                pool_max_size = checkout_status.max_size,
+                pool_waiting = checkout_status.waiting,
+                "{reason}"
+            );
+        }
         let conn = provider
             .checkout_connection_guard_for_request(request)
             .await?
             .activate();
-        let checkout_status = provider.status_counts();
-        trace!(
-            client = %self.client_addr,
-            backend = backend_id.as_index(),
-            command_verb = ?request.verb(),
-            msg_id = ?request.message_id_value(),
-            pool = %provider.name(),
-            pool_available = checkout_status.available,
-            pool_size = checkout_status.size,
-            pool_max_size = checkout_status.max_size,
-            pool_waiting = checkout_status.waiting,
-            connection_type = conn.connection_type(),
-            pending_bytes = conn.pending_bytes_len(),
-            "Pool checkout succeeded for direct backend attempt"
-        );
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let checkout_status = provider.status_counts();
+            trace!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                msg_id = ?request.message_id_value(),
+                pool = %provider.name(),
+                pool_available = checkout_status.available,
+                pool_size = checkout_status.size,
+                pool_max_size = checkout_status.max_size,
+                pool_waiting = checkout_status.waiting,
+                connection_type = conn.connection_type(),
+                pending_bytes = conn.pending_bytes_len(),
+                "Pool checkout succeeded for direct backend attempt"
+            );
+        }
         Ok(conn)
     }
 
@@ -1086,25 +1101,26 @@ impl ClientSession {
         request: &RequestContext,
         backend_connection: &mut Option<BackendLease>,
     ) -> Result<crate::pool::ConnectionGuard> {
-        let checkout_status = provider.status_counts();
-        let can_expand_or_use_idle =
-            checkout_status.available > 0 || checkout_status.size < checkout_status.max_size;
-        debug!(
-            client = %self.client_addr,
-            backend = backend_id.as_index(),
-            command_verb = ?request.verb(),
-            msg_id = ?request.message_id_value(),
-            pool = %provider.name(),
-            pool_available = checkout_status.available,
-            pool_size = checkout_status.size,
-            pool_max_size = checkout_status.max_size,
-            pool_waiting = checkout_status.waiting,
-            "Starting pool checkout for direct backend attempt"
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let checkout_status = provider.status_counts();
+            debug!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                msg_id = ?request.message_id_value(),
+                pool = %provider.name(),
+                pool_available = checkout_status.available,
+                pool_size = checkout_status.size,
+                pool_max_size = checkout_status.max_size,
+                pool_waiting = checkout_status.waiting,
+                "Starting pool checkout for direct backend attempt"
+            );
+        }
         let guard = match backend_connection.take() {
             Some(BackendLease {
                 backend_id: cached_backend_id,
                 connection: mut guard,
+                reuse,
             }) if cached_backend_id == backend_id => {
                 if !self.cached_batch_connection_is_healthy(&mut guard, backend_id, request) {
                     guard.fail_backend();
@@ -1115,22 +1131,25 @@ impl ClientSession {
                         "Requesting pooled connection after retiring unhealthy cached batch connection",
                     )
                     .await?
-                } else if can_expand_or_use_idle {
+                } else if reuse == super::BatchLeaseReuse::PreferIdlePool && {
+                    let checkout_status = provider.status_counts();
+                    checkout_status.available > 0 || checkout_status.size < checkout_status.max_size
+                } {
                     debug!(
                         client = %self.client_addr,
                         backend = backend_id.as_index(),
                         command_verb = ?request.verb(),
                         msg_id = ?request.message_id_value(),
                         pool = %provider.name(),
-                        pool_available = checkout_status.available,
-                        pool_size = checkout_status.size,
-                        pool_max_size = checkout_status.max_size,
-                        pool_waiting = checkout_status.waiting,
                         connection_type = guard.connection_type(),
                         pending_bytes = guard.pending_bytes_len(),
                         "Using idle pool capacity before reusing cached batch connection"
                     );
-                    *backend_connection = Some(BackendLease::new(cached_backend_id, guard));
+                    *backend_connection = Some(BackendLease {
+                        backend_id: cached_backend_id,
+                        connection: guard,
+                        reuse,
+                    });
                     match provider.checkout_connection_guard().await {
                         Ok(conn) => conn.activate(),
                         Err(err) => {
@@ -1149,21 +1168,23 @@ impl ClientSession {
                         }
                     }
                 } else {
-                    let checkout_status = provider.status_counts();
-                    debug!(
-                        client = %self.client_addr,
-                        backend = backend_id.as_index(),
-                        command_verb = ?request.verb(),
-                        msg_id = ?request.message_id_value(),
-                        pool = %provider.name(),
-                        pool_available = checkout_status.available,
-                        pool_size = checkout_status.size,
-                        pool_max_size = checkout_status.max_size,
-                        pool_waiting = checkout_status.waiting,
-                        connection_type = guard.connection_type(),
-                        pending_bytes = guard.pending_bytes_len(),
-                        "Reusing cached batch connection for direct backend attempt"
-                    );
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        let checkout_status = provider.status_counts();
+                        debug!(
+                            client = %self.client_addr,
+                            backend = backend_id.as_index(),
+                            command_verb = ?request.verb(),
+                            msg_id = ?request.message_id_value(),
+                            pool = %provider.name(),
+                            pool_available = checkout_status.available,
+                            pool_size = checkout_status.size,
+                            pool_max_size = checkout_status.max_size,
+                            pool_waiting = checkout_status.waiting,
+                            connection_type = guard.connection_type(),
+                            pending_bytes = guard.pending_bytes_len(),
+                            "Reusing cached batch connection for direct backend attempt"
+                        );
+                    }
                     guard
                 }
             }
@@ -1171,6 +1192,7 @@ impl ClientSession {
                 let BackendLease {
                     backend_id: cached_backend_id,
                     connection: cached_conn,
+                    ..
                 } = cached;
                 trace!(
                     client = %self.client_addr,

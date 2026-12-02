@@ -250,3 +250,69 @@ async fn per_command_releases_backend_connection_after_single_non_pipelineable_c
 
     Ok(())
 }
+
+#[tokio::test]
+async fn per_command_depth_one_reuses_backend_connection_across_batches() -> Result<()> {
+    let backend = spawn_counting_stat_backend().await?;
+    let proxy_port = spawn_per_command_proxy(backend.port, 4).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+    let accepts_before_commands = backend.accepts.load(Ordering::SeqCst);
+
+    let mut client = connect_and_read_greeting(proxy_port).await?;
+    for i in 0..5 {
+        let reply =
+            send_command_read_line(&mut client, &format!("STAT <depth1-{i}@example.com>")).await?;
+        assert!(
+            reply.get(..3) == Some("223"),
+            "depth-1 STAT #{i} should succeed, got {reply:?}"
+        );
+    }
+
+    assert_eq!(backend.stat_requests.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        backend.accepts.load(Ordering::SeqCst),
+        accepts_before_commands + 1,
+        "consecutive depth-1 batches should reuse the same backend connection"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_command_releases_retained_connection_after_idle_timeout() -> Result<()> {
+    let backend = spawn_counting_stat_backend().await?;
+    let config = Config {
+        servers: vec![create_test_server_config_with_max_connections(
+            "127.0.0.1",
+            backend.port,
+            "CountingBackend",
+            1,
+        )],
+        cache: Some(Cache {
+            adaptive_precheck: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let provider = proxy.connection_providers()[0].clone();
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    let mut client = connect_and_read_greeting(proxy_port).await?;
+    let reply = send_command_read_line(&mut client, "STAT <idle-release@example.com>").await?;
+    assert!(
+        reply.get(..3) == Some("223"),
+        "STAT should succeed, got {reply:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while provider.status_counts().available != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("retained connection was not released after idle timeout"))?;
+
+    Ok(())
+}

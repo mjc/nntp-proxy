@@ -122,6 +122,8 @@ struct CommandExecutionParams<'a> {
     backend_to_client_bytes: &'a mut BackendToClientBytes,
 }
 
+const IDLE_BATCH_LEASE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
+
 #[derive(Default)]
 struct BatchBackendConnection {
     conn: Option<BackendLease>,
@@ -130,6 +132,18 @@ struct BatchBackendConnection {
 impl BatchBackendConnection {
     fn slot(&mut self) -> &mut Option<BackendLease> {
         &mut self.conn
+    }
+
+    fn has_checkout_waiters(&self) -> bool {
+        self.conn
+            .as_ref()
+            .is_some_and(BackendLease::has_checkout_waiters)
+    }
+
+    fn set_reuse(&mut self, reuse: super::BatchLeaseReuse) {
+        if let Some(lease) = self.conn.as_mut() {
+            lease.reuse = reuse;
+        }
     }
 
     fn complete_success(&mut self) {
@@ -509,6 +523,7 @@ impl ClientSession {
             self.auth_handler.is_enabled(),
         ));
         let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        let mut backend_connection = BatchBackendConnection::default();
 
         loop {
             if !self
@@ -517,19 +532,39 @@ impl ClientSession {
                     &mut command_buf,
                     &mut batch,
                     state.transfer_metrics(),
+                    &mut backend_connection,
                 )
                 .await
             {
+                backend_connection.complete_success();
                 break;
             }
 
-            match self
-                .handle_command_batch(router, &mut client_writer, &mut state, &mut batch)
-                .await?
+            let action = match self
+                .handle_command_batch(
+                    router,
+                    &mut client_writer,
+                    &mut state,
+                    &mut batch,
+                    &mut backend_connection,
+                )
+                .await
             {
+                Ok(action) => action,
+                Err(error) => {
+                    backend_connection.complete_success();
+                    return Err(error);
+                }
+            };
+
+            match action {
                 BatchLoopAction::Continue => {}
-                BatchLoopAction::Break => break,
+                BatchLoopAction::Break => {
+                    backend_connection.complete_success();
+                    break;
+                }
                 BatchLoopAction::SwitchToStateful(initial_request) => {
+                    backend_connection.complete_success();
                     drop(batch);
                     let client_write = client_writer.into_inner();
                     return self
@@ -548,13 +583,103 @@ impl ClientSession {
         Ok(state.transfer_metrics())
     }
 
+    async fn prepare_retained_lease_for_next_batch(
+        &self,
+        client_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+        metrics: TransferMetrics,
+        backend_connection: &mut BatchBackendConnection,
+    ) -> bool {
+        let Some(lease) = backend_connection.slot().as_ref() else {
+            return true;
+        };
+
+        if Self::queued_complete_command_line(client_reader) {
+            if lease.has_checkout_waiters() {
+                backend_connection.complete_success();
+            }
+            return true;
+        }
+
+        if !client_reader.buffer().is_empty() {
+            backend_connection.complete_success();
+            return true;
+        }
+
+        match Self::refill_available_client_bytes(client_reader) {
+            Ok(true) => {
+                if !Self::queued_complete_command_line(client_reader)
+                    || backend_connection.has_checkout_waiters()
+                {
+                    backend_connection.complete_success();
+                }
+                return true;
+            }
+            Ok(false) => {}
+            Err(io_err) => {
+                backend_connection.complete_success();
+                connection::log_client_error(self.client_addr, self.username(), &io_err, metrics);
+                return false;
+            }
+        }
+
+        let release = {
+            let Some(lease) = backend_connection.slot().as_ref() else {
+                return true;
+            };
+            let waiter_notified = lease.idle_lease_release_notified();
+            tokio::pin!(waiter_notified);
+            waiter_notified.as_mut().enable();
+            if lease.has_checkout_waiters() {
+                true
+            } else {
+                tokio::select! {
+                    biased;
+                    () = &mut waiter_notified => true,
+                    ready = client_reader.get_ref().readable() => ready.is_err(),
+                    () = tokio::time::sleep(IDLE_BATCH_LEASE_HOLD_TIMEOUT) => true,
+                }
+            }
+        };
+
+        if release {
+            backend_connection.complete_success();
+            return true;
+        }
+
+        match Self::refill_available_client_bytes(client_reader) {
+            Ok(true) if Self::queued_complete_command_line(client_reader) => {
+                if backend_connection.has_checkout_waiters() {
+                    backend_connection.complete_success();
+                }
+                true
+            }
+            Ok(_) => {
+                backend_connection.complete_success();
+                true
+            }
+            Err(io_err) => {
+                backend_connection.complete_success();
+                connection::log_client_error(self.client_addr, self.username(), &io_err, metrics);
+                false
+            }
+        }
+    }
+
     async fn read_next_batch(
         &self,
         client_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
         command_buf: &mut [u8; crate::protocol::MAX_COMMAND_LINE_OCTETS],
         batch: &mut crate::session::handlers::pipeline::RequestBatch,
         metrics: TransferMetrics,
+        backend_connection: &mut BatchBackendConnection,
     ) -> bool {
+        if !self
+            .prepare_retained_lease_for_next_batch(client_reader, metrics, backend_connection)
+            .await
+        {
+            return false;
+        }
+
         match self
             .read_command_batch(client_reader, command_buf, batch)
             .await
@@ -582,24 +707,18 @@ impl ClientSession {
         client_writer: &mut crate::session::ClientWriter,
         state: &mut PerCommandLoopState,
         batch: &mut crate::session::handlers::pipeline::RequestBatch,
+        backend_connection: &mut BatchBackendConnection,
     ) -> Result<BatchLoopAction, SessionError> {
-        let mut backend_connection = BatchBackendConnection::default();
         if let Some(action) = self.handle_batch_rejections(batch, client_writer).await? {
             return Ok(action);
         }
 
-        self.process_pipelineable_batch(
-            router,
-            client_writer,
-            state,
-            batch,
-            &mut backend_connection,
-        )
-        .await?;
-        let action = self
-            .handle_trailing_command(router, client_writer, state, batch, &mut backend_connection)
+        self.process_pipelineable_batch(router, client_writer, state, batch, backend_connection)
             .await?;
-        backend_connection.complete_success();
+        let action = self
+            .handle_trailing_command(router, client_writer, state, batch, backend_connection)
+            .await?;
+        backend_connection.set_reuse(super::BatchLeaseReuse::PreferRetained);
         Ok(action)
     }
 
@@ -699,6 +818,9 @@ impl ClientSession {
 
         let batch_size = batch.len();
         for i in 0..batch_size {
+            if i > 0 {
+                backend_connection.set_reuse(super::BatchLeaseReuse::PreferIdlePool);
+            }
             self.execute_pipelineable_command_and_record_request_bytes(
                 i,
                 PipelineCommandParams {

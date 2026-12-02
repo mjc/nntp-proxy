@@ -30,4 +30,6 @@ pub use health_check::{HealthCheckError, HealthCheckMetrics};
 pub use prewarming::prewarm_pools;
 pub use provider::DeadpoolConnectionProvider;
 pub use stateful_loan::CheckoutPolicy;
-pub(crate) use stateful_loan::{ReclaimError, StatefulConnectionSession, StatefulExitDisposition};
+pub(crate) use stateful_loan::{
+    ReclaimError, StatefulConnectionSession, StatefulExitDisposition, StatefulLoanRegistry,
+};

@@ -12,9 +12,16 @@
 use crate::pool::ConnectionGuard;
 use crate::types::BackendId;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchLeaseReuse {
+    PreferRetained,
+    PreferIdlePool,
+}
+
 pub(super) struct BackendLease {
     pub(super) backend_id: BackendId,
     pub(super) connection: ConnectionGuard,
+    pub(super) reuse: BatchLeaseReuse,
 }
 
 impl BackendLease {
@@ -22,6 +29,7 @@ impl BackendLease {
         Self {
             backend_id,
             connection,
+            reuse: BatchLeaseReuse::PreferRetained,
         }
     }
 
@@ -31,6 +39,14 @@ impl BackendLease {
 
     pub(super) fn fail_backend(self) {
         self.connection.fail_backend();
+    }
+
+    pub(super) fn has_checkout_waiters(&self) -> bool {
+        self.connection.provider().has_checkout_waiters()
+    }
+
+    pub(super) fn idle_lease_release_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.connection.provider().idle_lease_release_notified()
     }
 }
 

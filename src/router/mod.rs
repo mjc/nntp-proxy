@@ -38,6 +38,7 @@ mod strategies;
 
 use anyhow::Result;
 use nutype::nutype;
+use smallvec::SmallVec;
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,6 +48,7 @@ use tracing::{debug, info};
 use crate::cache::{ArticleAvailability, AvailabilityMask, AvailabilitySlot};
 use crate::config::{BackendSelectionStrategy, QueuePressureLimits};
 use crate::pool::DeadpoolConnectionProvider;
+use crate::pool::provider::DeadpoolStatusCounts;
 use crate::types::{BackendId, ClientId, ServerName};
 use strategies::{LeastLoaded, WeightedRoundRobin};
 
@@ -60,6 +62,26 @@ mod route_mode {
 struct SelectedBackend<'a> {
     backend: &'a BackendInfo,
     pending_snapshot: Option<usize>,
+}
+
+/// Result of combined backpressure check and article routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArticleRouteDecision {
+    /// A backend was selected and its pending command count was reserved.
+    Selected(ArticleBackend),
+    /// Every eligible backend in the active tier exceeds hard queue depth.
+    BackpressureDelay(Duration),
+}
+
+struct TierCandidateSnapshot<'a> {
+    backend: &'a BackendInfo,
+    pending: usize,
+    status: Option<DeadpoolStatusCounts>,
+}
+
+enum RouteOrDelayError {
+    BackpressureDelay(Duration),
+    NoBackend(anyhow::Error),
 }
 
 /// Builder for selecting a backend.
@@ -691,44 +713,26 @@ impl BackendSelector {
         availability: Option<&ArticleAvailability>,
         suppressed_backends: &SuppressedBackends,
         mut after_hard_depth_snapshot: impl FnMut(u8),
-    ) -> Option<SelectedBackend<'_>> {
+        delay_if_all_over_hard: bool,
+    ) -> Result<Option<SelectedBackend<'_>>, Duration> {
         if self.backends.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        // Availability check closure
         let is_available = |backend: &&BackendInfo| {
             !suppressed_backends.contains(backend.id)
                 && availability.is_none_or(|avail| avail.should_try_slot(backend.availability_slot))
         };
 
-        // H4: Tier filtering enabled - try tiers in order 0, 1, 2, ...
-        // Use pre-computed sorted tiers (no allocation)
-        // Try each tier until we find an available backend
         for &tier in &self.sorted_tiers {
-            // Snapshot eligibility and hard queue-depth state in one pass so multi-pass
-            // weighted/capacity selectors filter a consistent set even under concurrent load changes.
             let mut available_mask = 0usize;
-            let mut non_over_hard_mask = 0usize;
-            for backend in &self.backends {
+            let mut eligible_indices = SmallVec::<[usize; 8]>::new();
+            for (idx, backend) in self.backends.iter().enumerate() {
                 if backend.tier != tier || !is_available(&backend) {
                     continue;
                 }
-                let bit = backend.id.availability_bit();
-                available_mask |= bit;
-                if self.queue_backpressure_enabled {
-                    let status = backend.provider.status_counts();
-                    let checked_out = status.size.saturating_sub(status.available);
-                    let pending = backend.pending_count.get();
-                    if !self.exceeds_hard_queue_depth(
-                        pending,
-                        checked_out,
-                        status.waiting,
-                        status.max_size,
-                    ) {
-                        non_over_hard_mask |= bit;
-                    }
-                }
+                available_mask |= backend.id.availability_bit();
+                eligible_indices.push(idx);
             }
 
             if tracing::enabled!(tracing::Level::DEBUG) {
@@ -739,6 +743,100 @@ impl BackendSelector {
                 );
             }
 
+            if eligible_indices.is_empty() {
+                after_hard_depth_snapshot(tier);
+                if self.tier_blocked_by_suppression(tier, availability, suppressed_backends) {
+                    return Ok(None);
+                }
+
+                tracing::debug!(tier = tier, "No available backends in tier, trying next");
+                continue;
+            }
+
+            if eligible_indices.len() == 1 {
+                let backend = &self.backends[eligible_indices[0]];
+                if backend.provider.max_size() == 0 {
+                    after_hard_depth_snapshot(tier);
+                    if self.tier_blocked_by_suppression(tier, availability, suppressed_backends) {
+                        return Ok(None);
+                    }
+                    tracing::debug!(tier = tier, "No available backends in tier, trying next");
+                    continue;
+                }
+                if delay_if_all_over_hard
+                    && self.queue_backpressure_enabled
+                    && self.queue_backpressure_all_busy_sleep_ms > 0
+                {
+                    let (over_hard, _) = self.snapshot_backend_hard_depth(backend, false);
+                    if over_hard {
+                        return Err(Duration::from_millis(
+                            self.queue_backpressure_all_busy_sleep_ms,
+                        ));
+                    }
+                }
+                after_hard_depth_snapshot(tier);
+                let selected = SelectedBackend {
+                    backend,
+                    pending_snapshot: None,
+                };
+                if tracing::enabled!(tracing::Level::TRACE) {
+                    self.debug_log_selection_candidates(tier, availability, Some(backend.id));
+                }
+                tracing::debug!(
+                    backend_id = selected.backend.id.as_index(),
+                    backend_name = selected.backend.name.as_str(),
+                    tier = tier,
+                    "Selected backend"
+                );
+                return Ok(Some(selected));
+            }
+
+            let needs_least_loaded = matches!(self.strategy, SelectionStrategy::LeastLoaded(_));
+            let need_hard_depth = self.queue_backpressure_enabled;
+            let mut non_over_hard_mask = 0usize;
+            let mut snapshots = SmallVec::<[TierCandidateSnapshot<'_>; 8]>::new();
+
+            for &idx in &eligible_indices {
+                let backend = &self.backends[idx];
+                let (over_hard, status_and_pending) = if need_hard_depth {
+                    self.snapshot_backend_hard_depth(backend, needs_least_loaded)
+                } else if needs_least_loaded {
+                    (
+                        false,
+                        Some((
+                            backend.provider.status_counts(),
+                            backend.pending_count.get(),
+                        )),
+                    )
+                } else {
+                    (false, None)
+                };
+
+                if need_hard_depth && !over_hard {
+                    non_over_hard_mask |= backend.id.availability_bit();
+                }
+
+                let (status, pending) = match status_and_pending {
+                    Some((status, pending)) => (Some(status), pending),
+                    None => (None, 0),
+                };
+                snapshots.push(TierCandidateSnapshot {
+                    backend,
+                    pending,
+                    status,
+                });
+            }
+
+            if delay_if_all_over_hard
+                && self.queue_backpressure_enabled
+                && self.queue_backpressure_all_busy_sleep_ms > 0
+                && non_over_hard_mask == 0
+            {
+                return Err(Duration::from_millis(
+                    self.queue_backpressure_all_busy_sleep_ms,
+                ));
+            }
+
             after_hard_depth_snapshot(tier);
 
             let eligible_mask = if non_over_hard_mask != 0 {
@@ -747,7 +845,6 @@ impl BackendSelector {
                 available_mask
             };
 
-            // Try to select from this specific tier
             let tier_filter = |b: &&BackendInfo| (eligible_mask & b.id.availability_bit()) != 0;
 
             let selected = if availability
@@ -760,12 +857,19 @@ impl BackendSelector {
                             backend,
                             pending_snapshot: None,
                         }),
-                    SelectionStrategy::LeastLoaded(_) => self.select_weighted(tier_filter),
+                    SelectionStrategy::LeastLoaded(_) => {
+                        self.select_least_loaded_from_snapshots(&snapshots, eligible_mask)
+                    }
                 }
             } else {
-                self.select_weighted(tier_filter)
+                match &self.strategy {
+                    SelectionStrategy::WeightedRoundRobin(_) => self.select_weighted(tier_filter),
+                    SelectionStrategy::LeastLoaded(_) => {
+                        self.select_least_loaded_from_snapshots(&snapshots, eligible_mask)
+                    }
+                }
             };
-            if tracing::enabled!(tracing::Level::DEBUG) {
+            if tracing::enabled!(tracing::Level::TRACE) {
                 self.debug_log_selection_candidates(
                     tier,
                     availability,
@@ -780,22 +884,11 @@ impl BackendSelector {
                     tier = tier,
                     "Selected backend"
                 );
-                return Some(selected);
+                return Ok(Some(selected));
             }
 
-            if availability.is_some()
-                && self.backends.iter().any(|backend| {
-                    backend.tier == tier
-                        && availability
-                            .is_none_or(|avail| avail.should_try_slot(backend.availability_slot))
-                })
-            {
-                tracing::debug!(
-                    tier = tier,
-                    suppressed_backends = format_args!("{:08b}", suppressed_backends.bits()),
-                    "No selectable backend remains in current tier after transient suppressions"
-                );
-                return None;
+            if self.tier_blocked_by_suppression(tier, availability, suppressed_backends) {
+                return Ok(None);
             }
 
             tracing::debug!(tier = tier, "No available backends in tier, trying next");
@@ -803,7 +896,69 @@ impl BackendSelector {
 
         // All tiers exhausted
         tracing::debug!("All tiers exhausted, no backends available");
-        None
+        Ok(None)
+    }
+
+    fn tier_blocked_by_suppression(
+        &self,
+        tier: u8,
+        availability: Option<&ArticleAvailability>,
+        suppressed_backends: &SuppressedBackends,
+    ) -> bool {
+        let blocked = availability.is_some()
+            && self.backends.iter().any(|backend| {
+                backend.tier == tier
+                    && availability
+                        .is_none_or(|avail| avail.should_try_slot(backend.availability_slot))
+            });
+        if blocked {
+            tracing::debug!(
+                tier = tier,
+                suppressed_backends = format_args!("{:08b}", suppressed_backends.bits()),
+                "No selectable backend remains in current tier after transient suppressions"
+            );
+        }
+        blocked
+    }
+
+    /// Evaluate hard queue depth while avoiding `pool.status()` whenever atomic
+    /// pending and waiter counters prove the queue is within the hard limit.
+    fn snapshot_backend_hard_depth(
+        &self,
+        backend: &BackendInfo,
+        capture_status_for_load: bool,
+    ) -> (bool, Option<(DeadpoolStatusCounts, usize)>) {
+        let pending = backend.pending_count.get();
+        let max_size = backend.provider.max_size();
+        if max_size == 0 {
+            if capture_status_for_load {
+                return (
+                    false,
+                    Some((
+                        DeadpoolStatusCounts {
+                            available: 0,
+                            size: 0,
+                            max_size: 0,
+                            waiting: 0,
+                        },
+                        pending,
+                    )),
+                );
+            }
+            return (false, None);
+        }
+
+        let hard_limit = Self::queue_depth_limit(max_size, self.queue_backpressure_limits.hard());
+        if hard_limit > 0 && pending <= hard_limit && !backend.provider.has_checkout_waiters() {
+            let status = capture_status_for_load.then(|| backend.provider.status_counts());
+            return (false, status.map(|s| (s, pending)));
+        }
+
+        let status = backend.provider.status_counts();
+        let checked_out = status.size.saturating_sub(status.available);
+        let over_hard =
+            self.exceeds_hard_queue_depth(pending, checked_out, status.waiting, status.max_size);
+        (over_hard, Some((status, pending)))
     }
 
     fn availability_missing_in_tier(&self, availability: &ArticleAvailability, tier: u8) -> bool {
@@ -921,15 +1076,8 @@ impl BackendSelector {
                     continue;
                 }
                 has_candidate = true;
-                let status = backend.provider.status_counts();
-                let checked_out = status.size.saturating_sub(status.available);
-                let pending = backend.pending_count.get();
-                if !self.exceeds_hard_queue_depth(
-                    pending,
-                    checked_out,
-                    status.waiting,
-                    status.max_size,
-                ) {
+                let (over_hard, _) = self.snapshot_backend_hard_depth(backend, false);
+                if !over_hard {
                     has_non_over_hard = true;
                     break;
                 }
@@ -997,8 +1145,11 @@ impl BackendSelector {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn backend_load_ratio_with_pending(&self, backend: &BackendInfo, pending: usize) -> LoadRatio {
-        let status = backend.provider.status_counts();
+    fn load_ratio_from_status_counts(
+        &self,
+        status: DeadpoolStatusCounts,
+        pending: usize,
+    ) -> LoadRatio {
         let max_conns = status.max_size as f64;
         if max_conns > 0.0 {
             let checked_out = status.size.saturating_sub(status.available);
@@ -1014,6 +1165,57 @@ impl BackendSelector {
         } else {
             LoadRatio::MAX
         }
+    }
+
+    fn select_least_loaded_from_snapshots<'a>(
+        &self,
+        snapshots: &[TierCandidateSnapshot<'a>],
+        eligible_mask: usize,
+    ) -> Option<SelectedBackend<'a>> {
+        let SelectionStrategy::LeastLoaded(least_loaded) = &self.strategy else {
+            unreachable!("select_least_loaded_from_snapshots called for non-LeastLoaded strategy");
+        };
+        let mut selected: Option<SelectedBackend<'a>> = None;
+        let mut selected_load = LoadRatio::MAX;
+        let mut ties = 0usize;
+
+        for candidate in snapshots {
+            if (eligible_mask & candidate.backend.id.availability_bit()) == 0 {
+                continue;
+            }
+            let status = candidate
+                .status
+                .expect("LeastLoaded candidate snapshot includes pool status");
+            if status.max_size == 0 {
+                continue;
+            }
+            let load = self.load_ratio_from_status_counts(status, candidate.pending);
+            match load
+                .partial_cmp(&selected_load)
+                .unwrap_or(std::cmp::Ordering::Greater)
+            {
+                std::cmp::Ordering::Less => {
+                    selected = Some(SelectedBackend {
+                        backend: candidate.backend,
+                        pending_snapshot: Some(candidate.pending),
+                    });
+                    selected_load = load;
+                    ties = 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    ties += 1;
+                    if least_loaded.should_replace_tie(ties) {
+                        selected = Some(SelectedBackend {
+                            backend: candidate.backend,
+                            pending_snapshot: Some(candidate.pending),
+                        });
+                    }
+                }
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+
+        selected
     }
 
     #[inline]
@@ -1067,40 +1269,8 @@ impl BackendSelector {
                         pending_snapshot: None,
                     })
             }
-            SelectionStrategy::LeastLoaded(least_loaded) => {
-                let mut selected: Option<SelectedBackend<'_>> = None;
-                let mut selected_load = LoadRatio::MAX;
-                let mut ties = 0usize;
-
-                for backend in self.backends.iter().filter(&filter) {
-                    let pending_snapshot = backend.pending_count.get();
-                    let load = self.backend_load_ratio_with_pending(backend, pending_snapshot);
-                    match load
-                        .partial_cmp(&selected_load)
-                        .unwrap_or(std::cmp::Ordering::Greater)
-                    {
-                        std::cmp::Ordering::Less => {
-                            selected = Some(SelectedBackend {
-                                backend,
-                                pending_snapshot: Some(pending_snapshot),
-                            });
-                            selected_load = load;
-                            ties = 1;
-                        }
-                        std::cmp::Ordering::Equal => {
-                            ties += 1;
-                            if least_loaded.should_replace_tie(ties) {
-                                selected = Some(SelectedBackend {
-                                    backend,
-                                    pending_snapshot: Some(pending_snapshot),
-                                });
-                            }
-                        }
-                        std::cmp::Ordering::Greater => {}
-                    }
-                }
-
-                selected
+            SelectionStrategy::LeastLoaded(_) => {
+                unreachable!("LeastLoaded selection uses snapshotted tier state")
             }
         }
     }
@@ -1113,27 +1283,68 @@ impl BackendSelector {
         self.route_selected_backend(&request, |_| {})
     }
 
+    /// Check hard queue backpressure and route an article request in a single tier snapshot.
+    ///
+    /// # Errors
+    /// Returns an error when no backend remains eligible.
+    pub fn route_article_or_delay(
+        &self,
+        request: &RouteRequest<'_, ArticleRoute<'_>>,
+    ) -> Result<ArticleRouteDecision> {
+        if !self.queue_backpressure_enabled || self.queue_backpressure_all_busy_sleep_ms == 0 {
+            return self
+                .route(request.clone())
+                .map(ArticleRouteDecision::Selected);
+        }
+
+        match self.route_selected_backend_with_delay(request, |_| {}, true) {
+            Ok(backend) => Ok(ArticleRouteDecision::Selected(backend)),
+            Err(RouteOrDelayError::BackpressureDelay(delay)) => {
+                Ok(ArticleRouteDecision::BackpressureDelay(delay))
+            }
+            Err(RouteOrDelayError::NoBackend(err)) => Err(err),
+        }
+    }
+
     fn route_selected_backend<Mode: RouteMode>(
         &self,
         request: &RouteRequest<'_, Mode>,
-        mut after_hard_depth_snapshot: impl FnMut(u8),
+        after_hard_depth_snapshot: impl FnMut(u8),
     ) -> Result<Mode::Output> {
+        match self.route_selected_backend_with_delay(request, after_hard_depth_snapshot, false) {
+            Ok(output) => Ok(output),
+            Err(RouteOrDelayError::BackpressureDelay(_)) => {
+                unreachable!("delay_if_all_over_hard is false")
+            }
+            Err(RouteOrDelayError::NoBackend(err)) => Err(err),
+        }
+    }
+
+    fn route_selected_backend_with_delay<Mode: RouteMode>(
+        &self,
+        request: &RouteRequest<'_, Mode>,
+        mut after_hard_depth_snapshot: impl FnMut(u8),
+        delay_if_all_over_hard: bool,
+    ) -> std::result::Result<Mode::Output, RouteOrDelayError> {
         loop {
             let availability = Mode::availability(request);
-            let selected = self
-                .select_backend(
-                    availability,
-                    &request.suppressed_backends,
-                    &mut after_hard_depth_snapshot,
-                )
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
+            let selected = match self.select_backend(
+                availability,
+                &request.suppressed_backends,
+                &mut after_hard_depth_snapshot,
+                delay_if_all_over_hard,
+            ) {
+                Ok(Some(selected)) => selected,
+                Ok(None) => {
+                    return Err(RouteOrDelayError::NoBackend(anyhow::anyhow!(
                         "No backends available for routing (total backends: {})",
                         self.backends.len()
-                    )
-                })?;
+                    )));
+                }
+                Err(delay) => return Err(RouteOrDelayError::BackpressureDelay(delay)),
+            };
             let backend = selected.backend;
-            let output = Mode::output(request, backend)?;
+            let output = Mode::output(request, backend).map_err(RouteOrDelayError::NoBackend)?;
 
             let reserved = if let Some(observed) = selected.pending_snapshot {
                 backend.pending_count.try_increment_from(observed)
@@ -1768,5 +1979,42 @@ mod tests {
 
             assert_eq!(selected.backend_id(), eligible_id);
         }
+    }
+
+    #[test]
+    fn route_article_or_delay_returns_selected_below_hard_limit_and_delay_above() {
+        let mut selector = BackendSelector::new();
+        selector.add_backend(
+            ServerName::try_new("backend-0".to_string()).unwrap(),
+            crate::pool::DeadpoolConnectionProvider::new(
+                "localhost".to_string(),
+                119,
+                "backend-0".to_string(),
+                4,
+                None,
+                None,
+            ),
+            0,
+        );
+        let backend_id = BackendId::from_index(0);
+        let availability = ArticleAvailability::new();
+        let request = RouteRequest::new(ClientId::new()).with_availability(&availability);
+
+        // Default hard limit is 50% of 4 = 2. At pending=0, should select without delay.
+        let decision = selector.route_article_or_delay(&request).unwrap();
+        assert!(
+            matches!(decision, ArticleRouteDecision::Selected(b) if b.backend_id() == backend_id)
+        );
+        selector.complete_command(backend_id);
+
+        // Exceed hard limit (3 > 2).
+        for _ in 0..3 {
+            selector.mark_backend_pending(backend_id);
+        }
+        let decision = selector.route_article_or_delay(&request).unwrap();
+        assert_eq!(
+            decision,
+            ArticleRouteDecision::BackpressureDelay(Duration::from_millis(1))
+        );
     }
 }
