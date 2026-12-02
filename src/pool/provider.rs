@@ -1038,9 +1038,7 @@ impl DeadpoolConnectionProvider {
                 ))
             }
             CheckoutPolicy::AllowIdleStatefulBorrow => {
-                let status = self.pool.status();
-                if status.available == 0
-                    && status.size >= status.max_size
+                if self.can_borrow_parked_stateful(self.pool.status())
                     && let Some(borrowed) = self.try_borrow_stateful_connection()
                 {
                     return Ok(borrowed);
@@ -1073,6 +1071,13 @@ impl DeadpoolConnectionProvider {
         self.stateful_loans.remove(slot);
     }
 
+    fn can_borrow_parked_stateful(&self, status: managed::Status) -> bool {
+        !self.pool.is_closed()
+            && !self.is_shutting_down.load(Ordering::Acquire)
+            && status.available == 0
+            && status.size >= status.max_size
+    }
+
     fn try_borrow_stateful_connection(
         &self,
     ) -> Option<crate::pool::connection_guard::IdleConnection> {
@@ -1098,6 +1103,9 @@ impl DeadpoolConnectionProvider {
                         "Parked stateful connection failed pre-borrow liveness check; retiring"
                     );
                     slot.retire_during_borrow_check(conn, self);
+                    if !self.can_borrow_parked_stateful(self.pool.status()) {
+                        return None;
+                    }
                 }
             }
         }
@@ -1111,9 +1119,7 @@ impl DeadpoolConnectionProvider {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let status = self.pool.status();
-            if status.available == 0
-                && status.size >= status.max_size
+            if self.can_borrow_parked_stateful(self.pool.status())
                 && let Some(conn) = self.try_borrow_stateful_connection()
             {
                 return conn;

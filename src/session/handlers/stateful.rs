@@ -520,6 +520,9 @@ impl ClientSession {
                 }
                 let mut ready_request: Option<RequestContext> = None;
                 let action = loop {
+                    if state.check_and_maybe_flush_metrics() {
+                        state.flush_byte_deltas(&self.metrics, backend_id, self.username());
+                    }
                     tokio::select! {
                         result = command_reader.read_next(&mut client_reader) => {
                             match result {

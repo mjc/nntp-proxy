@@ -745,6 +745,12 @@ impl TestResponseReader {
                     }
                 }
             }
+            if self.tracker.saw_malformed_reply {
+                anyhow::bail!(
+                    "Malformed or unsolicited NNTP backend response (partial={:?})",
+                    String::from_utf8_lossy(&self.current)
+                );
+            }
         }
 
         let mut out = Vec::with_capacity(kinds.len());
@@ -949,6 +955,7 @@ impl<'pool> BackendResponseExchange<'pool> {
         let mut response =
             ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
         if borrowed_stateful {
+            response.reject_borrowed_invalid_status_separator();
             response.normalize_borrowed_article_number(request);
         }
         Ok(Self::new(conn, response, pool, backend_id))
@@ -1286,6 +1293,23 @@ impl ClassifiedResponse {
         }
         conn.mark_response_complete();
         Ok(())
+    }
+
+    pub(crate) fn reject_borrowed_invalid_status_separator(&mut self) {
+        let status_line_end = match &self.frame {
+            Ok(ResponseFrame::SingleLine {
+                status_line_end, ..
+            })
+            | Ok(ResponseFrame::Multiline {
+                status_line_end, ..
+            }) => *status_line_end,
+            Err(_) => return,
+        };
+        if !has_valid_status_line_separator(&self.buffer[..status_line_end.get()]) {
+            self.frame = Err(ResponseReadError::Invalid(smallvec::smallvec![
+                ResponseWarning::InvalidResponse
+            ]));
+        }
     }
 
     pub(crate) fn normalize_borrowed_article_number(
@@ -2403,10 +2427,8 @@ impl PendingRequestFrame {
                 }
                 self.status_line
                     .extend_from_slice(&chunk[offset.get()..end.get()]);
-                let has_valid_separator = matches!(
-                    self.status_line.get(3..),
-                    Some([b' ' | b'\t', ..] | [b'\r', b'\n'] | [b'\n'])
-                );
+                let has_valid_separator =
+                    has_valid_status_line_separator(self.status_line.as_slice());
                 let Some(status) = crate::protocol::StatusCode::parse(self.status_line.as_slice())
                     .filter(|_| has_valid_separator)
                 else {
@@ -2454,6 +2476,13 @@ impl PendingRequestFrame {
                 }),
         }
     }
+}
+
+fn has_valid_status_line_separator(status_line: &[u8]) -> bool {
+    matches!(
+        status_line.get(3..),
+        Some([b' ' | b'\t', ..] | [b'\r', b'\n'] | [b'\n'])
+    )
 }
 
 fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usize>> {
@@ -6575,6 +6604,49 @@ mod tests {
         let mut unsolicited = BackendResponseOrder::default();
         let _ = unsolicited.client_writes_for_backend_read(b"400 unexpected\r\n");
         assert!(unsolicited.has_malformed_reply());
+    }
+
+    #[tokio::test]
+    async fn borrowed_invalid_status_separator_is_rejected() {
+        let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 4);
+        let request = crate::protocol::RequestContext::parse(b"DATE\r\n").expect("valid request");
+
+        let mut invalid = std::io::Cursor::new(b"111\rgarbage\r\n".as_slice());
+        let mut response =
+            ClassifiedResponse::read_for_test(&mut invalid, &request, pool.acquire())
+                .await
+                .expect("classified response");
+        response.reject_borrowed_invalid_status_separator();
+        assert_eq!(response.status_code(), None);
+
+        let mut valid = std::io::Cursor::new(b"111 20260520120000\r\n".as_slice());
+        let mut response = ClassifiedResponse::read_for_test(&mut valid, &request, pool.acquire())
+            .await
+            .expect("classified response");
+        response.reject_borrowed_invalid_status_separator();
+        assert_eq!(response.status_code().map(|s| s.as_u16()), Some(111));
+    }
+
+    #[tokio::test]
+    async fn test_response_reader_rejects_unsolicited_trailing_bytes() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut server, mut client) = tokio::io::duplex(256);
+        server
+            .write_all(b"111 20260520120000\r\n400 unexpected\r\n")
+            .await
+            .expect("write response");
+        drop(server);
+
+        let mut reader = TestResponseReader::new();
+        let err = reader
+            .read_response(&mut client, crate::protocol::RequestKind::Date)
+            .await
+            .expect_err("unsolicited trailing bytes must fail TestResponseReader");
+        assert!(
+            err.to_string().contains("Malformed or unsolicited"),
+            "unexpected error: {err}"
+        );
     }
 }
 

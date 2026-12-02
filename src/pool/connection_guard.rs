@@ -853,7 +853,6 @@ mod tests {
     async fn parked_stateful_connection_lends_for_cursor_preserving_request_and_reclaims() {
         use super::{StatefulConnectionSession, StatefulExitDisposition};
         use crate::protocol::RequestContext;
-        use tokio::io::AsyncReadExt;
 
         let (port, accept_count) = spawn_greeting_server().await;
         let provider = make_provider_with_size(port, 1);
@@ -888,14 +887,11 @@ mod tests {
 
         borrowed.stream_mut().write_all(b"DATE\r\n").await.unwrap();
         borrowed.stream_mut().flush().await.unwrap();
-        let mut buf = [0_u8; 64];
-        let n = borrowed.stream_mut().read(&mut buf).await.unwrap();
-        assert_eq!(
-            crate::protocol::StatusCode::parse(&buf[..n]).map(|s| s.as_u16()),
-            Some(111),
-            "got {:?}",
-            &buf[..n]
-        );
+        let response = crate::session::TestResponseReader::new()
+            .read_response(borrowed.stream_mut(), crate::protocol::RequestKind::Date)
+            .await
+            .unwrap();
+        assert_eq!(response, "111 20240101000000\r\n");
         borrowed.mark_response_complete();
         drop(borrowed.complete_success());
 
@@ -987,7 +983,6 @@ mod tests {
     async fn stateful_exit_while_borrowed_defers_retirement_until_borrower_finishes() {
         use super::{StatefulConnectionSession, StatefulExitDisposition};
         use crate::protocol::RequestContext;
-        use tokio::io::AsyncReadExt;
 
         let (port, accept_count) = spawn_greeting_server().await;
         let provider = make_provider_with_size(port, 1);
@@ -1012,14 +1007,11 @@ mod tests {
         // Borrower must still be able to use the socket and receive the reply.
         borrowed.stream_mut().write_all(b"DATE\r\n").await.unwrap();
         borrowed.stream_mut().flush().await.unwrap();
-        let mut buf = [0_u8; 64];
-        let n = borrowed.stream_mut().read(&mut buf).await.unwrap();
-        assert_eq!(
-            crate::protocol::StatusCode::parse(&buf[..n]).map(|s| s.as_u16()),
-            Some(111),
-            "got {:?}",
-            &buf[..n]
-        );
+        let response = crate::session::TestResponseReader::new()
+            .read_response(borrowed.stream_mut(), crate::protocol::RequestKind::Date)
+            .await
+            .unwrap();
+        assert_eq!(response, "111 20240101000000\r\n");
         borrowed.mark_response_complete_if_in_flight();
         drop(borrowed.complete_success());
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
@@ -1154,6 +1146,38 @@ mod tests {
         let _ = close_tx.send(());
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(session.reclaim().await.err(), Some(ReclaimError::Retired));
+    }
+
+    #[tokio::test]
+    async fn closed_pool_rejects_new_stateful_loans() {
+        use super::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::protocol::RequestContext;
+
+        let (port, _accept_count) = spawn_greeting_server().await;
+        let provider = make_provider_with_size(port, 1);
+        let guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let mut session = StatefulConnectionSession::new(guard);
+        session.park();
+        provider.graceful_shutdown().await;
+
+        let article_req = RequestContext::parse(b"ARTICLE <a@b>\r\n").unwrap();
+        let err = provider
+            .checkout_connection_guard_for_request(&article_req)
+            .await
+            .err()
+            .expect("closed pool must reject borrowing parked stateful connections");
+        assert!(
+            err.to_string().contains("closed") || err.to_string().contains("Pool"),
+            "unexpected error: {err}"
+        );
+
+        session.reclaim().await.unwrap();
+        session.finish(StatefulExitDisposition::RetireClient);
     }
 
     // ─── salvage_with_health_check notes ────────────────────────────────────

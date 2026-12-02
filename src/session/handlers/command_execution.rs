@@ -857,7 +857,8 @@ async fn complete_stat_probe(
 ) -> Option<StatusCode> {
     let status_code = exchange.status_code();
     let conn = exchange.observe_and_reuse().await.ok()?;
-    if conn.has_pending_bytes() {
+    let valid_stat_status = status_code.is_some_and(|status| matches!(status.as_u16(), 223 | 430));
+    if conn.has_pending_bytes() || !valid_stat_status {
         conn.fail_backend();
         return None;
     }
@@ -918,12 +919,15 @@ impl ClientSession {
                 conn.fail_client();
             }
             BackendConnectionOutcome::BackendHealthy => {
-                if matches!(reuse_policy, PipelineReusePolicy::MultipleInFlight) {
+                if matches!(reuse_policy, PipelineReusePolicy::MultipleInFlight)
+                    || conn.is_borrowed_stateful()
+                {
                     debug!(
                         client = %self.client_addr,
                         backend = backend_id.as_index(),
                         command_verb = ?request.verb(),
-                        "Response write error leaves pipelined requests in flight; retiring connection"
+                        borrowed_stateful = conn.is_borrowed_stateful(),
+                        "Response write error stops safe reuse or leaves pipelined requests in flight; retiring connection"
                     );
                     conn.fail_client();
                 } else {
@@ -1264,6 +1268,10 @@ impl ClientSession {
             }
 
             let guard = probe.observe().await?;
+            if guard.has_pending_bytes() {
+                guard.fail_backend();
+                anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
+            }
             let attempt = self
                 .execute_and_read_response(guard, backend, request)
                 .await
