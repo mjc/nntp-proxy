@@ -5789,6 +5789,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn borrowed_stateful_multidigit_multiline_streams_first_chunk_without_retained_read() {
+        use tokio::io::AsyncReadExt;
+
+        let first = b"220 12345 <test@example>\r\nbody";
+        let rest = b"\r\n.\r\n";
+        let request = crate::protocol::RequestContext::parse(b"ARTICLE <test@example>\r\n")
+            .expect("valid request");
+        let pool = make_pool();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_rest = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_rest_task = std::sync::Arc::clone(&release_rest);
+
+        let backend = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(first).await.unwrap();
+            release_rest_task.notified().await;
+            stream.write_all(rest).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = crate::stream::ConnectionStream::plain(stream);
+
+        let mut response = ClassifiedResponse::read_for_test(&mut conn, &request, pool.acquire())
+            .await
+            .expect("initial multiline chunk should classify");
+        response.finalize_borrowed_stateful(&request);
+
+        assert!(
+            response.buffer.retained_append_permit().is_none(),
+            "multi-digit article normalization must not mark a fresh buffer as retained"
+        );
+
+        let (mut client_read, mut client_write) = tokio::io::duplex(256);
+        let write_task = tokio::spawn(async move {
+            let mut streaming = response
+                .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(1))
+                .expect("classified response should stream");
+            streaming.write(&mut client_write).await
+        });
+
+        let expected_first = b"220 0 <test@example>\r\nbody";
+        let mut first_buf = vec![0_u8; expected_first.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_read.read_exact(&mut first_buf),
+        )
+        .await
+        .expect("first normalized chunk must stream before backend sends the rest")
+        .unwrap();
+        assert_eq!(&first_buf, expected_first);
+
+        release_rest.notify_one();
+        let mut rest_buf = vec![0_u8; rest.len()];
+        client_read.read_exact(&mut rest_buf).await.unwrap();
+        assert_eq!(&rest_buf, rest);
+
+        let stats = write_task.await.unwrap().expect("write should succeed");
+        assert_eq!(stats.bytes_written, expected_first.len() + rest.len());
+        backend.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn write_response_single_line_queues_packed_suffix_as_pooled_input() {
         let first_response = b"223 0 <first>\r\n";
         let next_response = b"223 0 <next>\r\n";

@@ -593,6 +593,7 @@ impl ClientSession {
                 }
             }
 
+            let can_park = session_conn.can_park();
             let (mut backend_read, mut backend_write) = tokio::io::split(session_conn.stream_mut());
             match self
                 .run_active_burst(
@@ -602,7 +603,7 @@ impl ClientSession {
                         command_reader: &mut command_reader,
                         state: &mut state,
                         backend_id,
-                        can_park: true,
+                        can_park,
                         quit_state: &mut quit_state,
                     },
                     &mut backend_read,
@@ -2215,5 +2216,63 @@ mod tests {
             super::StatefulExitDisposition::RetireBackend
         );
         drop(client_reader);
+    }
+
+    #[tokio::test]
+    async fn pending_backend_bytes_prevent_parking_spin_and_allow_client_quit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"200 Mock Ready\r\n").await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let _ = write_half.write_all(b"200 OK\r\n").await;
+                line.clear();
+            }
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        conn_guard
+            .stream_mut()
+            .queue_pending_bytes(b"400 extra\r\n")
+            .unwrap();
+
+        let session = test_session();
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        client_end.write_all(b"QUIT\r\n").await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("stateful loop with pending bytes must not spin when unparkable")
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed");
+        assert!(
+            result.backend_to_client >= (crate::protocol::CONNECTION_CLOSING.len() as u64).into()
+        );
+        drop(client_end);
+        backend.await.unwrap();
     }
 }

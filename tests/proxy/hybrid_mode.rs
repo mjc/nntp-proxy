@@ -192,6 +192,10 @@ struct StatefulCursorMockOptions {
         std::sync::Arc<tokio::sync::Notify>,
         std::sync::Arc<tokio::sync::Notify>,
     )>,
+    hold_article_gate: Option<(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
 }
 
 struct StatefulCursorMock {
@@ -288,6 +292,12 @@ async fn spawn_stateful_cursor_mock(
                                     release.notified().await;
                                 }
                                 b"220 99 <slow@example.com>\r\nSubject: Slow\r\n\r\nBody Slow\r\n.\r\n"
+                            } else if upper == "ARTICLE <HOLD@EXAMPLE.COM>" {
+                                if let Some((started, release)) = &options.hold_article_gate {
+                                    started.notify_one();
+                                    release.notified().await;
+                                }
+                                b"220 88 <hold@example.com>\r\nSubject: Hold\r\n\r\nBody Hold\r\n.\r\n"
                             } else if upper == "STAT <ONE@EXAMPLE.COM>" {
                                 b"223 42 <one@example.com>\r\n"
                             } else if upper == "HEAD <ONE@EXAMPLE.COM>" {
@@ -338,17 +348,21 @@ struct SingleSocketProxy {
     quit_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-async fn spawn_single_socket_proxy_with(
+async fn spawn_cursor_proxy_with(
+    max_connections: usize,
+    replacement_cooldown: Option<Duration>,
     options: StatefulCursorMockOptions,
 ) -> Result<SingleSocketProxy> {
     let mock = spawn_stateful_cursor_mock(options).await?;
 
-    let server = Server::builder("127.0.0.1", Port::try_new(mock.port).unwrap())
+    let mut builder = Server::builder("127.0.0.1", Port::try_new(mock.port).unwrap())
         .name("Single Socket Backend")
-        .max_connections(MaxConnections::try_new(1).unwrap())
-        .compress(Some(false))
-        .build()
-        .expect("Valid server config");
+        .max_connections(MaxConnections::try_new(max_connections).unwrap())
+        .compress(Some(false));
+    if let Some(cooldown) = replacement_cooldown {
+        builder = builder.replacement_cooldown(cooldown);
+    }
+    let server = builder.build().expect("Valid server config");
 
     let config = Config {
         servers: vec![server],
@@ -370,10 +384,14 @@ async fn spawn_single_socket_proxy_with(
 }
 
 async fn spawn_single_socket_proxy(drop_on_boom: bool) -> Result<SingleSocketProxy> {
-    spawn_single_socket_proxy_with(StatefulCursorMockOptions {
-        drop_on_boom,
-        slow_article_gate: None,
-    })
+    spawn_cursor_proxy_with(
+        1,
+        None,
+        StatefulCursorMockOptions {
+            drop_on_boom,
+            ..Default::default()
+        },
+    )
     .await
 }
 
@@ -595,15 +613,30 @@ async fn test_parked_stateful_quit_while_borrowed_completes_borrow_without_coold
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    let hold_started = Arc::new(tokio::sync::Notify::new());
+    let hold_release = Arc::new(tokio::sync::Notify::new());
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let proxy = spawn_single_socket_proxy_with(StatefulCursorMockOptions {
-        drop_on_boom: false,
-        slow_article_gate: Some((Arc::clone(&started), Arc::clone(&release))),
-    })
+    let proxy = spawn_cursor_proxy_with(
+        2,
+        Some(Duration::from_secs(30)),
+        StatefulCursorMockOptions {
+            drop_on_boom: false,
+            slow_article_gate: Some((Arc::clone(&started), Arc::clone(&release))),
+            hold_article_gate: Some((Arc::clone(&hold_started), Arc::clone(&hold_release))),
+        },
+    )
     .await?;
 
-    // Client A enters stateful mode and parks its sole backend socket.
+    // Hold one of the two pool connections busy so a replacement cooldown resize from 2 -> 1
+    // would block Client C for 30s when the retired stateful connection is removed.
+    let (mut client_hold, mut reader_hold) = connect_client(&proxy.addr).await?;
+    client_hold
+        .write_all(b"ARTICLE <hold@example.com>\r\n")
+        .await?;
+    timeout(Duration::from_secs(2), hold_started.notified()).await?;
+
+    // Client A enters stateful mode on the remaining pool socket and parks it.
     let (mut client_a, mut reader_a) = connect_client(&proxy.addr).await?;
     client_a.write_all(b"GROUP alt.test\r\n").await?;
     assert_eq!(
@@ -613,7 +646,7 @@ async fn test_parked_stateful_quit_while_borrowed_completes_borrow_without_coold
         "211 100 1 100 alt.test\r\n"
     );
 
-    // Client B borrows the parked socket and pauses inside the backend response.
+    // Client B borrows Client A's parked socket and pauses inside the backend response.
     let (mut client_b, mut reader_b) = connect_client(&proxy.addr).await?;
     client_b
         .write_all(b"ARTICLE <slow@example.com>\r\n")
@@ -650,13 +683,23 @@ async fn test_parked_stateful_quit_while_borrowed_completes_borrow_without_coold
     let (mut client_c, mut reader_c) = connect_client(&proxy.addr).await?;
     client_c.write_all(b"DATE\r\n").await?;
     assert_eq!(
-        reader_c
-            .read_response(&mut client_c, RequestKind::Date)
-            .await?,
+        timeout(
+            Duration::from_secs(1),
+            reader_c.read_response(&mut client_c, RequestKind::Date),
+        )
+        .await??,
         "111 20260520120000\r\n"
     );
-    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 3);
     assert_eq!(proxy.quit_count.load(Ordering::SeqCst), 0);
+
+    hold_release.notify_one();
+    assert_eq!(
+        reader_hold
+            .read_response(&mut client_hold, RequestKind::Article)
+            .await?,
+        "220 88 <hold@example.com>\r\nSubject: Hold\r\n\r\nBody Hold\r\n.\r\n"
+    );
 
     Ok(())
 }
