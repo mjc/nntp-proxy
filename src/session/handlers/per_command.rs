@@ -1301,8 +1301,10 @@ impl ClientSession {
 
         if conn.has_pending_bytes() {
             conn.fail_client();
-        } else {
+        } else if conn.allows_batch_reuse() {
             *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
+        } else {
+            let _ = conn.complete_success();
         }
         Ok(())
     }

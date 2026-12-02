@@ -287,7 +287,11 @@ pub(crate) async fn read_exchange_for_already_sent_request<'pool>(
         }
     }
 
-    let response = ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
+    let borrowed_stateful = conn.is_borrowed_stateful();
+    let mut response = ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
+    if borrowed_stateful {
+        response.normalize_borrowed_article_number(request);
+    }
     Ok(BackendResponseExchange::new(
         conn, response, pool, backend_id,
     ))
@@ -825,6 +829,14 @@ impl InvalidBackendResponse {
         &self.buffer
     }
 
+    pub(crate) const fn is_borrowed_stateful(&self) -> bool {
+        self.conn.is_borrowed_stateful()
+    }
+
+    pub(crate) fn fail_backend(self) {
+        self.conn.fail_backend();
+    }
+
     pub(crate) fn into_connection_for_health_check(
         self,
     ) -> crate::pool::deadpool_connection::PooledConnection {
@@ -842,7 +854,12 @@ impl<'pool> BackendResponseExchange<'pool> {
         pool: &'pool crate::pool::BufferPool,
         backend_id: crate::types::BackendId,
     ) -> anyhow::Result<Self> {
-        let response = ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
+        let borrowed_stateful = conn.is_borrowed_stateful();
+        let mut response =
+            ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
+        if borrowed_stateful {
+            response.normalize_borrowed_article_number(request);
+        }
         Ok(Self::new(conn, response, pool, backend_id))
     }
 
@@ -1178,6 +1195,57 @@ impl ClassifiedResponse {
         }
         conn.mark_response_complete();
         Ok(())
+    }
+
+    pub(crate) fn normalize_borrowed_article_number(
+        &mut self,
+        request: &crate::protocol::RequestContext,
+    ) {
+        if request.route_class() != crate::protocol::RequestRouteClass::ArticleByMessageId {
+            return;
+        }
+        let (status, status_line_end) = match &self.frame {
+            Ok(ResponseFrame::SingleLine {
+                status,
+                status_line_end,
+                ..
+            })
+            | Ok(ResponseFrame::Multiline {
+                status,
+                status_line_end,
+            }) => (*status, *status_line_end),
+            Err(_) => return,
+        };
+        if !(220..=223).contains(&status.as_u16()) {
+            return;
+        }
+        let Some(span) =
+            borrowed_nonzero_article_number_span(&self.buffer[..status_line_end.get()])
+        else {
+            return;
+        };
+        let removed = span.len() - 1;
+        self.buffer.replace_leading_span_with_zero(span);
+        match &mut self.frame {
+            Ok(ResponseFrame::SingleLine {
+                status_line_end,
+                framed,
+                ..
+            }) => {
+                *status_line_end =
+                    crate::protocol::StatusLineEnd::new(status_line_end.get() - removed);
+                framed.response = 0..(framed.response.end - removed);
+                framed.next_response_input = (framed.next_response_input.start - removed)
+                    ..(framed.next_response_input.end - removed);
+            }
+            Ok(ResponseFrame::Multiline {
+                status_line_end, ..
+            }) => {
+                *status_line_end =
+                    crate::protocol::StatusLineEnd::new(status_line_end.get() - removed);
+            }
+            Err(_) => {}
+        }
     }
 
     pub(crate) fn log_warnings(
@@ -2280,6 +2348,34 @@ impl PendingRequestFrame {
                 }),
         }
     }
+}
+
+fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usize>> {
+    let after_code = status_line.get(3..)?;
+    match after_code.first() {
+        Some(b' ' | b'\t') => {}
+        _ => return None,
+    }
+    let ws_len = after_code
+        .iter()
+        .position(|byte| *byte != b' ' && *byte != b'\t')?;
+    let num_start = 3 + ws_len;
+    let num_len = status_line[num_start..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if num_len == 0 {
+        return None;
+    }
+    let num_end = num_start + num_len;
+    match status_line.get(num_end) {
+        Some(b' ' | b'\t' | b'\r' | b'\n') => {}
+        _ => return None,
+    }
+    if &status_line[num_start..num_end] == b"0" {
+        return None;
+    }
+    Some(num_start..num_end)
 }
 
 fn plausible_status_prefix(bytes: &[u8]) -> bool {
@@ -6281,6 +6377,71 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[tokio::test]
+    async fn borrowed_article_number_is_normalized_to_zero_for_message_id_requests() {
+        let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 4);
+
+        for (cmd, wire, expected) in [
+            (
+                b"ARTICLE <a@b>\r\n".as_slice(),
+                b"220 42 <a@b>\r\nSubject: test\r\n\r\nhello\r\n.\r\n".as_slice(),
+                b"220 0 <a@b>\r\nSubject: test\r\n\r\nhello\r\n.\r\n".as_slice(),
+            ),
+            (
+                b"HEAD <a@b>\r\n".as_slice(),
+                b"221 98765 <a@b>\r\nSubject: test\r\n.\r\n".as_slice(),
+                b"221 0 <a@b>\r\nSubject: test\r\n.\r\n".as_slice(),
+            ),
+            (
+                b"BODY <a@b>\r\n".as_slice(),
+                b"222 7 <a@b>\r\nhello\r\n.\r\n".as_slice(),
+                b"222 0 <a@b>\r\nhello\r\n.\r\n".as_slice(),
+            ),
+            (
+                b"STAT <a@b>\r\n".as_slice(),
+                b"223 42 <a@b>\r\n".as_slice(),
+                b"223 0 <a@b>\r\n".as_slice(),
+            ),
+            (
+                b"ARTICLE <a@b>\r\n".as_slice(),
+                b"220 0 <a@b>\r\nBody\r\n.\r\n".as_slice(),
+                b"220 0 <a@b>\r\nBody\r\n.\r\n".as_slice(),
+            ),
+            (
+                b"DATE\r\n".as_slice(),
+                b"111 20260520120000\r\n".as_slice(),
+                b"111 20260520120000\r\n".as_slice(),
+            ),
+            (
+                b"ARTICLE 42\r\n".as_slice(),
+                b"220 42 <a@b>\r\nBody\r\n.\r\n".as_slice(),
+                b"220 42 <a@b>\r\nBody\r\n.\r\n".as_slice(),
+            ),
+        ] {
+            let request = crate::protocol::RequestContext::parse(cmd).expect("valid request");
+            let mut cursor = std::io::Cursor::new(wire);
+            let mut response =
+                ClassifiedResponse::read_for_test(&mut cursor, &request, pool.acquire())
+                    .await
+                    .expect("classified response");
+            response.normalize_borrowed_article_number(&request);
+
+            let rendered = response.single_line_bytes().unwrap_or(&response.buffer);
+            assert_eq!(rendered, expected, "cmd={}", String::from_utf8_lossy(cmd));
+            if let Ok(ResponseFrame::Multiline {
+                status_line_end, ..
+            }) = &response.frame
+            {
+                let first_crlf = expected
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .map(|idx| idx + 2)
+                    .unwrap();
+                assert_eq!(status_line_end.get(), first_crlf);
+            }
+        }
     }
 }
 

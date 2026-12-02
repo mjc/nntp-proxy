@@ -443,7 +443,10 @@ impl ClientSession {
             let stat_request = stat_request.clone_for_background_probe();
             probes.push(async move {
                 let _guard = BackendSelector::guard_for_manual_backend(router, backend_id);
-                let conn = match provider.checkout_connection_guard().await {
+                let conn = match provider
+                    .checkout_connection_guard_for_request(&stat_request)
+                    .await
+                {
                     Ok(conn) => conn.activate(),
                     Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
                 };
@@ -564,7 +567,10 @@ impl ClientSession {
                         .availability_slot(backend_id)
                         .expect("probe backend is registered");
                     let _guard = BackendSelector::guard_for_manual_backend(router, backend_id);
-                    let conn = match provider.checkout_connection_guard().await {
+                    let conn = match provider
+                        .checkout_connection_guard_for_request(&stat_request)
+                        .await
+                    {
                         Ok(conn) => conn.activate(),
                         Err(_) => return,
                     };
@@ -716,6 +722,20 @@ impl ClientSession {
             request,
             response,
         } = ctx;
+        if response.is_borrowed_stateful() {
+            tracing::warn!(
+                client = %self.client_addr,
+                backend = ?backend_id,
+                command_verb = ?request.verb(),
+                first_bytes_hex = %crate::session::backend::format_hex_preview(
+                    response.bytes(), 256
+                ),
+                first_bytes_utf8 = %String::from_utf8_lossy(response.bytes()),
+                "Borrowed stateful backend returned invalid/unparseable response; retiring socket"
+            );
+            response.fail_backend();
+            return;
+        }
         tracing::warn!(
             client = %self.client_addr,
             backend = ?backend_id,
@@ -898,6 +918,7 @@ impl ClientSession {
             BackendConnectionOutcome::BackendHealthy => {
                 if let Some(slot) = backend_connection
                     && slot.is_none()
+                    && conn.allows_batch_reuse()
                 {
                     let status = conn.provider_status_counts();
                     debug!(
@@ -983,7 +1004,10 @@ impl ClientSession {
                         pool_waiting = checkout_status.waiting,
                         "Requesting pooled connection after retiring unhealthy cached batch connection"
                     );
-                    provider.checkout_connection_guard().await?.activate()
+                    provider
+                        .checkout_connection_guard_for_request(request)
+                        .await?
+                        .activate()
                 } else if can_expand_or_use_idle {
                     debug!(
                         client = %self.client_addr,
@@ -1000,7 +1024,10 @@ impl ClientSession {
                         "Using idle pool capacity before reusing cached batch connection"
                     );
                     *backend_connection = Some(BackendLease::new(cached_backend_id, guard));
-                    match provider.checkout_connection_guard().await {
+                    match provider
+                        .checkout_connection_guard_for_request(request)
+                        .await
+                    {
                         Ok(conn) => conn.activate(),
                         Err(err) => {
                             debug!(
@@ -1065,7 +1092,10 @@ impl ClientSession {
                     pool_waiting = checkout_status.waiting,
                     "Requesting pooled connection after backend switch"
                 );
-                let conn = provider.checkout_connection_guard().await?.activate();
+                let conn = provider
+                    .checkout_connection_guard_for_request(request)
+                    .await?
+                    .activate();
                 let checkout_status = provider.status_counts();
                 trace!(
                     client = %self.client_addr,
@@ -1097,7 +1127,10 @@ impl ClientSession {
                     pool_waiting = checkout_status.waiting,
                     "Requesting pooled connection"
                 );
-                let conn = provider.checkout_connection_guard().await?.activate();
+                let conn = provider
+                    .checkout_connection_guard_for_request(request)
+                    .await?
+                    .activate();
                 let checkout_status = provider.status_counts();
                 trace!(
                     client = %self.client_addr,

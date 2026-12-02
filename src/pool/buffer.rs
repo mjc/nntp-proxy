@@ -202,6 +202,22 @@ impl BufferStorage {
         self.visible_from = start;
     }
 
+    fn replace_leading_span_with_zero(&mut self, span: Range<usize>) {
+        assert!(
+            span.start < span.end && span.end <= self.initialized_len(),
+            "span must be non-empty and inside initialized bytes"
+        );
+        let abs_start = self.visible_from + span.start;
+        let abs_end = self.visible_from + span.end;
+        let shift = span.len() - 1;
+        if shift > 0 {
+            self.bytes
+                .copy_within(self.visible_from..abs_start, self.visible_from + shift);
+            self.visible_from += shift;
+        }
+        self.bytes[abs_end - 1] = b'0';
+    }
+
     fn compact_visible(&mut self) {
         if self.visible_from == 0 {
             return;
@@ -366,6 +382,11 @@ impl PooledBuffer {
     /// Expose only `range` while retaining the backing allocation in place.
     pub(crate) fn expose_initialized_range_without_copying(&mut self, range: Range<usize>) {
         self.buffer.retain_range(range);
+    }
+
+    /// Replace a leading visible span with `'0'` without moving the trailing payload.
+    pub(crate) fn replace_leading_span_with_zero(&mut self, span: Range<usize>) {
+        self.buffer.replace_leading_span_with_zero(span);
     }
 
     pub(crate) fn retained_append_permit(&mut self) -> Option<RetainedAppendPermit<'_>> {

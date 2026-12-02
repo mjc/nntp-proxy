@@ -61,6 +61,16 @@ impl StatefulBackendLease {
         self.backend_id
     }
 
+    fn into_parts(
+        self,
+    ) -> (
+        crate::pool::ConnectionGuard,
+        crate::types::BackendId,
+        crate::router::CommandGuard,
+    ) {
+        (self.connection, self.backend_id, self._pending_command)
+    }
+
     fn finalize(
         self,
         disposition: crate::session::handlers::stateful::StatefulConnectionDisposition,
@@ -219,39 +229,19 @@ impl ClientSession {
 
         let prepared = PreparedStatefulLoop::new(backend, state);
 
-        let (mut backend, state) = prepared.into_parts();
-        let backend_id = backend.backend_id();
-        let (backend_read, backend_write) = tokio::io::split(backend.connection_mut().stream_mut());
+        let (backend, state) = prepared.into_parts();
+        let (conn_guard, backend_id, _pending_command) = backend.into_parts();
 
         // Delegate to stateful loop (handles all remaining commands + responses)
-        let result = self
-            .run_stateful_proxy_loop(
-                client_reader,
-                client_write,
-                backend_read,
-                backend_write,
-                state,
-                backend_id,
-            )
-            .await;
-
-        // pending_guard automatically calls complete_command via Drop
-
-        // Metrics guard automatically ends session via Drop
-        match result {
-            Ok(outcome) => {
-                let disposition = outcome.disposition();
-                let metrics = outcome.into_metrics();
-                backend.finalize(disposition);
-                Ok(metrics)
-            }
-            Err(error) => {
-                let disposition = error.disposition();
-                let source = error.into_source();
-                backend.finalize(disposition);
-                Err(crate::session::SessionError::from(source))
-            }
-        }
+        self.run_stateful_proxy_loop_with_guard(
+            client_reader,
+            client_write,
+            conn_guard,
+            state,
+            backend_id,
+        )
+        .await
+        .map_err(|error| crate::session::SessionError::from(error.into_source()))
     }
 
     /// Acquire a dedicated backend connection for stateful mode
