@@ -3,12 +3,14 @@
 //! Bidirectional proxy: each client gets a dedicated backend connection.
 
 use crate::command::{AuthenticationAccess, CommandHandler, CommandPlan, RejectResponse};
+use crate::pool::StatefulExitDisposition;
 use crate::protocol::{RequestContext, RequestKind, RequestRouteClass};
 use crate::session::state::StatefulReadMode;
 use crate::session::{ClientSession, common};
 use crate::types::TransferMetrics;
 use anyhow::Result;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::collections::VecDeque;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tracing::{debug, error, warn};
 
@@ -16,40 +18,28 @@ use crate::constants::buffer::READER_CAPACITY;
 
 const MAX_UPSTREAM_PIPELINE_DEPTH: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) enum StatefulConnectionDisposition {
-    RetireClient,
-    RetireBackend,
-}
-
-#[must_use]
-pub(in crate::session) struct StatefulLoopResult {
-    metrics: TransferMetrics,
-    disposition: StatefulConnectionDisposition,
-}
-
 #[derive(Debug)]
 pub(in crate::session) struct StatefulLoopError {
     source: anyhow::Error,
-    disposition: StatefulConnectionDisposition,
+    disposition: StatefulExitDisposition,
 }
 
 impl StatefulLoopError {
     fn client(source: anyhow::Error) -> Self {
         Self {
             source,
-            disposition: StatefulConnectionDisposition::RetireClient,
+            disposition: StatefulExitDisposition::RetireClient,
         }
     }
 
     fn backend(source: anyhow::Error) -> Self {
         Self {
             source,
-            disposition: StatefulConnectionDisposition::RetireBackend,
+            disposition: StatefulExitDisposition::RetireBackend,
         }
     }
 
-    pub(in crate::session) const fn disposition(&self) -> StatefulConnectionDisposition {
+    pub(in crate::session) const fn disposition(&self) -> StatefulExitDisposition {
         self.disposition
     }
 
@@ -70,31 +60,6 @@ impl std::error::Error for StatefulLoopError {
     }
 }
 
-impl StatefulLoopResult {
-    fn new(metrics: TransferMetrics, disposition: StatefulConnectionDisposition) -> Self {
-        Self {
-            metrics,
-            disposition,
-        }
-    }
-
-    pub(in crate::session) const fn disposition(&self) -> StatefulConnectionDisposition {
-        self.disposition
-    }
-
-    pub(in crate::session) const fn into_metrics(self) -> TransferMetrics {
-        self.metrics
-    }
-}
-
-impl std::ops::Deref for StatefulLoopResult {
-    type Target = TransferMetrics;
-
-    fn deref(&self) -> &Self::Target {
-        &self.metrics
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuitState {
     Active,
@@ -111,214 +76,512 @@ enum StatefulSessionExit {
 }
 
 impl StatefulSessionExit {
-    fn disposition(self) -> StatefulConnectionDisposition {
+    const fn disposition(self) -> StatefulExitDisposition {
         match self {
             Self::ClientDisconnected | Self::ClientReadError | Self::ClientRequestedQuit => {
-                StatefulConnectionDisposition::RetireClient
+                StatefulExitDisposition::RetireClient
             }
             Self::BackendDisconnected | Self::BackendReadError => {
-                StatefulConnectionDisposition::RetireBackend
+                StatefulExitDisposition::RetireBackend
             }
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineAccumulation {
+    Buffering { len: usize },
+    DrainingOversized,
+}
+
+#[allow(clippy::large_enum_variant)] // Avoid boxing RequestContext on the per-command path.
 enum StatefulClientLine {
     Eof,
     Oversized,
     Invalid,
-    Ready,
+    Ready(RequestContext),
+}
+
+/// Client read buffer paired with any pipelined bytes drained while waiting on reclaim.
+struct BufferedClientStream<R> {
+    reader: BufReader<R>,
+    reclaim_readahead: VecDeque<u8>,
+}
+
+impl<R: tokio::io::AsyncRead> BufferedClientStream<R> {
+    const fn new(reader: BufReader<R>) -> Self {
+        Self {
+            reader,
+            reclaim_readahead: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.reclaim_readahead.is_empty() && self.reader.buffer().is_empty()
+    }
+
+    fn has_buffered_newline(&self) -> bool {
+        self.reclaim_readahead.contains(&b'\n') || self.reader.buffer().contains(&b'\n')
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> BufferedClientStream<R> {
+    fn flush_reader_into_readahead(&mut self) {
+        let buffered = self.reader.buffer();
+        if !buffered.is_empty() {
+            self.reclaim_readahead.extend(buffered);
+            let consumed = buffered.len();
+            self.reader.consume(consumed);
+        }
+    }
 }
 
 #[derive(Debug)]
 struct StatefulCommandReader {
     line_buf: [u8; crate::protocol::MAX_COMMAND_LINE_OCTETS],
-    line_len: usize,
-    draining_oversized: bool,
-    parsed_request: Option<RequestContext>,
+    accumulation: LineAccumulation,
 }
 
 impl StatefulCommandReader {
     const fn new() -> Self {
         Self {
             line_buf: [0; crate::protocol::MAX_COMMAND_LINE_OCTETS],
-            line_len: 0,
-            draining_oversized: false,
-            parsed_request: None,
+            accumulation: LineAccumulation::Buffering { len: 0 },
         }
     }
 
-    fn take_request(&mut self) -> Option<RequestContext> {
-        self.parsed_request.take()
+    const fn has_pending_input(&self) -> bool {
+        !matches!(self.accumulation, LineAccumulation::Buffering { len: 0 })
+    }
+
+    fn parse_buffered_line(&mut self, len: usize) -> StatefulClientLine {
+        self.accumulation = LineAccumulation::Buffering { len: 0 };
+        match RequestContext::parse(&self.line_buf[..len]) {
+            Some(request) => StatefulClientLine::Ready(request),
+            None => StatefulClientLine::Invalid,
+        }
+    }
+
+    fn consume_chunk(&mut self, available: &[u8]) -> (usize, Option<StatefulClientLine>) {
+        let newline = memchr::memchr(b'\n', available);
+        let take = newline.map_or(available.len(), |pos| pos + 1);
+
+        match &mut self.accumulation {
+            LineAccumulation::DrainingOversized => {
+                if newline.is_some() {
+                    self.accumulation = LineAccumulation::Buffering { len: 0 };
+                    (take, Some(StatefulClientLine::Oversized))
+                } else {
+                    (take, None)
+                }
+            }
+            LineAccumulation::Buffering { len } => {
+                if *len + take > crate::protocol::MAX_COMMAND_LINE_OCTETS {
+                    if newline.is_some() {
+                        self.accumulation = LineAccumulation::Buffering { len: 0 };
+                        (take, Some(StatefulClientLine::Oversized))
+                    } else {
+                        self.accumulation = LineAccumulation::DrainingOversized;
+                        (take, None)
+                    }
+                } else {
+                    self.line_buf[*len..*len + take].copy_from_slice(&available[..take]);
+                    *len += take;
+                    if newline.is_some() {
+                        let line_len = *len;
+                        (take, Some(self.parse_buffered_line(line_len)))
+                    } else {
+                        (take, None)
+                    }
+                }
+            }
+        }
     }
 
     async fn read_next<R>(
         &mut self,
-        reader: &mut BufReader<R>,
+        stream: &mut BufferedClientStream<R>,
     ) -> std::io::Result<StatefulClientLine>
     where
         R: tokio::io::AsyncRead + Unpin,
     {
         loop {
-            let available = reader.fill_buf().await?;
+            if !stream.reclaim_readahead.is_empty() {
+                let (first, second) = stream.reclaim_readahead.as_slices();
+                let available = if first.is_empty() { second } else { first };
+                let (consumed, line) = self.consume_chunk(available);
+                stream.reclaim_readahead.drain(..consumed);
+                if let Some(line) = line {
+                    return Ok(line);
+                }
+                continue;
+            }
+
+            let available = stream.reader.fill_buf().await?;
             if available.is_empty() {
-                if self.draining_oversized {
-                    self.draining_oversized = false;
-                    return Ok(StatefulClientLine::Oversized);
-                }
-                if self.line_len == 0 {
-                    return Ok(StatefulClientLine::Eof);
-                }
-
-                self.parsed_request = RequestContext::parse(&self.line_buf[..self.line_len]);
-                self.line_len = 0;
-                return Ok(if self.parsed_request.is_some() {
-                    StatefulClientLine::Ready
-                } else {
-                    StatefulClientLine::Invalid
+                return Ok(match self.accumulation {
+                    LineAccumulation::DrainingOversized => {
+                        self.accumulation = LineAccumulation::Buffering { len: 0 };
+                        StatefulClientLine::Oversized
+                    }
+                    LineAccumulation::Buffering { len: 0 } => StatefulClientLine::Eof,
+                    LineAccumulation::Buffering { len } => self.parse_buffered_line(len),
                 });
             }
 
-            let newline = memchr::memchr(b'\n', available);
-            let take = newline.map_or(available.len(), |pos| pos + 1);
-
-            if self.draining_oversized {
-                reader.consume(take);
-                if newline.is_some() {
-                    self.draining_oversized = false;
-                    return Ok(StatefulClientLine::Oversized);
-                }
-                continue;
-            }
-
-            if self.line_len + take > crate::protocol::MAX_COMMAND_LINE_OCTETS {
-                reader.consume(take);
-                self.line_len = 0;
-                if newline.is_some() {
-                    return Ok(StatefulClientLine::Oversized);
-                }
-                self.draining_oversized = true;
-                continue;
-            }
-
-            self.line_buf[self.line_len..self.line_len + take].copy_from_slice(&available[..take]);
-            reader.consume(take);
-            self.line_len += take;
-
-            if newline.is_some() {
-                self.parsed_request = RequestContext::parse(&self.line_buf[..self.line_len]);
-                self.line_len = 0;
-                return Ok(if self.parsed_request.is_some() {
-                    StatefulClientLine::Ready
-                } else {
-                    StatefulClientLine::Invalid
-                });
+            let (consumed, line) = self.consume_chunk(available);
+            stream.reader.consume(consumed);
+            if let Some(line) = line {
+                return Ok(line);
             }
         }
     }
 }
 
-enum AuthenticatedStatefulAction {
+enum AuthenticatedStatefulAction<'a> {
     Forward,
-    RejectAuthAlreadyAuthenticated,
+    InterceptAuth(crate::command::AuthAction<'a>),
+    Local(LocalStatefulAction),
+    Quit,
+}
+
+enum LocalStatefulAction {
     InterceptCapabilities,
     Reject(RejectResponse),
+}
+
+impl LocalStatefulAction {
+    fn response_bytes(self) -> &'static [u8] {
+        match self {
+            Self::InterceptCapabilities => {
+                crate::session::backend::capabilities_without_authinfo_response()
+            }
+            Self::Reject(response) => response.as_bytes(),
+        }
+    }
 }
 
 fn classify_authenticated_stateful_action(
     request: &RequestContext,
     auth_access: AuthenticationAccess,
-) -> AuthenticatedStatefulAction {
+) -> AuthenticatedStatefulAction<'_> {
+    if request.kind() == RequestKind::Quit {
+        return AuthenticatedStatefulAction::Quit;
+    }
     match CommandHandler::classify_request(
         request,
         auth_access,
         crate::config::RoutingMode::Stateful,
     ) {
-        CommandPlan::InterceptAuth(_) if auth_access.auth_enabled() => {
-            AuthenticatedStatefulAction::RejectAuthAlreadyAuthenticated
+        CommandPlan::InterceptAuth(auth_action) => {
+            AuthenticatedStatefulAction::InterceptAuth(auth_action)
         }
-        CommandPlan::InterceptCapabilities => AuthenticatedStatefulAction::InterceptCapabilities,
+        CommandPlan::InterceptCapabilities => {
+            AuthenticatedStatefulAction::Local(LocalStatefulAction::InterceptCapabilities)
+        }
         CommandPlan::Reject(response)
             if matches!(request.kind(), RequestKind::Post | RequestKind::Ihave)
                 || request.route_class() == RequestRouteClass::Reject =>
         {
-            AuthenticatedStatefulAction::Reject(response)
+            AuthenticatedStatefulAction::Local(LocalStatefulAction::Reject(response))
         }
         _ => AuthenticatedStatefulAction::Forward,
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalReplyDelivery {
+    WrittenAndFlushed,
+    Deferred,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum NextStatefulCommand {
+    Forward(RequestContext),
+    Handled,
+    Quit,
+    Exit(StatefulSessionExit),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ParkedWaitOutcome {
+    Forward(RequestContext),
+    Exit(StatefulSessionExit),
+}
+
+enum ActiveBurstExit {
+    Idle,
+    SessionExit(StatefulSessionExit),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleParking {
+    Disabled,
+    Enabled,
+}
+
+struct StatefulLoopContext<R, W> {
+    client_stream: BufferedClientStream<R>,
+    client_write: W,
+    command_reader: StatefulCommandReader,
+    state: crate::session::state::SessionLoopState,
+    backend_id: crate::types::BackendId,
+    quit_state: QuitState,
+}
+
+impl<R: tokio::io::AsyncRead, W> StatefulLoopContext<R, W> {
+    fn is_idle_for_parking(&self) -> bool {
+        self.quit_state == QuitState::Active
+            && !self.state.has_pending_backend_replies()
+            && !self.state.has_deferred_replies()
+            && !self.state.has_malformed_backend_replies()
+            && self.client_stream.is_empty()
+            && !self.command_reader.has_pending_input()
+    }
+
+    fn has_buffered_newline(&self) -> bool {
+        self.client_stream.has_buffered_newline()
+    }
+
+    fn is_quit_drained(&self) -> bool {
+        self.quit_state == QuitState::Requested
+            && !self.state.has_pending_backend_replies()
+            && !self.state.has_deferred_replies()
+    }
+}
+
 impl ClientSession {
-    async fn handle_authenticated_stateful_request<W, BW>(
+    fn maybe_flush_stateful_metrics(
         &self,
-        request: &RequestContext,
+        state: &mut crate::session::state::SessionLoopState,
+        backend_id: crate::types::BackendId,
+    ) {
+        if state.check_and_maybe_flush_metrics() {
+            state.flush_byte_deltas(&self.metrics, backend_id, self.username());
+        }
+    }
+
+    async fn dispatch_stateful_client_line<W>(
+        &self,
+        line_result: std::io::Result<StatefulClientLine>,
         client_write: &mut W,
+        state: &mut crate::session::state::SessionLoopState,
+        quit_state: &mut QuitState,
+    ) -> std::result::Result<NextStatefulCommand, StatefulLoopError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        match line_result {
+            Ok(StatefulClientLine::Eof) => Ok(NextStatefulCommand::Exit(
+                StatefulSessionExit::ClientDisconnected,
+            )),
+            Ok(line @ (StatefulClientLine::Oversized | StatefulClientLine::Invalid)) => {
+                let reply = match line {
+                    StatefulClientLine::Oversized => crate::protocol::COMMAND_TOO_LONG,
+                    _ => crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE,
+                };
+                let _ = Self::deliver_local_stateful_reply(reply, client_write, state).await?;
+                Ok(NextStatefulCommand::Handled)
+            }
+            Ok(StatefulClientLine::Ready(request)) => {
+                state.auth_access = self.authentication_access(state.auth_access);
+                if state.auth_access.can_access_backend() {
+                    match classify_authenticated_stateful_action(&request, state.auth_access) {
+                        AuthenticatedStatefulAction::Forward => {
+                            Ok(NextStatefulCommand::Forward(request))
+                        }
+                        AuthenticatedStatefulAction::InterceptAuth(auth_action) => {
+                            self.handle_stateful_auth_command(auth_action, client_write, state)
+                                .await?;
+                            Ok(NextStatefulCommand::Handled)
+                        }
+                        AuthenticatedStatefulAction::Local(action) => {
+                            let _ = Self::deliver_local_stateful_reply(
+                                action.response_bytes(),
+                                client_write,
+                                state,
+                            )
+                            .await?;
+                            Ok(NextStatefulCommand::Handled)
+                        }
+                        AuthenticatedStatefulAction::Quit => {
+                            let _ = Self::deliver_local_stateful_reply(
+                                crate::protocol::CONNECTION_CLOSING,
+                                client_write,
+                                state,
+                            )
+                            .await?;
+                            *quit_state = QuitState::Requested;
+                            Ok(NextStatefulCommand::Quit)
+                        }
+                    }
+                } else {
+                    self.handle_unauthenticated_stateful_request(&request, client_write, state)
+                        .await?;
+                    Ok(NextStatefulCommand::Handled)
+                }
+            }
+            Err(e) => {
+                warn!(client = %self.client_addr, error = %e, "Client read error");
+                Ok(NextStatefulCommand::Exit(
+                    StatefulSessionExit::ClientReadError,
+                ))
+            }
+        }
+    }
+
+    async fn deliver_local_stateful_reply<W>(
+        reply: &'static [u8],
+        client_write: &mut W,
+        state: &mut crate::session::state::SessionLoopState,
+    ) -> std::result::Result<LocalReplyDelivery, StatefulLoopError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        if state.has_pending_backend_replies() {
+            state.push_deferred_reply(reply);
+            Ok(LocalReplyDelivery::Deferred)
+        } else {
+            client_write
+                .write_all(reply)
+                .await
+                .map_err(|error| StatefulLoopError::client(error.into()))?;
+            client_write
+                .flush()
+                .await
+                .map_err(|error| StatefulLoopError::client(error.into()))?;
+            state.add_backend_to_client(reply.len() as u64);
+            Ok(LocalReplyDelivery::WrittenAndFlushed)
+        }
+    }
+
+    async fn forward_stateful_request<BW>(
+        request: &RequestContext,
         backend_write: &mut BW,
         state: &mut crate::session::state::SessionLoopState,
     ) -> std::result::Result<(), StatefulLoopError>
     where
-        W: tokio::io::AsyncWrite + Unpin,
         BW: tokio::io::AsyncWrite + Unpin,
     {
-        match classify_authenticated_stateful_action(request, state.auth_access) {
-            AuthenticatedStatefulAction::Forward => {
-                request
-                    .write_wire_to(backend_write)
-                    .await
-                    .map_err(|error| StatefulLoopError::backend(error.into()))?;
-                state.add_client_to_backend(request.request_wire_len().get());
-                state.mark_backend_request_sent(request.kind());
+        request
+            .write_wire_to(backend_write)
+            .await
+            .map_err(|error| StatefulLoopError::backend(error.into()))?;
+        state.add_client_to_backend(request.request_wire_len().get());
+        state.mark_backend_request_sent(request.kind());
+        Ok(())
+    }
+
+    fn commit_auth_decision(
+        &self,
+        state: &mut crate::session::state::SessionLoopState,
+        next_state: Option<crate::session::ClientAuthState>,
+        authenticated: bool,
+    ) {
+        if let Some(next_state) = next_state {
+            state.auth_username = next_state;
+        }
+        if authenticated {
+            self.publish_stateful_auth_success(
+                state,
+                state.auth_username.username().map(str::to_owned),
+            );
+        }
+    }
+
+    fn commit_pending_auth_publication(&self, state: &mut crate::session::state::SessionLoopState) {
+        if state.has_deferred_replies() {
+            return;
+        }
+        match state.take_pending_auth_publication() {
+            crate::session::state::PendingAuthPublication::None => {}
+            crate::session::state::PendingAuthPublication::StateTransition { next_state } => {
+                state.auth_username = next_state;
             }
-            AuthenticatedStatefulAction::RejectAuthAlreadyAuthenticated => {
-                use crate::protocol::AUTH_ALREADY_AUTHENTICATED;
-                if state.has_pending_backend_replies() {
-                    state.push_deferred_reply(AUTH_ALREADY_AUTHENTICATED);
-                } else {
-                    client_write
-                        .write_all(AUTH_ALREADY_AUTHENTICATED)
-                        .await
-                        .map_err(|error| StatefulLoopError::client(error.into()))?;
-                    client_write
-                        .flush()
-                        .await
-                        .map_err(|error| StatefulLoopError::client(error.into()))?;
-                    state.add_backend_to_client(AUTH_ALREADY_AUTHENTICATED.len() as u64);
+            crate::session::state::PendingAuthPublication::Authenticated {
+                next_state,
+                username,
+            } => {
+                if let Some(next_state) = next_state {
+                    state.auth_username = next_state;
                 }
+                self.publish_stateful_auth_success(state, username);
             }
-            AuthenticatedStatefulAction::InterceptCapabilities => {
-                let capabilities =
-                    crate::session::backend::capabilities_without_authinfo_response();
-                if state.has_pending_backend_replies() {
-                    state.push_deferred_reply(capabilities);
-                } else {
-                    client_write
-                        .write_all(capabilities)
-                        .await
-                        .map_err(|error| StatefulLoopError::client(error.into()))?;
-                    client_write
-                        .flush()
-                        .await
-                        .map_err(|error| StatefulLoopError::client(error.into()))?;
-                    state.add_backend_to_client(capabilities.len() as u64);
-                }
+        }
+    }
+
+    fn publish_stateful_auth_success(
+        &self,
+        state: &mut crate::session::state::SessionLoopState,
+        username: Option<String>,
+    ) {
+        common::on_authentication_success(
+            self.client_id(),
+            self.client_addr,
+            username,
+            self.mode_state.routing_mode(),
+            self.connection_stats(),
+            |username| self.set_username(username),
+        );
+        state.mark_authenticated();
+    }
+
+    async fn handle_stateful_auth_command<W>(
+        &self,
+        auth_action: crate::command::AuthAction<'_>,
+        client_write: &mut W,
+        state: &mut crate::session::state::SessionLoopState,
+    ) -> std::result::Result<(), StatefulLoopError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let decision = common::decide_auth_command(
+            &self.auth_handler,
+            auth_action,
+            &state.auth_username,
+            &self.auth_state,
+        )
+        .map_err(StatefulLoopError::client)?;
+
+        match Self::deliver_local_stateful_reply(decision.response, client_write, state).await? {
+            LocalReplyDelivery::WrittenAndFlushed => {
+                self.commit_auth_decision(state, decision.next_state, decision.authenticated);
             }
-            AuthenticatedStatefulAction::Reject(response) => {
-                if state.has_pending_backend_replies() {
-                    state.push_deferred_reply(response.as_bytes());
-                } else {
-                    client_write
-                        .write_all(response.as_bytes())
-                        .await
-                        .map_err(|error| StatefulLoopError::client(error.into()))?;
-                    client_write
-                        .flush()
-                        .await
-                        .map_err(|error| StatefulLoopError::client(error.into()))?;
-                    state.add_backend_to_client(response.len() as u64);
-                }
+            LocalReplyDelivery::Deferred => {
+                state.defer_auth_publication(decision.next_state, decision.authenticated);
             }
         }
 
+        Ok(())
+    }
+
+    async fn handle_unauthenticated_stateful_request<W>(
+        &self,
+        request: &RequestContext,
+        client_write: &mut W,
+        state: &mut crate::session::state::SessionLoopState,
+    ) -> std::result::Result<(), StatefulLoopError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let routing_mode = self.mode_state.routing_mode();
+        let auth_result = common::handle_stateful_auth_check(
+            request,
+            client_write,
+            &mut state.auth_username,
+            &common::AuthCheckContext {
+                client_id: self.client_id(),
+                auth_handler: &self.auth_handler,
+                auth_state: &self.auth_state,
+                routing_mode: &routing_mode,
+                connection_stats: self.connection_stats(),
+            },
+            self.client_addr,
+            |username| self.set_username(username),
+        )
+        .await
+        .map_err(StatefulLoopError::client)?;
+        state.apply_auth_result(&auth_result);
         Ok(())
     }
 
@@ -358,6 +621,7 @@ impl ClientSession {
             .flush()
             .await
             .map_err(|error| StatefulLoopError::client(error.into()))?;
+        self.commit_pending_auth_publication(state);
         Ok(())
     }
 
@@ -376,7 +640,7 @@ impl ClientSession {
         use crate::protocol::BACKEND_UNAVAILABLE;
 
         // Acquire backend connection
-        let mut conn_guard = match provider.checkout_connection_guard().await {
+        let conn_guard = match provider.checkout_connection_guard().await {
             Ok(conn_guard) => {
                 debug!(server = server_name, "Got pooled connection");
                 conn_guard.activate()
@@ -396,103 +660,264 @@ impl ClientSession {
         // Split streams
         let (client_read, client_write) = client_stream.split();
         let client_reader = BufReader::with_capacity(READER_CAPACITY, client_read);
-        let (backend_read, backend_write) = tokio::io::split(conn_guard.stream_mut());
         let state = crate::session::state::SessionLoopState::new(self.auth_handler.is_enabled());
 
-        let result = self
-            .run_stateful_proxy_loop(
-                client_reader,
-                client_write,
-                backend_read,
-                backend_write,
-                state,
-                backend_id,
-            )
-            .await;
+        self.run_stateful_proxy_loop_with_guard(
+            client_reader,
+            client_write,
+            conn_guard,
+            state,
+            backend_id,
+        )
+        .await
+        .map_err(|error| crate::session::SessionError::from(error.into_source()))
+    }
 
-        match result {
-            Ok(outcome) => {
-                let disposition = outcome.disposition();
-                let metrics = outcome.into_metrics();
-                match disposition {
-                    StatefulConnectionDisposition::RetireClient => conn_guard.fail_client(),
-                    StatefulConnectionDisposition::RetireBackend => conn_guard.fail_backend(),
+    async fn wait_for_client_disconnect_during_reclaim<R>(
+        &self,
+        client_stream: &mut BufferedClientStream<R>,
+    ) -> StatefulSessionExit
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        // Drain pipelined bytes into bounded readahead so EOF is still observed
+        // immediately while reclaim() is blocked on a borrower.
+        client_stream.flush_reader_into_readahead();
+        while client_stream.reclaim_readahead.len() < READER_CAPACITY {
+            let mut tmp = [0u8; 4096];
+            let max_read = (READER_CAPACITY - client_stream.reclaim_readahead.len()).min(tmp.len());
+            match client_stream
+                .reader
+                .get_mut()
+                .read(&mut tmp[..max_read])
+                .await
+            {
+                Ok(0) => return StatefulSessionExit::ClientDisconnected,
+                Ok(n) => client_stream.reclaim_readahead.extend(&tmp[..n]),
+                Err(e) => {
+                    warn!(client = %self.client_addr, error = %e, "Client read error");
+                    return StatefulSessionExit::ClientReadError;
                 }
-                Ok(metrics)
             }
-            Err(error) => {
-                let disposition = error.disposition();
-                let source = error.into_source();
-                match disposition {
-                    StatefulConnectionDisposition::RetireClient => conn_guard.fail_client(),
-                    StatefulConnectionDisposition::RetireBackend => conn_guard.fail_backend(),
+        }
+        std::future::pending::<StatefulSessionExit>().await
+    }
+
+    async fn run_parked_wait<R, W>(
+        &self,
+        session_conn: &mut crate::pool::StatefulConnectionSession,
+        ctx: &mut StatefulLoopContext<R, W>,
+    ) -> std::result::Result<ParkedWaitOutcome, StatefulLoopError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        session_conn.park();
+        let action = loop {
+            self.maybe_flush_stateful_metrics(&mut ctx.state, ctx.backend_id);
+            tokio::select! {
+                result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
+                    match self
+                        .dispatch_stateful_client_line(
+                            result,
+                            &mut ctx.client_write,
+                            &mut ctx.state,
+                            &mut ctx.quit_state,
+                        )
+                        .await?
+                    {
+                        NextStatefulCommand::Forward(request) => {
+                            break ParkedWaitOutcome::Forward(request);
+                        }
+                        NextStatefulCommand::Handled => continue,
+                        NextStatefulCommand::Quit => {
+                            return Ok(ParkedWaitOutcome::Exit(
+                                StatefulSessionExit::ClientRequestedQuit,
+                            ));
+                        }
+                        NextStatefulCommand::Exit(exit) => {
+                            return Ok(ParkedWaitOutcome::Exit(exit));
+                        }
+                    }
                 }
-                Err(crate::session::SessionError::from(source))
+                () = session_conn.wait_for_retirement() => {
+                    return Ok(ParkedWaitOutcome::Exit(
+                        StatefulSessionExit::BackendDisconnected,
+                    ));
+                }
+            }
+        };
+
+        match action {
+            ParkedWaitOutcome::Forward(request) => {
+                tokio::select! {
+                    result = session_conn.reclaim() => match result {
+                        Ok(()) => Ok(ParkedWaitOutcome::Forward(request)),
+                        Err(crate::pool::ReclaimError::Retired) => Ok(ParkedWaitOutcome::Exit(
+                            StatefulSessionExit::BackendDisconnected,
+                        )),
+                    },
+                    exit = self.wait_for_client_disconnect_during_reclaim(&mut ctx.client_stream) => {
+                        Ok(ParkedWaitOutcome::Exit(exit))
+                    }
+                }
+            }
+            ParkedWaitOutcome::Exit(exit) => Ok(ParkedWaitOutcome::Exit(exit)),
+        }
+    }
+
+    async fn handle_stateful_backend_read<W>(
+        &self,
+        read_result: Result<Option<(crate::pool::PooledBuffer, usize)>>,
+        client_write: &mut W,
+        state: &mut crate::session::state::SessionLoopState,
+    ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        match read_result {
+            Ok(Some((buffer, len))) => {
+                // Complete output after select! returns so client readiness cannot
+                // cancel a partially completed write.
+                self.write_stateful_backend_bytes(client_write, &buffer, len, state)
+                    .await?;
+                Ok(None)
+            }
+            Ok(None) => Ok(Some(StatefulSessionExit::BackendDisconnected)),
+            Err(e) => {
+                warn!(client = %self.client_addr, error = %e, "Backend read error");
+                Ok(Some(StatefulSessionExit::BackendReadError))
             }
         }
     }
 
-    /// Core bidirectional proxy loop
-    ///
-    /// Used by both stateful mode and hybrid mode (after switching).
-    pub(in crate::session) async fn run_stateful_proxy_loop<R, W, BR, BW>(
+    /// Core bidirectional proxy loop for a lendable pooled backend guard.
+    pub(in crate::session) async fn run_stateful_proxy_loop_with_guard<R, W>(
         &self,
-        mut client_reader: BufReader<R>,
-        mut client_write: W,
-        mut backend_read: BR,
-        mut backend_write: BW,
-        mut state: crate::session::state::SessionLoopState,
+        client_reader: BufReader<R>,
+        client_write: W,
+        conn_guard: crate::pool::ConnectionGuard,
+        state: crate::session::state::SessionLoopState,
         backend_id: crate::types::BackendId,
-    ) -> std::result::Result<StatefulLoopResult, StatefulLoopError>
+    ) -> std::result::Result<TransferMetrics, StatefulLoopError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut session_conn = crate::pool::StatefulConnectionSession::new(conn_guard);
+        let mut ctx = StatefulLoopContext {
+            client_stream: BufferedClientStream::new(client_reader),
+            client_write,
+            command_reader: StatefulCommandReader::new(),
+            state,
+            backend_id,
+            quit_state: QuitState::Active,
+        };
+
+        let loop_result: std::result::Result<StatefulSessionExit, StatefulLoopError> = loop {
+            let initial_forward = if session_conn.can_park() && ctx.is_idle_for_parking() {
+                match self.run_parked_wait(&mut session_conn, &mut ctx).await {
+                    Ok(ParkedWaitOutcome::Forward(request)) => Some(request),
+                    Ok(ParkedWaitOutcome::Exit(exit)) => break Ok(exit),
+                    Err(error) => break Err(error),
+                }
+            } else {
+                None
+            };
+
+            let parking = if session_conn.can_park() {
+                IdleParking::Enabled
+            } else {
+                IdleParking::Disabled
+            };
+            let (mut backend_read, mut backend_write) = tokio::io::split(session_conn.stream_mut());
+            match self
+                .run_active_burst(
+                    &mut ctx,
+                    parking,
+                    &mut backend_read,
+                    &mut backend_write,
+                    initial_forward,
+                )
+                .await
+            {
+                Ok(ActiveBurstExit::Idle) => continue,
+                Ok(ActiveBurstExit::SessionExit(exit)) => break Ok(exit),
+                Err(error) => break Err(error),
+            }
+        };
+
+        ctx.state
+            .flush_byte_deltas(&self.metrics, ctx.backend_id, self.username());
+
+        match loop_result {
+            Ok(exit) => {
+                session_conn.finish(exit.disposition());
+                Ok(ctx.state.into_metrics())
+            }
+            Err(error) => {
+                session_conn.finish(error.disposition());
+                Err(error)
+            }
+        }
+    }
+
+    async fn run_active_burst<R, W, BR, BW>(
+        &self,
+        ctx: &mut StatefulLoopContext<R, W>,
+        parking: IdleParking,
+        backend_read: &mut BR,
+        backend_write: &mut BW,
+        initial_forward: Option<RequestContext>,
+    ) -> std::result::Result<ActiveBurstExit, StatefulLoopError>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
         BR: tokio::io::AsyncRead + Unpin,
         BW: tokio::io::AsyncWrite + Unpin,
     {
-        let mut command_reader = StatefulCommandReader::new();
-        let mut quit_state = QuitState::Active;
         // Keep a small upstream window open while the client is producing
         // commands. Replies are still consumed and ordered by the framer below;
         // this counter only controls when buffered request bytes are flushed.
-        let mut pending_backend_writes = 0usize;
+        let mut pending_backend_writes = if let Some(request) = initial_forward {
+            Self::forward_stateful_request(&request, backend_write, &mut ctx.state).await?;
+            1usize
+        } else {
+            0usize
+        };
 
-        let exit = loop {
+        loop {
             // Periodic metrics flush
-            if state.check_and_maybe_flush_metrics() {
-                state.flush_byte_deltas(&self.metrics, backend_id, self.username());
-            }
+            self.maybe_flush_stateful_metrics(&mut ctx.state, ctx.backend_id);
 
-            let replies = state.take_ready_deferred_replies();
-            if replies.is_empty()
-                && quit_state == QuitState::Requested
-                && !state.has_pending_backend_replies()
-                && !state.has_deferred_replies()
-            {
-                break StatefulSessionExit::ClientRequestedQuit;
+            let replies = ctx.state.take_ready_deferred_replies();
+            if replies.is_empty() && ctx.is_quit_drained() {
+                return Ok(ActiveBurstExit::SessionExit(
+                    StatefulSessionExit::ClientRequestedQuit,
+                ));
             }
             if !replies.is_empty() {
                 for reply in replies {
-                    client_write
+                    ctx.client_write
                         .write_all(reply)
                         .await
                         .map_err(|error| StatefulLoopError::client(error.into()))?;
-                    state.add_backend_to_client(reply.len() as u64);
+                    ctx.state.add_backend_to_client(reply.len() as u64);
                 }
-                client_write
+                ctx.client_write
                     .flush()
                     .await
                     .map_err(|error| StatefulLoopError::client(error.into()))?;
-                if quit_state == QuitState::Requested
-                    && !state.has_pending_backend_replies()
-                    && !state.has_deferred_replies()
-                {
-                    break StatefulSessionExit::ClientRequestedQuit;
+                self.commit_pending_auth_publication(&mut ctx.state);
+                if ctx.is_quit_drained() {
+                    return Ok(ActiveBurstExit::SessionExit(
+                        StatefulSessionExit::ClientRequestedQuit,
+                    ));
                 }
                 continue;
             }
 
-            if matches!(state.read_mode(), StatefulReadMode::DrainBackendReplies) {
+            if let StatefulReadMode::DrainBackendReplies = ctx.state.read_mode() {
                 if pending_backend_writes != 0 {
                     backend_write
                         .flush()
@@ -500,28 +925,23 @@ impl ClientSession {
                         .map_err(|error| StatefulLoopError::backend(error.into()))?;
                     pending_backend_writes = 0;
                 }
-                match self.read_stateful_backend_bytes(&mut backend_read).await {
-                    Ok(Some((buffer, len))) => {
-                        self.write_stateful_backend_bytes(
-                            &mut client_write,
-                            &buffer,
-                            len,
-                            &mut state,
-                        )
-                        .await?;
-                        continue;
-                    }
-                    Ok(None) => break StatefulSessionExit::BackendDisconnected,
-                    Err(e) => {
-                        warn!(client = %self.client_addr, error = %e, "Backend read error");
-                        break StatefulSessionExit::BackendReadError;
-                    }
+                let read_result = self.read_stateful_backend_bytes(backend_read).await;
+                if let Some(exit) = self
+                    .handle_stateful_backend_read(
+                        read_result,
+                        &mut ctx.client_write,
+                        &mut ctx.state,
+                    )
+                    .await?
+                {
+                    return Ok(ActiveBurstExit::SessionExit(exit));
                 }
+                continue;
             }
 
             // Flush the buffered window before waiting for more client bytes.
             // A partial next command must not hold already complete requests.
-            if pending_backend_writes != 0 && !client_reader.buffer().contains(&b'\n') {
+            if pending_backend_writes != 0 && !ctx.has_buffered_newline() {
                 backend_write
                     .flush()
                     .await
@@ -529,106 +949,55 @@ impl ClientSession {
                 pending_backend_writes = 0;
             }
 
+            if parking == IdleParking::Enabled
+                && pending_backend_writes == 0
+                && ctx.is_idle_for_parking()
+            {
+                return Ok(ActiveBurstExit::Idle);
+            }
+
             tokio::select! {
                 // Client → Backend
-                result = command_reader.read_next(&mut client_reader) => {
-                    match result {
-                        Ok(StatefulClientLine::Eof) => {
-                            break StatefulSessionExit::ClientDisconnected;
-                        }
-                        Ok(line @ (StatefulClientLine::Oversized | StatefulClientLine::Invalid)) => {
-                            let reply = match line {
-                                StatefulClientLine::Oversized => crate::protocol::COMMAND_TOO_LONG,
-                                _ => crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE,
-                            };
-                            state.push_deferred_reply(reply);
-                            continue;
-                        }
-                        Ok(StatefulClientLine::Ready) => {
-                            let request = command_reader
-                                .take_request()
-                                .expect("ready command should have parsed request");
-                            state.auth_access = self.authentication_access(state.auth_access);
-
-                            if state.auth_access.can_access_backend() {
-                                if request.kind() == RequestKind::Quit {
-                                    state.push_deferred_reply(crate::protocol::CONNECTION_CLOSING);
-                                    quit_state = QuitState::Requested;
-                                } else {
-                                    self.handle_authenticated_stateful_request(
-                                        &request,
-                                        &mut client_write,
-                                        &mut backend_write,
-                                        &mut state,
-                                    )
-                                    .await?;
-                                    pending_backend_writes =
-                                        pending_backend_writes.saturating_add(1);
-                                    if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH {
-                                        backend_write
-                                            .flush()
-                                            .await
-                                            .map_err(|error| StatefulLoopError::backend(error.into()))?;
-                                        pending_backend_writes = 0;
-                                    }
-                                }
-                            } else {
-                                // Auth path
-                                let auth_result = common::handle_stateful_auth_check(
-                                    &request,
-                                    &mut client_write,
-                                    &mut state.auth_username,
-                                    &common::AuthCheckContext {
-                                        client_id: self.client_id(),
-                                        auth_handler: &self.auth_handler,
-                                        auth_state: &self.auth_state,
-                                        routing_mode: &crate::config::RoutingMode::Stateful,
-                                        connection_stats: self.connection_stats(),
-                                    },
-                                    self.client_addr,
-                                    |username| self.set_username(username),
-                                )
-                                .await
-                                .map_err(StatefulLoopError::client)?;
-                                state.apply_auth_result(&auth_result);
+                result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
+                    match self
+                        .dispatch_stateful_client_line(
+                            result,
+                            &mut ctx.client_write,
+                            &mut ctx.state,
+                            &mut ctx.quit_state,
+                        )
+                        .await?
+                    {
+                        NextStatefulCommand::Forward(request) => {
+                            Self::forward_stateful_request(&request, backend_write, &mut ctx.state)
+                                .await?;
+                            pending_backend_writes = pending_backend_writes.saturating_add(1);
+                            if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH {
+                                backend_write
+                                    .flush()
+                                    .await
+                                    .map_err(|error| StatefulLoopError::backend(error.into()))?;
+                                pending_backend_writes = 0;
                             }
                         }
-                        Err(e) => {
-                            warn!(client = %self.client_addr, error = %e, "Client read error");
-                            break StatefulSessionExit::ClientReadError;
+                        NextStatefulCommand::Handled | NextStatefulCommand::Quit => {}
+                        NextStatefulCommand::Exit(exit) => {
+                            return Ok(ActiveBurstExit::SessionExit(exit));
                         }
                     }
                 }
 
                 // Backend → Client
-                result = self.read_stateful_backend_bytes(&mut backend_read) => {
-                    match result {
-                        Ok(Some((buffer, len))) => {
-                            // Complete output after select! returns so client readiness cannot
-                            // cancel a partially completed write.
-                            self.write_stateful_backend_bytes(
-                                &mut client_write,
-                                &buffer,
-                                len,
-                                &mut state,
-                            )
-                            .await?;
-                        }
-                        Ok(None) => break StatefulSessionExit::BackendDisconnected,
-                        Err(e) => {
-                            warn!(client = %self.client_addr, error = %e, "Backend read error");
-                            break StatefulSessionExit::BackendReadError;
-                        }
+                result = self.read_stateful_backend_bytes(backend_read) => {
+                    if let Some(exit) = self
+                        .handle_stateful_backend_read(result, &mut ctx.client_write, &mut ctx.state)
+                        .await?
+                    {
+                        return Ok(ActiveBurstExit::SessionExit(exit));
                     }
                 }
             }
-        };
-
-        // Final metrics - report any remaining byte deltas
-        state.flush_byte_deltas(&self.metrics, backend_id, self.username());
-
-        let disposition = exit.disposition();
-        Ok(StatefulLoopResult::new(state.into_metrics(), disposition))
+        }
     }
 }
 
@@ -645,10 +1014,90 @@ mod tests {
 
     use crate::auth::AuthHandler;
     use crate::metrics::MetricsCollector;
-    use crate::pool::BufferPool;
+    use crate::pool::{BufferPool, StatefulExitDisposition};
     use crate::session::ClientSession;
     use crate::session::state::SessionLoopState;
-    use crate::types::{BackendId, BufferSize, ClientAddress};
+    use crate::types::{BackendId, BufferSize, ClientAddress, TransferMetrics};
+
+    #[must_use]
+    struct StatefulLoopResult {
+        metrics: TransferMetrics,
+        disposition: StatefulExitDisposition,
+    }
+
+    impl StatefulLoopResult {
+        fn new(metrics: TransferMetrics, disposition: StatefulExitDisposition) -> Self {
+            Self {
+                metrics,
+                disposition,
+            }
+        }
+
+        const fn disposition(&self) -> StatefulExitDisposition {
+            self.disposition
+        }
+    }
+
+    impl std::ops::Deref for StatefulLoopResult {
+        type Target = TransferMetrics;
+
+        fn deref(&self) -> &Self::Target {
+            &self.metrics
+        }
+    }
+
+    impl ClientSession {
+        /// Core bidirectional proxy loop used directly by unit tests with unlendable split streams.
+        async fn run_stateful_proxy_loop<R, W, BR, BW>(
+            &self,
+            client_reader: BufReader<R>,
+            client_write: W,
+            mut backend_read: BR,
+            mut backend_write: BW,
+            state: SessionLoopState,
+            backend_id: BackendId,
+        ) -> std::result::Result<StatefulLoopResult, super::StatefulLoopError>
+        where
+            R: tokio::io::AsyncRead + Unpin,
+            W: tokio::io::AsyncWrite + Unpin,
+            BR: tokio::io::AsyncRead + Unpin,
+            BW: tokio::io::AsyncWrite + Unpin,
+        {
+            let mut ctx = super::StatefulLoopContext {
+                client_stream: super::BufferedClientStream::new(client_reader),
+                client_write,
+                command_reader: super::StatefulCommandReader::new(),
+                state,
+                backend_id,
+                quit_state: super::QuitState::Active,
+            };
+
+            let exit = match self
+                .run_active_burst(
+                    &mut ctx,
+                    super::IdleParking::Disabled,
+                    &mut backend_read,
+                    &mut backend_write,
+                    None,
+                )
+                .await?
+            {
+                super::ActiveBurstExit::SessionExit(exit) => exit,
+                super::ActiveBurstExit::Idle => {
+                    unreachable!("unlendable stateful loop cannot park")
+                }
+            };
+
+            ctx.state
+                .flush_byte_deltas(&self.metrics, ctx.backend_id, self.username());
+
+            let disposition = exit.disposition();
+            Ok(StatefulLoopResult::new(
+                ctx.state.into_metrics(),
+                disposition,
+            ))
+        }
+    }
 
     fn test_session() -> ClientSession {
         let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
@@ -740,7 +1189,7 @@ mod tests {
                     };
                     let (actual, ()) = tokio::join!(client_exchange, backend_exchange);
                     let result = proxy.await.unwrap().unwrap();
-                    assert_eq!(result.disposition(), super::StatefulConnectionDisposition::RetireClient);
+                    assert_eq!(result.disposition(), super::StatefulExitDisposition::RetireClient);
                     actual
                 }).await.expect("mixed compressed pipeline stalled")
             });
@@ -862,7 +1311,7 @@ mod tests {
                         .await.expect("stateful proxy did not stop")
                         .expect("stateful proxy task panicked")
                         .expect("stateful proxy failed");
-                    assert_eq!(result.disposition(), super::StatefulConnectionDisposition::RetireClient);
+                    assert_eq!(result.disposition(), super::StatefulExitDisposition::RetireClient);
                     let _ = keep_backend_open_tx.send(());
                     backend_task.await.unwrap();
                     })
@@ -877,24 +1326,24 @@ mod tests {
     fn stateful_session_exit_never_assumes_reader_state_is_reset() {
         assert_eq!(
             super::StatefulSessionExit::ClientDisconnected.disposition(),
-            super::StatefulConnectionDisposition::RetireClient
+            super::StatefulExitDisposition::RetireClient
         );
 
         assert_eq!(
             super::StatefulSessionExit::ClientReadError.disposition(),
-            super::StatefulConnectionDisposition::RetireClient
+            super::StatefulExitDisposition::RetireClient
         );
         assert_eq!(
             super::StatefulSessionExit::ClientRequestedQuit.disposition(),
-            super::StatefulConnectionDisposition::RetireClient
+            super::StatefulExitDisposition::RetireClient
         );
         assert_eq!(
             super::StatefulSessionExit::BackendDisconnected.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
         assert_eq!(
             super::StatefulSessionExit::BackendReadError.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
     }
 
@@ -1387,35 +1836,63 @@ mod tests {
 
     #[tokio::test]
     async fn test_auth_disabled_skips_auth_check() {
+        use tokio::io::AsyncReadExt;
+
         let session = test_session(); // auth disabled by default (None, None)
         let backend_id = BackendId::from_index(0);
         let state = SessionLoopState::new(false); // auth disabled
 
-        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
         let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
 
-        // Backend: just read and discard
-        let echo = tokio::spawn(async move {
+        let backend = tokio::spawn(async move {
             let mut backend_end = backend_end;
             let mut buf = [0u8; 4096];
+            let mut total = 0usize;
             loop {
-                match tokio::io::AsyncReadExt::read(&mut backend_end, &mut buf).await {
+                match backend_end.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {} // Just consume, don't respond
+                    Ok(n) => total += n,
                 }
             }
+            total
         });
 
-        // Client sends AUTHINFO command (should be forwarded directly since auth is disabled)
-        client_end
-            .write_all(b"AUTHINFO USER test\r\n")
-            .await
-            .unwrap();
-        drop(client_end);
-
+        let (client_read, mut client_write) = tokio::io::split(client_end);
         let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
         let client_reader = BufReader::new(proxy_client_read);
         let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let expected = [
+            crate::protocol::AUTH_OUT_OF_SEQUENCE,
+            crate::protocol::AUTH_UNKNOWN_SUBCOMMAND,
+            crate::protocol::AUTH_REQUIRED,
+            crate::protocol::AUTH_ACCEPTED,
+            crate::protocol::AUTH_ALREADY_AUTHENTICATED,
+        ]
+        .concat();
+
+        let expected_len = expected.len();
+        let client_task = tokio::spawn(async move {
+            client_write
+                .write_all(
+                    b"AUTHINFO PASS anything\r\n\
+                      AUTHINFO GENERIC plain\r\n\
+                      AUTHINFO USER test\r\n\
+                      AUTHINFO PASS anything\r\n\
+                      AUTHINFO USER other\r\n",
+                )
+                .await
+                .unwrap();
+            client_write.shutdown().await.unwrap();
+
+            let mut client_read = client_read;
+            let mut actual = vec![0u8; expected_len];
+            client_read.read_exact(&mut actual).await.unwrap();
+            let mut trailing = [0u8; 1];
+            assert_eq!(client_read.read(&mut trailing).await.unwrap(), 0);
+            actual
+        });
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1432,14 +1909,111 @@ mod tests {
         .expect("test timed out")
         .unwrap();
 
-        echo.abort();
+        let actual = tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .expect("client read timed out")
+            .unwrap();
 
-        // When auth is disabled, the AUTHINFO command is forwarded directly to backend
-        assert_eq!(
-            result.client_to_backend.as_u64(),
-            b"AUTHINFO USER test\r\n".len() as u64,
-            "AUTHINFO should be forwarded when auth is disabled"
-        );
+        assert_eq!(actual, expected);
+        assert_eq!(backend.await.unwrap(), 0);
+        assert_eq!(result.client_to_backend.as_u64(), 0);
+        assert_eq!(result.backend_to_client.as_u64(), expected.len() as u64);
+        assert_eq!(session.username(), Some("test"));
+    }
+
+    #[tokio::test]
+    async fn stateful_auth_disabled_orders_pipelined_auth_and_capabilities_after_backend_reply() {
+        use tokio::io::AsyncReadExt;
+
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend = tokio::spawn(async move {
+            let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+            let mut reader = BufReader::new(backend_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATE\r\n");
+
+            // Give the proxy time to process the pipelined local commands before replying.
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            backend_write
+                .write_all(b"111 20260526101010\r\n")
+                .await
+                .unwrap();
+            backend_write.flush().await.unwrap();
+
+            let mut unexpected = String::new();
+            reader.read_line(&mut unexpected).await.unwrap();
+            assert!(
+                unexpected.is_empty(),
+                "local AUTHINFO/CAPABILITIES must not reach backend: {unexpected:?}"
+            );
+        });
+
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let expected = [
+            b"111 20260526101010\r\n".as_slice(),
+            crate::protocol::AUTH_REQUIRED,
+            crate::protocol::AUTH_ACCEPTED,
+            crate::protocol::AUTH_ALREADY_AUTHENTICATED,
+            crate::session::backend::capabilities_without_authinfo_response(),
+        ]
+        .concat();
+        let expected_len = expected.len();
+
+        let client_task = tokio::spawn(async move {
+            client_write
+                .write_all(
+                    b"DATE\r\n\
+                      AUTHINFO USER test\r\n\
+                      AUTHINFO PASS anything\r\n\
+                      AUTHINFO USER bob\r\n\
+                      CAPABILITIES\r\n",
+                )
+                .await
+                .unwrap();
+            client_write.shutdown().await.unwrap();
+
+            let mut actual = vec![0u8; expected_len];
+            client_read.read_exact(&mut actual).await.unwrap();
+            let mut trailing = [0u8; 1];
+            assert_eq!(client_read.read(&mut trailing).await.unwrap(), 0);
+            actual
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run_stateful_proxy_loop(
+                BufReader::new(proxy_client_read),
+                proxy_client_write,
+                backend_read,
+                backend_write,
+                state,
+                backend_id,
+            ),
+        )
+        .await
+        .expect("test timed out")
+        .unwrap();
+
+        backend.await.unwrap();
+        let actual = tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .expect("client read timed out")
+            .unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(result.client_to_backend.as_u64(), b"DATE\r\n".len() as u64);
+        assert_eq!(result.backend_to_client.as_u64(), expected.len() as u64);
+        assert_eq!(session.username(), Some("test"));
     }
 
     #[tokio::test]
@@ -1498,7 +2072,7 @@ mod tests {
         client.write_all(&oversized).await.unwrap();
         client.write_all(b"\nDATE\r\n").await.unwrap();
 
-        let mut reader = BufReader::new(proxy_client);
+        let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
         let mut command_reader = super::StatefulCommandReader::new();
 
         assert!(matches!(
@@ -1507,19 +2081,16 @@ mod tests {
         ));
 
         let line = command_reader.read_next(&mut reader).await.unwrap();
-        let super::StatefulClientLine::Ready = line else {
+        let super::StatefulClientLine::Ready(request) = line else {
             panic!("expected DATE request after oversized line");
         };
-        let request = command_reader
-            .take_request()
-            .expect("ready line should have request");
         assert_eq!(request.kind(), crate::protocol::RequestKind::Date);
     }
 
     #[tokio::test]
     async fn stateful_command_reader_drains_oversized_line_across_reads() {
         let (mut client, proxy_client) = tokio::io::duplex(64);
-        let mut reader = BufReader::new(proxy_client);
+        let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
         let mut command_reader = super::StatefulCommandReader::new();
 
         let writer = tokio::spawn(async move {
@@ -1537,12 +2108,9 @@ mod tests {
         ));
 
         let line = command_reader.read_next(&mut reader).await.unwrap();
-        let super::StatefulClientLine::Ready = line else {
+        let super::StatefulClientLine::Ready(request) = line else {
             panic!("expected HELP request after drained oversized line");
         };
-        let request = command_reader
-            .take_request()
-            .expect("ready line should have request");
         assert_eq!(request.kind(), crate::protocol::RequestKind::Help);
         writer.await.unwrap();
     }
@@ -1758,7 +2326,7 @@ mod tests {
 
         assert_eq!(
             result.disposition(),
-            super::StatefulConnectionDisposition::RetireClient
+            super::StatefulExitDisposition::RetireClient
         );
         drop(client_reader);
     }
@@ -1822,7 +2390,7 @@ mod tests {
 
         assert_eq!(
             result.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
     }
 
@@ -1887,7 +2455,7 @@ mod tests {
 
         assert_eq!(
             result.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
         drop(client_reader);
     }
@@ -1952,8 +2520,663 @@ mod tests {
 
         assert_eq!(
             result.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
         drop(client_reader);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_backend_bytes_prevent_parking_spin_and_allow_client_quit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"200 Mock Ready\r\n").await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let _ = write_half.write_all(b"200 OK\r\n").await;
+                line.clear();
+            }
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        conn_guard
+            .stream_mut()
+            .queue_pending_bytes(b"400 extra\r\n")
+            .unwrap();
+
+        let session = test_session();
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        client_end.write_all(b"QUIT\r\n").await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("stateful loop with pending bytes must not spin when unparkable")
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed");
+        assert!(
+            result.backend_to_client >= (crate::protocol::CONNECTION_CLOSING.len() as u64).into()
+        );
+        drop(client_end);
+        backend.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_authinfo_pass_does_not_publish_auth_when_backend_closes_before_reply() {
+        use tokio::io::AsyncReadExt;
+
+        let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let buffer_pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 4);
+        let auth_handler = Arc::new(AuthHandler::new(None, None).unwrap());
+        let metrics = MetricsCollector::new(1);
+        let connection_stats = crate::metrics::ConnectionStatsAggregator::new();
+        let session = Arc::new(
+            ClientSession::builder(
+                ClientAddress::from(addr),
+                buffer_pool,
+                auth_handler,
+                metrics,
+            )
+            .with_connection_stats(connection_stats.clone())
+            .build(),
+        );
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend = tokio::spawn(async move {
+            let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+            let mut reader = BufReader::new(backend_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATE\r\n");
+
+            backend_write
+                .write_all(b"111 20260526101010\r\n")
+                .await
+                .unwrap();
+            backend_write.flush().await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATE\r\n");
+
+            // Give the proxy loop time to consume the pipelined AUTHINFO PASS
+            // and queue its deferred 281 before closing the backend without a reply.
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            backend_write.shutdown().await.unwrap();
+
+            let mut trailing = String::new();
+            reader.read_line(&mut trailing).await.unwrap();
+            assert!(
+                trailing.is_empty(),
+                "local AUTHINFO PASS must not reach backend: {trailing:?}"
+            );
+        });
+
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let proxy_session = Arc::clone(&session);
+        let proxy = tokio::spawn(async move {
+            proxy_session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        let first_expected = [
+            b"111 20260526101010\r\n".as_slice(),
+            crate::protocol::AUTH_REQUIRED,
+        ]
+        .concat();
+        client_write
+            .write_all(b"DATE\r\nAUTHINFO USER alice\r\n")
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let mut first_actual = vec![0u8; first_expected.len()];
+        client_read.read_exact(&mut first_actual).await.unwrap();
+        assert_eq!(first_actual, first_expected);
+
+        client_write
+            .write_all(b"DATE\r\nAUTHINFO PASS secret\r\n")
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let mut trailing_client_bytes = [0u8; 64];
+        let trailing_len = client_read.read(&mut trailing_client_bytes).await.unwrap();
+        assert_eq!(
+            trailing_len,
+            0,
+            "281 must not be written when backend closes before second DATE reply: {:?}",
+            String::from_utf8_lossy(&trailing_client_bytes[..trailing_len])
+        );
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), proxy)
+            .await
+            .expect("stateful proxy timed out")
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed");
+        backend.await.unwrap();
+
+        assert_eq!(
+            result.disposition(),
+            super::StatefulExitDisposition::RetireBackend
+        );
+        assert_eq!(session.username(), None);
+        connection_stats.flush();
+        assert_eq!(connection_stats.connection_count("alice"), None);
+        drop(client_write);
+    }
+
+    #[tokio::test]
+    async fn deferred_authinfo_pass_does_not_publish_auth_on_client_write_failure() {
+        use tokio::io::AsyncReadExt;
+
+        let session = Arc::new(test_session());
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let (client_dropped_tx, client_dropped_rx) = tokio::sync::oneshot::channel();
+        let backend = tokio::spawn(async move {
+            let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+            let mut reader = BufReader::new(backend_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATE\r\n");
+
+            backend_write
+                .write_all(b"111 20260526101010\r\n")
+                .await
+                .unwrap();
+            backend_write.flush().await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "DATE\r\n");
+
+            client_dropped_rx.await.unwrap();
+            let _ = backend_write.write_all(b"111 20260526101011\r\n").await;
+            let _ = backend_write.flush().await;
+        });
+
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+
+        let proxy_session = Arc::clone(&session);
+        let proxy = tokio::spawn(async move {
+            proxy_session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        let first_expected = [
+            b"111 20260526101010\r\n".as_slice(),
+            crate::protocol::AUTH_REQUIRED,
+        ]
+        .concat();
+        client_write
+            .write_all(b"DATE\r\nAUTHINFO USER alice\r\n")
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let mut first_actual = vec![0u8; first_expected.len()];
+        client_read.read_exact(&mut first_actual).await.unwrap();
+        assert_eq!(first_actual, first_expected);
+
+        client_write
+            .write_all(b"DATE\r\nAUTHINFO PASS secret\r\n")
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        drop(client_read);
+        drop(client_write);
+        let _ = client_dropped_tx.send(());
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), proxy)
+            .await
+            .expect("stateful proxy timed out")
+            .expect("stateful proxy task panicked");
+        backend.await.unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(session.username(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_disconnect_during_reclaim_exits_without_waiting_for_borrower() {
+        use crate::protocol::RequestContext;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+        let backend = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Mock Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        b"111 20260526101010\r\n".as_slice()
+                                    }
+                                    Some(crate::protocol::RequestKind::Quit) => {
+                                        let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    _ => b"200 OK\r\n".as_slice(),
+                                };
+                                if write_half.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let session = test_session();
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        // Borrow the parked stateful socket before the owner receives a command.
+        let date_req = RequestContext::parse(b"DATE\r\n").unwrap();
+        let mut borrowed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            provider.checkout_connection_guard_for_request(&date_req),
+        )
+        .await
+        .expect("timed out borrowing parked stateful socket")
+        .unwrap()
+        .activate();
+        assert!(borrowed.is_borrowed_stateful());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        // Send a command so the owner transitions from parked idle into reclaim().
+        client_end.write_all(b"DATE\r\n").await.unwrap();
+        client_end.flush().await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !provider.has_owner_waiting_to_reclaim() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("owner did not enter reclaim wait");
+
+        // Owner disconnects while borrower still holds the backend socket.
+        drop(client_end);
+
+        let metrics = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect(
+                "owner must exit immediately on EOF during reclaim without waiting for borrower",
+            )
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed cleanly on client EOF");
+        assert_eq!(metrics.backend_to_client, 0.into());
+
+        // Borrower still owns the socket cleanly until its exchange completes, then retires it.
+        borrowed.stream_mut().write_all(b"DATE\r\n").await.unwrap();
+        borrowed.stream_mut().flush().await.unwrap();
+        let response = crate::session::TestResponseReader::new()
+            .read_response(borrowed.stream_mut(), crate::protocol::RequestKind::Date)
+            .await
+            .unwrap();
+        assert_eq!(response, "111 20260526101010\r\n");
+        borrowed.mark_response_complete();
+        borrowed.complete_success();
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        backend.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipelined_client_bytes_during_reclaim_are_preserved_and_forwarded() {
+        use crate::protocol::RequestContext;
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Mock Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        b"111 20260526101010\r\n".as_slice()
+                                    }
+                                    Some(crate::protocol::RequestKind::Quit) => {
+                                        let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    _ => b"200 OK\r\n".as_slice(),
+                                };
+                                if write_half.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let session = test_session();
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        let date_req = RequestContext::parse(b"DATE\r\n").unwrap();
+        let borrowed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            provider.checkout_connection_guard_for_request(&date_req),
+        )
+        .await
+        .expect("timed out borrowing parked stateful socket")
+        .unwrap();
+
+        client_write.write_all(b"DATE\r\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !provider.has_owner_waiting_to_reclaim() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("owner did not enter reclaim wait");
+
+        // Send a pipelined command while reclaim is blocked; it must remain buffered, not lost.
+        client_write.write_all(b"DATE\r\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        borrowed.release();
+
+        let expected = b"111 20260526101010\r\n111 20260526101010\r\n";
+        let mut actual = vec![0u8; expected.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_read.read_exact(&mut actual),
+        )
+        .await
+        .expect("timed out reading pipelined DATE replies after reclaim")
+        .unwrap();
+        assert_eq!(actual, expected);
+
+        client_write.write_all(b"QUIT\r\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("proxy did not exit after QUIT")
+            .unwrap()
+            .unwrap();
+        backend.abort();
+    }
+
+    async fn spawn_mock_reclaim_backend() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::protocol::RequestContext;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+        let backend = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Mock Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        b"111 20260526101010\r\n".as_slice()
+                                    }
+                                    Some(crate::protocol::RequestKind::Quit) => {
+                                        let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    _ => b"200 OK\r\n".as_slice(),
+                                };
+                                if write_half.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, accept_count, backend)
+    }
+
+    async fn assert_owner_eof_exits_during_reclaim_with_borrower(prebuffered_pipeline: bool) {
+        use crate::protocol::RequestContext;
+        use std::sync::atomic::Ordering;
+
+        let (port, accept_count, backend) = spawn_mock_reclaim_backend().await;
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let session = test_session();
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        // Borrow the parked stateful socket before the owner receives any command.
+        let date_req = RequestContext::parse(b"DATE\r\n").unwrap();
+        let mut borrowed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            provider.checkout_connection_guard_for_request(&date_req),
+        )
+        .await
+        .expect("timed out borrowing parked stateful socket")
+        .unwrap()
+        .activate();
+        assert!(borrowed.is_borrowed_stateful());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        if prebuffered_pipeline {
+            // Leave a pipelined second command in BufReader alongside EOF before reclaim starts.
+            client_end
+                .write_all(b"GROUP alt.test\r\nDATE\r\n")
+                .await
+                .unwrap();
+        } else {
+            client_end.write_all(b"DATE\r\n").await.unwrap();
+            client_end.flush().await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while !provider.has_owner_waiting_to_reclaim() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("owner did not enter reclaim wait");
+
+            // Pipeline another command while reclaim is blocked, then close immediately.
+            client_end.write_all(b"DATE\r\n").await.unwrap();
+        }
+        client_end.flush().await.unwrap();
+        drop(client_end);
+
+        let metrics = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect(
+                "owner must observe EOF despite pipelined bytes during reclaim without waiting for borrower",
+            )
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed cleanly on client EOF");
+        assert_eq!(metrics.backend_to_client, 0.into());
+
+        // Borrower still owns the socket cleanly until its exchange completes, then retires it.
+        borrowed.stream_mut().write_all(b"DATE\r\n").await.unwrap();
+        borrowed.stream_mut().flush().await.unwrap();
+        let response = crate::session::TestResponseReader::new()
+            .read_response(borrowed.stream_mut(), crate::protocol::RequestKind::Date)
+            .await
+            .unwrap();
+        assert_eq!(response, "111 20260526101010\r\n");
+        borrowed.mark_response_complete();
+        borrowed.complete_success();
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        backend.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_disconnect_with_prebuffered_pipeline_during_reclaim_exits_without_waiting_for_borrower()
+     {
+        assert_owner_eof_exits_during_reclaim_with_borrower(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_disconnect_after_pipelined_bytes_during_reclaim_exits_without_waiting_for_borrower()
+     {
+        assert_owner_eof_exits_during_reclaim_with_borrower(false).await;
     }
 }

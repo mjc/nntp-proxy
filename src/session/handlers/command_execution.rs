@@ -443,7 +443,10 @@ impl ClientSession {
             let stat_request = stat_request.clone_for_background_probe();
             probes.push(async move {
                 let _guard = BackendSelector::guard_for_manual_backend(router, backend_id);
-                let conn = match provider.checkout_connection_guard().await {
+                let conn = match provider
+                    .checkout_connection_guard_for_request(&stat_request)
+                    .await
+                {
                     Ok(conn) => conn.activate(),
                     Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
                 };
@@ -461,12 +464,11 @@ impl ClientSession {
                     Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
                 };
 
-                let status_code = exchange.status_code();
-                if exchange.observe_and_reuse().await.is_err() {
+                let Some(status_code) = complete_stat_probe(exchange).await else {
                     return RetryStatProbeOutcome::Unavailable(backend_id);
-                }
+                };
 
-                if status_code.is_some_and(|status| status.as_u16() == 430) {
+                if status_code.as_u16() == 430 {
                     RetryStatProbeOutcome::Missing(backend_id)
                 } else {
                     RetryStatProbeOutcome::Present
@@ -564,7 +566,10 @@ impl ClientSession {
                         .availability_slot(backend_id)
                         .expect("probe backend is registered");
                     let _guard = BackendSelector::guard_for_manual_backend(router, backend_id);
-                    let conn = match provider.checkout_connection_guard().await {
+                    let conn = match provider
+                        .checkout_connection_guard_for_request(&stat_request)
+                        .await
+                    {
                         Ok(conn) => conn.activate(),
                         Err(_) => return,
                     };
@@ -581,12 +586,11 @@ impl ClientSession {
                         Ok(exchange) => exchange,
                         Err(_) => return,
                     };
-                    let status_code = exchange.status_code();
-                    if exchange.observe_and_reuse().await.is_err() {
+                    let Some(status_code) = complete_stat_probe(exchange).await else {
                         return;
-                    }
+                    };
 
-                    if status_code.is_some_and(|status| status.as_u16() == 430)
+                    if status_code.as_u16() == 430
                         && let Ok(msg_id) = crate::types::MessageId::new(msg_id_text)
                     {
                         cache
@@ -716,16 +720,22 @@ impl ClientSession {
             request,
             response,
         } = ctx;
+        let borrowed_stateful = response.is_borrowed_stateful();
         tracing::warn!(
             client = %self.client_addr,
             backend = ?backend_id,
             command_verb = ?request.verb(),
+            borrowed_stateful,
             first_bytes_hex = %crate::session::backend::format_hex_preview(
                 response.bytes(), 256
             ),
             first_bytes_utf8 = %String::from_utf8_lossy(response.bytes()),
-            "Backend returned invalid/unparseable response, attempting to salvage connection"
+            "Backend returned invalid/unparseable response"
         );
+        if borrowed_stateful {
+            response.fail_backend();
+            return;
+        }
         let request_kind = request.kind();
         let provider_for_salvage = provider.clone();
         let conn_for_salvage = response.into_connection_for_health_check();
@@ -818,13 +828,80 @@ impl ClientSession {
             usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
         ))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PipelineReusePolicy {
+    SingleInFlight,
+    MultipleInFlight,
+}
+
+pub(super) struct AlreadySentRequestContext<'a> {
+    pub backend: &'a ArticleBackend,
+    pub request: &'a mut RequestContext,
+    pub availability: &'a mut crate::cache::ArticleAvailability,
+    pub backend_to_client_bytes: &'a mut BackendToClientBytes,
+    pub reuse_policy: PipelineReusePolicy,
+}
+
+async fn complete_stat_probe(
+    exchange: crate::session::backend::BackendResponseExchange<'_>,
+) -> Option<StatusCode> {
+    let status_code = exchange.status_code();
+    let conn = exchange.observe_and_reuse().await.ok()?;
+    let Some(status) = status_code.filter(|status| !status.is_continuation()) else {
+        conn.fail_backend();
+        return None;
+    };
+    if conn.has_pending_bytes() {
+        conn.fail_backend();
+        return None;
+    }
+    conn.complete_success();
+    Some(status)
+}
+
+impl ClientSession {
+    fn already_sent_transfer_error(
+        &self,
+        conn: crate::pool::ConnectionGuard,
+        backend_id: BackendId,
+        request: &RequestContext,
+        error: ResponseTransferError,
+        reuse_policy: PipelineReusePolicy,
+    ) -> AlreadySentResponseError {
+        AlreadySentResponseError::Transfer(self.handle_response_transfer_error_with_policy(
+            conn,
+            backend_id,
+            request,
+            error,
+            reuse_policy,
+        ))
+    }
 
     pub(super) fn handle_response_transfer_error(
+        &self,
+        conn: crate::pool::ConnectionGuard,
+        backend_id: BackendId,
+        request: &RequestContext,
+        error: ResponseTransferError,
+    ) -> SessionError {
+        self.handle_response_transfer_error_with_policy(
+            conn,
+            backend_id,
+            request,
+            error,
+            PipelineReusePolicy::SingleInFlight,
+        )
+    }
+
+    fn handle_response_transfer_error_with_policy(
         &self,
         mut conn: crate::pool::ConnectionGuard,
         backend_id: BackendId,
         request: &RequestContext,
         error: ResponseTransferError,
+        reuse_policy: PipelineReusePolicy,
     ) -> SessionError {
         let reuse = crate::session::response_transfer::connection_reuse_after_response(&conn);
         match error.pool_fate(reuse) {
@@ -853,16 +930,27 @@ impl ClientSession {
                 );
                 conn.fail_client();
             }
-            BackendConnectionOutcome::BackendHealthy => {
-                debug!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    "Response write error left backend connection reusable; releasing it back to pool"
-                );
-                conn.mark_response_complete();
-                let _ = conn.complete_success();
-            }
+            BackendConnectionOutcome::BackendHealthy => match reuse_policy {
+                PipelineReusePolicy::MultipleInFlight => {
+                    debug!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        "Response write error leaves pipelined requests in flight; retiring connection"
+                    );
+                    conn.fail_client();
+                }
+                PipelineReusePolicy::SingleInFlight => {
+                    debug!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        "Response write error left backend connection reusable; releasing it back to pool"
+                    );
+                    conn.mark_response_complete();
+                    conn.complete_success();
+                }
+            },
         }
 
         SessionError::from(error)
@@ -898,6 +986,7 @@ impl ClientSession {
             BackendConnectionOutcome::BackendHealthy => {
                 if let Some(slot) = backend_connection
                     && slot.is_none()
+                    && !conn.is_borrowed_stateful()
                 {
                     let status = conn.provider_status_counts();
                     debug!(
@@ -925,7 +1014,7 @@ impl ClientSession {
                         pending_bytes = conn.pending_bytes_len(),
                         "Direct per-command response finished cleanly; releasing backend connection"
                     );
-                    let _ = conn.complete_success();
+                    conn.complete_success();
                 }
             }
             BackendConnectionOutcome::BackendFailed => {
@@ -939,6 +1028,48 @@ impl ClientSession {
                 conn.fail_backend();
             }
         }
+    }
+
+    async fn checkout_traced_connection(
+        &self,
+        provider: &crate::pool::DeadpoolConnectionProvider,
+        backend_id: crate::types::BackendId,
+        request: &RequestContext,
+        reason: &'static str,
+    ) -> Result<crate::pool::ConnectionGuard> {
+        let checkout_status = provider.status_counts();
+        trace!(
+            client = %self.client_addr,
+            backend = backend_id.as_index(),
+            command_verb = ?request.verb(),
+            msg_id = ?request.message_id_value(),
+            pool = %provider.name(),
+            pool_available = checkout_status.available,
+            pool_size = checkout_status.size,
+            pool_max_size = checkout_status.max_size,
+            pool_waiting = checkout_status.waiting,
+            "{reason}"
+        );
+        let conn = provider
+            .checkout_connection_guard_for_request(request)
+            .await?
+            .activate();
+        let checkout_status = provider.status_counts();
+        trace!(
+            client = %self.client_addr,
+            backend = backend_id.as_index(),
+            command_verb = ?request.verb(),
+            msg_id = ?request.message_id_value(),
+            pool = %provider.name(),
+            pool_available = checkout_status.available,
+            pool_size = checkout_status.size,
+            pool_max_size = checkout_status.max_size,
+            pool_waiting = checkout_status.waiting,
+            connection_type = conn.connection_type(),
+            pending_bytes = conn.pending_bytes_len(),
+            "Pool checkout succeeded for direct backend attempt"
+        );
+        Ok(conn)
     }
 
     pub(super) async fn checkout_direct_backend_connection(
@@ -970,20 +1101,13 @@ impl ClientSession {
             }) if cached_backend_id == backend_id => {
                 if !self.cached_batch_connection_is_healthy(&mut guard, backend_id, request) {
                     guard.fail_backend();
-                    let checkout_status = provider.status_counts();
-                    trace!(
-                        client = %self.client_addr,
-                        backend = backend_id.as_index(),
-                        command_verb = ?request.verb(),
-                        msg_id = ?request.message_id_value(),
-                        pool = %provider.name(),
-                        pool_available = checkout_status.available,
-                        pool_size = checkout_status.size,
-                        pool_max_size = checkout_status.max_size,
-                        pool_waiting = checkout_status.waiting,
-                        "Requesting pooled connection after retiring unhealthy cached batch connection"
-                    );
-                    provider.checkout_connection_guard().await?.activate()
+                    self.checkout_traced_connection(
+                        provider,
+                        backend_id,
+                        request,
+                        "Requesting pooled connection after retiring unhealthy cached batch connection",
+                    )
+                    .await?
                 } else if can_expand_or_use_idle {
                     debug!(
                         client = %self.client_addr,
@@ -1051,69 +1175,23 @@ impl ClientSession {
                     pending_bytes = cached_conn.pending_bytes_len(),
                     "Releasing cached backend connection before switching backend"
                 );
-                let _ = cached_conn.complete_success();
-                let checkout_status = provider.status_counts();
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    pool = %provider.name(),
-                    pool_available = checkout_status.available,
-                    pool_size = checkout_status.size,
-                    pool_max_size = checkout_status.max_size,
-                    pool_waiting = checkout_status.waiting,
-                    "Requesting pooled connection after backend switch"
-                );
-                let conn = provider.checkout_connection_guard().await?.activate();
-                let checkout_status = provider.status_counts();
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    pool = %provider.name(),
-                    pool_available = checkout_status.available,
-                    pool_size = checkout_status.size,
-                    pool_max_size = checkout_status.max_size,
-                    pool_waiting = checkout_status.waiting,
-                    connection_type = conn.connection_type(),
-                    pending_bytes = conn.pending_bytes_len(),
-                    "Pool checkout succeeded for direct backend attempt"
-                );
-                conn
+                cached_conn.complete_success();
+                self.checkout_traced_connection(
+                    provider,
+                    backend_id,
+                    request,
+                    "Requesting pooled connection after backend switch",
+                )
+                .await?
             }
             None => {
-                let checkout_status = provider.status_counts();
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    pool = %provider.name(),
-                    pool_available = checkout_status.available,
-                    pool_size = checkout_status.size,
-                    pool_max_size = checkout_status.max_size,
-                    pool_waiting = checkout_status.waiting,
-                    "Requesting pooled connection"
-                );
-                let conn = provider.checkout_connection_guard().await?.activate();
-                let checkout_status = provider.status_counts();
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    pool = %provider.name(),
-                    pool_available = checkout_status.available,
-                    pool_size = checkout_status.size,
-                    pool_max_size = checkout_status.max_size,
-                    pool_waiting = checkout_status.waiting,
-                    connection_type = conn.connection_type(),
-                    pending_bytes = conn.pending_bytes_len(),
-                    "Pool checkout succeeded for direct backend attempt"
-                );
-                conn
+                self.checkout_traced_connection(
+                    provider,
+                    backend_id,
+                    request,
+                    "Requesting pooled connection",
+                )
+                .await?
             }
         };
         Ok(guard)
@@ -1176,7 +1254,18 @@ impl ClientSession {
                 return Ok(probe);
             }
 
+            let probe_status = probe.exchange.status_code();
             let guard = probe.observe().await?;
+            if guard.has_pending_bytes() {
+                guard.fail_backend();
+                anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
+            }
+            if probe_status.is_none_or(|status| status.is_continuation()) {
+                guard.fail_backend();
+                anyhow::bail!(
+                    "STAT miss probe returned unexpected status ({probe_status:?}) before ARTICLE send"
+                );
+            }
             let attempt = self
                 .execute_and_read_response(guard, backend, request)
                 .await
@@ -1243,14 +1332,18 @@ impl ClientSession {
         &self,
         conn: crate::pool::ConnectionGuard,
         client_write: &mut W,
-        backend: &ArticleBackend,
-        request: &mut RequestContext,
-        availability: &mut crate::cache::ArticleAvailability,
-        backend_to_client_bytes: &mut BackendToClientBytes,
+        context: AlreadySentRequestContext<'_>,
     ) -> Result<crate::pool::ConnectionGuard, AlreadySentResponseError>
     where
         W: AsyncWrite + Unpin,
     {
+        let AlreadySentRequestContext {
+            backend,
+            request,
+            availability,
+            backend_to_client_bytes,
+            reuse_policy,
+        } = context;
         let backend_id = backend.backend_id();
         let mut exchange = backend::read_exchange_for_already_sent_request(
             conn,
@@ -1284,33 +1377,29 @@ impl ClientSession {
                 .receiving()
                 .map_err(AlreadySentResponseError::Read)?;
             if let Err(error) = response.observe().await {
-                let conn = exchange.into_connection_after_failure();
-                return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error(conn, backend_id, request, error),
+                return Err(self.already_sent_transfer_error(
+                    exchange.into_connection_after_failure(),
+                    backend_id,
+                    request,
+                    error,
+                    reuse_policy,
                 ));
             }
             let conn = exchange.into_connection();
-            if let Err(error) = self
+            let write_result = match self
                 .send_430_to_client(client_write, backend_to_client_bytes)
                 .await
             {
-                return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error(
-                        conn,
-                        backend_id,
-                        request,
-                        classify_response_write_err(error),
-                    ),
-                ));
-            }
-            if let Err(error) = client_write.flush().await {
-                return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error(
-                        conn,
-                        backend_id,
-                        request,
-                        classify_response_write_err(error),
-                    ),
+                Ok(()) => client_write.flush().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = write_result {
+                return Err(self.already_sent_transfer_error(
+                    conn,
+                    backend_id,
+                    request,
+                    classify_response_write_err(error),
+                    reuse_policy,
                 ));
             }
             return Ok(conn);
@@ -1329,9 +1418,12 @@ impl ClientSession {
         {
             Ok(result) => result,
             Err(error) => {
-                let conn = exchange.into_connection_after_failure();
-                return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error(conn, backend_id, request, error),
+                return Err(self.already_sent_transfer_error(
+                    exchange.into_connection_after_failure(),
+                    backend_id,
+                    request,
+                    error,
+                    reuse_policy,
                 ));
             }
         };
@@ -1341,13 +1433,12 @@ impl ClientSession {
         } = write_result;
         let conn = exchange.into_connection();
         if let Err(error) = client_write.flush().await {
-            return Err(AlreadySentResponseError::Transfer(
-                self.handle_response_transfer_error(
-                    conn,
-                    backend_id,
-                    request,
-                    classify_response_write_err(error),
-                ),
+            return Err(self.already_sent_transfer_error(
+                conn,
+                backend_id,
+                request,
+                classify_response_write_err(error),
+                reuse_policy,
             ));
         }
         self.record_response_metrics(
@@ -3351,6 +3442,269 @@ mod tests {
             accept_count.load(Ordering::SeqCst),
             2,
             "client write failure with queued backend bytes must retire the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_in_flight_client_disconnect_returns_borrowed_stateful_connection_to_owner() {
+        use super::PipelineReusePolicy;
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let (port, accept_count) = spawn_greeting_server().await;
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let owner_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut stateful_session = StatefulConnectionSession::new(owner_guard);
+        stateful_session.park();
+
+        let request = request_context(b"ARTICLE <test@example.com>\r\n");
+        let mut borrowed = provider
+            .checkout_connection_guard_for_request(&request)
+            .await
+            .unwrap()
+            .activate();
+        assert!(borrowed.is_borrowed_stateful());
+
+        // Simulate a completed backend frame whose client write failed on disconnect.
+        let _ = borrowed.stream_mut();
+        borrowed.mark_response_complete();
+        let err = ResponseTransferError::ClientDisconnect(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "client disconnected",
+        ));
+
+        let session_err = session.handle_response_transfer_error_with_policy(
+            borrowed,
+            BackendId::from_index(0),
+            &request,
+            err,
+            PipelineReusePolicy::SingleInFlight,
+        );
+        assert!(matches!(session_err, SessionError::ClientDisconnect(_)));
+
+        // SingleInFlight + BackendHealthy must return the clean socket back to its stateful owner.
+        stateful_session
+            .reclaim()
+            .await
+            .expect("single-in-flight client disconnect after complete frame must return borrowed socket to owner");
+        stateful_session.finish(StatefulExitDisposition::RetireClient);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn multiple_in_flight_client_disconnect_retires_borrowed_stateful_connection() {
+        use super::PipelineReusePolicy;
+        use crate::pool::{ReclaimError, StatefulConnectionSession};
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let (port, _accept_count) = spawn_greeting_server().await;
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let owner_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut stateful_session = StatefulConnectionSession::new(owner_guard);
+        stateful_session.park();
+
+        let request = request_context(b"ARTICLE <test@example.com>\r\n");
+        let mut borrowed = provider
+            .checkout_connection_guard_for_request(&request)
+            .await
+            .unwrap()
+            .activate();
+        assert!(borrowed.is_borrowed_stateful());
+
+        let _ = borrowed.stream_mut();
+        borrowed.mark_response_complete();
+        let err = ResponseTransferError::ClientDisconnect(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "client disconnected",
+        ));
+
+        let session_err = session.handle_response_transfer_error_with_policy(
+            borrowed,
+            BackendId::from_index(0),
+            &request,
+            err,
+            PipelineReusePolicy::MultipleInFlight,
+        );
+        assert!(matches!(session_err, SessionError::ClientDisconnect(_)));
+
+        // MultipleInFlight leaves pipelined responses unread, so it must still retire the slot.
+        assert_eq!(
+            stateful_session.reclaim().await.err(),
+            Some(ReclaimError::Retired)
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_stat_probe_reuses_403_and_retires_340() {
+        let (port, accept_count) = spawn_greeting_server().await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let pool = BufferPool::new(BufferSize::try_new(4096).unwrap(), 2);
+        let stat_req = request_context(b"STAT <probe@example.com>\r\n");
+
+        let conn_403 = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut cursor_403 = std::io::Cursor::new(b"403 Service unavailable\r\n".as_slice());
+        let response_403 = crate::session::backend::ClassifiedResponse::read_for_test(
+            &mut cursor_403,
+            &stat_req,
+            pool.acquire(),
+        )
+        .await
+        .unwrap();
+        let exchange_403 = crate::session::backend::BackendResponseExchange::new_for_test(
+            conn_403,
+            response_403,
+            &pool,
+            BackendId::from_index(0),
+        );
+        assert_eq!(
+            super::complete_stat_probe(exchange_403).await,
+            Some(StatusCode::new(403))
+        );
+
+        let conn_340 = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "403 STAT reply must return the clean connection to the pool"
+        );
+        let mut cursor_340 = std::io::Cursor::new(b"340 Send more input\r\n".as_slice());
+        let response_340 = crate::session::backend::ClassifiedResponse::read_for_test(
+            &mut cursor_340,
+            &stat_req,
+            pool.acquire(),
+        )
+        .await
+        .unwrap();
+        let exchange_340 = crate::session::backend::BackendResponseExchange::new_for_test(
+            conn_340,
+            response_340,
+            &pool,
+            BackendId::from_index(0),
+        );
+        assert_eq!(super::complete_stat_probe(exchange_340).await, None);
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "340 STAT reply must retire the connection instead of reusing it"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_retry_stat_probe_rejects_340_and_retires_connection() {
+        use crate::protocol::RequestKind;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let body_commands = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+        let bodies = Arc::clone(&body_commands);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                let bodies = Arc::clone(&bodies);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                    Some(RequestKind::Stat) => {
+                                        b"340 Send more input\r\n".as_slice()
+                                    }
+                                    Some(RequestKind::Body | RequestKind::Article) => {
+                                        bodies.fetch_add(1, Ordering::SeqCst);
+                                        b"222 0 <found@example.com> body follows\r\npayload\r\n.\r\n"
+                                            .as_slice()
+                                    }
+                                    Some(RequestKind::Date) => b"111 20260526120000\r\n".as_slice(),
+                                    Some(RequestKind::Quit) => {
+                                        let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    _ => b"200 OK\r\n".as_slice(),
+                                };
+                                if write_half.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .stat_missing(true)
+            .build()
+            .unwrap();
+        let backend = crate::router::ArticleBackend::from_availability(
+            BackendId::from_index(0),
+            &ArticleAvailability::new(),
+        )
+        .unwrap();
+        let request = request_context(b"BODY <probe340@example.com>\r\n");
+        let mut backend_connection = None;
+
+        let err = session
+            .execute_backend_attempt(&provider, &backend, &request, &mut backend_connection, true)
+            .await
+            .err()
+            .expect("340 STAT probe reply must fail before sending BODY");
+        assert!(
+            err.to_string().contains("STAT miss probe"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(body_commands.load(Ordering::SeqCst), 0);
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "340 direct STAT probe must retire the connection"
         );
     }
 }

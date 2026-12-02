@@ -16,6 +16,7 @@ pub(crate) mod deadpool_connection;
 pub mod health_check;
 pub mod prewarming;
 pub mod provider;
+pub mod stateful_loan;
 
 pub(crate) use buffer::AppendOutcome;
 pub use buffer::{
@@ -28,3 +29,5 @@ pub use connection_trait::{ConnectionProvider, PoolStatus};
 pub use health_check::{HealthCheckError, HealthCheckMetrics};
 pub use prewarming::prewarm_pools;
 pub use provider::DeadpoolConnectionProvider;
+pub use stateful_loan::CheckoutPolicy;
+pub(crate) use stateful_loan::{ReclaimError, StatefulConnectionSession, StatefulExitDisposition};

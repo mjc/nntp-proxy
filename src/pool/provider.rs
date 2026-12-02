@@ -10,6 +10,7 @@
 use super::connection_trait::ConnectionProvider;
 use super::deadpool_connection::{Pool, PooledConnection, TcpManager, TcpManagerOptions};
 use super::health_check::{HealthCheckMetrics, check_date_response};
+use super::stateful_loan::{CheckoutPolicy, StatefulLoanRegistry};
 use crate::pool::PoolStatus;
 use crate::tls::TlsConfig;
 use anyhow::Result;
@@ -63,6 +64,8 @@ pub struct DeadpoolConnectionProvider {
     replacement_cooldown: Option<std::time::Duration>,
     /// Set once process shutdown begins so teardown doesn't look like backend damage.
     is_shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    /// Registry of idle stateful sockets available to cursor-preserving pooled callers.
+    stateful_loans: Arc<StatefulLoanRegistry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +424,7 @@ impl DeadpoolConnectionProvider {
             active_cooldowns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             replacement_cooldown: None, // Default: no cooldown
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stateful_loans: Arc::new(StatefulLoanRegistry::default()),
         }
     }
 
@@ -508,6 +512,7 @@ impl DeadpoolConnectionProvider {
             active_cooldowns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             replacement_cooldown: server.replacement_cooldown,
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stateful_loans: Arc::new(StatefulLoanRegistry::default()),
         })
     }
 
@@ -520,6 +525,24 @@ impl DeadpoolConnectionProvider {
         &self,
     ) -> Result<PooledConnection, crate::connection_error::ConnectionError> {
         use crate::connection_error::ConnectionError;
+
+        struct StatefulLoanWakeGuard<'a> {
+            provider: &'a DeadpoolConnectionProvider,
+        }
+
+        impl Drop for StatefulLoanWakeGuard<'_> {
+            fn drop(&mut self) {
+                if self.provider.stateful_loans.has_parked_lendable()
+                    && self.provider.can_borrow_parked_stateful()
+                {
+                    self.provider.stateful_loans.notify_waiters();
+                }
+            }
+        }
+
+        // Notify waiting stateful borrowers on exit or cancellation if this checkout
+        // leaves the pool saturated with no idle deadpool slots.
+        let _wake_guard = StatefulLoanWakeGuard { provider: self };
 
         // Deadpool's wait timer ends when a slot is taken, and its create
         // timer starts then. A checkout that never takes a slot is an empty
@@ -585,11 +608,85 @@ impl DeadpoolConnectionProvider {
         crate::pool::connection_guard::IdleConnection,
         crate::connection_error::ConnectionError,
     > {
-        let conn = self.get_pooled_connection().await?;
-        Ok(crate::pool::connection_guard::IdleConnection::new(
-            conn,
-            self.clone(),
-        ))
+        self.checkout_connection_guard_with_policy(CheckoutPolicy::Standard)
+            .await
+    }
+
+    /// Checkout a pooled connection for a specific parsed NNTP request.
+    ///
+    /// Cursor-preserving requests may borrow an idle stateful socket when the
+    /// pool has no idle unowned connection available at capacity.
+    ///
+    /// # Errors
+    /// Returns [`crate::connection_error::ConnectionError`] when no healthy backend
+    /// connection can be acquired.
+    pub async fn checkout_connection_guard_for_request(
+        &self,
+        request: &crate::protocol::RequestContext,
+    ) -> Result<
+        crate::pool::connection_guard::IdleConnection,
+        crate::connection_error::ConnectionError,
+    > {
+        let policy = if request.is_cursor_preserving_pooled() {
+            CheckoutPolicy::AllowIdleStatefulBorrow
+        } else {
+            CheckoutPolicy::Standard
+        };
+        self.checkout_connection_guard_with_policy(policy).await
+    }
+
+    async fn checkout_connection_guard_with_policy(
+        &self,
+        policy: CheckoutPolicy,
+    ) -> Result<
+        crate::pool::connection_guard::IdleConnection,
+        crate::connection_error::ConnectionError,
+    > {
+        match policy {
+            CheckoutPolicy::Standard => {
+                let conn = self.get_pooled_connection().await?;
+                Ok(crate::pool::connection_guard::IdleConnection::new(
+                    conn,
+                    self.clone(),
+                ))
+            }
+            CheckoutPolicy::AllowIdleStatefulBorrow => {
+                if self.can_borrow_parked_stateful()
+                    && let Some(borrowed) = self.stateful_loans.try_borrow(self)
+                {
+                    return Ok(borrowed);
+                }
+
+                let pooled_fut = self.get_pooled_connection();
+                let borrow_fut = self.stateful_loans.wait_and_borrow(self);
+                tokio::pin!(pooled_fut);
+                tokio::pin!(borrow_fut);
+                tokio::select! {
+                    biased;
+                    res = &mut pooled_fut => res.map(|conn| {
+                        crate::pool::connection_guard::IdleConnection::new(conn, self.clone())
+                    }),
+                    borrowed = &mut borrow_fut => Ok(borrowed),
+                }
+            }
+        }
+    }
+
+    pub(super) fn stateful_loans(&self) -> &StatefulLoanRegistry {
+        &self.stateful_loans
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_owner_waiting_to_reclaim(&self) -> bool {
+        self.stateful_loans.has_owner_waiting_to_reclaim()
+    }
+
+    pub(super) fn can_borrow_parked_stateful(&self) -> bool {
+        let status = self.pool.status();
+        !self.pool.is_closed()
+            && !self.is_shutting_down.load(Ordering::Acquire)
+            && status.available == 0
+            && status.size >= status.max_size
     }
 
     #[must_use]
@@ -916,6 +1013,7 @@ impl DeadpoolConnectionProvider {
         .await;
 
         self.pool.close();
+        self.stateful_loans.notify_waiters();
     }
 }
 
@@ -1686,6 +1784,7 @@ mod tests {
             active_cooldowns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             replacement_cooldown: cooldown,
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stateful_loans: Arc::new(StatefulLoanRegistry::default()),
         }
     }
 
@@ -1850,5 +1949,105 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_millis(1)).await;
         task.await.unwrap();
         assert_eq!(completed.load(AtomicOrdering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn wait_and_borrow_wakes_when_transient_available_slot_is_consumed_or_cancelled() {
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 2, None);
+
+        // Park slot #1 as stateful and leave slot #2 idle in deadpool (available == 1, size == 2).
+        let stateful_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut session = StatefulConnectionSession::new(stateful_guard);
+        session.park();
+
+        let conn2 = provider.pool.get().await.unwrap();
+        drop(conn2);
+        assert_eq!(provider.status_counts().available, 1);
+        assert!(!provider.can_borrow_parked_stateful());
+
+        // Case 1: wait_and_borrow sleeps while available > 0, then wakes when get_pooled_connection
+        // consumes the idle deadpool slot and exits with Ok.
+        {
+            let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&woken));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait_fut = Box::pin(provider.stateful_loans().wait_and_borrow(&provider));
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(!woken.0.load(Ordering::SeqCst));
+
+            let held = provider.get_pooled_connection().await.unwrap();
+            assert!(provider.can_borrow_parked_stateful());
+            assert!(
+                woken.0.load(Ordering::SeqCst),
+                "StatefulLoanWakeGuard must wake wait_and_borrow when last idle slot is consumed"
+            );
+
+            let Poll::Ready(borrowed) = wait_fut.as_mut().poll(&mut cx) else {
+                panic!("wait_and_borrow must borrow parked slot after wake");
+            };
+            borrowed.release();
+            drop(held);
+            assert_eq!(provider.status_counts().available, 1);
+        }
+
+        // Case 2: wait_and_borrow sleeps while available > 0; another caller consumes the idle
+        // deadpool slot directly and a concurrent get_pooled_connection future is dropped/cancelled
+        // while the pool is saturated -> drop guard must wake wait_and_borrow.
+        {
+            let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&woken));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait_fut = Box::pin(provider.stateful_loans().wait_and_borrow(&provider));
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(!woken.0.load(Ordering::SeqCst));
+
+            let held = provider.pool.get().await.unwrap();
+            assert!(provider.can_borrow_parked_stateful());
+            assert!(
+                !woken.0.load(Ordering::SeqCst),
+                "direct pool.get() must not wake wait_and_borrow"
+            );
+
+            let mut stalled_get = Box::pin(provider.get_pooled_connection());
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                stalled_get.as_mut().poll(&mut noop_cx),
+                Poll::Pending
+            ));
+            assert!(!woken.0.load(Ordering::SeqCst));
+            drop(stalled_get);
+
+            assert!(
+                woken.0.load(Ordering::SeqCst),
+                "dropping cancelled get_pooled_connection must wake wait_and_borrow"
+            );
+
+            let Poll::Ready(borrowed) = wait_fut.as_mut().poll(&mut cx) else {
+                panic!("wait_and_borrow must borrow parked slot after cancellation wake");
+            };
+            borrowed.release();
+            drop(held);
+        }
+
+        session.reclaim().await.unwrap();
+        session.finish(StatefulExitDisposition::RetireClient);
     }
 }

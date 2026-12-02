@@ -52,26 +52,33 @@ pub enum QuitStatus {
     Continue,
 }
 
-/// Handle AUTHINFO command and update auth state
-pub async fn handle_auth_command<W>(
-    auth_handler: &Arc<AuthHandler>,
+/// Pure local decision for an `AUTHINFO` command before client I/O occurs.
+pub(crate) struct LocalAuthDecision {
+    pub(crate) response: &'static [u8],
+    pub(crate) response_metadata: RequestResponseMetadata,
+    pub(crate) next_state: Option<ClientAuthState>,
+    pub(crate) authenticated: bool,
+}
+
+/// Evaluate one `AUTHINFO` command against the session's auth state without performing I/O.
+pub(crate) fn decide_auth_command(
+    auth_handler: &AuthHandler,
     auth_action: AuthAction<'_>,
-    client_write: &mut W,
-    auth_username: &mut ClientAuthState,
+    auth_username: &ClientAuthState,
     auth_state: &crate::session::AuthState,
-) -> Result<AuthResult>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
+) -> Result<LocalAuthDecision> {
     // RFC 4643 §2.2: Once a client has successfully authenticated, any subsequent
     // AUTHINFO command must be rejected with 502.
     if auth_state.is_authenticated() {
         use crate::protocol::AUTH_ALREADY_AUTHENTICATED;
-        client_write.write_all(AUTH_ALREADY_AUTHENTICATED).await?;
-        let bytes = BackendToClientBytes::new(AUTH_ALREADY_AUTHENTICATED.len() as u64);
-        return Ok(AuthResult::NotAuthenticated {
-            bytes,
-            response: local_response_metadata(codes::ACCESS_DENIED, AUTH_ALREADY_AUTHENTICATED),
+        return Ok(LocalAuthDecision {
+            response: AUTH_ALREADY_AUTHENTICATED,
+            response_metadata: local_response_metadata(
+                codes::ACCESS_DENIED,
+                AUTH_ALREADY_AUTHENTICATED,
+            ),
+            next_state: None,
+            authenticated: false,
         });
     }
 
@@ -96,24 +103,55 @@ where
         .decide(reducer_event, credentials_valid);
     let reducer_result = decision.result();
     let (response, response_metadata) = auth_response(reducer_result);
+    let (next_state, _) = decision.into_parts();
+    let authenticated = match reducer_result {
+        AuthReducerResult::Accepted => true,
+        AuthReducerResult::PasswordRequired
+        | AuthReducerResult::Rejected
+        | AuthReducerResult::OutOfSequence
+        | AuthReducerResult::AlreadyAuthenticated
+        | AuthReducerResult::Unknown => false,
+    };
+
+    Ok(LocalAuthDecision {
+        response,
+        response_metadata,
+        next_state: Some(next_state),
+        authenticated,
+    })
+}
+
+/// Handle AUTHINFO command and update auth state
+pub async fn handle_auth_command<W>(
+    auth_handler: &Arc<AuthHandler>,
+    auth_action: AuthAction<'_>,
+    client_write: &mut W,
+    auth_username: &mut ClientAuthState,
+    auth_state: &crate::session::AuthState,
+) -> Result<AuthResult>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let decision = decide_auth_command(auth_handler, auth_action, auth_username, auth_state)?;
 
     // Commit the reducer state only after the wire response is accepted by the
     // client writer, so a failed write cannot publish an auth transition.
-    client_write.write_all(response).await?;
-    let (next_state, _) = decision.into_parts();
-    *auth_username = next_state;
+    client_write.write_all(decision.response).await?;
+    if let Some(next_state) = decision.next_state {
+        *auth_username = next_state;
+    }
 
-    let bytes_written = BackendToClientBytes::new(response.len() as u64);
+    let bytes = BackendToClientBytes::new(decision.response.len() as u64);
 
-    Ok(if matches!(reducer_result, AuthReducerResult::Accepted) {
+    Ok(if decision.authenticated {
         AuthResult::Authenticated {
-            bytes: bytes_written,
-            response: response_metadata,
+            bytes,
+            response: decision.response_metadata,
         }
     } else {
         AuthResult::NotAuthenticated {
-            bytes: bytes_written,
-            response: response_metadata,
+            bytes,
+            response: decision.response_metadata,
         }
     })
 }

@@ -151,7 +151,7 @@ impl NntpClient {
         let request = stat_request(message_id);
         let conn = self
             .conn_pool
-            .checkout_connection_guard()
+            .checkout_connection_guard_for_request(&request)
             .await
             .context("Failed to get connection from pool")?
             .activate();

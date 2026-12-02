@@ -146,10 +146,18 @@ struct BufferAcquisition {
     counts_toward_pool: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RetainedPrefix {
+    #[default]
+    None,
+    Retained,
+}
+
 #[derive(Default)]
 struct BufferStorage {
     bytes: BytesMut,
     visible_from: usize,
+    retained_prefix: RetainedPrefix,
 }
 
 impl BufferStorage {
@@ -157,6 +165,7 @@ impl BufferStorage {
         Self {
             bytes,
             visible_from: 0,
+            retained_prefix: RetainedPrefix::None,
         }
     }
 
@@ -174,6 +183,7 @@ impl BufferStorage {
     fn clear(&mut self) {
         self.bytes.clear();
         self.visible_from = 0;
+        self.retained_prefix = RetainedPrefix::None;
     }
 
     #[inline]
@@ -200,9 +210,27 @@ impl BufferStorage {
         let end = self.visible_from + range.end;
         self.bytes.truncate(end);
         self.visible_from = start;
+        self.retained_prefix = RetainedPrefix::Retained;
+    }
+
+    fn replace_leading_span_with_zero(&mut self, span: Range<usize>) {
+        assert!(
+            span.start < span.end && span.end <= self.initialized_len(),
+            "span must be non-empty and inside initialized bytes"
+        );
+        let abs_start = self.visible_from + span.start;
+        let abs_end = self.visible_from + span.end;
+        let shift = span.len() - 1;
+        if shift > 0 {
+            self.bytes
+                .copy_within(self.visible_from..abs_start, self.visible_from + shift);
+            self.visible_from += shift;
+        }
+        self.bytes[abs_end - 1] = b'0';
     }
 
     fn compact_visible(&mut self) {
+        self.retained_prefix = RetainedPrefix::None;
         if self.visible_from == 0 {
             return;
         }
@@ -220,7 +248,7 @@ impl BufferStorage {
     }
 
     fn has_retained_prefix(&self) -> bool {
-        self.visible_from != 0
+        matches!(self.retained_prefix, RetainedPrefix::Retained)
     }
 
     fn freeze(&mut self) -> Bytes {
@@ -229,6 +257,7 @@ impl BufferStorage {
 
     fn take(&mut self) -> BytesMut {
         let visible_from = std::mem::take(&mut self.visible_from);
+        self.retained_prefix = RetainedPrefix::None;
         let mut bytes = std::mem::take(&mut self.bytes);
         if visible_from == 0 {
             bytes
@@ -240,6 +269,7 @@ impl BufferStorage {
     fn restore(&mut self, bytes: BytesMut) {
         self.bytes = bytes;
         self.visible_from = 0;
+        self.retained_prefix = RetainedPrefix::None;
     }
 
     async fn read_from<R>(&mut self, reader: &mut R, read_len: usize) -> std::io::Result<usize>
@@ -366,6 +396,11 @@ impl PooledBuffer {
     /// Expose only `range` while retaining the backing allocation in place.
     pub(crate) fn expose_initialized_range_without_copying(&mut self, range: Range<usize>) {
         self.buffer.retain_range(range);
+    }
+
+    /// Replace a leading visible span with `'0'` without moving the trailing payload.
+    pub(crate) fn replace_leading_span_with_zero(&mut self, span: Range<usize>) {
+        self.buffer.replace_leading_span_with_zero(span);
     }
 
     pub(crate) fn retained_append_permit(&mut self) -> Option<RetainedAppendPermit<'_>> {
@@ -1777,6 +1812,55 @@ mod tests {
         assert_eq!(buffer.as_ref(), b"xx");
         assert_eq!(buffer.allocation_ptr(), allocation);
         assert_eq!(buffer.buffer.visible_from, 0);
+    }
+
+    #[test]
+    fn replace_leading_span_with_zero_does_not_mark_retained_prefix() {
+        let pool = BufferPool::new(BufferSize::try_new(1024).unwrap(), 1);
+        let mut buffer = pool.acquire();
+        buffer.copy_from_slice(b"220 12345 <id@example>\r\nbody");
+
+        buffer.replace_leading_span_with_zero(4..9);
+
+        assert_eq!(buffer.as_ref(), b"220 0 <id@example>\r\nbody");
+        assert_eq!(buffer.buffer.visible_from, 4);
+        assert!(!buffer.buffer.has_retained_prefix());
+        assert!(buffer.retained_append_permit().is_none());
+
+        // A genuinely retained prefix keeps its retained state across zero-normalization.
+        let mut retained = pool.acquire();
+        retained.copy_from_slice(b"discard220 12345 <id@example>\r\nbody");
+        retained.expose_initialized_range_without_copying(7..35);
+        retained.replace_leading_span_with_zero(4..9);
+
+        assert_eq!(retained.as_ref(), b"220 0 <id@example>\r\nbody");
+        assert!(retained.buffer.has_retained_prefix());
+        assert!(retained.retained_append_permit().is_some());
+    }
+
+    #[tokio::test]
+    async fn read_more_compacts_shifted_zero_prefix_when_tail_is_full() {
+        let pool = BufferPool::new(BufferSize::try_new(4096).unwrap(), 1);
+        let mut buffer = pool.acquire();
+        let mut initial = b"220 12345 <id>\r\n".to_vec();
+        initial.resize(4096, b'x');
+        buffer.copy_from_slice(&initial);
+
+        buffer.replace_leading_span_with_zero(4..9);
+        assert_eq!(buffer.buffer.visible_from, 4);
+        assert!(!buffer.buffer.has_retained_prefix());
+        assert!(buffer.retained_append_permit().is_none());
+
+        let mut reader = std::io::Cursor::new(b"tail");
+        let read = buffer.read_more(&mut reader).await.unwrap();
+
+        assert_eq!(read, 4);
+        assert_eq!(buffer.buffer.visible_from, 0);
+        assert_eq!(buffer.initialized(), 4096);
+        let mut expected = b"220 0 <id>\r\n".to_vec();
+        expected.resize(4096, b'x');
+        expected[4092..].copy_from_slice(b"tail");
+        assert_eq!(buffer.as_ref(), expected.as_slice());
     }
 
     #[tokio::test]

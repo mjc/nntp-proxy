@@ -834,6 +834,23 @@ impl RequestContext {
         matches!(self.route_class(), RequestRouteClass::ArticleByMessageId)
     }
 
+    /// Return whether the request preserves any selected newsgroup and article cursor.
+    ///
+    /// Per RFC 3977 §6.2.1.2, `ARTICLE`, `BODY`, `HEAD`, and `STAT` by `<message-id>`
+    /// must not alter the currently selected newsgroup or current article number.
+    /// `LIST`, `DATE`, and `HELP` are read-only server commands that likewise leave
+    /// group and cursor state untouched.
+    #[must_use]
+    pub const fn is_cursor_preserving_pooled(&self) -> bool {
+        match self.kind {
+            RequestKind::Article | RequestKind::Body | RequestKind::Head | RequestKind::Stat => {
+                self.message_id.is_some()
+            }
+            RequestKind::List | RequestKind::Date | RequestKind::Help => true,
+            _ => false,
+        }
+    }
+
     /// Return whether the request may transfer a large article payload.
     #[must_use]
     pub const fn is_large_transfer(&self) -> bool {
@@ -1765,5 +1782,57 @@ mod tests {
         let xhdr = request_context(b"XHDR Subject 1-10\r\n");
         assert!(xhdr.has_response_body(StatusCode::new(221)));
         assert!(xhdr.has_response_body(StatusCode::new(225)));
+    }
+
+    #[test]
+    fn cursor_preserving_pooled_gating_is_strict() {
+        let allowed = [
+            "ARTICLE <a@b>\r\n",
+            "BODY <a@b>\r\n",
+            "HEAD <a@b>\r\n",
+            "STAT <a@b>\r\n",
+            "LIST\r\n",
+            "LIST ACTIVE\r\n",
+            "DATE\r\n",
+            "HELP\r\n",
+        ];
+        for cmd in allowed {
+            let ctx = request_context(cmd.as_bytes());
+            assert!(
+                ctx.is_cursor_preserving_pooled(),
+                "expected {cmd:?} to allow idle stateful borrowing"
+            );
+        }
+
+        let disallowed = [
+            "MODE READER\r\n",
+            "MODE STREAM\r\n",
+            "NEWGROUPS 20260101 000000 GMT\r\n",
+            "NEWNEWS * 20260101 000000 GMT\r\n",
+            "GROUP alt.test\r\n",
+            "LISTGROUP alt.test\r\n",
+            "NEXT\r\n",
+            "LAST\r\n",
+            "OVER 1-10\r\n",
+            "XOVER 1-10\r\n",
+            "HDR Subject 1-10\r\n",
+            "XHDR Subject 1-10\r\n",
+            "ARTICLE 123\r\n",
+            "BODY\r\n",
+            "HEAD 42\r\n",
+            "STAT\r\n",
+            "CAPABILITIES\r\n",
+            "QUIT\r\n",
+            "AUTHINFO USER alice\r\n",
+            "POST\r\n",
+            "XFEATURE TEST\r\n",
+        ];
+        for cmd in disallowed {
+            let ctx = request_context(cmd.as_bytes());
+            assert!(
+                !ctx.is_cursor_preserving_pooled(),
+                "expected {cmd:?} NOT to borrow an idle stateful connection"
+            );
+        }
     }
 }

@@ -61,46 +61,14 @@ impl StatefulBackendLease {
         self.backend_id
     }
 
-    fn finalize(
-        self,
-        disposition: crate::session::handlers::stateful::StatefulConnectionDisposition,
-    ) {
-        match disposition {
-            crate::session::handlers::stateful::StatefulConnectionDisposition::RetireClient => {
-                self.connection.fail_client();
-            }
-            crate::session::handlers::stateful::StatefulConnectionDisposition::RetireBackend => {
-                self.connection.fail_backend();
-            }
-        }
-    }
-}
-
-/// Backend resources and loop state after the triggering request is registered.
-///
-/// This bundle is the boundary between handoff setup and bidirectional proxying:
-/// its existence means the dedicated connection has accepted the request and
-/// the response ordering state already expects its reply.
-struct PreparedStatefulLoop {
-    backend: StatefulBackendLease,
-    state: crate::session::state::SessionLoopState,
-}
-
-impl PreparedStatefulLoop {
-    const fn new(
-        backend: StatefulBackendLease,
-        state: crate::session::state::SessionLoopState,
-    ) -> Self {
-        Self { backend, state }
-    }
-
     fn into_parts(
         self,
     ) -> (
-        StatefulBackendLease,
-        crate::session::state::SessionLoopState,
+        crate::pool::ConnectionGuard,
+        crate::types::BackendId,
+        crate::router::CommandGuard,
     ) {
-        (self.backend, self.state)
+        (self.connection, self.backend_id, self._pending_command)
     }
 }
 
@@ -110,25 +78,19 @@ impl PreparedStatefulLoop {
 /// Follows the same pattern as `CommandGuard` from `src/router/mod.rs`.
 struct StatefulSessionGuard<'a> {
     metrics: &'a crate::metrics::MetricsCollector,
-    ended: bool,
 }
 
 impl<'a> StatefulSessionGuard<'a> {
     /// Start a stateful session (calls `stateful_session_started`)
     fn start(metrics: &'a crate::metrics::MetricsCollector) -> Self {
         metrics.stateful_session_started();
-        Self {
-            metrics,
-            ended: false,
-        }
+        Self { metrics }
     }
 }
 
 impl Drop for StatefulSessionGuard<'_> {
     fn drop(&mut self) {
-        if !self.ended {
-            self.metrics.stateful_session_ended();
-        }
+        self.metrics.stateful_session_ended();
     }
 }
 
@@ -189,9 +151,7 @@ impl ClientSession {
             .await
             .context("Failed to send initial request to backend")
         {
-            backend.finalize(
-                crate::session::handlers::stateful::StatefulConnectionDisposition::RetireBackend,
-            );
+            backend.connection.fail_backend();
             return Err(crate::session::SessionError::from(error));
         }
 
@@ -208,50 +168,25 @@ impl ClientSession {
         match self.mode_state.switch_to_stateful() {
             crate::session::ModeTransition::Switched => {}
             transition => {
-                backend.finalize(
-                    crate::session::handlers::stateful::StatefulConnectionDisposition::RetireBackend,
-                );
+                backend.connection.fail_backend();
                 return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
                     "stateful handoff entered from invalid mode: {transition:?}"
                 )));
             }
         }
 
-        let prepared = PreparedStatefulLoop::new(backend, state);
-
-        let (mut backend, state) = prepared.into_parts();
-        let backend_id = backend.backend_id();
-        let (backend_read, backend_write) = tokio::io::split(backend.connection_mut().stream_mut());
+        let (conn_guard, backend_id, _pending_command) = backend.into_parts();
 
         // Delegate to stateful loop (handles all remaining commands + responses)
-        let result = self
-            .run_stateful_proxy_loop(
-                client_reader,
-                client_write,
-                backend_read,
-                backend_write,
-                state,
-                backend_id,
-            )
-            .await;
-
-        // pending_guard automatically calls complete_command via Drop
-
-        // Metrics guard automatically ends session via Drop
-        match result {
-            Ok(outcome) => {
-                let disposition = outcome.disposition();
-                let metrics = outcome.into_metrics();
-                backend.finalize(disposition);
-                Ok(metrics)
-            }
-            Err(error) => {
-                let disposition = error.disposition();
-                let source = error.into_source();
-                backend.finalize(disposition);
-                Err(crate::session::SessionError::from(source))
-            }
-        }
+        self.run_stateful_proxy_loop_with_guard(
+            client_reader,
+            client_write,
+            conn_guard,
+            state,
+            backend_id,
+        )
+        .await
+        .map_err(|error| crate::session::SessionError::from(error.into_source()))
     }
 
     /// Acquire a dedicated backend connection for stateful mode

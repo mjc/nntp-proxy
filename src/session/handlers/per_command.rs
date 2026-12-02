@@ -1055,6 +1055,10 @@ impl ClientSession {
             Ok(conn) => conn,
             Err(_) => return ArticleWindowSend::RetryAllSequentially,
         };
+        if conn.is_borrowed_stateful() {
+            conn.release_idle();
+            return ArticleWindowSend::RetryAllSequentially;
+        }
 
         let in_flight = match self
             .write_and_flush_article_window_requests(
@@ -1154,16 +1158,24 @@ impl ClientSession {
                         in_flight += 1;
                     }
                     let response_conn = conn.take().expect("backend connection is live");
+                    let reuse_policy = if in_flight > 1 {
+                        crate::session::handlers::command_execution::PipelineReusePolicy::MultipleInFlight
+                    } else {
+                        crate::session::handlers::command_execution::PipelineReusePolicy::SingleInFlight
+                    };
                     let result = batch
                         .with_context_mut(i, |mut request| async {
                             let result = self
                                 .forward_response_for_already_sent_request(
                                     response_conn,
                                     client_writer.get_mut(),
-                                    backend,
-                                    &mut request,
-                                    availability,
-                                    &mut state.backend_to_client_bytes,
+                                    crate::session::handlers::command_execution::AlreadySentRequestContext {
+                                        backend,
+                                        request: &mut request,
+                                        availability,
+                                        backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                                        reuse_policy,
+                                    },
                                 )
                                 .await;
                             (request, result)
@@ -1297,13 +1309,15 @@ impl ClientSession {
             i += 1;
         }
         let conn = conn.expect("all sent responses retain the backend connection");
-        client_writer.get_mut().flush().await?;
 
         if conn.has_pending_bytes() {
             conn.fail_client();
+        } else if conn.is_borrowed_stateful() {
+            conn.complete_success();
         } else {
             *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
         }
+        client_writer.get_mut().flush().await?;
         Ok(())
     }
 

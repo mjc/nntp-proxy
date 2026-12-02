@@ -184,3 +184,621 @@ async fn test_hybrid_mode_command_error_in_stateful_mode() -> Result<()> {
 
     Ok(())
 }
+
+#[derive(Clone, Default)]
+struct StatefulCursorMockOptions {
+    drop_on_boom: bool,
+    reject_authinfo: bool,
+    slow_article_gate: Option<(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+    hold_article_gate: Option<(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+}
+
+struct StatefulCursorMock {
+    port: u16,
+    accept_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    group_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    mode_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    quit_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    auth_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn spawn_stateful_cursor_mock(
+    options: StatefulCursorMockOptions,
+) -> Result<StatefulCursorMock> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncBufReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let group_count = Arc::new(AtomicUsize::new(0));
+    let mode_count = Arc::new(AtomicUsize::new(0));
+    let quit_count = Arc::new(AtomicUsize::new(0));
+    let auth_count = Arc::new(AtomicUsize::new(0));
+
+    let accepts = Arc::clone(&accept_count);
+    let groups = Arc::clone(&group_count);
+    let modes = Arc::clone(&mode_count);
+    let quits = Arc::clone(&quit_count);
+    let auths = Arc::clone(&auth_count);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accepts.fetch_add(1, Ordering::SeqCst);
+            let groups = Arc::clone(&groups);
+            let modes = Arc::clone(&modes);
+            let quits = Arc::clone(&quits);
+            let auths = Arc::clone(&auths);
+            let options = options.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                if write_half
+                    .write_all(b"200 Mock Server Ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut selected_group: Option<String> = None;
+                let mut cursor: usize = 0;
+                let mut auth_poisoned = false;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(['\r', '\n']);
+                            let upper = trimmed.to_ascii_uppercase();
+                            let reply: &[u8] = if upper == "COMPRESS DEFLATE" {
+                                b"500 Not supported\r\n"
+                            } else if upper.starts_with("AUTHINFO") {
+                                auths.fetch_add(1, Ordering::SeqCst);
+                                if options.reject_authinfo {
+                                    auth_poisoned = true;
+                                    selected_group = None;
+                                    b"502 Authentication rejected by backend\r\n"
+                                } else {
+                                    b"500 unknown command\r\n"
+                                }
+                            } else if auth_poisoned {
+                                b"480 Backend connection poisoned by AUTHINFO\r\n"
+                            } else if upper.starts_with("MODE ") {
+                                b"200 Posting allowed\r\n"
+                            } else if upper.starts_with("NEWGROUPS ") {
+                                modes.fetch_add(1, Ordering::SeqCst);
+                                b"231 list of newsgroups follows\r\n.\r\n"
+                            } else if let Some(group) = upper.strip_prefix("GROUP ") {
+                                groups.fetch_add(1, Ordering::SeqCst);
+                                selected_group = Some(group.to_ascii_lowercase());
+                                cursor = 1;
+                                b"211 100 1 100 alt.test\r\n"
+                            } else if upper == "NEXT" {
+                                if selected_group.is_some() {
+                                    cursor += 1;
+                                    let msg = format!("223 {cursor} <two@example.com>\r\n");
+                                    if write_half.write_all(msg.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                } else {
+                                    b"412 no newsgroup selected\r\n"
+                                }
+                            } else if upper == "ARTICLE 2" {
+                                if selected_group.is_some() {
+                                    b"220 2 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
+                                } else {
+                                    b"412 no newsgroup selected\r\n"
+                                }
+                            } else if options.drop_on_boom && upper == "ARTICLE <BOOM@EXAMPLE.COM>"
+                            {
+                                drop(write_half);
+                                drop(reader);
+                                break;
+                            } else if upper == "ARTICLE <SLOW@EXAMPLE.COM>" {
+                                if let Some((started, release)) = &options.slow_article_gate {
+                                    started.notify_one();
+                                    release.notified().await;
+                                }
+                                b"220 99 <slow@example.com>\r\nSubject: Slow\r\n\r\nBody Slow\r\n.\r\n"
+                            } else if upper == "ARTICLE <HOLD@EXAMPLE.COM>" {
+                                if let Some((started, release)) = &options.hold_article_gate {
+                                    started.notify_one();
+                                    release.notified().await;
+                                }
+                                b"220 88 <hold@example.com>\r\nSubject: Hold\r\n\r\nBody Hold\r\n.\r\n"
+                            } else if upper == "STAT <ONE@EXAMPLE.COM>" {
+                                b"223 42 <one@example.com>\r\n"
+                            } else if upper == "HEAD <ONE@EXAMPLE.COM>" {
+                                b"221 42 <one@example.com>\r\nSubject: One\r\n.\r\n"
+                            } else if upper == "BODY <ONE@EXAMPLE.COM>" {
+                                b"222 42 <one@example.com>\r\nBody One\r\n.\r\n"
+                            } else if upper == "ARTICLE <ONE@EXAMPLE.COM>" {
+                                b"220 42 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
+                            } else if upper == "ARTICLE <TWO@EXAMPLE.COM>" {
+                                b"220 77 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
+                            } else if upper == "LIST" {
+                                b"215 list of newsgroups follows\r\nalt.test 100 1 y\r\n.\r\n"
+                            } else if upper == "DATE" {
+                                b"111 20260520120000\r\n"
+                            } else if upper == "HELP" {
+                                b"100 help text follows\r\nHELP\r\n.\r\n"
+                            } else if upper == "QUIT" {
+                                quits.fetch_add(1, Ordering::SeqCst);
+                                let _ = write_half.write_all(b"205 goodbye\r\n").await;
+                                break;
+                            } else {
+                                b"500 unknown command\r\n"
+                            };
+                            if write_half.write_all(reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    Ok(StatefulCursorMock {
+        port,
+        accept_count,
+        group_count,
+        mode_count,
+        quit_count,
+        auth_count,
+    })
+}
+
+struct SingleSocketProxy {
+    addr: String,
+    accept_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    group_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    mode_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    quit_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    auth_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn spawn_cursor_proxy_with(
+    max_connections: usize,
+    replacement_cooldown: Option<Duration>,
+    options: StatefulCursorMockOptions,
+) -> Result<SingleSocketProxy> {
+    let mock = spawn_stateful_cursor_mock(options).await?;
+
+    let mut builder = Server::builder("127.0.0.1", Port::try_new(mock.port).unwrap())
+        .name("Single Socket Backend")
+        .max_connections(MaxConnections::try_new(max_connections).unwrap())
+        .compress(Some(false));
+    if let Some(cooldown) = replacement_cooldown {
+        builder = builder.replacement_cooldown(cooldown);
+    }
+    let server = builder.build().expect("Valid server config");
+
+    let config = Config {
+        servers: vec![server],
+        ..Default::default()
+    };
+
+    let proxy = NntpProxy::new(config, RoutingMode::Hybrid).await?;
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    let addr = format!("127.0.0.1:{proxy_port}");
+    wait_for_server(&addr, 20).await?;
+
+    Ok(SingleSocketProxy {
+        addr,
+        accept_count: mock.accept_count,
+        group_count: mock.group_count,
+        mode_count: mock.mode_count,
+        quit_count: mock.quit_count,
+        auth_count: mock.auth_count,
+    })
+}
+
+async fn spawn_single_socket_proxy(drop_on_boom: bool) -> Result<SingleSocketProxy> {
+    spawn_cursor_proxy_with(
+        1,
+        None,
+        StatefulCursorMockOptions {
+            drop_on_boom,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn connect_client(
+    addr: &str,
+) -> Result<(TcpStream, nntp_proxy::session::TestResponseReader)> {
+    use nntp_proxy::protocol::RequestKind;
+    use nntp_proxy::session::TestResponseReader;
+
+    let mut client = TcpStream::connect(addr).await?;
+    let mut reader = TestResponseReader::new();
+    let greeting = reader.read_response(&mut client, RequestKind::Date).await?;
+    assert!(
+        greeting.starts_with("200 ") || greeting.starts_with("201 "),
+        "unexpected greeting: {greeting:?}"
+    );
+    Ok((client, reader))
+}
+
+#[tokio::test]
+async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_preserves_cursor()
+-> Result<()> {
+    use nntp_proxy::protocol::RequestKind;
+    use std::sync::atomic::Ordering;
+
+    let proxy = spawn_single_socket_proxy(false).await?;
+
+    // Client A connects and enters stateful mode with GROUP alt.test.
+    let (mut client_a, mut reader_a) = connect_client(&proxy.addr).await?;
+    client_a.write_all(b"GROUP alt.test\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Group)
+            .await?,
+        "211 100 1 100 alt.test\r\n"
+    );
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.group_count.load(Ordering::SeqCst), 1);
+
+    // Client B uses the single backend connection via idle stateful lending for all
+    // cursor-preserving pooled commands, with non-zero backend article numbers normalized to 0.
+    let (mut client_b, mut reader_b) = connect_client(&proxy.addr).await?;
+
+    // Pipelined batch of message-ID article requests falls back safely from multi-command
+    // window reuse to single-command sequential borrows.
+    client_b
+        .write_all(b"ARTICLE <one@example.com>\r\nARTICLE <two@example.com>\r\n")
+        .await?;
+    let pipelined = reader_b
+        .read_responses(&mut client_b, &[RequestKind::Article, RequestKind::Article])
+        .await?;
+    assert_eq!(
+        pipelined[0],
+        "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
+    );
+    assert_eq!(
+        pipelined[1],
+        "220 0 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
+    );
+
+    for (cmd, kind, expected) in [
+        (
+            "STAT <one@example.com>\r\n",
+            RequestKind::Stat,
+            "223 0 <one@example.com>\r\n",
+        ),
+        (
+            "HEAD <one@example.com>\r\n",
+            RequestKind::Head,
+            "221 0 <one@example.com>\r\nSubject: One\r\n.\r\n",
+        ),
+        (
+            "BODY <one@example.com>\r\n",
+            RequestKind::Body,
+            "222 0 <one@example.com>\r\nBody One\r\n.\r\n",
+        ),
+        (
+            "ARTICLE <one@example.com>\r\n",
+            RequestKind::Article,
+            "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n",
+        ),
+        (
+            "LIST\r\n",
+            RequestKind::List,
+            "215 list of newsgroups follows\r\nalt.test 100 1 y\r\n.\r\n",
+        ),
+        ("DATE\r\n", RequestKind::Date, "111 20260520120000\r\n"),
+        (
+            "HELP\r\n",
+            RequestKind::Help,
+            "100 help text follows\r\nHELP\r\n.\r\n",
+        ),
+    ] {
+        client_b.write_all(cmd.as_bytes()).await?;
+        let response = reader_b.read_response(&mut client_b, kind).await?;
+        assert_eq!(response, expected, "command={cmd:?}");
+    }
+    client_b.write_all(b"QUIT\r\n").await?;
+    let _ = reader_b
+        .read_response(&mut client_b, RequestKind::Quit)
+        .await?;
+
+    // Client C sends NEWGROUPS (non-cursor-preserving): it must NOT borrow Client A's socket.
+    let (mut client_c, mut reader_c) = connect_client(&proxy.addr).await?;
+    client_c
+        .write_all(b"NEWGROUPS 20260101 000000 GMT\r\n")
+        .await?;
+    let mut newgroups_fut = Box::pin(reader_c.read_response(&mut client_c, RequestKind::NewGroups));
+    let blocked = timeout(Duration::from_millis(80), &mut newgroups_fut).await;
+    assert!(
+        blocked.is_err(),
+        "NEWGROUPS must wait rather than borrowing an idle stateful socket"
+    );
+    assert_eq!(proxy.mode_count.load(Ordering::SeqCst), 0);
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+
+    // Client A reclaims its exact backend socket and continues with its cursor intact (no extra GROUP!).
+    client_a.write_all(b"NEXT\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Next)
+            .await?,
+        "223 2 <two@example.com>\r\n"
+    );
+    client_a.write_all(b"ARTICLE 2\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Article)
+            .await?,
+        "220 2 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
+    );
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.group_count.load(Ordering::SeqCst), 1);
+
+    // Client A quits while parked, retiring its stateful backend socket locally without backend
+    // QUIT or replacement cooldown so Client C unblocks with a fresh socket and no cursor leaks.
+    client_a.write_all(b"QUIT\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Quit)
+            .await?,
+        "205 Connection closing\r\n"
+    );
+
+    assert_eq!(
+        newgroups_fut.await?,
+        "231 list of newsgroups follows\r\n.\r\n"
+    );
+    assert_eq!(proxy.mode_count.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.quit_count.load(Ordering::SeqCst), 0);
+    client_c.write_all(b"QUIT\r\n").await?;
+    let _ = reader_c
+        .read_response(&mut client_c, RequestKind::Quit)
+        .await?;
+
+    let (mut client_d, mut reader_d) = connect_client(&proxy.addr).await?;
+    client_d.write_all(b"NEXT\r\n").await?;
+    assert_eq!(
+        reader_d
+            .read_response(&mut client_d, RequestKind::Next)
+            .await?,
+        "412 no newsgroup selected\r\n"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_borrowed_stateful_backend_disconnect_retires_slot_and_recovers_pool() -> Result<()> {
+    use nntp_proxy::protocol::RequestKind;
+    use std::sync::atomic::Ordering;
+
+    let proxy = spawn_single_socket_proxy(true).await?;
+
+    let (mut client_a, mut reader_a) = connect_client(&proxy.addr).await?;
+    client_a.write_all(b"GROUP alt.test\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Group)
+            .await?,
+        "211 100 1 100 alt.test\r\n"
+    );
+
+    // Borrower triggers backend EOF on the borrowed stateful socket.
+    let (mut client_b, _reader_b) = connect_client(&proxy.addr).await?;
+    client_b
+        .write_all(b"ARTICLE <boom@example.com>\r\n")
+        .await?;
+    let mut b_buf = [0_u8; 512];
+    let _ = timeout(Duration::from_secs(2), client_b.read(&mut b_buf)).await?;
+
+    // Owning stateful session A must observe retirement and exit cleanly (not hang on dead socket).
+    let mut a_buf = [0_u8; 512];
+    let a_read = timeout(Duration::from_secs(2), client_a.read(&mut a_buf)).await?;
+    assert_eq!(
+        a_read?, 0,
+        "owning stateful session should disconnect cleanly after borrowed backend loss"
+    );
+
+    // Pool capacity is restored cleanly for new requests.
+    let (mut client_c, mut reader_c) = connect_client(&proxy.addr).await?;
+    client_c.write_all(b"DATE\r\n").await?;
+    assert_eq!(
+        reader_c
+            .read_response(&mut client_c, RequestKind::Date)
+            .await?,
+        "111 20260520120000\r\n"
+    );
+    assert!(proxy.accept_count.load(Ordering::SeqCst) >= 2);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_parked_stateful_quit_while_borrowed_completes_borrow_without_cooldown() -> Result<()>
+{
+    use nntp_proxy::protocol::RequestKind;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let hold_started = Arc::new(tokio::sync::Notify::new());
+    let hold_release = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let proxy = spawn_cursor_proxy_with(
+        2,
+        Some(Duration::from_secs(30)),
+        StatefulCursorMockOptions {
+            drop_on_boom: false,
+            reject_authinfo: false,
+            slow_article_gate: Some((Arc::clone(&started), Arc::clone(&release))),
+            hold_article_gate: Some((Arc::clone(&hold_started), Arc::clone(&hold_release))),
+        },
+    )
+    .await?;
+
+    // Hold one of the two pool connections busy so a replacement cooldown resize from 2 -> 1
+    // would block Client C for 30s when the retired stateful connection is removed.
+    let (mut client_hold, mut reader_hold) = connect_client(&proxy.addr).await?;
+    client_hold
+        .write_all(b"ARTICLE <hold@example.com>\r\n")
+        .await?;
+    timeout(Duration::from_secs(2), hold_started.notified()).await?;
+
+    // Client A enters stateful mode on the remaining pool socket and parks it.
+    let (mut client_a, mut reader_a) = connect_client(&proxy.addr).await?;
+    client_a.write_all(b"GROUP alt.test\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Group)
+            .await?,
+        "211 100 1 100 alt.test\r\n"
+    );
+
+    // Client B borrows Client A's parked socket and pauses inside the backend response.
+    let (mut client_b, mut reader_b) = connect_client(&proxy.addr).await?;
+    client_b
+        .write_all(b"ARTICLE <slow@example.com>\r\n")
+        .await?;
+    timeout(Duration::from_secs(2), started.notified()).await?;
+
+    // Client A sends QUIT (with a trailing pipelined command) while Client B holds the loan.
+    // The proxy must reply 205 locally, ignore trailing commands, and not forward QUIT.
+    client_a.write_all(b"QUIT\r\nDATE\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Quit)
+            .await?,
+        "205 Connection closing\r\n"
+    );
+    let mut eof_buf = [0_u8; 64];
+    assert_eq!(
+        timeout(Duration::from_secs(1), client_a.read(&mut eof_buf)).await??,
+        0,
+        "stateful client should disconnect immediately after local QUIT"
+    );
+
+    // Release Client B's borrowed request; it must finish cleanly before the socket retires.
+    release.notify_one();
+    assert_eq!(
+        reader_b
+            .read_response(&mut client_b, RequestKind::Article)
+            .await?,
+        "220 0 <slow@example.com>\r\nSubject: Slow\r\n\r\nBody Slow\r\n.\r\n"
+    );
+    assert_eq!(proxy.quit_count.load(Ordering::SeqCst), 0);
+
+    // Next client acquires a fresh backend socket immediately without replacement cooldown.
+    let (mut client_c, mut reader_c) = connect_client(&proxy.addr).await?;
+    client_c.write_all(b"DATE\r\n").await?;
+    assert_eq!(
+        timeout(
+            Duration::from_secs(1),
+            reader_c.read_response(&mut client_c, RequestKind::Date),
+        )
+        .await??,
+        "111 20260520120000\r\n"
+    );
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 3);
+    assert_eq!(proxy.quit_count.load(Ordering::SeqCst), 0);
+
+    hold_release.notify_one();
+    assert_eq!(
+        reader_hold
+            .read_response(&mut client_hold, RequestKind::Article)
+            .await?,
+        "220 88 <hold@example.com>\r\nSubject: Hold\r\n\r\nBody Hold\r\n.\r\n"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_stateful_auth_disabled_never_forwards_authinfo_on_shared_pooled_socket() -> Result<()>
+{
+    use nntp_proxy::protocol::RequestKind;
+    use std::sync::atomic::Ordering;
+
+    let proxy = spawn_cursor_proxy_with(
+        1,
+        None,
+        StatefulCursorMockOptions {
+            reject_authinfo: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    // Client A enters stateful mode on the single pooled backend socket.
+    let (mut client_a, mut reader_a) = connect_client(&proxy.addr).await?;
+    client_a.write_all(b"GROUP alt.test\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Group)
+            .await?,
+        "211 100 1 100 alt.test\r\n"
+    );
+
+    // Client A sends AUTHINFO while proxy auth is disabled; the proxy handles it locally
+    // and never forwards AUTHINFO to the backend socket.
+    client_a.write_all(b"AUTHINFO USER alice\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::AuthInfo)
+            .await?,
+        "381 Password required\r\n"
+    );
+    client_a.write_all(b"AUTHINFO PASS secret\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::AuthInfo)
+            .await?,
+        "281 Authentication accepted\r\n"
+    );
+    client_a.write_all(b"AUTHINFO USER bob\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::AuthInfo)
+            .await?,
+        "502 Already authenticated\r\n"
+    );
+    assert_eq!(proxy.auth_count.load(Ordering::SeqCst), 0);
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+
+    // Client A parks idle and Pooled Client B borrows the parked socket for ARTICLE <id>.
+    let (mut client_b, mut reader_b) = connect_client(&proxy.addr).await?;
+    client_b.write_all(b"ARTICLE <one@example.com>\r\n").await?;
+    assert_eq!(
+        timeout(
+            Duration::from_secs(2),
+            reader_b.read_response(&mut client_b, RequestKind::Article),
+        )
+        .await??,
+        "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
+    );
+    assert_eq!(proxy.auth_count.load(Ordering::SeqCst), 0);
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+
+    // Client A reclaims the exact socket with its cursor intact.
+    client_a.write_all(b"NEXT\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Next)
+            .await?,
+        "223 2 <two@example.com>\r\n"
+    );
+
+    Ok(())
+}
