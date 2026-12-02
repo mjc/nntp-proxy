@@ -81,7 +81,7 @@ impl RuntimeConfig {
                 .enable_all()
                 .build()?;
             if self.cpu_pinning.is_enabled() {
-                pin_current_thread_to_first_available_cpu(self.worker_threads);
+                pin_single_thread_if_restricted();
             }
             rt
         } else {
@@ -147,9 +147,85 @@ fn build_single_cpu_affinity_set(core: usize) -> rustix::thread::CpuSet {
 }
 
 #[cfg(target_os = "linux")]
-fn pin_current_thread_to_first_available_cpu(requested_cores: usize) {
-    let cores = available_cpu_cores(requested_cores);
-    pin_current_thread_to_cpu(cores[0]);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleThreadAffinityPlan {
+    PinToCore(usize),
+    PreserveMultiCpu { allowed_cpus: usize },
+    EmptyMask,
+}
+
+/// Decide whether a single-threaded runtime should pin to its sole allowed CPU
+/// or keep an inherited multi-CPU affinity mask.
+#[cfg(target_os = "linux")]
+fn single_thread_affinity_plan(affinity: &rustix::thread::CpuSet) -> SingleThreadAffinityPlan {
+    let mut first_core = None;
+    let mut allowed_cpus = 0usize;
+
+    for core in 0..rustix::thread::CpuSet::MAX_CPU {
+        if affinity.is_set(core) {
+            if first_core.is_none() {
+                first_core = Some(core);
+            }
+            allowed_cpus += 1;
+        }
+    }
+
+    match (allowed_cpus, first_core) {
+        (0, _) | (_, None) => SingleThreadAffinityPlan::EmptyMask,
+        (1, Some(core)) => SingleThreadAffinityPlan::PinToCore(core),
+        (allowed_cpus, Some(_)) => SingleThreadAffinityPlan::PreserveMultiCpu { allowed_cpus },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pin_single_thread_if_restricted() {
+    use rustix::thread::sched_getaffinity;
+
+    match sched_getaffinity(None) {
+        Ok(affinity) => match single_thread_affinity_plan(&affinity) {
+            SingleThreadAffinityPlan::PinToCore(core) => {
+                pin_current_thread_to_cpu(core);
+            }
+            SingleThreadAffinityPlan::PreserveMultiCpu { allowed_cpus } => {
+                tracing::info!(
+                    "Preserving inherited multi-CPU affinity ({allowed_cpus} CPUs) for single-threaded runtime"
+                );
+            }
+            SingleThreadAffinityPlan::EmptyMask => {
+                tracing::warn!(
+                    "Process CPU affinity mask is empty, skipping single-threaded CPU pinning"
+                );
+            }
+        },
+        Err(error) => {
+            tracing::warn!(
+                "Failed to read CPU affinity mask: {error}, skipping single-threaded CPU pinning"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_current_thread_affinity(affinity: &rustix::thread::CpuSet) {
+    use rustix::thread::{gettid, sched_setaffinity};
+
+    if let Err(error) = sched_setaffinity(Some(gettid()), affinity) {
+        tracing::warn!("Failed to restore inherited CPU affinity mask: {error}");
+    }
+}
+
+/// Select the pinned core only for async worker slots (`0..worker_threads`).
+#[cfg(target_os = "linux")]
+fn worker_cpu_core_for_index(
+    cores: &[usize],
+    worker_threads: usize,
+    thread_index: usize,
+) -> Option<usize> {
+    if thread_index >= worker_threads || cores.is_empty() {
+        return None;
+    }
+
+    Some(cores[thread_index % cores.len()])
 }
 
 #[cfg(target_os = "linux")]
@@ -160,15 +236,34 @@ fn configure_worker_cpu_pinning(builder: &mut tokio::runtime::Builder, worker_th
     };
 
     let cores = Arc::new(available_cpu_cores(worker_threads));
+    let inherited_affinity = rustix::thread::sched_getaffinity(None).ok();
     let next_worker = Arc::new(AtomicUsize::new(0));
 
-    builder.on_thread_start({
+    // Blocking-pool threads spawned by a pinned worker inherit that worker's
+    // single-CPU mask on Linux clone(); restore the runtime's inherited mask first.
+    if let Some(affinity) = inherited_affinity {
+        builder.on_thread_start(move || {
+            restore_current_thread_affinity(&affinity);
+        });
+    }
+
+    // Tokio's `on_thread_start` runs for both async workers and blocking-pool threads,
+    // whereas `on_thread_park` is invoked only by async scheduler workers.
+    builder.on_thread_park({
         let cores = Arc::clone(&cores);
-        let next_worker = Arc::clone(&next_worker);
         move || {
+            thread_local! {
+                static WORKER_PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+
+            if WORKER_PINNED.replace(true) {
+                return;
+            }
+
             let worker_index = next_worker.fetch_add(1, Ordering::Relaxed);
-            let core = cores[worker_index % cores.len()];
-            pin_current_thread_to_cpu(core);
+            if let Some(core) = worker_cpu_core_for_index(&cores, worker_threads, worker_index) {
+                pin_current_thread_to_cpu(core);
+            }
         }
     });
 }
@@ -214,7 +309,7 @@ fn cpu_cores_from_affinity(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pin_current_thread_to_first_available_cpu(_requested_cores: usize) {
+fn pin_single_thread_if_restricted() {
     tracing::info!("CPU pinning not available on this platform");
 }
 
@@ -1220,6 +1315,116 @@ mod tests {
         let affinity = rustix::thread::CpuSet::new();
 
         assert_eq!(cpu_cores_from_affinity(&affinity, 4), vec![0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_single_thread_affinity_plan_pins_single_cpu() {
+        let mut affinity = rustix::thread::CpuSet::new();
+        affinity.set(8);
+
+        assert_eq!(
+            single_thread_affinity_plan(&affinity),
+            SingleThreadAffinityPlan::PinToCore(8)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_single_thread_affinity_plan_preserves_multi_cpu() {
+        let mut affinity = rustix::thread::CpuSet::new();
+        for core in 8..=15 {
+            affinity.set(core);
+        }
+
+        assert_eq!(
+            single_thread_affinity_plan(&affinity),
+            SingleThreadAffinityPlan::PreserveMultiCpu { allowed_cpus: 8 }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_single_thread_affinity_plan_handles_empty_mask() {
+        let affinity = rustix::thread::CpuSet::new();
+
+        assert_eq!(
+            single_thread_affinity_plan(&affinity),
+            SingleThreadAffinityPlan::EmptyMask
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_worker_cpu_core_for_index_pins_only_worker_slots() {
+        let cores = [8, 9];
+        assert_eq!(worker_cpu_core_for_index(&cores, 4, 0), Some(8));
+        assert_eq!(worker_cpu_core_for_index(&cores, 4, 1), Some(9));
+        assert_eq!(worker_cpu_core_for_index(&cores, 4, 2), Some(8));
+        assert_eq!(worker_cpu_core_for_index(&cores, 4, 3), Some(9));
+        assert_eq!(worker_cpu_core_for_index(&cores, 4, 4), None);
+        assert_eq!(worker_cpu_core_for_index(&cores, 4, 5), None);
+
+        let spare_cores = [2, 4, 6];
+        assert_eq!(worker_cpu_core_for_index(&spare_cores, 2, 0), Some(2));
+        assert_eq!(worker_cpu_core_for_index(&spare_cores, 2, 1), Some(4));
+        assert_eq!(worker_cpu_core_for_index(&spare_cores, 2, 2), None);
+
+        assert_eq!(worker_cpu_core_for_index(&[], 2, 0), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_runtime_single_threaded_preserves_multi_cpu_affinity() {
+        use rustix::thread::{gettid, sched_getaffinity};
+
+        let initial_affinity = sched_getaffinity(None).unwrap();
+        let rt = RuntimeConfig::from_args(Some(ThreadCount::new(1).unwrap()))
+            .build_runtime()
+            .unwrap();
+
+        let runtime_affinity = rt.block_on(async { sched_getaffinity(Some(gettid())).unwrap() });
+        assert_eq!(runtime_affinity, initial_affinity);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_runtime_multi_threaded_blocking_thread_keeps_inherited_affinity() {
+        use rustix::thread::{gettid, sched_getaffinity};
+
+        let initial_affinity = sched_getaffinity(None).unwrap();
+        let rt = RuntimeConfig::from_args(Some(ThreadCount::new(2).unwrap()))
+            .build_runtime()
+            .unwrap();
+
+        let (worker_affinity, blocking_from_caller, blocking_from_worker) = rt.block_on(async {
+            let worker_affinity = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                sched_getaffinity(Some(gettid())).unwrap()
+            })
+            .await
+            .unwrap();
+            let blocking_from_caller =
+                tokio::task::spawn_blocking(|| sched_getaffinity(Some(gettid())).unwrap())
+                    .await
+                    .unwrap();
+            let blocking_from_worker = tokio::spawn(async {
+                tokio::task::spawn_blocking(|| sched_getaffinity(Some(gettid())).unwrap())
+                    .await
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+
+            (worker_affinity, blocking_from_caller, blocking_from_worker)
+        });
+
+        assert!(matches!(
+            single_thread_affinity_plan(&worker_affinity),
+            SingleThreadAffinityPlan::PinToCore(_)
+        ));
+        assert_eq!(blocking_from_caller, initial_affinity);
+        assert_eq!(blocking_from_worker, initial_affinity);
     }
 
     // Edge case tests

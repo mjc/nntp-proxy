@@ -97,6 +97,7 @@ MEASURED_LOG="$WORK_DIR/measured.log"
 MEASURED_PIDS=()
 MEASURED_WRAPPER_PIDS=()
 MEASURED_PORTS=()
+MEASURED_SHARD_TASKSETS=()
 UPSTREAM_PID=""
 MEASURED_PID=""
 
@@ -289,6 +290,126 @@ run_with_optional_taskset_exec() {
     fi
 }
 
+# Expand a Linux CPU list (single CPUs, commas, and A-B ranges) into unique
+# CPU IDs, one per line, preserving order.
+expand_cpu_list() {
+    local cpu_list="$1"
+    local -a parts=()
+    local -a expanded=()
+    local part existing cpu
+
+    IFS=',' read -r -a parts <<<"$cpu_list"
+    for part in "${parts[@]}"; do
+        part="${part//[[:space:]]/}"
+        if [ -z "$part" ]; then
+            continue
+        fi
+
+        local -a candidates=()
+        if [[ "$part" =~ ^([0-9]+)-([0-9]+)(:([0-9]+))?$ ]]; then
+            local start="${BASH_REMATCH[1]}"
+            local end="${BASH_REMATCH[2]}"
+            local step="${BASH_REMATCH[4]:-1}"
+            if [ "$step" -le 0 ]; then
+                echo "Invalid CPU range step '$step' in '$cpu_list'" >&2
+                return 1
+            fi
+            if [ "$start" -le "$end" ]; then
+                for ((cpu = start; cpu <= end; cpu += step)); do
+                    candidates+=("$cpu")
+                done
+            else
+                for ((cpu = start; cpu >= end; cpu -= step)); do
+                    candidates+=("$cpu")
+                done
+            fi
+        elif [[ "$part" =~ ^[0-9]+$ ]]; then
+            candidates+=("$part")
+        else
+            echo "Invalid CPU list entry '$part' in '$cpu_list'" >&2
+            return 1
+        fi
+
+        for cpu in "${candidates[@]}"; do
+            local seen=0
+            if [ "${#expanded[@]}" -gt 0 ]; then
+                for existing in "${expanded[@]}"; do
+                    if [ "$existing" = "$cpu" ]; then
+                        seen=1
+                        break
+                    fi
+                done
+            fi
+            if [ "$seen" -eq 0 ]; then
+                expanded+=("$cpu")
+            fi
+        done
+    done
+
+    if [ "${#expanded[@]}" -gt 0 ]; then
+        printf '%s\n' "${expanded[@]}"
+    fi
+}
+
+# Assign disjoint CPU slices from MEASURED_TASKSET across shards when running
+# multiple measured instances, or fall back to the full mask with a warning.
+resolve_measured_shard_tasksets() {
+    local shard_count="$1"
+    MEASURED_SHARD_TASKSETS=()
+
+    local shard_index
+    if [ -z "$MEASURED_TASKSET" ] || [ "$shard_count" -le 1 ]; then
+        for ((shard_index = 0; shard_index < shard_count; shard_index++)); do
+            MEASURED_SHARD_TASKSETS+=("$MEASURED_TASKSET")
+        done
+        return 0
+    fi
+
+    local expanded_raw
+    if ! expanded_raw=$(expand_cpu_list "$MEASURED_TASKSET"); then
+        echo "Warning: could not parse MEASURED_TASKSET '$MEASURED_TASKSET'; sharing full taskset across all $shard_count shards" >&2
+        for ((shard_index = 0; shard_index < shard_count; shard_index++)); do
+            MEASURED_SHARD_TASKSETS+=("$MEASURED_TASKSET")
+        done
+        return 0
+    fi
+
+    local -a cpus=()
+    local cpu
+    while IFS= read -r cpu; do
+        if [ -n "$cpu" ]; then
+            cpus+=("$cpu")
+        fi
+    done <<<"$expanded_raw"
+
+    local total_cpus="${#cpus[@]}"
+    if [ "$total_cpus" -lt "$shard_count" ]; then
+        echo "Warning: MEASURED_TASKSET '$MEASURED_TASKSET' has only $total_cpus CPUs for $shard_count shards; sharing full taskset across all shards" >&2
+        for ((shard_index = 0; shard_index < shard_count; shard_index++)); do
+            MEASURED_SHARD_TASKSETS+=("$MEASURED_TASKSET")
+        done
+        return 0
+    fi
+
+    local base=$((total_cpus / shard_count))
+    local extra=$((total_cpus % shard_count))
+    for ((shard_index = 0; shard_index < shard_count; shard_index++)); do
+        local count="$base"
+        local offset=$((shard_index * base))
+        if [ "$shard_index" -lt "$extra" ]; then
+            count=$((count + 1))
+            offset=$((offset + shard_index))
+        else
+            offset=$((offset + extra))
+        fi
+
+        local -a slice=("${cpus[@]:offset:count}")
+        local shard_taskset
+        shard_taskset=$(IFS=,; echo "${slice[*]}")
+        MEASURED_SHARD_TASKSETS+=("$shard_taskset")
+    done
+}
+
 resolve_transfer_bytes_per_scenario() {
     if [ "$TRANSFER_BYTES_PER_SCENARIO" -gt 0 ]; then
         echo "$TRANSFER_BYTES_PER_SCENARIO"
@@ -394,6 +515,7 @@ stop_measured_processes() {
     MEASURED_PIDS=()
     MEASURED_WRAPPER_PIDS=()
     MEASURED_PORTS=()
+    MEASURED_SHARD_TASKSETS=()
     MEASURED_PID=""
 }
 
@@ -457,6 +579,7 @@ start_measured_shards() {
     MEASURED_PIDS=()
     MEASURED_WRAPPER_PIDS=()
     MEASURED_PORTS=()
+    MEASURED_SHARD_TASKSETS=()
 
     if [ "$SHARDED_MEASURED_INSTANCES" -gt 1 ]; then
         if [ "$PROFILE_MEASURED" = "1" ]; then
@@ -479,9 +602,12 @@ start_measured_shards() {
         MEASURED_PORTS=("$MEASURED_PORT")
     fi
 
+    resolve_measured_shard_tasksets "${#MEASURED_PORTS[@]}"
+
     local shard_index
     for shard_index in "${!MEASURED_PORTS[@]}"; do
         local shard_port="${MEASURED_PORTS[$shard_index]}"
+        local shard_taskset="${MEASURED_SHARD_TASKSETS[$shard_index]:-}"
         local shard_log="$WORK_DIR/measured-$threads-$backend_connections-$clients-repeat-$repeat_index-shard-$shard_index.log"
         local config_path="$WORK_DIR/measured-$threads-$backend_connections-$clients-repeat-$repeat_index-shard-$shard_index.toml"
         local -a measured_env=()
@@ -514,10 +640,10 @@ start_measured_shards() {
         if [ "${#measured_env[@]}" -gt 0 ]; then
             (
                 export "${measured_env[@]}"
-                run_with_optional_taskset_exec "$MEASURED_TASKSET" "${proxy_cmd[@]}"
+                run_with_optional_taskset_exec "$shard_taskset" "${proxy_cmd[@]}"
             ) >"$shard_log" 2>&1 &
         else
-            run_with_optional_taskset_exec "$MEASURED_TASKSET" "${proxy_cmd[@]}" >"$shard_log" 2>&1 &
+            run_with_optional_taskset_exec "$shard_taskset" "${proxy_cmd[@]}" >"$shard_log" 2>&1 &
         fi
         local launched_pid="$!"
         if [ "$PROFILE_MEASURED_HEAP" = "1" ]; then
