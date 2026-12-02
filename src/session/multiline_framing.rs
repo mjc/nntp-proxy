@@ -1089,7 +1089,7 @@ impl<'pool> BackendResponseExchange<'pool> {
     pub(crate) async fn capture_isolated_and_reuse(mut self) -> anyhow::Result<CapturedResponse> {
         let captured = self.receiving()?.capture_isolated().await?;
         let connection = self.into_connection();
-        let _reusable = connection.complete_success();
+        connection.complete_success();
         Ok(captured)
     }
 

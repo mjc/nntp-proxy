@@ -720,30 +720,22 @@ impl ClientSession {
             request,
             response,
         } = ctx;
-        if response.is_borrowed_stateful() {
-            tracing::warn!(
-                client = %self.client_addr,
-                backend = ?backend_id,
-                command_verb = ?request.verb(),
-                first_bytes_hex = %crate::session::backend::format_hex_preview(
-                    response.bytes(), 256
-                ),
-                first_bytes_utf8 = %String::from_utf8_lossy(response.bytes()),
-                "Borrowed stateful backend returned invalid/unparseable response; retiring socket"
-            );
-            response.fail_backend();
-            return;
-        }
+        let borrowed_stateful = response.is_borrowed_stateful();
         tracing::warn!(
             client = %self.client_addr,
             backend = ?backend_id,
             command_verb = ?request.verb(),
+            borrowed_stateful,
             first_bytes_hex = %crate::session::backend::format_hex_preview(
                 response.bytes(), 256
             ),
             first_bytes_utf8 = %String::from_utf8_lossy(response.bytes()),
-            "Backend returned invalid/unparseable response, attempting to salvage connection"
+            "Backend returned invalid/unparseable response"
         );
+        if borrowed_stateful {
+            response.fail_backend();
+            return;
+        }
         let request_kind = request.kind();
         let provider_for_salvage = provider.clone();
         let conn_for_salvage = response.into_connection_for_health_check();
@@ -862,7 +854,7 @@ async fn complete_stat_probe(
         conn.fail_backend();
         return None;
     }
-    let _ = conn.complete_success();
+    conn.complete_success();
     status_code
 }
 
@@ -955,7 +947,7 @@ impl ClientSession {
                         "Response write error left backend connection reusable; releasing it back to pool"
                     );
                     conn.mark_response_complete();
-                    let _ = conn.complete_success();
+                    conn.complete_success();
                 }
             }
         }
@@ -1021,7 +1013,7 @@ impl ClientSession {
                         pending_bytes = conn.pending_bytes_len(),
                         "Direct per-command response finished cleanly; releasing backend connection"
                     );
-                    let _ = conn.complete_success();
+                    conn.complete_success();
                 }
             }
             BackendConnectionOutcome::BackendFailed => {
@@ -1035,6 +1027,48 @@ impl ClientSession {
                 conn.fail_backend();
             }
         }
+    }
+
+    async fn checkout_traced_connection(
+        &self,
+        provider: &crate::pool::DeadpoolConnectionProvider,
+        backend_id: crate::types::BackendId,
+        request: &RequestContext,
+        reason: &'static str,
+    ) -> Result<crate::pool::ConnectionGuard> {
+        let checkout_status = provider.status_counts();
+        trace!(
+            client = %self.client_addr,
+            backend = backend_id.as_index(),
+            command_verb = ?request.verb(),
+            msg_id = ?request.message_id_value(),
+            pool = %provider.name(),
+            pool_available = checkout_status.available,
+            pool_size = checkout_status.size,
+            pool_max_size = checkout_status.max_size,
+            pool_waiting = checkout_status.waiting,
+            "{reason}"
+        );
+        let conn = provider
+            .checkout_connection_guard_for_request(request)
+            .await?
+            .activate();
+        let checkout_status = provider.status_counts();
+        trace!(
+            client = %self.client_addr,
+            backend = backend_id.as_index(),
+            command_verb = ?request.verb(),
+            msg_id = ?request.message_id_value(),
+            pool = %provider.name(),
+            pool_available = checkout_status.available,
+            pool_size = checkout_status.size,
+            pool_max_size = checkout_status.max_size,
+            pool_waiting = checkout_status.waiting,
+            connection_type = conn.connection_type(),
+            pending_bytes = conn.pending_bytes_len(),
+            "Pool checkout succeeded for direct backend attempt"
+        );
+        Ok(conn)
     }
 
     pub(super) async fn checkout_direct_backend_connection(
@@ -1066,23 +1100,13 @@ impl ClientSession {
             }) if cached_backend_id == backend_id => {
                 if !self.cached_batch_connection_is_healthy(&mut guard, backend_id, request) {
                     guard.fail_backend();
-                    let checkout_status = provider.status_counts();
-                    trace!(
-                        client = %self.client_addr,
-                        backend = backend_id.as_index(),
-                        command_verb = ?request.verb(),
-                        msg_id = ?request.message_id_value(),
-                        pool = %provider.name(),
-                        pool_available = checkout_status.available,
-                        pool_size = checkout_status.size,
-                        pool_max_size = checkout_status.max_size,
-                        pool_waiting = checkout_status.waiting,
-                        "Requesting pooled connection after retiring unhealthy cached batch connection"
-                    );
-                    provider
-                        .checkout_connection_guard_for_request(request)
-                        .await?
-                        .activate()
+                    self.checkout_traced_connection(
+                        provider,
+                        backend_id,
+                        request,
+                        "Requesting pooled connection after retiring unhealthy cached batch connection",
+                    )
+                    .await?
                 } else if can_expand_or_use_idle {
                     debug!(
                         client = %self.client_addr,
@@ -1099,10 +1123,7 @@ impl ClientSession {
                         "Using idle pool capacity before reusing cached batch connection"
                     );
                     *backend_connection = Some(BackendLease::new(cached_backend_id, guard));
-                    match provider
-                        .checkout_connection_guard_for_request(request)
-                        .await
-                    {
+                    match provider.checkout_connection_guard().await {
                         Ok(conn) => conn.activate(),
                         Err(err) => {
                             debug!(
@@ -1153,75 +1174,23 @@ impl ClientSession {
                     pending_bytes = cached_conn.pending_bytes_len(),
                     "Releasing cached backend connection before switching backend"
                 );
-                let _ = cached_conn.complete_success();
-                let checkout_status = provider.status_counts();
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    pool = %provider.name(),
-                    pool_available = checkout_status.available,
-                    pool_size = checkout_status.size,
-                    pool_max_size = checkout_status.max_size,
-                    pool_waiting = checkout_status.waiting,
-                    "Requesting pooled connection after backend switch"
-                );
-                let conn = provider
-                    .checkout_connection_guard_for_request(request)
-                    .await?
-                    .activate();
-                let checkout_status = provider.status_counts();
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    pool = %provider.name(),
-                    pool_available = checkout_status.available,
-                    pool_size = checkout_status.size,
-                    pool_max_size = checkout_status.max_size,
-                    pool_waiting = checkout_status.waiting,
-                    connection_type = conn.connection_type(),
-                    pending_bytes = conn.pending_bytes_len(),
-                    "Pool checkout succeeded for direct backend attempt"
-                );
-                conn
+                cached_conn.complete_success();
+                self.checkout_traced_connection(
+                    provider,
+                    backend_id,
+                    request,
+                    "Requesting pooled connection after backend switch",
+                )
+                .await?
             }
             None => {
-                let checkout_status = provider.status_counts();
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    pool = %provider.name(),
-                    pool_available = checkout_status.available,
-                    pool_size = checkout_status.size,
-                    pool_max_size = checkout_status.max_size,
-                    pool_waiting = checkout_status.waiting,
-                    "Requesting pooled connection"
-                );
-                let conn = provider
-                    .checkout_connection_guard_for_request(request)
-                    .await?
-                    .activate();
-                let checkout_status = provider.status_counts();
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    pool = %provider.name(),
-                    pool_available = checkout_status.available,
-                    pool_size = checkout_status.size,
-                    pool_max_size = checkout_status.max_size,
-                    pool_waiting = checkout_status.waiting,
-                    connection_type = conn.connection_type(),
-                    pending_bytes = conn.pending_bytes_len(),
-                    "Pool checkout succeeded for direct backend attempt"
-                );
-                conn
+                self.checkout_traced_connection(
+                    provider,
+                    backend_id,
+                    request,
+                    "Requesting pooled connection",
+                )
+                .await?
             }
         };
         Ok(guard)

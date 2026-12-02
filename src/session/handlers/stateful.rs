@@ -17,13 +17,6 @@ use crate::constants::buffer::READER_CAPACITY;
 
 const MAX_UPSTREAM_PIPELINE_DEPTH: usize = 16;
 
-#[cfg(test)]
-#[must_use]
-pub(in crate::session) struct StatefulLoopResult {
-    metrics: TransferMetrics,
-    disposition: StatefulExitDisposition,
-}
-
 #[derive(Debug)]
 pub(in crate::session) struct StatefulLoopError {
     source: anyhow::Error,
@@ -63,29 +56,6 @@ impl std::fmt::Display for StatefulLoopError {
 impl std::error::Error for StatefulLoopError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source.source()
-    }
-}
-
-#[cfg(test)]
-impl StatefulLoopResult {
-    fn new(metrics: TransferMetrics, disposition: StatefulExitDisposition) -> Self {
-        Self {
-            metrics,
-            disposition,
-        }
-    }
-
-    pub(in crate::session) const fn disposition(&self) -> StatefulExitDisposition {
-        self.disposition
-    }
-}
-
-#[cfg(test)]
-impl std::ops::Deref for StatefulLoopResult {
-    type Target = TransferMetrics;
-
-    fn deref(&self) -> &Self::Target {
-        &self.metrics
     }
 }
 
@@ -278,6 +248,22 @@ enum NextStatefulCommand {
 enum ActiveBurstExit {
     Idle,
     SessionExit(StatefulSessionExit),
+}
+
+fn ready_to_park_stateful<R: tokio::io::AsyncRead>(
+    can_park: bool,
+    quit_state: QuitState,
+    state: &crate::session::state::SessionLoopState,
+    client_reader: &BufReader<R>,
+    command_reader: &StatefulCommandReader,
+) -> bool {
+    can_park
+        && quit_state == QuitState::Active
+        && !state.has_pending_backend_replies()
+        && !state.has_deferred_replies()
+        && !state.has_malformed_backend_replies()
+        && client_reader.buffer().is_empty()
+        && !command_reader.has_pending_input()
 }
 
 struct ActiveBurstState<'a, R, W> {
@@ -546,15 +532,13 @@ impl ClientSession {
         let mut pending_forward: Option<RequestContext> = None;
 
         let loop_result: std::result::Result<StatefulSessionExit, StatefulLoopError> = loop {
-            if pending_forward.is_none()
-                && quit_state == QuitState::Active
-                && !state.has_pending_backend_replies()
-                && !state.has_deferred_replies()
-                && !state.has_malformed_backend_replies()
-                && client_reader.buffer().is_empty()
-                && !command_reader.has_pending_input()
-                && session_conn.can_park()
-            {
+            if ready_to_park_stateful(
+                pending_forward.is_none() && session_conn.can_park(),
+                quit_state,
+                &state,
+                &client_reader,
+                &command_reader,
+            ) {
                 session_conn.park();
                 enum ParkedAction {
                     Forward,
@@ -645,56 +629,6 @@ impl ClientSession {
                 Err(error)
             }
         }
-    }
-
-    /// Core bidirectional proxy loop
-    ///
-    /// Used directly by unit tests with unlendable split streams.
-    #[cfg(test)]
-    pub(in crate::session) async fn run_stateful_proxy_loop<R, W, BR, BW>(
-        &self,
-        mut client_reader: BufReader<R>,
-        mut client_write: W,
-        mut backend_read: BR,
-        mut backend_write: BW,
-        mut state: crate::session::state::SessionLoopState,
-        backend_id: crate::types::BackendId,
-    ) -> std::result::Result<StatefulLoopResult, StatefulLoopError>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-        W: tokio::io::AsyncWrite + Unpin,
-        BR: tokio::io::AsyncRead + Unpin,
-        BW: tokio::io::AsyncWrite + Unpin,
-    {
-        let mut command_reader = StatefulCommandReader::new();
-        let mut quit_state = QuitState::Active;
-
-        let exit = match self
-            .run_active_burst(
-                ActiveBurstState {
-                    client_reader: &mut client_reader,
-                    client_write: &mut client_write,
-                    command_reader: &mut command_reader,
-                    state: &mut state,
-                    backend_id,
-                    can_park: false,
-                    quit_state: &mut quit_state,
-                },
-                &mut backend_read,
-                &mut backend_write,
-                None,
-            )
-            .await?
-        {
-            ActiveBurstExit::SessionExit(exit) => exit,
-            ActiveBurstExit::Idle => unreachable!("unlendable stateful loop cannot park"),
-        };
-
-        // Final metrics - report any remaining byte deltas
-        state.flush_byte_deltas(&self.metrics, backend_id, self.username());
-
-        let disposition = exit.disposition();
-        Ok(StatefulLoopResult::new(state.into_metrics(), disposition))
     }
 
     async fn run_active_burst<R, W, BR, BW>(
@@ -804,15 +738,13 @@ impl ClientSession {
                 pending_backend_writes = 0;
             }
 
-            if can_park
-                && *quit_state == QuitState::Active
-                && !state.has_pending_backend_replies()
-                && !state.has_deferred_replies()
-                && !state.has_malformed_backend_replies()
-                && pending_backend_writes == 0
-                && client_reader.buffer().is_empty()
-                && !command_reader.has_pending_input()
-            {
+            if ready_to_park_stateful(
+                can_park && pending_backend_writes == 0,
+                *quit_state,
+                state,
+                client_reader,
+                command_reader,
+            ) {
                 return Ok(ActiveBurstExit::Idle);
             }
 
@@ -896,10 +828,87 @@ mod tests {
 
     use crate::auth::AuthHandler;
     use crate::metrics::MetricsCollector;
-    use crate::pool::BufferPool;
+    use crate::pool::{BufferPool, StatefulExitDisposition};
     use crate::session::ClientSession;
     use crate::session::state::SessionLoopState;
-    use crate::types::{BackendId, BufferSize, ClientAddress};
+    use crate::types::{BackendId, BufferSize, ClientAddress, TransferMetrics};
+
+    #[must_use]
+    struct StatefulLoopResult {
+        metrics: TransferMetrics,
+        disposition: StatefulExitDisposition,
+    }
+
+    impl StatefulLoopResult {
+        fn new(metrics: TransferMetrics, disposition: StatefulExitDisposition) -> Self {
+            Self {
+                metrics,
+                disposition,
+            }
+        }
+
+        const fn disposition(&self) -> StatefulExitDisposition {
+            self.disposition
+        }
+    }
+
+    impl std::ops::Deref for StatefulLoopResult {
+        type Target = TransferMetrics;
+
+        fn deref(&self) -> &Self::Target {
+            &self.metrics
+        }
+    }
+
+    impl ClientSession {
+        /// Core bidirectional proxy loop used directly by unit tests with unlendable split streams.
+        async fn run_stateful_proxy_loop<R, W, BR, BW>(
+            &self,
+            mut client_reader: BufReader<R>,
+            mut client_write: W,
+            mut backend_read: BR,
+            mut backend_write: BW,
+            mut state: SessionLoopState,
+            backend_id: BackendId,
+        ) -> std::result::Result<StatefulLoopResult, super::StatefulLoopError>
+        where
+            R: tokio::io::AsyncRead + Unpin,
+            W: tokio::io::AsyncWrite + Unpin,
+            BR: tokio::io::AsyncRead + Unpin,
+            BW: tokio::io::AsyncWrite + Unpin,
+        {
+            let mut command_reader = super::StatefulCommandReader::new();
+            let mut quit_state = super::QuitState::Active;
+
+            let exit = match self
+                .run_active_burst(
+                    super::ActiveBurstState {
+                        client_reader: &mut client_reader,
+                        client_write: &mut client_write,
+                        command_reader: &mut command_reader,
+                        state: &mut state,
+                        backend_id,
+                        can_park: false,
+                        quit_state: &mut quit_state,
+                    },
+                    &mut backend_read,
+                    &mut backend_write,
+                    None,
+                )
+                .await?
+            {
+                super::ActiveBurstExit::SessionExit(exit) => exit,
+                super::ActiveBurstExit::Idle => {
+                    unreachable!("unlendable stateful loop cannot park")
+                }
+            };
+
+            state.flush_byte_deltas(&self.metrics, backend_id, self.username());
+
+            let disposition = exit.disposition();
+            Ok(StatefulLoopResult::new(state.into_metrics(), disposition))
+        }
+    }
 
     fn test_session() -> ClientSession {
         let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();

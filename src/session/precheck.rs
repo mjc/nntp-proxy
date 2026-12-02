@@ -282,7 +282,7 @@ async fn execute_backend_query(
 
             let result = classify_precheck_result(deps, backend, status_code, timings, response);
 
-            let _ = exchange.into_connection().complete_success();
+            exchange.into_connection().complete_success();
             Ok(result)
         }
         Err(_) => Err(()),

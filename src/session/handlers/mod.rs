@@ -26,7 +26,7 @@ impl BackendLease {
     }
 
     pub(super) fn complete_success(self) {
-        let _ = self.connection.complete_success();
+        self.connection.complete_success();
     }
 
     pub(super) fn fail_backend(self) {

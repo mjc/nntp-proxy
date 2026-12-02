@@ -1315,7 +1315,7 @@ impl ClientSession {
         } else if !conn.is_borrowed_stateful() {
             *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
         } else {
-            let _ = conn.complete_success();
+            conn.complete_success();
         }
         client_writer.get_mut().flush().await?;
         Ok(())

@@ -90,8 +90,8 @@ impl BorrowedStatefulGuard {
         }
 
         if !self.slot.owner_waiting.load(Ordering::SeqCst) {
-            self.slot.provider.enqueue_stateful_loan(&self.slot);
-            self.slot.provider.notify_stateful_borrower();
+            self.slot.provider.stateful_loans().enqueue(&self.slot);
+            self.slot.provider.stateful_loans().notify_borrower();
         }
     }
 
@@ -150,8 +150,8 @@ impl StatefulLoanSlot {
         );
         *guard = Some(conn);
         drop(guard);
-        self.provider.enqueue_stateful_loan(self);
-        self.provider.notify_stateful_borrower();
+        self.provider.stateful_loans().enqueue(self);
+        self.provider.stateful_loans().notify_borrower();
     }
 
     fn try_take_for_borrow(self: &Arc<Self>) -> Option<(PooledConnection, BorrowedStatefulGuard)> {
@@ -174,8 +174,17 @@ impl StatefulLoanSlot {
 
             match self.conn.try_lock() {
                 Ok(mut guard) => {
+                    if self.owner_exited.load(Ordering::Acquire) {
+                        let leftover = guard.take();
+                        drop(guard);
+                        self.provider.stateful_loans().remove(self);
+                        if let Some(conn) = leftover {
+                            self.provider.remove_without_cooldown(conn);
+                        }
+                        return;
+                    }
                     let Some(conn) = guard.as_mut() else {
-                        self.provider.remove_stateful_loan_slot(self);
+                        self.provider.stateful_loans().remove(self);
                         return;
                     };
                     if let Err(err) = check_tcp_alive(conn) {
@@ -186,7 +195,7 @@ impl StatefulLoanSlot {
                         );
                         let dead = guard.take();
                         drop(guard);
-                        self.provider.remove_stateful_loan_slot(self);
+                        self.provider.stateful_loans().remove(self);
                         if let Some(conn) = dead {
                             self.provider.remove_with_cooldown(conn);
                         }
@@ -224,14 +233,14 @@ impl StatefulLoanSlot {
                     && guard.is_some()
                 {
                     drop(guard);
-                    self.slot.provider.enqueue_stateful_loan(self.slot);
-                    self.slot.provider.notify_stateful_borrower();
+                    self.slot.provider.stateful_loans().enqueue(self.slot);
+                    self.slot.provider.stateful_loans().notify_borrower();
                 }
             }
         }
 
         self.owner_waiting.store(true, Ordering::SeqCst);
-        self.provider.remove_stateful_loan_slot(self);
+        self.provider.stateful_loans().remove(self);
         let mut reset_guard = OwnerWaitingResetGuard {
             slot: self,
             active: true,
@@ -240,7 +249,7 @@ impl StatefulLoanSlot {
         let mut guard = Arc::clone(&self.conn).lock_owned().await;
         reset_guard.active = false;
         self.owner_waiting.store(false, Ordering::Release);
-        self.provider.remove_stateful_loan_slot(self);
+        self.provider.stateful_loans().remove(self);
 
         let Some(mut conn) = guard.take() else {
             return Err(ReclaimError::Retired);
@@ -264,7 +273,7 @@ impl StatefulLoanSlot {
     fn release_on_owner_exit(self: &Arc<Self>, disposition: StatefulExitDisposition) {
         self.owner_exited.store(true, Ordering::SeqCst);
         std::sync::atomic::fence(Ordering::SeqCst);
-        self.provider.remove_stateful_loan_slot(self);
+        self.provider.stateful_loans().remove(self);
         if let Ok(mut guard) = self.conn.try_lock()
             && let Some(conn) = guard.take()
         {
@@ -445,7 +454,7 @@ impl StatefulConnectionSession {
     fn exit(&mut self, disposition: StatefulExitDisposition) {
         if let Some(conn) = self.conn.take() {
             self.owner_guard.take();
-            self.slot.provider.remove_stateful_loan_slot(&self.slot);
+            self.slot.provider.stateful_loans().remove(&self.slot);
             match disposition {
                 StatefulExitDisposition::RetireClient => conn.fail_client(),
                 StatefulExitDisposition::RetireBackend => conn.fail_backend(),

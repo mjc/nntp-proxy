@@ -10,7 +10,7 @@
 use super::connection_trait::ConnectionProvider;
 use super::deadpool_connection::{Pool, PooledConnection, TcpManager, TcpManagerOptions};
 use super::health_check::{HealthCheckMetrics, check_date_response};
-use super::stateful_loan::{CheckoutPolicy, StatefulLoanRegistry, StatefulLoanSlot};
+use super::stateful_loan::{CheckoutPolicy, StatefulLoanRegistry};
 use crate::pool::PoolStatus;
 use crate::tls::TlsConfig;
 use anyhow::Result;
@@ -532,8 +532,7 @@ impl DeadpoolConnectionProvider {
         // the slot as the wait timer elapses, keeps the setup timeout.
         let err = match self.pool.get().await {
             Ok(connection) => {
-                let status = self.pool.status();
-                if status.available == 0 && status.size >= status.max_size {
+                if self.can_borrow_parked_stateful() {
                     self.stateful_loans.notify_waiters();
                 }
                 return Ok(connection);
@@ -660,16 +659,8 @@ impl DeadpoolConnectionProvider {
         }
     }
 
-    pub(super) fn enqueue_stateful_loan(&self, slot: &Arc<StatefulLoanSlot>) {
-        self.stateful_loans.enqueue(slot);
-    }
-
-    pub(super) fn notify_stateful_borrower(&self) {
-        self.stateful_loans.notify_borrower();
-    }
-
-    pub(super) fn remove_stateful_loan_slot(&self, slot: &Arc<StatefulLoanSlot>) {
-        self.stateful_loans.remove(slot);
+    pub(super) fn stateful_loans(&self) -> &StatefulLoanRegistry {
+        &self.stateful_loans
     }
 
     pub(super) fn can_borrow_parked_stateful(&self) -> bool {
