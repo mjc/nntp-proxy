@@ -75,7 +75,7 @@ async fn test_proxy_with_mock_servers() -> Result<()> {
     // Read goodbye message
     let n = timeout(Duration::from_secs(1), client.read(&mut buffer)).await??;
     let goodbye = String::from_utf8_lossy(&buffer[..n]);
-    assert!(goodbye.contains("205 Goodbye"));
+    assert!(goodbye.contains("205 Connection closing"));
 
     Ok(())
 }
