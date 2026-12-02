@@ -579,18 +579,24 @@ pub fn spawn_response_write_metrics_logger(period: Option<std::time::Duration>) 
                 regular_pool_buffer_holds_delta = current_alloc
                     .regular_pool_buffer_holds
                     .saturating_sub(previous_alloc.regular_pool_buffer_holds),
-                regular_pool_buffer_hold_micros_total_delta = current_alloc
+                regular_pool_buffer_hold_samples_delta = current_alloc
+                    .regular_pool_buffer_hold_samples
+                    .saturating_sub(previous_alloc.regular_pool_buffer_hold_samples),
+                regular_pool_buffer_hold_sampled_micros_total_delta = current_alloc
                     .regular_pool_buffer_hold_micros_total
                     .saturating_sub(previous_alloc.regular_pool_buffer_hold_micros_total),
-                regular_pool_buffer_hold_micros_max =
+                regular_pool_buffer_hold_sampled_micros_max =
                     current_alloc.regular_pool_buffer_hold_micros_max,
                 capture_pool_buffer_holds_delta = current_alloc
                     .capture_pool_buffer_holds
                     .saturating_sub(previous_alloc.capture_pool_buffer_holds),
-                capture_pool_buffer_hold_micros_total_delta = current_alloc
+                capture_pool_buffer_hold_samples_delta = current_alloc
+                    .capture_pool_buffer_hold_samples
+                    .saturating_sub(previous_alloc.capture_pool_buffer_hold_samples),
+                capture_pool_buffer_hold_sampled_micros_total_delta = current_alloc
                     .capture_pool_buffer_hold_micros_total
                     .saturating_sub(previous_alloc.capture_pool_buffer_hold_micros_total),
-                capture_pool_buffer_hold_micros_max =
+                capture_pool_buffer_hold_sampled_micros_max =
                     current_alloc.capture_pool_buffer_hold_micros_max,
                 "Hot path allocation metrics"
             );

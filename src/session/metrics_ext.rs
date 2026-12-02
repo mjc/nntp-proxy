@@ -44,11 +44,17 @@ pub trait MetricsRecorder {
     /// Record bytes received by a user
     fn user_bytes_received(&self, username: Option<&str>, bytes: u64);
 
+    /// Record both sent and received bytes for a user in one lookup
+    fn user_bytes_transferred(&self, username: Option<&str>, sent: u64, received: u64);
+
     /// Record client-to-backend bytes for a specific backend
     fn record_client_to_backend_bytes_for(&self, backend_id: BackendId, bytes: u64);
 
     /// Record backend-to-client bytes for a specific backend
     fn record_backend_to_client_bytes_for(&self, backend_id: BackendId, bytes: u64);
+
+    /// Record both client-to-backend and backend-to-client bytes for a backend
+    fn record_backend_transfer_bytes(&self, backend_id: BackendId, sent: u64, received: u64);
 
     /// Record that a user connection has closed
     fn user_connection_closed(&self, username: Option<&str>);
@@ -98,6 +104,13 @@ impl MetricsRecorder for Option<MetricsCollector> {
     }
 
     #[inline]
+    fn user_bytes_transferred(&self, username: Option<&str>, sent: u64, received: u64) {
+        if let Some(m) = self {
+            m.user_bytes_transferred(username, sent, received);
+        }
+    }
+
+    #[inline]
     fn record_client_to_backend_bytes_for(&self, backend_id: BackendId, bytes: u64) {
         if let Some(m) = self {
             m.record_client_to_backend_bytes_for(backend_id, bytes);
@@ -108,6 +121,13 @@ impl MetricsRecorder for Option<MetricsCollector> {
     fn record_backend_to_client_bytes_for(&self, backend_id: BackendId, bytes: u64) {
         if let Some(m) = self {
             m.record_backend_to_client_bytes_for(backend_id, bytes);
+        }
+    }
+
+    #[inline]
+    fn record_backend_transfer_bytes(&self, backend_id: BackendId, sent: u64, received: u64) {
+        if let Some(m) = self {
+            m.record_backend_transfer_bytes(backend_id, sent, received);
         }
     }
 
