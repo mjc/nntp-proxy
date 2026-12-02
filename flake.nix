@@ -129,14 +129,14 @@
 
       gungraunRunner = pkgs.rustPlatform.buildRustPackage rec {
         pname = "gungraun-runner";
-        version = "0.20.0";
+        version = "0.20.1";
         src = pkgs.fetchFromGitHub {
           owner = "gungraun";
           repo = "gungraun";
           rev = "v${version}";
-          hash = "sha256-sjHAcdBONdMpbpZkgFPeFfE6H46Jr9uPtWVegAPH3BA=";
+          hash = "sha256-2Bt2gdApm3i67OPkQG+FNWNyaQKIT5QbA3otE/k24Kk=";
         };
-        cargoHash = "sha256-+7z3VSBR0o5B5pg/hbVDqaR1/higLPsxfHGygHG6eXg=";
+        cargoHash = "sha256-O6NIHZQ+lXZw/K31unqv/6cGwarq/h+TmAhqrNwq5H4=";
         cargoBuildFlags = ["-p" pname];
         cargoInstallFlags = ["-p" pname];
         doCheck = false;

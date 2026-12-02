@@ -5,4 +5,7 @@ ignore = [
   "RUSTSEC-2025-0141",
   # Foyer-memory 0.22.6 still uses paste to generate cache internals.
   "RUSTSEC-2024-0436",
+  # Recheck on console-subscriber releases: https://github.com/tokio-rs/console.
+  # Optional tokio-console feature pulls humantime 2.4 via console-subscriber 0.5.0.
+  "RUSTSEC-2026-0542",
 ]

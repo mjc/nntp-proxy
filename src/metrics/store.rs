@@ -458,9 +458,12 @@ impl MetricsStore {
             .into();
 
         // Create StatsFile
+        let saved_at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .context("Failed to format stats timestamp")?;
         let stats_file = StatsFile {
             version: STATS_FILE_VERSION,
-            saved_at: chrono::Utc::now().to_rfc3339(),
+            saved_at,
             global: PersistedGlobal {
                 total_connections: self.total_connections.load(Ordering::Relaxed),
             },
