@@ -9,7 +9,8 @@ use crate::session::state::StatefulReadMode;
 use crate::session::{ClientSession, common};
 use crate::types::TransferMetrics;
 use anyhow::Result;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::collections::VecDeque;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tracing::{debug, error, warn};
 
@@ -101,6 +102,40 @@ enum StatefulClientLine {
     Ready(RequestContext),
 }
 
+/// Client read buffer paired with any pipelined bytes drained while waiting on reclaim.
+struct BufferedClientStream<R> {
+    reader: BufReader<R>,
+    reclaim_readahead: VecDeque<u8>,
+}
+
+impl<R: tokio::io::AsyncRead> BufferedClientStream<R> {
+    const fn new(reader: BufReader<R>) -> Self {
+        Self {
+            reader,
+            reclaim_readahead: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.reclaim_readahead.is_empty() && self.reader.buffer().is_empty()
+    }
+
+    fn has_buffered_newline(&self) -> bool {
+        self.reclaim_readahead.contains(&b'\n') || self.reader.buffer().contains(&b'\n')
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> BufferedClientStream<R> {
+    fn flush_reader_into_readahead(&mut self) {
+        let buffered = self.reader.buffer();
+        if !buffered.is_empty() {
+            self.reclaim_readahead.extend(buffered);
+            let consumed = buffered.len();
+            self.reader.consume(consumed);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct StatefulCommandReader {
     line_buf: [u8; crate::protocol::MAX_COMMAND_LINE_OCTETS],
@@ -127,15 +162,62 @@ impl StatefulCommandReader {
         }
     }
 
+    fn consume_chunk(&mut self, available: &[u8]) -> (usize, Option<StatefulClientLine>) {
+        let newline = memchr::memchr(b'\n', available);
+        let take = newline.map_or(available.len(), |pos| pos + 1);
+
+        match &mut self.accumulation {
+            LineAccumulation::DrainingOversized => {
+                if newline.is_some() {
+                    self.accumulation = LineAccumulation::Buffering { len: 0 };
+                    (take, Some(StatefulClientLine::Oversized))
+                } else {
+                    (take, None)
+                }
+            }
+            LineAccumulation::Buffering { len } => {
+                if *len + take > crate::protocol::MAX_COMMAND_LINE_OCTETS {
+                    if newline.is_some() {
+                        self.accumulation = LineAccumulation::Buffering { len: 0 };
+                        (take, Some(StatefulClientLine::Oversized))
+                    } else {
+                        self.accumulation = LineAccumulation::DrainingOversized;
+                        (take, None)
+                    }
+                } else {
+                    self.line_buf[*len..*len + take].copy_from_slice(&available[..take]);
+                    *len += take;
+                    if newline.is_some() {
+                        let line_len = *len;
+                        (take, Some(self.parse_buffered_line(line_len)))
+                    } else {
+                        (take, None)
+                    }
+                }
+            }
+        }
+    }
+
     async fn read_next<R>(
         &mut self,
-        reader: &mut BufReader<R>,
+        stream: &mut BufferedClientStream<R>,
     ) -> std::io::Result<StatefulClientLine>
     where
         R: tokio::io::AsyncRead + Unpin,
     {
         loop {
-            let available = reader.fill_buf().await?;
+            if !stream.reclaim_readahead.is_empty() {
+                let (first, second) = stream.reclaim_readahead.as_slices();
+                let available = if first.is_empty() { second } else { first };
+                let (consumed, line) = self.consume_chunk(available);
+                stream.reclaim_readahead.drain(..consumed);
+                if let Some(line) = line {
+                    return Ok(line);
+                }
+                continue;
+            }
+
+            let available = stream.reader.fill_buf().await?;
             if available.is_empty() {
                 return Ok(match self.accumulation {
                     LineAccumulation::DrainingOversized => {
@@ -147,37 +229,10 @@ impl StatefulCommandReader {
                 });
             }
 
-            let newline = memchr::memchr(b'\n', available);
-            let take = newline.map_or(available.len(), |pos| pos + 1);
-
-            match &mut self.accumulation {
-                LineAccumulation::DrainingOversized => {
-                    reader.consume(take);
-                    if newline.is_some() {
-                        self.accumulation = LineAccumulation::Buffering { len: 0 };
-                        return Ok(StatefulClientLine::Oversized);
-                    }
-                }
-                LineAccumulation::Buffering { len } => {
-                    if *len + take > crate::protocol::MAX_COMMAND_LINE_OCTETS {
-                        reader.consume(take);
-                        if newline.is_some() {
-                            self.accumulation = LineAccumulation::Buffering { len: 0 };
-                            return Ok(StatefulClientLine::Oversized);
-                        }
-                        self.accumulation = LineAccumulation::DrainingOversized;
-                        continue;
-                    }
-
-                    self.line_buf[*len..*len + take].copy_from_slice(&available[..take]);
-                    reader.consume(take);
-                    *len += take;
-
-                    if newline.is_some() {
-                        let line_len = *len;
-                        return Ok(self.parse_buffered_line(line_len));
-                    }
-                }
+            let (consumed, line) = self.consume_chunk(available);
+            stream.reader.consume(consumed);
+            if let Some(line) = line {
+                return Ok(line);
             }
         }
     }
@@ -266,7 +321,7 @@ enum IdleParking {
 }
 
 struct StatefulLoopContext<R, W> {
-    client_reader: BufReader<R>,
+    client_stream: BufferedClientStream<R>,
     client_write: W,
     command_reader: StatefulCommandReader,
     state: crate::session::state::SessionLoopState,
@@ -280,8 +335,12 @@ impl<R: tokio::io::AsyncRead, W> StatefulLoopContext<R, W> {
             && !self.state.has_pending_backend_replies()
             && !self.state.has_deferred_replies()
             && !self.state.has_malformed_backend_replies()
-            && self.client_reader.buffer().is_empty()
+            && self.client_stream.is_empty()
             && !self.command_reader.has_pending_input()
+    }
+
+    fn has_buffered_newline(&self) -> bool {
+        self.client_stream.has_buffered_newline()
     }
 
     fn is_quit_drained(&self) -> bool {
@@ -616,19 +675,32 @@ impl ClientSession {
 
     async fn wait_for_client_disconnect_during_reclaim<R>(
         &self,
-        client_reader: &mut BufReader<R>,
+        client_stream: &mut BufferedClientStream<R>,
     ) -> StatefulSessionExit
     where
         R: tokio::io::AsyncRead + Unpin,
     {
-        match client_reader.fill_buf().await {
-            Ok([]) => StatefulSessionExit::ClientDisconnected,
-            Ok(_) => std::future::pending::<StatefulSessionExit>().await,
-            Err(e) => {
-                warn!(client = %self.client_addr, error = %e, "Client read error");
-                StatefulSessionExit::ClientReadError
+        // Drain pipelined bytes into bounded readahead so EOF is still observed
+        // immediately while reclaim() is blocked on a borrower.
+        client_stream.flush_reader_into_readahead();
+        while client_stream.reclaim_readahead.len() < READER_CAPACITY {
+            let mut tmp = [0u8; 4096];
+            let max_read = (READER_CAPACITY - client_stream.reclaim_readahead.len()).min(tmp.len());
+            match client_stream
+                .reader
+                .get_mut()
+                .read(&mut tmp[..max_read])
+                .await
+            {
+                Ok(0) => return StatefulSessionExit::ClientDisconnected,
+                Ok(n) => client_stream.reclaim_readahead.extend(&tmp[..n]),
+                Err(e) => {
+                    warn!(client = %self.client_addr, error = %e, "Client read error");
+                    return StatefulSessionExit::ClientReadError;
+                }
             }
         }
+        std::future::pending::<StatefulSessionExit>().await
     }
 
     async fn run_parked_wait<R, W>(
@@ -644,7 +716,7 @@ impl ClientSession {
         let action = loop {
             self.maybe_flush_stateful_metrics(&mut ctx.state, ctx.backend_id);
             tokio::select! {
-                result = ctx.command_reader.read_next(&mut ctx.client_reader) => {
+                result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
                     match self
                         .dispatch_stateful_client_line(
                             result,
@@ -685,7 +757,7 @@ impl ClientSession {
                             StatefulSessionExit::BackendDisconnected,
                         )),
                     },
-                    exit = self.wait_for_client_disconnect_during_reclaim(&mut ctx.client_reader) => {
+                    exit = self.wait_for_client_disconnect_during_reclaim(&mut ctx.client_stream) => {
                         Ok(ParkedWaitOutcome::Exit(exit))
                     }
                 }
@@ -734,7 +806,7 @@ impl ClientSession {
     {
         let mut session_conn = crate::pool::StatefulConnectionSession::new(conn_guard);
         let mut ctx = StatefulLoopContext {
-            client_reader,
+            client_stream: BufferedClientStream::new(client_reader),
             client_write,
             command_reader: StatefulCommandReader::new(),
             state,
@@ -869,7 +941,7 @@ impl ClientSession {
 
             // Flush the buffered window before waiting for more client bytes.
             // A partial next command must not hold already complete requests.
-            if pending_backend_writes != 0 && !ctx.client_reader.buffer().contains(&b'\n') {
+            if pending_backend_writes != 0 && !ctx.has_buffered_newline() {
                 backend_write
                     .flush()
                     .await
@@ -886,7 +958,7 @@ impl ClientSession {
 
             tokio::select! {
                 // Client → Backend
-                result = ctx.command_reader.read_next(&mut ctx.client_reader) => {
+                result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
                     match self
                         .dispatch_stateful_client_line(
                             result,
@@ -992,7 +1064,7 @@ mod tests {
             BW: tokio::io::AsyncWrite + Unpin,
         {
             let mut ctx = super::StatefulLoopContext {
-                client_reader,
+                client_stream: super::BufferedClientStream::new(client_reader),
                 client_write,
                 command_reader: super::StatefulCommandReader::new(),
                 state,
@@ -2000,7 +2072,7 @@ mod tests {
         client.write_all(&oversized).await.unwrap();
         client.write_all(b"\nDATE\r\n").await.unwrap();
 
-        let mut reader = BufReader::new(proxy_client);
+        let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
         let mut command_reader = super::StatefulCommandReader::new();
 
         assert!(matches!(
@@ -2018,7 +2090,7 @@ mod tests {
     #[tokio::test]
     async fn stateful_command_reader_drains_oversized_line_across_reads() {
         let (mut client, proxy_client) = tokio::io::duplex(64);
-        let mut reader = BufReader::new(proxy_client);
+        let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
         let mut command_reader = super::StatefulCommandReader::new();
 
         let writer = tokio::spawn(async move {
@@ -2953,5 +3025,158 @@ mod tests {
             .unwrap()
             .unwrap();
         backend.abort();
+    }
+
+    async fn spawn_mock_reclaim_backend() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::protocol::RequestContext;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+        let backend = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Mock Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        b"111 20260526101010\r\n".as_slice()
+                                    }
+                                    Some(crate::protocol::RequestKind::Quit) => {
+                                        let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    _ => b"200 OK\r\n".as_slice(),
+                                };
+                                if write_half.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, accept_count, backend)
+    }
+
+    async fn assert_owner_eof_exits_during_reclaim_with_borrower(prebuffered_pipeline: bool) {
+        use crate::protocol::RequestContext;
+        use std::sync::atomic::Ordering;
+
+        let (port, accept_count, backend) = spawn_mock_reclaim_backend().await;
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let session = test_session();
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        // Borrow the parked stateful socket before the owner receives any command.
+        let date_req = RequestContext::parse(b"DATE\r\n").unwrap();
+        let mut borrowed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            provider.checkout_connection_guard_for_request(&date_req),
+        )
+        .await
+        .expect("timed out borrowing parked stateful socket")
+        .unwrap()
+        .activate();
+        assert!(borrowed.is_borrowed_stateful());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        if prebuffered_pipeline {
+            // Leave a pipelined second command in BufReader alongside EOF before reclaim starts.
+            client_end
+                .write_all(b"GROUP alt.test\r\nDATE\r\n")
+                .await
+                .unwrap();
+        } else {
+            client_end.write_all(b"DATE\r\n").await.unwrap();
+            client_end.flush().await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while !provider.has_owner_waiting_to_reclaim() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("owner did not enter reclaim wait");
+
+            // Pipeline another command while reclaim is blocked, then close immediately.
+            client_end.write_all(b"DATE\r\n").await.unwrap();
+        }
+        client_end.flush().await.unwrap();
+        drop(client_end);
+
+        let metrics = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect(
+                "owner must observe EOF despite pipelined bytes during reclaim without waiting for borrower",
+            )
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed cleanly on client EOF");
+        assert_eq!(metrics.backend_to_client, 0.into());
+
+        // Borrower still owns the socket cleanly until its exchange completes, then retires it.
+        borrowed.stream_mut().write_all(b"DATE\r\n").await.unwrap();
+        borrowed.stream_mut().flush().await.unwrap();
+        let response = crate::session::TestResponseReader::new()
+            .read_response(borrowed.stream_mut(), crate::protocol::RequestKind::Date)
+            .await
+            .unwrap();
+        assert_eq!(response, "111 20260526101010\r\n");
+        borrowed.mark_response_complete();
+        borrowed.complete_success();
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        backend.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_disconnect_with_prebuffered_pipeline_during_reclaim_exits_without_waiting_for_borrower()
+     {
+        assert_owner_eof_exits_during_reclaim_with_borrower(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_disconnect_after_pipelined_bytes_during_reclaim_exits_without_waiting_for_borrower()
+     {
+        assert_owner_eof_exits_during_reclaim_with_borrower(false).await;
     }
 }
