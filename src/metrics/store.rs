@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::io_util::atomic_replace_file;
@@ -96,6 +96,7 @@ pub(crate) struct PersistedPipeline {
 ///
 /// This struct contains only cumulative counters that should survive restarts.
 /// Live gauges (`active_connections`, `health_status`) are kept separately on `BackendMetrics`.
+#[repr(align(64))]
 #[derive(Debug)]
 pub struct BackendStore {
     pub total_commands: AtomicU64,
@@ -205,15 +206,19 @@ pub struct MetricsStore {
 }
 
 /// User metrics (internal storage)
-#[derive(Debug, Clone, Default)]
+///
+/// Counters are atomic so steady-state updates only need a shared `DashMap::get`
+/// read lock instead of an exclusive shard write lock.
+#[repr(align(64))]
+#[derive(Debug, Default)]
 pub struct UserMetrics {
     pub username: String,
-    pub active_connections: UserActiveConnections, // Not persisted (live gauge)
-    pub total_connections: TotalConnections,
-    pub bytes_sent: BytesSent,
-    pub bytes_received: BytesReceived,
-    pub total_commands: CommandCount,
-    pub errors: ErrorCount,
+    pub active_connections: AtomicUsize, // Not persisted (live gauge)
+    pub total_connections: AtomicU64,
+    pub bytes_sent: AtomicU64,
+    pub bytes_received: AtomicU64,
+    pub total_commands: AtomicU64,
+    pub errors: AtomicU64,
 }
 
 impl UserMetrics {
@@ -221,46 +226,58 @@ impl UserMetrics {
     pub const fn new(username: String) -> Self {
         Self {
             username,
-            active_connections: UserActiveConnections::ZERO,
-            total_connections: TotalConnections::ZERO,
-            bytes_sent: BytesSent::ZERO,
-            bytes_received: BytesReceived::ZERO,
-            total_commands: CommandCount::ZERO,
-            errors: ErrorCount::ZERO,
+            active_connections: AtomicUsize::new(0),
+            total_connections: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            total_commands: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
         }
     }
 
     #[inline]
-    pub fn record_connection_opened(&mut self) {
-        self.active_connections += 1;
-        self.total_connections += 1;
+    pub fn record_connection_opened(&self) {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.total_connections.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn record_connection_closed(&mut self) {
-        self.active_connections = self
-            .active_connections
-            .saturating_sub(UserActiveConnections::new(1));
+    pub fn record_connection_closed(&self) {
+        let _ =
+            self.active_connections
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_sub(1)
+                });
     }
 
     #[inline]
-    pub fn record_bytes_sent(&mut self, bytes: u64) {
-        self.bytes_sent += bytes;
+    pub fn record_bytes_sent(&self, bytes: u64) {
+        self.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn record_bytes_received(&mut self, bytes: u64) {
-        self.bytes_received += bytes;
+    pub fn record_bytes_received(&self, bytes: u64) {
+        self.bytes_received.fetch_add(bytes, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn record_command(&mut self) {
-        self.total_commands += 1;
+    pub fn record_bytes_transferred(&self, sent: u64, received: u64) {
+        if sent > 0 {
+            self.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+        if received > 0 {
+            self.bytes_received.fetch_add(received, Ordering::Relaxed);
+        }
     }
 
     #[inline]
-    pub fn record_error(&mut self) {
-        self.errors += 1;
+    pub fn record_command(&self) {
+        self.total_commands.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_error(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Convert to `UserStats` for snapshot (used by collector)
@@ -268,12 +285,16 @@ impl UserMetrics {
         use crate::types::BytesPerSecondRate;
         crate::metrics::UserStats {
             username: self.username.clone(),
-            active_connections: self.active_connections,
-            total_connections: self.total_connections,
-            bytes_sent: self.bytes_sent,
-            bytes_received: self.bytes_received,
-            total_commands: self.total_commands,
-            errors: self.errors,
+            active_connections: UserActiveConnections::new(
+                self.active_connections.load(Ordering::Relaxed),
+            ),
+            total_connections: TotalConnections::new(
+                self.total_connections.load(Ordering::Relaxed),
+            ),
+            bytes_sent: BytesSent::new(self.bytes_sent.load(Ordering::Relaxed)),
+            bytes_received: BytesReceived::new(self.bytes_received.load(Ordering::Relaxed)),
+            total_commands: CommandCount::new(self.total_commands.load(Ordering::Relaxed)),
+            errors: ErrorCount::new(self.errors.load(Ordering::Relaxed)),
             bytes_sent_per_sec: BytesPerSecondRate::ZERO,
             bytes_received_per_sec: BytesPerSecondRate::ZERO,
         }
@@ -282,28 +303,32 @@ impl UserMetrics {
     fn to_persisted(&self) -> PersistedUser {
         PersistedUser {
             username: self.username.clone(),
-            total_connections: self.total_connections.get(),
-            bytes_sent: self.bytes_sent.as_u64(),
-            bytes_received: self.bytes_received.as_u64(),
-            total_commands: self.total_commands.get(),
-            errors: self.errors.get(),
+            total_connections: self.total_connections.load(Ordering::Relaxed),
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            total_commands: self.total_commands.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
         }
     }
 
-    const fn restore_from(&mut self, persisted: &PersistedUser) {
-        self.total_connections = TotalConnections::new(persisted.total_connections);
-        self.bytes_sent = BytesSent::new(persisted.bytes_sent);
-        self.bytes_received = BytesReceived::new(persisted.bytes_received);
-        self.total_commands = CommandCount::new(persisted.total_commands);
-        self.errors = ErrorCount::new(persisted.errors);
+    fn restore_from(&self, persisted: &PersistedUser) {
+        self.total_connections
+            .store(persisted.total_connections, Ordering::Relaxed);
+        self.bytes_sent
+            .store(persisted.bytes_sent, Ordering::Relaxed);
+        self.bytes_received
+            .store(persisted.bytes_received, Ordering::Relaxed);
+        self.total_commands
+            .store(persisted.total_commands, Ordering::Relaxed);
+        self.errors.store(persisted.errors, Ordering::Relaxed);
         // active_connections intentionally not restored (live gauge)
     }
 
     #[inline]
-    const fn total_bytes(&self) -> u64 {
+    fn total_bytes(&self) -> u64 {
         self.bytes_sent
-            .as_u64()
-            .saturating_add(self.bytes_received.as_u64())
+            .load(Ordering::Relaxed)
+            .saturating_add(self.bytes_received.load(Ordering::Relaxed))
     }
 }
 
@@ -402,7 +427,7 @@ impl MetricsStore {
 
         // Restore user stats
         for persisted_user in &stats_file.users {
-            let mut user = UserMetrics::new(persisted_user.username.clone());
+            let user = UserMetrics::new(persisted_user.username.clone());
             user.restore_from(persisted_user);
             store
                 .user_metrics
@@ -538,11 +563,11 @@ impl MetricsStore {
                 let user = entry.value();
                 (
                     entry.key().clone(),
-                    user.active_connections.get() > 0,
+                    user.active_connections.load(Ordering::Relaxed) > 0,
                     user.total_bytes(),
-                    user.total_connections.get(),
-                    user.total_commands.get(),
-                    user.errors.get(),
+                    user.total_connections.load(Ordering::Relaxed),
+                    user.total_commands.load(Ordering::Relaxed),
+                    user.errors.load(Ordering::Relaxed),
                 )
             })
             .collect::<Vec<_>>();
@@ -604,10 +629,10 @@ mod tests {
 
     #[test]
     fn test_user_metrics_roundtrip() {
-        let mut user = UserMetrics::new("alice".to_string());
-        user.total_connections = TotalConnections::new(10);
-        user.bytes_sent = BytesSent::new(1000);
-        user.active_connections = UserActiveConnections::new(5); // Live gauge, should not be persisted
+        let user = UserMetrics::new("alice".to_string());
+        user.total_connections.store(10, Ordering::Relaxed);
+        user.bytes_sent.store(1000, Ordering::Relaxed);
+        user.active_connections.store(5, Ordering::Relaxed); // Live gauge, should not be persisted
 
         let persisted = user.to_persisted();
         assert_eq!(persisted.username, "alice");
@@ -615,16 +640,16 @@ mod tests {
         assert_eq!(persisted.bytes_sent, 1000);
 
         // Restore
-        let mut new_user = UserMetrics::new("alice".to_string());
+        let new_user = UserMetrics::new("alice".to_string());
         new_user.restore_from(&persisted);
-        assert_eq!(new_user.total_connections, TotalConnections::new(10));
-        assert_eq!(new_user.bytes_sent, BytesSent::new(1000));
-        assert_eq!(new_user.active_connections, UserActiveConnections::ZERO); // Not restored
+        assert_eq!(new_user.total_connections.load(Ordering::Relaxed), 10);
+        assert_eq!(new_user.bytes_sent.load(Ordering::Relaxed), 1000);
+        assert_eq!(new_user.active_connections.load(Ordering::Relaxed), 0); // Not restored
     }
 
     #[test]
     fn test_user_metrics_record_helpers_use_typed_fields() {
-        let mut user = UserMetrics::new("typed".to_string());
+        let user = UserMetrics::new("typed".to_string());
 
         user.record_connection_opened();
         user.record_bytes_sent(150);
@@ -633,12 +658,12 @@ mod tests {
         user.record_error();
         user.record_connection_closed();
 
-        assert_eq!(user.active_connections, UserActiveConnections::ZERO);
-        assert_eq!(user.total_connections, TotalConnections::new(1));
-        assert_eq!(user.bytes_sent, BytesSent::new(150));
-        assert_eq!(user.bytes_received, BytesReceived::new(250));
-        assert_eq!(user.total_commands, CommandCount::new(1));
-        assert_eq!(user.errors, ErrorCount::new(1));
+        assert_eq!(user.active_connections.load(Ordering::Relaxed), 0);
+        assert_eq!(user.total_connections.load(Ordering::Relaxed), 1);
+        assert_eq!(user.bytes_sent.load(Ordering::Relaxed), 150);
+        assert_eq!(user.bytes_received.load(Ordering::Relaxed), 250);
+        assert_eq!(user.total_commands.load(Ordering::Relaxed), 1);
+        assert_eq!(user.errors.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -658,8 +683,8 @@ mod tests {
             .store(200, Ordering::Relaxed);
         store.pipeline_batches.store(10, Ordering::Relaxed);
 
-        let mut user = UserMetrics::new("bob".to_string());
-        user.total_connections = TotalConnections::new(5);
+        let user = UserMetrics::new("bob".to_string());
+        user.total_connections.store(5, Ordering::Relaxed);
         store.user_metrics.insert("bob".to_string(), user);
 
         // Save
@@ -687,7 +712,7 @@ mod tests {
         assert_eq!(loaded.pipeline_batches.load(Ordering::Relaxed), 10);
 
         let bob = loaded.user_metrics.get("bob").unwrap();
-        assert_eq!(bob.total_connections, TotalConnections::new(5));
+        assert_eq!(bob.total_connections.load(Ordering::Relaxed), 5);
         drop(bob);
     }
 
@@ -695,21 +720,21 @@ mod tests {
     fn test_prune_user_metrics_to_keeps_most_active_and_heaviest_users() {
         let store = MetricsStore::new(1);
 
-        let mut active = UserMetrics::new("active".to_string());
-        active.active_connections = UserActiveConnections::new(1);
-        active.bytes_sent = BytesSent::new(1);
+        let active = UserMetrics::new("active".to_string());
+        active.active_connections.store(1, Ordering::Relaxed);
+        active.bytes_sent.store(1, Ordering::Relaxed);
         store.user_metrics.insert("active".to_string(), active);
 
-        let mut heavy = UserMetrics::new("heavy".to_string());
-        heavy.bytes_sent = BytesSent::new(10_000);
+        let heavy = UserMetrics::new("heavy".to_string());
+        heavy.bytes_sent.store(10_000, Ordering::Relaxed);
         store.user_metrics.insert("heavy".to_string(), heavy);
 
-        let mut medium = UserMetrics::new("medium".to_string());
-        medium.bytes_sent = BytesSent::new(5_000);
+        let medium = UserMetrics::new("medium".to_string());
+        medium.bytes_sent.store(5_000, Ordering::Relaxed);
         store.user_metrics.insert("medium".to_string(), medium);
 
-        let mut light = UserMetrics::new("light".to_string());
-        light.bytes_sent = BytesSent::new(100);
+        let light = UserMetrics::new("light".to_string());
+        light.bytes_sent.store(100, Ordering::Relaxed);
         store.user_metrics.insert("light".to_string(), light);
 
         let removed = store.prune_user_metrics_to(2);
@@ -729,8 +754,8 @@ mod tests {
         let store = MetricsStore::new(1);
 
         for i in 0..(MAX_RETAINED_USER_METRICS + 16) {
-            let mut user = UserMetrics::new(format!("user-{i:04}"));
-            user.bytes_sent = BytesSent::new(i as u64);
+            let user = UserMetrics::new(format!("user-{i:04}"));
+            user.bytes_sent.store(i as u64, Ordering::Relaxed);
             store.user_metrics.insert(user.username.clone(), user);
         }
 

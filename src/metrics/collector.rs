@@ -114,29 +114,29 @@ impl MetricsCollector {
         }
     }
 
-    /// Update or insert user metrics using a closure (lock-free fast path)
+    /// Update or insert user metrics using a shared-read fast path
     #[inline]
     fn update_user_metrics<F>(&self, username: Option<&str>, update: F)
     where
-        F: Fn(&mut UserMetrics),
+        F: FnOnce(&UserMetrics),
     {
         let key = username.unwrap_or(crate::constants::user::ANONYMOUS);
 
-        // Fast path: zero-alloc &str lookup (DashMap String key supports Borrow<str>)
-        if let Some(mut entry) = self.inner.store.user_metrics.get_mut(key) {
-            update(&mut entry);
+        // Fast path: zero-alloc &str lookup with shared read lock + atomic counter update
+        if let Some(entry) = self.inner.store.user_metrics.get(key) {
+            update(&entry);
             return;
         }
 
-        // Slow path: insert once per user, then update
-        let owned = key.to_string();
-        self.inner
-            .store
-            .user_metrics
-            .entry(owned)
-            .or_insert_with(|| UserMetrics::new(key.to_string()));
-        if let Some(mut entry) = self.inner.store.user_metrics.get_mut(key) {
-            update(&mut entry);
+        // Slow path: insert once per user, then update before dropping the shard lock
+        {
+            let entry = self
+                .inner
+                .store
+                .user_metrics
+                .entry(key.to_string())
+                .or_insert_with(|| UserMetrics::new(key.to_string()));
+            update(&entry);
         }
         let pruned = self.inner.store.prune_user_metrics();
         if pruned > 0 {
@@ -289,6 +289,25 @@ impl MetricsCollector {
         crate::types::MetricsBytes::new(bytes.into_u64()).mark_recorded()
     }
 
+    /// Record client-to-backend and backend-to-client transfer bytes for a backend.
+    ///
+    /// Used on response completion paths where the backend command count was
+    /// already recorded when the request was dispatched.
+    #[inline]
+    pub fn record_backend_transfer_bytes(&self, backend_id: BackendId, sent: u64, received: u64) {
+        if sent == 0 && received == 0 {
+            return;
+        }
+        self.with_backend_store(backend_id, |store| {
+            if sent > 0 {
+                store.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+            }
+            if received > 0 {
+                store.bytes_received.fetch_add(received, Ordering::Relaxed);
+            }
+        });
+    }
+
     /// Record command execution with per-backend and global byte tracking
     ///
     /// Convenience method that combines the common pattern:
@@ -308,12 +327,17 @@ impl MetricsCollector {
         crate::types::MetricsBytes<crate::types::Recorded>,
         crate::types::MetricsBytes<crate::types::Recorded>,
     ) {
-        // Record command count
-        self.record_command(backend_id);
-
-        // Record per-backend bytes
-        self.record_client_to_backend_bytes_for(backend_id, client_to_backend.peek());
-        self.record_backend_to_client_bytes_for(backend_id, backend_to_client.peek());
+        let sent = client_to_backend.peek();
+        let received = backend_to_client.peek();
+        self.with_backend_store(backend_id, |store| {
+            store.total_commands.fetch_add(1, Ordering::Relaxed);
+            if sent > 0 {
+                store.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+            }
+            if received > 0 {
+                store.bytes_received.fetch_add(received, Ordering::Relaxed);
+            }
+        });
 
         // Mark global bytes as recorded (type-state transition)
         let sent_recorded = self.record_client_to_backend(client_to_backend);
@@ -405,6 +429,14 @@ impl MetricsCollector {
 
     pub fn user_bytes_received(&self, username: Option<&str>, bytes: u64) {
         self.update_user_metrics(username, |m| m.record_bytes_received(bytes));
+    }
+
+    /// Update both sent and received byte counters in a single `DashMap` lookup.
+    pub fn user_bytes_transferred(&self, username: Option<&str>, sent: u64, received: u64) {
+        if sent == 0 && received == 0 {
+            return;
+        }
+        self.update_user_metrics(username, |m| m.record_bytes_transferred(sent, received));
     }
 
     pub fn user_command(&self, username: Option<&str>) {
@@ -605,21 +637,21 @@ mod tests {
     fn test_user_metrics_new() {
         let metrics = UserMetrics::new("testuser".to_string());
         assert_eq!(metrics.username, "testuser");
-        assert_eq!(metrics.total_connections.get(), 0);
-        assert_eq!(metrics.bytes_sent.as_u64(), 0);
-        assert_eq!(metrics.bytes_received.as_u64(), 0);
-        assert_eq!(metrics.total_commands.get(), 0);
-        assert_eq!(metrics.errors.get(), 0);
+        assert_eq!(metrics.total_connections.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.bytes_sent.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.bytes_received.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.total_commands.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.errors.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn test_user_metrics_to_user_stats() {
-        let mut metrics = UserMetrics::new("alice".to_string());
-        metrics.total_connections = crate::types::TotalConnections::new(3);
-        metrics.bytes_sent = crate::types::BytesSent::new(5000);
-        metrics.bytes_received = crate::types::BytesReceived::new(10000);
-        metrics.total_commands = crate::metrics::types::CommandCount::new(100);
-        metrics.errors = crate::metrics::types::ErrorCount::new(2);
+        let metrics = UserMetrics::new("alice".to_string());
+        metrics.total_connections.store(3, Ordering::Relaxed);
+        metrics.bytes_sent.store(5000, Ordering::Relaxed);
+        metrics.bytes_received.store(10000, Ordering::Relaxed);
+        metrics.total_commands.store(100, Ordering::Relaxed);
+        metrics.errors.store(2, Ordering::Relaxed);
 
         let stats = metrics.to_user_stats();
         assert_eq!(stats.username, "alice");
@@ -995,5 +1027,63 @@ mod tests {
             4000,
             "4 threads x 1000 iterations = 4000 total commands"
         );
+    }
+
+    #[test]
+    fn test_record_backend_transfer_bytes_does_not_increment_commands() {
+        let collector = MetricsCollector::new(1);
+        let backend_id = BackendId::from_index(0);
+
+        collector.record_command(backend_id);
+        collector.record_backend_transfer_bytes(backend_id, 64, 512);
+
+        let snapshot = collector.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].total_commands.get(), 1);
+        assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), 64);
+        assert_eq!(snapshot.backend_stats[0].bytes_received.as_u64(), 512);
+    }
+
+    #[test]
+    fn test_concurrent_user_metrics_shared_read_updates() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let collector = Arc::new(MetricsCollector::new(1));
+        let mut handles = Vec::new();
+
+        for _ in 0..4 {
+            let collector = Arc::clone(&collector);
+            handles.push(thread::spawn(move || {
+                for _ in 0..500 {
+                    collector.user_command(None);
+                    collector.user_bytes_transferred(None, 32, 128);
+                    collector.user_command(Some("alice"));
+                    collector.user_bytes_transferred(Some("alice"), 16, 64);
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let snapshot = collector.snapshot(None);
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(anon.total_commands.get(), 2000);
+        assert_eq!(anon.bytes_sent.as_u64(), 2000 * 32);
+        assert_eq!(anon.bytes_received.as_u64(), 2000 * 128);
+
+        let alice = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == "alice")
+            .expect("alice user stats present");
+        assert_eq!(alice.total_commands.get(), 2000);
+        assert_eq!(alice.bytes_sent.as_u64(), 2000 * 16);
+        assert_eq!(alice.bytes_received.as_u64(), 2000 * 64);
     }
 }

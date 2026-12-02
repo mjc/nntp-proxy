@@ -1,15 +1,15 @@
 use crate::types::BufferSize;
 use bytes::{BufMut, Bytes, BytesMut};
-use crossbeam::queue::ArrayQueue;
+use crossbeam::utils::CachePadded;
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::future::poll_fn;
 use std::ops::{Deref, Range};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::OnceLock;
 #[cfg(not(test))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tracing::{debug, info, warn};
@@ -42,15 +42,80 @@ use tracing::{debug, info, warn};
 /// # }
 /// # futures::executor::block_on(example()).unwrap();
 /// ```
+#[repr(align(64))]
+#[derive(Debug)]
+struct PoolStorage {
+    stack: Mutex<Vec<BytesMut>>,
+    pool_size: AtomicUsize,
+    allocated_count: AtomicUsize,
+    max_pool_size: usize,
+}
+
+impl PoolStorage {
+    fn new(max_pool_size: usize) -> Self {
+        Self {
+            stack: Mutex::new(Vec::with_capacity(max_pool_size)),
+            pool_size: AtomicUsize::new(0),
+            allocated_count: AtomicUsize::new(0),
+            max_pool_size,
+        }
+    }
+
+    #[inline]
+    fn pop(&self) -> Option<BytesMut> {
+        let mut stack = self.stack.lock().unwrap_or_else(PoisonError::into_inner);
+        let buffer = stack.pop()?;
+        self.pool_size.store(stack.len(), Ordering::Relaxed);
+        Some(buffer)
+    }
+
+    #[inline]
+    fn push(&self, buffer: BytesMut) {
+        let mut stack = self.stack.lock().unwrap_or_else(PoisonError::into_inner);
+        if stack.len() < self.max_pool_size {
+            stack.push(buffer);
+            self.pool_size.store(stack.len(), Ordering::Relaxed);
+            return;
+        }
+        drop(stack);
+        self.allocated_count.fetch_sub(1, Ordering::Relaxed);
+        drop(buffer);
+    }
+
+    #[inline]
+    fn try_reserve_slot(&self) -> bool {
+        let mut allocated = self.allocated_count.load(Ordering::Relaxed);
+        while allocated < self.max_pool_size {
+            match self.allocated_count.compare_exchange_weak(
+                allocated,
+                allocated + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(new_allocated) => allocated = new_allocated,
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn available(&self) -> usize {
+        self.pool_size.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn allocated(&self) -> usize {
+        self.allocated_count.load(Ordering::Relaxed)
+    }
+}
+
 pub struct PooledBuffer {
     buffer: BufferStorage,
-    pool: Arc<ArrayQueue<BytesMut>>,
-    pool_size: Arc<AtomicUsize>,
-    allocated_count: Arc<AtomicUsize>,
-    max_pool_size: usize,
+    storage: Arc<PoolStorage>,
     expected_capacity: usize,
     writable_len: usize,
-    acquired_at: Instant,
+    acquired_at: Option<Instant>,
     source: PooledBufferSource,
     counts_toward_pool: bool,
 }
@@ -264,12 +329,6 @@ impl BufferStorage {
         } else {
             bytes.split_off(visible_from)
         }
-    }
-
-    fn restore(&mut self, bytes: BytesMut) {
-        self.bytes = bytes;
-        self.visible_from = 0;
-        self.retained_prefix = RetainedPrefix::None;
     }
 
     async fn read_from<R>(&mut self, reader: &mut R, read_len: usize) -> std::io::Result<usize>
@@ -537,9 +596,13 @@ impl AsRef<[u8]> for PooledBuffer {
 
 impl Drop for PooledBuffer {
     fn drop(&mut self) {
-        let held_micros = duration_micros_u64(self.acquired_at.elapsed());
+        let held_micros = self
+            .acquired_at
+            .map(|acquired_at| duration_micros_u64(acquired_at.elapsed()));
         record_buffer_hold(self.source, held_micros);
-        maybe_log_buffer_hold(self.source, held_micros, self.buffer.capacity());
+        if let Some(held_micros) = held_micros {
+            maybe_log_buffer_hold(self.source, held_micros, self.buffer.capacity());
+        }
 
         if self.buffer.capacity() != self.expected_capacity {
             debug!(
@@ -548,7 +611,7 @@ impl Drop for PooledBuffer {
                 self.expected_capacity
             );
             if self.counts_toward_pool {
-                self.allocated_count.fetch_sub(1, Ordering::Relaxed);
+                self.storage.allocated_count.fetch_sub(1, Ordering::Relaxed);
             }
             return;
         }
@@ -559,34 +622,7 @@ impl Drop for PooledBuffer {
             return;
         }
 
-        // Atomically return buffer to pool if pool is not full
-        let mut current_size = self.pool_size.load(Ordering::Relaxed);
-        while current_size < self.max_pool_size {
-            match self.pool_size.compare_exchange_weak(
-                current_size,
-                current_size + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    let buffer = self.buffer.take();
-                    match self.pool.push(buffer) {
-                        Ok(()) => return,
-                        Err(buffer) => {
-                            self.buffer.restore(buffer);
-                            self.pool_size.fetch_sub(1, Ordering::Relaxed);
-                            self.allocated_count.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
-                    }
-                }
-                Err(new_size) => {
-                    current_size = new_size;
-                }
-            }
-        }
-        // If pool is full, buffer is dropped
-        self.allocated_count.fetch_sub(1, Ordering::Relaxed);
+        self.storage.push(self.buffer.take());
     }
 }
 
@@ -619,19 +655,62 @@ struct ResponseWriteMetrics {
     max_chunks_per_response: AtomicUsize,
 }
 
+const BUFFER_HOLD_SHARD_COUNT: usize = 64;
+const BUFFER_HOLD_SAMPLE_MASK: u64 = 0x3f;
+
+static NEXT_HOLD_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static BUFFER_HOLD_SHARD_IDX: usize =
+        NEXT_HOLD_SHARD.fetch_add(1, Ordering::Relaxed) % BUFFER_HOLD_SHARD_COUNT;
+    static BUFFER_HOLD_SAMPLE_COUNTER: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline]
+fn should_sample_buffer_hold_timing() -> bool {
+    if buffer_hold_log_threshold_micros().is_some() {
+        return true;
+    }
+    BUFFER_HOLD_SAMPLE_COUNTER.with(|counter| {
+        let current = counter.get();
+        counter.set(current.wrapping_add(1));
+        current & BUFFER_HOLD_SAMPLE_MASK == 0
+    })
+}
+
 #[derive(Debug, Default)]
+struct BufferHoldShard {
+    regular_holds: AtomicUsize,
+    regular_hold_micros_total: AtomicU64,
+    capture_holds: AtomicUsize,
+    capture_hold_micros_total: AtomicU64,
+}
+
+#[derive(Debug)]
 struct HotPathAllocationMetrics {
-    regular_pool_fallback_allocations: AtomicUsize,
-    regular_pool_exhaustions: AtomicUsize,
-    capture_pool_fallback_allocations: AtomicUsize,
-    chunked_response_metadata_spills: AtomicUsize,
-    pending_backend_byte_heap_fallbacks: AtomicUsize,
-    regular_pool_buffer_holds: AtomicUsize,
-    regular_pool_buffer_hold_micros_total: AtomicU64,
-    regular_pool_buffer_hold_micros_max: AtomicU64,
-    capture_pool_buffer_holds: AtomicUsize,
-    capture_pool_buffer_hold_micros_total: AtomicU64,
-    capture_pool_buffer_hold_micros_max: AtomicU64,
+    regular_pool_fallback_allocations: CachePadded<AtomicUsize>,
+    regular_pool_exhaustions: CachePadded<AtomicUsize>,
+    capture_pool_fallback_allocations: CachePadded<AtomicUsize>,
+    chunked_response_metadata_spills: CachePadded<AtomicUsize>,
+    pending_backend_byte_heap_fallbacks: CachePadded<AtomicUsize>,
+    regular_pool_buffer_hold_micros_max: CachePadded<AtomicU64>,
+    capture_pool_buffer_hold_micros_max: CachePadded<AtomicU64>,
+    hold_shards: [CachePadded<BufferHoldShard>; BUFFER_HOLD_SHARD_COUNT],
+}
+
+impl Default for HotPathAllocationMetrics {
+    fn default() -> Self {
+        Self {
+            regular_pool_fallback_allocations: CachePadded::new(AtomicUsize::new(0)),
+            regular_pool_exhaustions: CachePadded::new(AtomicUsize::new(0)),
+            capture_pool_fallback_allocations: CachePadded::new(AtomicUsize::new(0)),
+            chunked_response_metadata_spills: CachePadded::new(AtomicUsize::new(0)),
+            pending_backend_byte_heap_fallbacks: CachePadded::new(AtomicUsize::new(0)),
+            regular_pool_buffer_hold_micros_max: CachePadded::new(AtomicU64::new(0)),
+            capture_pool_buffer_hold_micros_max: CachePadded::new(AtomicU64::new(0)),
+            hold_shards: std::array::from_fn(|_| CachePadded::default()),
+        }
+    }
 }
 
 /// Snapshot of logical response writes emitted to clients.
@@ -723,30 +802,44 @@ fn buffer_hold_log_threshold_micros() -> Option<u64> {
     })
 }
 
-fn record_buffer_hold(source: PooledBufferSource, held_micros: u64) {
+fn record_buffer_hold(source: PooledBufferSource, held_micros: Option<u64>) {
     let metrics = hot_path_allocation_metrics();
+    let shard_idx = BUFFER_HOLD_SHARD_IDX.with(|idx| *idx);
+    let shard = &metrics.hold_shards[shard_idx];
     match source.kind {
         PooledBufferKind::Regular => {
-            metrics
-                .regular_pool_buffer_holds
-                .fetch_add(1, Ordering::Relaxed);
-            metrics
-                .regular_pool_buffer_hold_micros_total
-                .fetch_add(held_micros, Ordering::Relaxed);
-            metrics
-                .regular_pool_buffer_hold_micros_max
-                .fetch_max(held_micros, Ordering::Relaxed);
+            shard.regular_holds.fetch_add(1, Ordering::Relaxed);
+            if let Some(held_micros) = held_micros {
+                shard
+                    .regular_hold_micros_total
+                    .fetch_add(held_micros, Ordering::Relaxed);
+                if held_micros
+                    > metrics
+                        .regular_pool_buffer_hold_micros_max
+                        .load(Ordering::Relaxed)
+                {
+                    metrics
+                        .regular_pool_buffer_hold_micros_max
+                        .fetch_max(held_micros, Ordering::Relaxed);
+                }
+            }
         }
         PooledBufferKind::Capture => {
-            metrics
-                .capture_pool_buffer_holds
-                .fetch_add(1, Ordering::Relaxed);
-            metrics
-                .capture_pool_buffer_hold_micros_total
-                .fetch_add(held_micros, Ordering::Relaxed);
-            metrics
-                .capture_pool_buffer_hold_micros_max
-                .fetch_max(held_micros, Ordering::Relaxed);
+            shard.capture_holds.fetch_add(1, Ordering::Relaxed);
+            if let Some(held_micros) = held_micros {
+                shard
+                    .capture_hold_micros_total
+                    .fetch_add(held_micros, Ordering::Relaxed);
+                if held_micros
+                    > metrics
+                        .capture_pool_buffer_hold_micros_max
+                        .load(Ordering::Relaxed)
+                {
+                    metrics
+                        .capture_pool_buffer_hold_micros_max
+                        .fetch_max(held_micros, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -794,6 +887,20 @@ pub(crate) fn classify_response_write_chunk(bytes: usize) -> (usize, usize, usiz
 #[must_use]
 pub fn hot_path_allocation_metrics_snapshot() -> HotPathAllocationMetricsSnapshot {
     let metrics = hot_path_allocation_metrics();
+    let mut regular_pool_buffer_holds = 0usize;
+    let mut regular_pool_buffer_hold_micros_total = 0u64;
+    let mut capture_pool_buffer_holds = 0usize;
+    let mut capture_pool_buffer_hold_micros_total = 0u64;
+
+    for shard in &metrics.hold_shards {
+        regular_pool_buffer_holds += shard.regular_holds.load(Ordering::Relaxed);
+        regular_pool_buffer_hold_micros_total +=
+            shard.regular_hold_micros_total.load(Ordering::Relaxed);
+        capture_pool_buffer_holds += shard.capture_holds.load(Ordering::Relaxed);
+        capture_pool_buffer_hold_micros_total +=
+            shard.capture_hold_micros_total.load(Ordering::Relaxed);
+    }
+
     HotPathAllocationMetricsSnapshot {
         regular_pool_fallback_allocations: metrics
             .regular_pool_fallback_allocations
@@ -808,17 +915,13 @@ pub fn hot_path_allocation_metrics_snapshot() -> HotPathAllocationMetricsSnapsho
         pending_backend_byte_heap_fallbacks: metrics
             .pending_backend_byte_heap_fallbacks
             .load(Ordering::Relaxed),
-        regular_pool_buffer_holds: metrics.regular_pool_buffer_holds.load(Ordering::Relaxed),
-        regular_pool_buffer_hold_micros_total: metrics
-            .regular_pool_buffer_hold_micros_total
-            .load(Ordering::Relaxed),
+        regular_pool_buffer_holds,
+        regular_pool_buffer_hold_micros_total,
         regular_pool_buffer_hold_micros_max: metrics
             .regular_pool_buffer_hold_micros_max
             .load(Ordering::Relaxed),
-        capture_pool_buffer_holds: metrics.capture_pool_buffer_holds.load(Ordering::Relaxed),
-        capture_pool_buffer_hold_micros_total: metrics
-            .capture_pool_buffer_hold_micros_total
-            .load(Ordering::Relaxed),
+        capture_pool_buffer_holds,
+        capture_pool_buffer_hold_micros_total,
         capture_pool_buffer_hold_micros_max: metrics
             .capture_pool_buffer_hold_micros_max
             .load(Ordering::Relaxed),
@@ -841,23 +944,17 @@ pub fn reset_hot_path_allocation_metrics() {
         .pending_backend_byte_heap_fallbacks
         .store(0, Ordering::Relaxed);
     metrics
-        .regular_pool_buffer_holds
-        .store(0, Ordering::Relaxed);
-    metrics
-        .regular_pool_buffer_hold_micros_total
-        .store(0, Ordering::Relaxed);
-    metrics
         .regular_pool_buffer_hold_micros_max
-        .store(0, Ordering::Relaxed);
-    metrics
-        .capture_pool_buffer_holds
-        .store(0, Ordering::Relaxed);
-    metrics
-        .capture_pool_buffer_hold_micros_total
         .store(0, Ordering::Relaxed);
     metrics
         .capture_pool_buffer_hold_micros_max
         .store(0, Ordering::Relaxed);
+    for shard in &metrics.hold_shards {
+        shard.regular_holds.store(0, Ordering::Relaxed);
+        shard.regular_hold_micros_total.store(0, Ordering::Relaxed);
+        shard.capture_holds.store(0, Ordering::Relaxed);
+        shard.capture_hold_micros_total.store(0, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -1163,23 +1260,18 @@ impl ChunkedResponse {
     }
 }
 
-/// Lock-free buffer pool for reusing large I/O buffers.
+/// Bounded LIFO buffer pool for reusing large I/O buffers.
 ///
-/// Uses bounded `ArrayQueue`s so queue slots are allocated once at startup and
-/// buffer return does not allocate linked queue blocks on the forwarding path.
+/// Uses preallocated `Vec` stacks so recently returned buffers are reused first
+/// (staying hot in L2/L3 cache) and buffer return does not allocate on the
+/// forwarding path.
 #[derive(Debug, Clone)]
 pub struct BufferPool {
-    pool: Arc<ArrayQueue<BytesMut>>,
+    regular: Arc<PoolStorage>,
     buffer_size: BufferSize,
-    max_pool_size: usize,
-    pool_size: Arc<AtomicUsize>,
-    allocated_count: Arc<AtomicUsize>,
     // Capture buffer pool (for accumulating streaming data)
-    capture_pool: Arc<ArrayQueue<BytesMut>>,
+    capture: Arc<PoolStorage>,
     capture_capacity: usize,
-    max_capture_pool_size: usize,
-    capture_pool_size: Arc<AtomicUsize>,
-    capture_allocated_count: Arc<AtomicUsize>,
 }
 
 impl BufferPool {
@@ -1211,12 +1303,12 @@ impl BufferPool {
     ///
     /// # Design Philosophy
     ///
-    /// **Buffer pool queue capacity is allocated once at application boot**. Backing
+    /// **Buffer pool stack capacity is allocated once at application boot**. Backing
     /// buffers are allocated lazily as clients/backend work first need them, then
-    /// returned to the pool for reuse. This is a critical performance
+    /// returned to the pool for LIFO reuse. This is a critical performance
     /// optimization:
     ///
-    /// - **Boot time**: Queue slots only; idle RSS stays small
+    /// - **Boot time**: Stack slots only; idle RSS stays small
     /// - **Warm runtime**: Zero allocations in hot path (acquire/release from pool)
     /// - **Per-connection**: Buffers are borrowed and returned, never owned
     ///
@@ -1228,10 +1320,6 @@ impl BufferPool {
     /// that remain visible through fallback metrics.
     #[must_use]
     pub fn new(buffer_size: BufferSize, max_pool_size: usize) -> Self {
-        let pool = Arc::new(ArrayQueue::new(max_pool_size.max(1)));
-        let pool_size = Arc::new(AtomicUsize::new(0));
-        let allocated_count = Arc::new(AtomicUsize::new(0));
-
         info!(
             "Creating lazy buffer pool for up to {} buffers of {}KB each ({}MB max resident after use)",
             max_pool_size,
@@ -1240,17 +1328,11 @@ impl BufferPool {
         );
 
         Self {
-            pool,
+            regular: Arc::new(PoolStorage::new(max_pool_size)),
             buffer_size,
-            max_pool_size,
-            pool_size,
-            allocated_count,
             // Initialize capture pool as empty (will be configured via with_capture_pool)
-            capture_pool: Arc::new(ArrayQueue::new(1)),
+            capture: Arc::new(PoolStorage::new(0)),
             capture_capacity: 0,
-            max_capture_pool_size: 0,
-            capture_pool_size: Arc::new(AtomicUsize::new(0)),
-            capture_allocated_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1262,10 +1344,6 @@ impl BufferPool {
     /// * `count` - Maximum number of capture buffers to pool
     #[must_use]
     pub fn with_capture_pool(mut self, capacity: usize, count: usize) -> Self {
-        self.capture_pool = Arc::new(ArrayQueue::new(count.max(1)));
-        self.capture_pool_size = Arc::new(AtomicUsize::new(0));
-        self.capture_allocated_count = Arc::new(AtomicUsize::new(0));
-
         info!(
             "Creating lazy capture buffer pool for up to {} buffers of {}KB each ({}MB max resident after use)",
             count,
@@ -1273,8 +1351,8 @@ impl BufferPool {
             (count * capacity) / (1024 * 1024)
         );
 
+        self.capture = Arc::new(PoolStorage::new(count));
         self.capture_capacity = capacity;
-        self.max_capture_pool_size = count;
 
         self
     }
@@ -1296,14 +1374,14 @@ impl BufferPool {
     /// Get the current number of available buffers in the pool
     #[must_use]
     pub fn available_buffers(&self) -> usize {
-        self.pool_size.load(Ordering::Relaxed)
+        self.regular.available()
     }
 
     /// Get the number of buffers currently in use
     #[must_use]
     pub fn buffers_in_use(&self) -> usize {
-        self.allocated_count
-            .load(Ordering::Relaxed)
+        self.regular
+            .allocated()
             .saturating_sub(self.available_buffers())
     }
 
@@ -1312,19 +1390,19 @@ impl BufferPool {
     pub fn stats(&self) -> (usize, usize, usize) {
         let available = self.available_buffers();
         let in_use = self.buffers_in_use();
-        (available, in_use, self.max_pool_size)
+        (available, in_use, self.regular.max_pool_size)
     }
 
-    /// Get a buffer from the pool or create a new one (lock-free)
+    /// Get a buffer from the pool or create a new one.
     ///
     /// Returns a `PooledBuffer` that automatically returns to the pool when dropped.
     ///
     /// # Performance: Warm Zero-Allocation Hot Path
     ///
     /// This method allocates lazily until the pool reaches `max_pool_size`.
-    /// Once buffers have been created and returned, reuse just pops from the
-    /// lock-free queue. This keeps idle RSS low while preserving the warm
-    /// zero-allocation forwarding path.
+    /// Once buffers have been created and returned, reuse pops from the LIFO
+    /// stack. This keeps idle RSS low while preserving the warm zero-allocation
+    /// forwarding path and CPU cache locality.
     ///
     /// Only if the pool is exhausted (all buffers in use) will a new buffer
     /// be allocated. Size the pool appropriately to avoid this fallback.
@@ -1343,81 +1421,42 @@ impl BufferPool {
         PooledBuffer {
             expected_capacity,
             buffer: BufferStorage::new(buffer),
-            pool: Arc::clone(&self.pool),
-            pool_size: Arc::clone(&self.pool_size),
-            allocated_count: Arc::clone(&self.allocated_count),
-            max_pool_size: self.max_pool_size,
+            storage: Arc::clone(&self.regular),
             writable_len: self.buffer_size.get(),
-            acquired_at: Instant::now(),
+            acquired_at: should_sample_buffer_hold_timing().then(Instant::now),
             source: PooledBufferSource::regular(fallback),
             counts_toward_pool,
         }
     }
 
-    fn try_reserve_regular_slot(&self) -> bool {
-        let mut allocated = self.allocated_count.load(Ordering::Relaxed);
-        while allocated < self.max_pool_size {
-            match self.allocated_count.compare_exchange_weak(
-                allocated,
-                allocated + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(new_allocated) => allocated = new_allocated,
-            }
-        }
-        false
-    }
-
-    fn try_reserve_capture_slot(&self) -> bool {
-        let mut allocated = self.capture_allocated_count.load(Ordering::Relaxed);
-        while allocated < self.max_capture_pool_size {
-            match self.capture_allocated_count.compare_exchange_weak(
-                allocated,
-                allocated + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(new_allocated) => allocated = new_allocated,
-            }
-        }
-        false
-    }
-
     fn acquire_now(&self) -> PooledBuffer {
-        self.pool.pop().map_or_else(
-            || {
-                if self.try_reserve_regular_slot() {
-                    return self.wrap_regular_buffer(
-                        Self::create_aligned_buffer(self.buffer_size.get()),
-                        false,
-                        true,
-                    );
-                }
+        if let Some(buffer) = self.regular.pop() {
+            // Buffer from pool is logically empty and has the expected allocation
+            // capacity (enforced on return).
+            debug_assert_eq!(buffer.len(), 0);
+            return self.wrap_regular_buffer(buffer, false, true);
+        }
 
-                hot_path_allocation_metrics()
-                    .regular_pool_fallback_allocations
-                    .fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    max_pool_size = self.max_pool_size,
-                    buffer_size = self.buffer_size.get(),
-                    "Regular buffer pool exhausted; allocating fallback buffer"
-                );
-                self.wrap_regular_buffer(
-                    Self::create_aligned_buffer(self.buffer_size.get()),
-                    true,
-                    false,
-                )
-            },
-            |buffer| {
-                self.pool_size.fetch_sub(1, Ordering::Relaxed);
-                // Buffer from pool is logically empty and has the expected allocation
-                // capacity (enforced on return).
-                debug_assert_eq!(buffer.len(), 0);
-                self.wrap_regular_buffer(buffer, false, true)
-            },
+        if self.regular.try_reserve_slot() {
+            return self.wrap_regular_buffer(
+                Self::create_aligned_buffer(self.buffer_size.get()),
+                false,
+                true,
+            );
+        }
+
+        hot_path_allocation_metrics()
+            .regular_pool_fallback_allocations
+            .fetch_add(1, Ordering::Relaxed);
+        warn!(
+            max_pool_size = self.regular.max_pool_size,
+            buffer_size = self.buffer_size.get(),
+            "Regular buffer pool exhausted; allocating fallback buffer"
+        );
+        self.wrap_regular_buffer(
+            Self::create_aligned_buffer(self.buffer_size.get()),
+            true,
+            false,
         )
     }
 
@@ -1433,16 +1472,12 @@ impl BufferPool {
     /// instead of allocating.
     #[cfg(test)]
     pub(crate) fn try_acquire(&self) -> Option<PooledBuffer> {
-        let buffer = self.pool.pop().map_or_else(
-            || {
-                hot_path_allocation_metrics()
-                    .regular_pool_exhaustions
-                    .fetch_add(1, Ordering::Relaxed);
-                None
-            },
-            Some,
-        )?;
-        self.pool_size.fetch_sub(1, Ordering::Relaxed);
+        let Some(buffer) = self.regular.pop() else {
+            hot_path_allocation_metrics()
+                .regular_pool_exhaustions
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
         debug_assert_eq!(buffer.len(), 0);
         Some(self.wrap_regular_buffer(buffer, false, true))
     }
@@ -1452,27 +1487,33 @@ impl BufferPool {
     /// Returns a `PooledBuffer` backed by a pooled capture buffer.
     /// Used for accumulating streaming data (e.g., caching articles).
     pub(crate) fn acquire_capture_now(&self) -> PooledBuffer {
-        let acquisition = self.capture_pool.pop().map_or_else(
-            || {
-                let capacity = if self.capture_capacity > 0 {
-                    self.capture_capacity
-                } else {
-                    self.buffer_size.get()
-                };
+        let acquisition = if let Some(mut buffer) = self.capture.pop() {
+            // Clear but keep capacity for reuse.
+            buffer.clear();
+            BufferAcquisition {
+                buffer,
+                fallback: false,
+                counts_toward_pool: true,
+            }
+        } else {
+            let capacity = if self.capture_capacity > 0 {
+                self.capture_capacity
+            } else {
+                self.buffer_size.get()
+            };
 
-                if self.try_reserve_capture_slot() {
-                    return BufferAcquisition {
-                        buffer: BytesMut::with_capacity(capacity),
-                        fallback: false,
-                        counts_toward_pool: true,
-                    };
+            if self.capture.try_reserve_slot() {
+                BufferAcquisition {
+                    buffer: BytesMut::with_capacity(capacity),
+                    fallback: false,
+                    counts_toward_pool: true,
                 }
-
+            } else {
                 hot_path_allocation_metrics()
                     .capture_pool_fallback_allocations
                     .fetch_add(1, Ordering::Relaxed);
                 warn!(
-                    max_pool_size = self.max_capture_pool_size,
+                    max_pool_size = self.capture.max_pool_size,
                     capacity, "Capture buffer pool exhausted; allocating fallback buffer"
                 );
                 // Pool exhausted - allocate a visible fallback buffer.
@@ -1481,29 +1522,16 @@ impl BufferPool {
                     fallback: true,
                     counts_toward_pool: false,
                 }
-            },
-            |mut buffer| {
-                self.capture_pool_size.fetch_sub(1, Ordering::Relaxed);
-                // Clear but keep capacity for reuse.
-                buffer.clear();
-                BufferAcquisition {
-                    buffer,
-                    fallback: false,
-                    counts_toward_pool: true,
-                }
-            },
-        );
+            }
+        };
 
         let expected_capacity = acquisition.buffer.capacity();
         PooledBuffer {
             expected_capacity,
             buffer: BufferStorage::new(acquisition.buffer),
-            pool: Arc::clone(&self.capture_pool),
-            pool_size: Arc::clone(&self.capture_pool_size),
-            allocated_count: Arc::clone(&self.capture_allocated_count),
-            max_pool_size: self.max_capture_pool_size,
+            storage: Arc::clone(&self.capture),
             writable_len: 0,
-            acquired_at: Instant::now(),
+            acquired_at: should_sample_buffer_hold_timing().then(Instant::now),
             source: PooledBufferSource::capture(acquisition.fallback),
             counts_toward_pool: acquisition.counts_toward_pool,
         }
@@ -2099,8 +2127,8 @@ mod tests {
     fn test_capture_pool_lazily_allocates_configured_count() {
         let pool = BufferPool::new(BufferSize::try_new(1024).unwrap(), 1).with_capture_pool(8, 4);
 
-        assert_eq!(pool.capture_pool_size.load(Ordering::Relaxed), 0);
-        assert_eq!(pool.capture_allocated_count.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.capture.available(), 0);
+        assert_eq!(pool.capture.allocated(), 0);
 
         let buffers = [
             pool.acquire_capture(),
@@ -2109,12 +2137,12 @@ mod tests {
             pool.acquire_capture(),
         ];
 
-        assert_eq!(pool.capture_pool_size.load(Ordering::Relaxed), 0);
-        assert_eq!(pool.capture_allocated_count.load(Ordering::Relaxed), 4);
+        assert_eq!(pool.capture.available(), 0);
+        assert_eq!(pool.capture.allocated(), 4);
         assert!(buffers.iter().all(|buffer| buffer.capacity() == 8));
         drop(buffers);
 
-        assert_eq!(pool.capture_pool_size.load(Ordering::Relaxed), 4);
+        assert_eq!(pool.capture.available(), 4);
     }
 
     #[test]
@@ -2491,6 +2519,43 @@ mod tests {
         let buffer2 = BufferPool::create_aligned_buffer(8192);
         assert_eq!(buffer2.len(), 0);
         assert_eq!(buffer2.capacity() % 4096, 0);
+    }
+
+    #[test]
+    fn test_buffer_pool_recycles_lifo_order() {
+        let pool =
+            BufferPool::new(BufferSize::try_new(4096).unwrap(), 4).with_capture_pool(4096, 4);
+
+        let buf_a = pool.acquire();
+        let buf_b = pool.acquire();
+        let ptr_a = buf_a.allocation_ptr();
+        let ptr_b = buf_b.allocation_ptr();
+        assert_ne!(ptr_a, ptr_b);
+
+        drop(buf_a);
+        drop(buf_b);
+
+        let reacquired_first = pool.acquire();
+        assert_eq!(reacquired_first.allocation_ptr(), ptr_b);
+        let reacquired_second = pool.acquire();
+        assert_eq!(reacquired_second.allocation_ptr(), ptr_a);
+
+        drop(reacquired_first);
+        drop(reacquired_second);
+
+        let cap_a = pool.acquire_capture();
+        let cap_b = pool.acquire_capture();
+        let cap_ptr_a = cap_a.allocation_ptr();
+        let cap_ptr_b = cap_b.allocation_ptr();
+        assert_ne!(cap_ptr_a, cap_ptr_b);
+
+        drop(cap_a);
+        drop(cap_b);
+
+        let cap_first = pool.acquire_capture();
+        assert_eq!(cap_first.allocation_ptr(), cap_ptr_b);
+        let cap_second = pool.acquire_capture();
+        assert_eq!(cap_second.allocation_ptr(), cap_ptr_a);
     }
 }
 

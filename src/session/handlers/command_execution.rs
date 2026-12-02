@@ -20,17 +20,24 @@ use crate::session::{ClientSession, backend};
 use crate::types::{BackendId, BackendToClientBytes, ClientToBackendBytes};
 use anyhow::Result;
 use futures::stream::{FuturesUnordered, StreamExt};
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{debug, trace, warn};
 
 const BACKEND_TIMING_SAMPLE_MASK: u64 = 0x0f;
-static BACKEND_TIMING_SAMPLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static BACKEND_TIMING_SAMPLE_COUNTER: Cell<u64> = const { Cell::new(0) };
+}
 
 #[inline]
 pub(crate) fn should_sample_backend_timing() -> bool {
-    BACKEND_TIMING_SAMPLE_COUNTER.fetch_add(1, Ordering::Relaxed) & BACKEND_TIMING_SAMPLE_MASK == 0
+    BACKEND_TIMING_SAMPLE_COUNTER.with(|counter| {
+        let current = counter.get();
+        counter.set(current.wrapping_add(1));
+        current & BACKEND_TIMING_SAMPLE_MASK == 0
+    })
 }
 
 /// Result of attempting to execute a routed lookup on one backend.
@@ -1728,7 +1735,10 @@ impl ClientSession {
         }
     }
 
-    /// Record response metrics (errors, article sizes, command execution)
+    /// Record response metrics (errors, article sizes, transfer bytes).
+    ///
+    /// Command counts are already recorded when the request is dispatched to the
+    /// backend, so this records only outcome-specific metrics and byte totals.
     fn record_response_metrics(
         &self,
         backend_id: crate::types::BackendId,
@@ -1737,8 +1747,6 @@ impl ClientSession {
         cmd_bytes: u64,
         resp_bytes: u64,
     ) {
-        use crate::types::MetricsBytes;
-
         match determine_metrics_action_for_request(request, status_code) {
             MetricsAction::Error4xx => self.metrics.record_error_4xx(backend_id),
             MetricsAction::Error5xx => self.metrics.record_error_5xx(backend_id),
@@ -1746,14 +1754,10 @@ impl ClientSession {
             MetricsAction::None => {}
         }
 
-        let cmd_bytes_metric = MetricsBytes::new(cmd_bytes);
-        let resp_bytes_metric = MetricsBytes::new(resp_bytes);
-        let _ =
-            self.metrics
-                .record_command_execution(backend_id, cmd_bytes_metric, resp_bytes_metric);
-        self.metrics.user_bytes_sent(self.username(), cmd_bytes);
         self.metrics
-            .user_bytes_received(self.username(), resp_bytes);
+            .record_backend_transfer_bytes(backend_id, cmd_bytes, resp_bytes);
+        self.metrics
+            .user_bytes_transferred(self.username(), cmd_bytes, resp_bytes);
     }
 }
 
@@ -3706,5 +3710,74 @@ mod tests {
             2,
             "340 direct STAT probe must retire the connection"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_article_execution_counts_command_once_and_records_user_bytes() {
+        const RESPONSE: &[u8] = b"222 0 <once@example.com> body follows\r\npayload\r\n.\r\n";
+        let (port, article_commands) = spawn_article_response_server(RESPONSE).await;
+
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(2)
+            .build()
+            .unwrap();
+        let router = router_with_backend(provider);
+
+        let mut request = request_context(b"BODY <once@example.com>\r\n");
+        let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
+        let mut availability = ArticleAvailability::new();
+        let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+        let mut backend_connection = None;
+        let mut unavailable_backends = SuppressedBackends::empty();
+        let mut state = ArticleAttemptState {
+            availability: &mut availability,
+            client_to_backend_bytes: &mut client_to_backend_bytes,
+            backend_connection: &mut backend_connection,
+            unavailable_backends: &mut unavailable_backends,
+        };
+
+        let result = session
+            .try_backend_for_article(&router, &mut request, &mut client_writer, &mut state, false)
+            .await
+            .unwrap();
+        assert!(matches!(result, BackendAttemptResult::Success));
+        assert_eq!(article_commands.load(Ordering::SeqCst), 1);
+        finalize_backend_connection(&mut backend_connection);
+
+        let snapshot = session.metrics.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].total_commands.get(), 1);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_sent.as_u64(),
+            b"BODY <once@example.com>\r\n".len() as u64
+        );
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            RESPONSE.len() as u64
+        );
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(anon.total_commands.get(), 1);
+        assert_eq!(
+            anon.bytes_sent.as_u64(),
+            b"BODY <once@example.com>\r\n".len() as u64
+        );
+        assert_eq!(anon.bytes_received.as_u64(), RESPONSE.len() as u64);
+    }
+
+    #[test]
+    fn backend_timing_sampling_is_thread_local() {
+        // Align this thread onto a sample boundary, then verify the next call does not sample.
+        while !super::should_sample_backend_timing() {}
+        assert!(!super::should_sample_backend_timing());
+
+        // A freshly spawned thread always starts with its own counter at 0.
+        let first_on_new_thread = std::thread::spawn(super::should_sample_backend_timing)
+            .join()
+            .unwrap();
+        assert!(first_on_new_thread);
     }
 }

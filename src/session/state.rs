@@ -162,13 +162,9 @@ impl SessionLoopState {
             .as_u64()
             .saturating_sub(self.last_reported_b2c.as_u64());
 
-        if delta_c2b > 0 {
-            metrics.record_client_to_backend_bytes_for(backend_id, delta_c2b);
-            metrics.user_bytes_sent(username, delta_c2b);
-        }
-        if delta_b2c > 0 {
-            metrics.record_backend_to_client_bytes_for(backend_id, delta_b2c);
-            metrics.user_bytes_received(username, delta_b2c);
+        if delta_c2b > 0 || delta_b2c > 0 {
+            metrics.record_backend_transfer_bytes(backend_id, delta_c2b, delta_b2c);
+            metrics.user_bytes_transferred(username, delta_c2b, delta_b2c);
         }
 
         self.last_reported_c2b = self.client_to_backend;
