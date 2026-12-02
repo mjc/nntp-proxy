@@ -71,15 +71,12 @@ impl StatefulBackendLease {
         (self.connection, self.backend_id, self._pending_command)
     }
 
-    fn finalize(
-        self,
-        disposition: crate::session::handlers::stateful::StatefulConnectionDisposition,
-    ) {
+    fn finalize(self, disposition: crate::pool::StatefulExitDisposition) {
         match disposition {
-            crate::session::handlers::stateful::StatefulConnectionDisposition::RetireClient => {
+            crate::pool::StatefulExitDisposition::RetireClient => {
                 self.connection.fail_client();
             }
-            crate::session::handlers::stateful::StatefulConnectionDisposition::RetireBackend => {
+            crate::pool::StatefulExitDisposition::RetireBackend => {
                 self.connection.fail_backend();
             }
         }
@@ -199,9 +196,7 @@ impl ClientSession {
             .await
             .context("Failed to send initial request to backend")
         {
-            backend.finalize(
-                crate::session::handlers::stateful::StatefulConnectionDisposition::RetireBackend,
-            );
+            backend.finalize(crate::pool::StatefulExitDisposition::RetireBackend);
             return Err(crate::session::SessionError::from(error));
         }
 
@@ -218,9 +213,7 @@ impl ClientSession {
         match self.mode_state.switch_to_stateful() {
             crate::session::ModeTransition::Switched => {}
             transition => {
-                backend.finalize(
-                    crate::session::handlers::stateful::StatefulConnectionDisposition::RetireBackend,
-                );
+                backend.finalize(crate::pool::StatefulExitDisposition::RetireBackend);
                 return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
                     "stateful handoff entered from invalid mode: {transition:?}"
                 )));

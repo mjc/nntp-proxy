@@ -10,13 +10,10 @@
 //! - Compile-time const assertions on timeout values
 //! - Type-level guarantees preventing timeout loops
 
-use std::sync::Arc;
-
 use crate::constants::pool::HEALTH_CHECK_TIMEOUT;
 use crate::pool::deadpool_connection::PooledConnection;
-use crate::pool::provider::{
-    DeadpoolConnectionProvider, ReclaimError, StatefulExitDisposition, StatefulLoanSlot,
-};
+use crate::pool::provider::DeadpoolConnectionProvider;
+use crate::pool::stateful_loan::BorrowedStatefulGuard;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // COMPILE-TIME SAFEGUARDS: Connection Hold Time Limits
@@ -86,10 +83,9 @@ pub struct ConnectionGuard {
     origin: ConnectionOrigin,
 }
 
-#[derive(Clone)]
 enum ConnectionOrigin {
     Pool,
-    BorrowedStateful(Arc<StatefulLoanSlot>),
+    BorrowedStateful(BorrowedStatefulGuard),
 }
 
 /// A checked-out connection that has not started protocol I/O.
@@ -115,18 +111,9 @@ pub(crate) struct ReusableConnection {
     _connection: Option<PooledConnection>,
 }
 
-/// Stateful session owner handle for a dedicated backend connection that can
-/// be lent to cursor-preserving pooled requests while idle.
-pub(crate) struct StatefulConnectionSession {
-    conn: Option<ConnectionGuard>,
-    slot: Arc<StatefulLoanSlot>,
-    provider: DeadpoolConnectionProvider,
-    finished: bool,
-}
-
 impl ConnectionGuard {
     /// Release an idle checkout without starting an exchange.
-    fn release_idle(mut self) {
+    pub(crate) fn release_idle(mut self) {
         assert_eq!(
             self.phase,
             ConnectionPhase::Idle,
@@ -135,19 +122,8 @@ impl ConnectionGuard {
         let conn = self.conn.take().expect("ConnectionGuard already consumed");
         match std::mem::replace(&mut self.origin, ConnectionOrigin::Pool) {
             ConnectionOrigin::Pool => drop(conn),
-            ConnectionOrigin::BorrowedStateful(slot) => {
-                slot.return_borrowed(conn, &self.provider);
-            }
+            ConnectionOrigin::BorrowedStateful(borrowed) => borrowed.return_borrowed(conn),
         }
-    }
-
-    /// Release an untouched borrowed stateful connection back to its parked owner.
-    pub(crate) fn release_unused_borrowed_stateful(self) {
-        assert!(
-            self.is_borrowed_stateful(),
-            "release_unused_borrowed_stateful() requires a borrowed stateful connection"
-        );
-        self.release_idle();
     }
 
     /// Return connection to pool after a successful exchange.
@@ -177,8 +153,8 @@ impl ConnectionGuard {
             ConnectionOrigin::Pool => ReusableConnection {
                 _connection: Some(conn),
             },
-            ConnectionOrigin::BorrowedStateful(slot) => {
-                slot.return_borrowed(conn, &self.provider);
+            ConnectionOrigin::BorrowedStateful(borrowed) => {
+                borrowed.return_borrowed(conn);
                 ReusableConnection { _connection: None }
             }
         }
@@ -197,10 +173,10 @@ impl ConnectionGuard {
             .conn
             .take()
             .expect("ConnectionGuard::fail_client() called on consumed guard");
-        if let ConnectionOrigin::BorrowedStateful(slot) =
+        if let ConnectionOrigin::BorrowedStateful(borrowed) =
             std::mem::replace(&mut self.origin, ConnectionOrigin::Pool)
         {
-            slot.retire_borrowed();
+            borrowed.retire();
         }
         self.provider.remove_without_cooldown(conn);
     }
@@ -219,10 +195,10 @@ impl ConnectionGuard {
             .conn
             .take()
             .expect("ConnectionGuard::fail_backend() called on consumed guard");
-        if let ConnectionOrigin::BorrowedStateful(slot) =
+        if let ConnectionOrigin::BorrowedStateful(borrowed) =
             std::mem::replace(&mut self.origin, ConnectionOrigin::Pool)
         {
-            slot.retire_borrowed();
+            borrowed.retire();
         }
         self.provider.remove_with_cooldown(conn);
     }
@@ -235,21 +211,17 @@ impl ConnectionGuard {
         }
     }
 
-    #[must_use]
-    pub(crate) const fn allows_batch_reuse(&self) -> bool {
-        match self.origin {
-            ConnectionOrigin::Pool => true,
-            ConnectionOrigin::BorrowedStateful(_) => false,
-        }
-    }
-
     pub(crate) fn mark_response_complete_if_in_flight(&mut self) {
         if let ConnectionPhase::InFlight = self.phase {
             self.phase = ConnectionPhase::Complete;
         }
     }
 
-    fn into_parked_stateful_connection(mut self) -> PooledConnection {
+    pub(super) const fn provider(&self) -> &DeadpoolConnectionProvider {
+        &self.provider
+    }
+
+    pub(super) fn into_parked_stateful_connection(mut self) -> PooledConnection {
         assert!(
             !self.is_borrowed_stateful(),
             "cannot park a borrowed stateful connection as an owner"
@@ -270,7 +242,7 @@ impl ConnectionGuard {
             .expect("ConnectionGuard already consumed before parking")
     }
 
-    pub(crate) fn from_reclaimed_stateful(
+    pub(super) fn from_reclaimed_stateful(
         conn: PooledConnection,
         provider: DeadpoolConnectionProvider,
     ) -> Self {
@@ -394,14 +366,14 @@ impl IdleConnection {
     pub(crate) const fn new_borrowed_stateful(
         conn: PooledConnection,
         provider: DeadpoolConnectionProvider,
-        slot: Arc<StatefulLoanSlot>,
+        borrowed: BorrowedStatefulGuard,
     ) -> Self {
         Self {
             guard: ConnectionGuard {
                 conn: Some(conn),
                 provider,
                 phase: ConnectionPhase::Idle,
-                origin: ConnectionOrigin::BorrowedStateful(slot),
+                origin: ConnectionOrigin::BorrowedStateful(borrowed),
             },
         }
     }
@@ -417,99 +389,16 @@ impl IdleConnection {
     }
 }
 
-impl StatefulConnectionSession {
-    pub(crate) fn new(conn: ConnectionGuard) -> Self {
-        let provider = conn.provider.clone();
-        let slot = Arc::new(StatefulLoanSlot::new_active());
-        Self {
-            conn: Some(conn),
-            slot,
-            provider,
-            finished: false,
-        }
-    }
-
-    pub(crate) fn stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {
-        self.conn
-            .as_mut()
-            .expect("stateful session must hold active connection when accessing stream")
-            .stream_mut()
-    }
-
-    pub(crate) fn can_park(&self) -> bool {
-        self.conn
-            .as_ref()
-            .is_some_and(|conn| conn.pending_bytes_len() == 0)
-    }
-
-    pub(crate) fn park(&mut self) {
-        let mut conn = self
-            .conn
-            .take()
-            .expect("stateful session must hold active connection before parking");
-        conn.mark_response_complete_if_in_flight();
-        let pooled = conn.into_parked_stateful_connection();
-        self.slot.park(pooled, &self.provider);
-    }
-
-    pub(crate) fn wait_for_retirement(
-        &self,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let slot = Arc::clone(&self.slot);
-        let provider = self.provider.clone();
-        async move {
-            slot.wait_for_retirement(&provider).await;
-        }
-    }
-
-    pub(crate) async fn reclaim(&mut self) -> Result<(), ReclaimError> {
-        let pooled = self.slot.reclaim(&self.provider).await?;
-        self.conn = Some(ConnectionGuard::from_reclaimed_stateful(
-            pooled,
-            self.provider.clone(),
-        ));
-        Ok(())
-    }
-
-    pub(crate) fn finish(mut self, disposition: StatefulExitDisposition) {
-        self.finished = true;
-        if let Some(conn) = self.conn.take() {
-            self.provider.remove_stateful_loan_slot(&self.slot);
-            match disposition {
-                StatefulExitDisposition::RetireClient => conn.fail_client(),
-                StatefulExitDisposition::RetireBackend => conn.fail_backend(),
-            }
-        } else {
-            self.slot.release_on_owner_exit(&self.provider, disposition);
-        }
-    }
-}
-
-impl Drop for StatefulConnectionSession {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        if let Some(conn) = self.conn.take() {
-            self.provider.remove_stateful_loan_slot(&self.slot);
-            conn.fail_backend();
-        } else {
-            self.slot
-                .release_on_owner_exit(&self.provider, StatefulExitDisposition::RetireBackend);
-        }
-    }
-}
-
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         // Cancellation can drop an exchange between reads. Cleanup must run
         // in debug builds too; panicking here would drop the pool object
         // normally and return an unfinished connection to the pool.
         if let Some(conn) = self.conn.take() {
-            if let ConnectionOrigin::BorrowedStateful(slot) =
+            if let ConnectionOrigin::BorrowedStateful(borrowed) =
                 std::mem::replace(&mut self.origin, ConnectionOrigin::Pool)
             {
-                slot.retire_borrowed();
+                borrowed.retire();
             }
             tracing::debug!(
                 connection_type = conn.connection_type(),
@@ -851,7 +740,7 @@ mod tests {
 
     #[tokio::test]
     async fn parked_stateful_connection_lends_for_cursor_preserving_request_and_reclaims() {
-        use super::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
         use crate::protocol::RequestContext;
 
         let (port, accept_count) = spawn_greeting_server().await;
@@ -882,7 +771,6 @@ mod tests {
             .unwrap()
             .activate();
         assert!(borrowed.is_borrowed_stateful());
-        assert!(!borrowed.allows_batch_reuse());
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
 
         borrowed.stream_mut().write_all(b"DATE\r\n").await.unwrap();
@@ -910,7 +798,7 @@ mod tests {
 
     #[tokio::test]
     async fn parked_stateful_connection_not_borrowed_for_non_cursor_preserving_request() {
-        use super::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
         use crate::protocol::RequestContext;
 
         let (port, accept_count) = spawn_greeting_server().await;
@@ -944,8 +832,7 @@ mod tests {
 
     #[tokio::test]
     async fn borrowed_stateful_failure_retires_slot_and_wakes_owner() {
-        use super::StatefulConnectionSession;
-        use crate::pool::ReclaimError;
+        use crate::pool::{ReclaimError, StatefulConnectionSession};
         use crate::protocol::RequestContext;
 
         let (port, accept_count) = spawn_greeting_server().await;
@@ -981,7 +868,7 @@ mod tests {
 
     #[tokio::test]
     async fn stateful_exit_while_borrowed_defers_retirement_until_borrower_finishes() {
-        use super::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
         use crate::protocol::RequestContext;
 
         let (port, accept_count) = spawn_greeting_server().await;
@@ -1024,7 +911,7 @@ mod tests {
 
     #[tokio::test]
     async fn parked_stateful_connection_does_not_spin_when_spare_capacity_is_connecting() {
-        use super::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
         use crate::protocol::RequestContext;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1087,8 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn parked_stateful_reclaim_detects_idle_backend_close() {
-        use super::StatefulConnectionSession;
-        use crate::pool::ReclaimError;
+        use crate::pool::{ReclaimError, StatefulConnectionSession};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1150,7 +1036,7 @@ mod tests {
 
     #[tokio::test]
     async fn closed_pool_rejects_new_stateful_loans() {
-        use super::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
         use crate::protocol::RequestContext;
 
         let (port, _accept_count) = spawn_greeting_server().await;

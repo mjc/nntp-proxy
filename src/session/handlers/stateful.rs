@@ -3,6 +3,7 @@
 //! Bidirectional proxy: each client gets a dedicated backend connection.
 
 use crate::command::{AuthenticationAccess, CommandHandler, CommandPlan, RejectResponse};
+use crate::pool::StatefulExitDisposition;
 use crate::protocol::{RequestContext, RequestKind, RequestRouteClass};
 use crate::session::state::StatefulReadMode;
 use crate::session::{ClientSession, common};
@@ -16,50 +17,35 @@ use crate::constants::buffer::READER_CAPACITY;
 
 const MAX_UPSTREAM_PIPELINE_DEPTH: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) enum StatefulConnectionDisposition {
-    RetireClient,
-    RetireBackend,
-}
-
-impl StatefulConnectionDisposition {
-    const fn into_pool_disposition(self) -> crate::pool::StatefulExitDisposition {
-        match self {
-            Self::RetireClient => crate::pool::StatefulExitDisposition::RetireClient,
-            Self::RetireBackend => crate::pool::StatefulExitDisposition::RetireBackend,
-        }
-    }
-}
-
 #[cfg(test)]
 #[must_use]
 pub(in crate::session) struct StatefulLoopResult {
     metrics: TransferMetrics,
-    disposition: StatefulConnectionDisposition,
+    disposition: StatefulExitDisposition,
 }
 
 #[derive(Debug)]
 pub(in crate::session) struct StatefulLoopError {
     source: anyhow::Error,
-    disposition: StatefulConnectionDisposition,
+    disposition: StatefulExitDisposition,
 }
 
 impl StatefulLoopError {
     fn client(source: anyhow::Error) -> Self {
         Self {
             source,
-            disposition: StatefulConnectionDisposition::RetireClient,
+            disposition: StatefulExitDisposition::RetireClient,
         }
     }
 
     fn backend(source: anyhow::Error) -> Self {
         Self {
             source,
-            disposition: StatefulConnectionDisposition::RetireBackend,
+            disposition: StatefulExitDisposition::RetireBackend,
         }
     }
 
-    pub(in crate::session) const fn disposition(&self) -> StatefulConnectionDisposition {
+    pub(in crate::session) const fn disposition(&self) -> StatefulExitDisposition {
         self.disposition
     }
 
@@ -82,14 +68,14 @@ impl std::error::Error for StatefulLoopError {
 
 #[cfg(test)]
 impl StatefulLoopResult {
-    fn new(metrics: TransferMetrics, disposition: StatefulConnectionDisposition) -> Self {
+    fn new(metrics: TransferMetrics, disposition: StatefulExitDisposition) -> Self {
         Self {
             metrics,
             disposition,
         }
     }
 
-    pub(in crate::session) const fn disposition(&self) -> StatefulConnectionDisposition {
+    pub(in crate::session) const fn disposition(&self) -> StatefulExitDisposition {
         self.disposition
     }
 }
@@ -119,13 +105,13 @@ enum StatefulSessionExit {
 }
 
 impl StatefulSessionExit {
-    fn disposition(self) -> StatefulConnectionDisposition {
+    const fn disposition(self) -> StatefulExitDisposition {
         match self {
             Self::ClientDisconnected | Self::ClientReadError | Self::ClientRequestedQuit => {
-                StatefulConnectionDisposition::RetireClient
+                StatefulExitDisposition::RetireClient
             }
             Self::BackendDisconnected | Self::BackendReadError => {
-                StatefulConnectionDisposition::RetireBackend
+                StatefulExitDisposition::RetireBackend
             }
         }
     }
@@ -282,6 +268,13 @@ fn classify_authenticated_stateful_action(
     }
 }
 
+enum NextStatefulCommand {
+    Forward,
+    Handled,
+    Quit,
+    Exit(StatefulSessionExit),
+}
+
 enum ActiveBurstExit {
     Idle,
     SessionExit(StatefulSessionExit),
@@ -298,6 +291,85 @@ struct ActiveBurstState<'a, R, W> {
 }
 
 impl ClientSession {
+    fn maybe_flush_stateful_metrics(
+        &self,
+        state: &mut crate::session::state::SessionLoopState,
+        backend_id: crate::types::BackendId,
+    ) {
+        if state.check_and_maybe_flush_metrics() {
+            state.flush_byte_deltas(&self.metrics, backend_id, self.username());
+        }
+    }
+
+    async fn dispatch_stateful_client_line<W>(
+        &self,
+        line_result: std::io::Result<StatefulClientLine>,
+        command_reader: &mut StatefulCommandReader,
+        client_write: &mut W,
+        state: &mut crate::session::state::SessionLoopState,
+        quit_state: &mut QuitState,
+    ) -> std::result::Result<NextStatefulCommand, StatefulLoopError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        match line_result {
+            Ok(StatefulClientLine::Eof) => Ok(NextStatefulCommand::Exit(
+                StatefulSessionExit::ClientDisconnected,
+            )),
+            Ok(line @ (StatefulClientLine::Oversized | StatefulClientLine::Invalid)) => {
+                let reply = match line {
+                    StatefulClientLine::Oversized => crate::protocol::COMMAND_TOO_LONG,
+                    _ => crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE,
+                };
+                Self::deliver_local_stateful_reply(reply, client_write, state).await?;
+                Ok(NextStatefulCommand::Handled)
+            }
+            Ok(StatefulClientLine::Ready) => {
+                let request = command_reader
+                    .take_request()
+                    .expect("ready command should have parsed request");
+                state.auth_access = self.authentication_access(state.auth_access);
+                if state.auth_access.can_access_backend() {
+                    match classify_authenticated_stateful_action(&request, state.auth_access) {
+                        AuthenticatedStatefulAction::Forward => {
+                            command_reader.parsed_request = Some(request);
+                            Ok(NextStatefulCommand::Forward)
+                        }
+                        AuthenticatedStatefulAction::Local(action) => {
+                            Self::deliver_local_stateful_reply(
+                                action.response_bytes(),
+                                client_write,
+                                state,
+                            )
+                            .await?;
+                            Ok(NextStatefulCommand::Handled)
+                        }
+                        AuthenticatedStatefulAction::Quit => {
+                            Self::deliver_local_stateful_reply(
+                                crate::protocol::CONNECTION_CLOSING,
+                                client_write,
+                                state,
+                            )
+                            .await?;
+                            *quit_state = QuitState::Requested;
+                            Ok(NextStatefulCommand::Quit)
+                        }
+                    }
+                } else {
+                    self.handle_unauthenticated_stateful_request(&request, client_write, state)
+                        .await?;
+                    Ok(NextStatefulCommand::Handled)
+                }
+            }
+            Err(e) => {
+                warn!(client = %self.client_addr, error = %e, "Client read error");
+                Ok(NextStatefulCommand::Exit(
+                    StatefulSessionExit::ClientReadError,
+                ))
+            }
+        }
+    }
+
     async fn deliver_local_stateful_reply<W>(
         reply: &'static [u8],
         client_write: &mut W,
@@ -337,36 +409,6 @@ impl ClientSession {
         state.add_client_to_backend(request.request_wire_len().get());
         state.mark_backend_request_sent(request.kind());
         Ok(())
-    }
-
-    async fn handle_authenticated_stateful_request<W, BW>(
-        &self,
-        request: &RequestContext,
-        client_write: &mut W,
-        backend_write: &mut BW,
-        state: &mut crate::session::state::SessionLoopState,
-        quit_state: &mut QuitState,
-    ) -> std::result::Result<bool, StatefulLoopError>
-    where
-        W: tokio::io::AsyncWrite + Unpin,
-        BW: tokio::io::AsyncWrite + Unpin,
-    {
-        match classify_authenticated_stateful_action(request, state.auth_access) {
-            AuthenticatedStatefulAction::Forward => {
-                Self::forward_stateful_request(request, backend_write, state).await?;
-                Ok(true)
-            }
-            AuthenticatedStatefulAction::Local(action) => {
-                Self::deliver_local_stateful_reply(action.response_bytes(), client_write, state)
-                    .await?;
-                Ok(false)
-            }
-            AuthenticatedStatefulAction::Quit => {
-                state.push_deferred_reply(crate::protocol::CONNECTION_CLOSING);
-                *quit_state = QuitState::Requested;
-                Ok(false)
-            }
-        }
     }
 
     async fn handle_unauthenticated_stateful_request<W>(
@@ -518,85 +560,33 @@ impl ClientSession {
                     Forward,
                     Exit(StatefulSessionExit),
                 }
-                let mut ready_request: Option<RequestContext> = None;
                 let action = loop {
-                    if state.check_and_maybe_flush_metrics() {
-                        state.flush_byte_deltas(&self.metrics, backend_id, self.username());
-                    }
+                    self.maybe_flush_stateful_metrics(&mut state, backend_id);
                     tokio::select! {
                         result = command_reader.read_next(&mut client_reader) => {
-                            match result {
-                                Ok(StatefulClientLine::Eof) => {
-                                    break Ok(ParkedAction::Exit(StatefulSessionExit::ClientDisconnected));
+                            match self
+                                .dispatch_stateful_client_line(
+                                    result,
+                                    &mut command_reader,
+                                    &mut client_write,
+                                    &mut state,
+                                    &mut quit_state,
+                                )
+                                .await
+                            {
+                                Ok(NextStatefulCommand::Forward) => {
+                                    break Ok(ParkedAction::Forward);
                                 }
-                                Ok(line @ (StatefulClientLine::Oversized | StatefulClientLine::Invalid)) => {
-                                    let reply = match line {
-                                        StatefulClientLine::Oversized => crate::protocol::COMMAND_TOO_LONG,
-                                        _ => crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE,
-                                    };
-                                    if let Err(err) = Self::deliver_local_stateful_reply(
-                                        reply,
-                                        &mut client_write,
-                                        &mut state,
-                                    ).await {
-                                        break Err(err);
-                                    }
-                                    continue;
+                                Ok(NextStatefulCommand::Handled) => continue,
+                                Ok(NextStatefulCommand::Quit) => {
+                                    break Ok(ParkedAction::Exit(
+                                        StatefulSessionExit::ClientRequestedQuit,
+                                    ));
                                 }
-                                Ok(StatefulClientLine::Ready) => {
-                                    let request = command_reader
-                                        .take_request()
-                                        .expect("ready command should have parsed request");
-                                    state.auth_access = self.authentication_access(state.auth_access);
-                                    if state.auth_access.can_access_backend() {
-                                        match classify_authenticated_stateful_action(&request, state.auth_access) {
-                                            AuthenticatedStatefulAction::Forward => {
-                                                ready_request = Some(request);
-                                                break Ok(ParkedAction::Forward);
-                                            }
-                                            AuthenticatedStatefulAction::Local(action) => {
-                                                if let Err(err) = Self::deliver_local_stateful_reply(
-                                                    action.response_bytes(),
-                                                    &mut client_write,
-                                                    &mut state,
-                                                ).await {
-                                                    break Err(err);
-                                                }
-                                                continue;
-                                            }
-                                            AuthenticatedStatefulAction::Quit => {
-                                                if let Err(err) = Self::deliver_local_stateful_reply(
-                                                    crate::protocol::CONNECTION_CLOSING,
-                                                    &mut client_write,
-                                                    &mut state,
-                                                )
-                                                .await
-                                                {
-                                                    break Err(err);
-                                                }
-                                                break Ok(ParkedAction::Exit(
-                                                    StatefulSessionExit::ClientRequestedQuit,
-                                                ));
-                                            }
-                                        }
-                                    } else {
-                                        if let Err(err) = self
-                                            .handle_unauthenticated_stateful_request(
-                                                &request,
-                                                &mut client_write,
-                                                &mut state,
-                                            )
-                                            .await
-                                        {
-                                            break Err(err);
-                                        }
-                                        continue;
-                                    }
+                                Ok(NextStatefulCommand::Exit(exit)) => {
+                                    break Ok(ParkedAction::Exit(exit));
                                 }
-                                Err(e) => {
-                                    warn!(client = %self.client_addr, error = %e, "Client read error");
-                                    break Ok(ParkedAction::Exit(StatefulSessionExit::ClientReadError));
-                                }
+                                Err(err) => break Err(err),
                             }
                         }
                         () = session_conn.wait_for_retirement() => {
@@ -609,7 +599,7 @@ impl ClientSession {
                     Ok(ParkedAction::Exit(exit)) => break Ok(exit),
                     Ok(ParkedAction::Forward) => match session_conn.reclaim().await {
                         Ok(()) => {
-                            pending_forward = ready_request;
+                            pending_forward = command_reader.take_request();
                         }
                         Err(crate::pool::ReclaimError::Retired) => {
                             break Ok(StatefulSessionExit::BackendDisconnected);
@@ -647,11 +637,11 @@ impl ClientSession {
 
         match loop_result {
             Ok(exit) => {
-                session_conn.finish(exit.disposition().into_pool_disposition());
+                session_conn.finish(exit.disposition());
                 Ok(state.into_metrics())
             }
             Err(error) => {
-                session_conn.finish(error.disposition().into_pool_disposition());
+                session_conn.finish(error.disposition());
                 Err(error)
             }
         }
@@ -741,9 +731,7 @@ impl ClientSession {
 
         loop {
             // Periodic metrics flush
-            if state.check_and_maybe_flush_metrics() {
-                state.flush_byte_deltas(&self.metrics, backend_id, self.username());
-            }
+            self.maybe_flush_stateful_metrics(state, backend_id);
 
             let replies = state.take_ready_deferred_replies();
             if replies.is_empty()
@@ -831,61 +819,34 @@ impl ClientSession {
             tokio::select! {
                 // Client → Backend
                 result = command_reader.read_next(client_reader) => {
-                    match result {
-                        Ok(StatefulClientLine::Eof) => {
-                            return Ok(ActiveBurstExit::SessionExit(
-                                StatefulSessionExit::ClientDisconnected,
-                            ));
-                        }
-                        Ok(line @ (StatefulClientLine::Oversized | StatefulClientLine::Invalid)) => {
-                            let reply = match line {
-                                StatefulClientLine::Oversized => crate::protocol::COMMAND_TOO_LONG,
-                                _ => crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE,
-                            };
-                            state.push_deferred_reply(reply);
-                            continue;
-                        }
-                        Ok(StatefulClientLine::Ready) => {
+                    match self
+                        .dispatch_stateful_client_line(
+                            result,
+                            command_reader,
+                            client_write,
+                            state,
+                            quit_state,
+                        )
+                        .await?
+                    {
+                        NextStatefulCommand::Forward => {
                             let request = command_reader
                                 .take_request()
-                                .expect("ready command should have parsed request");
-                            state.auth_access = self.authentication_access(state.auth_access);
-
-                            if state.auth_access.can_access_backend() {
-                                let forwarded = self
-                                    .handle_authenticated_stateful_request(
-                                        &request,
-                                        client_write,
-                                        backend_write,
-                                        state,
-                                        quit_state,
-                                    )
-                                    .await?;
-                                if forwarded {
-                                    pending_backend_writes =
-                                        pending_backend_writes.saturating_add(1);
-                                    if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH {
-                                        backend_write
-                                            .flush()
-                                            .await
-                                            .map_err(|error| StatefulLoopError::backend(error.into()))?;
-                                        pending_backend_writes = 0;
-                                    }
-                                }
-                            } else {
-                                self.handle_unauthenticated_stateful_request(
-                                    &request,
-                                    client_write,
-                                    state,
-                                )
+                                .expect("forward command should have parsed request");
+                            Self::forward_stateful_request(&request, backend_write, state)
                                 .await?;
+                            pending_backend_writes = pending_backend_writes.saturating_add(1);
+                            if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH {
+                                backend_write
+                                    .flush()
+                                    .await
+                                    .map_err(|error| StatefulLoopError::backend(error.into()))?;
+                                pending_backend_writes = 0;
                             }
                         }
-                        Err(e) => {
-                            warn!(client = %self.client_addr, error = %e, "Client read error");
-                            return Ok(ActiveBurstExit::SessionExit(
-                                StatefulSessionExit::ClientReadError,
-                            ));
+                        NextStatefulCommand::Handled | NextStatefulCommand::Quit => {}
+                        NextStatefulCommand::Exit(exit) => {
+                            return Ok(ActiveBurstExit::SessionExit(exit));
                         }
                     }
                 }
@@ -1030,7 +991,7 @@ mod tests {
                     };
                     let (actual, ()) = tokio::join!(client_exchange, backend_exchange);
                     let result = proxy.await.unwrap().unwrap();
-                    assert_eq!(result.disposition(), super::StatefulConnectionDisposition::RetireClient);
+                    assert_eq!(result.disposition(), super::StatefulExitDisposition::RetireClient);
                     actual
                 }).await.expect("mixed compressed pipeline stalled")
             });
@@ -1152,7 +1113,7 @@ mod tests {
                         .await.expect("stateful proxy did not stop")
                         .expect("stateful proxy task panicked")
                         .expect("stateful proxy failed");
-                    assert_eq!(result.disposition(), super::StatefulConnectionDisposition::RetireClient);
+                    assert_eq!(result.disposition(), super::StatefulExitDisposition::RetireClient);
                     let _ = keep_backend_open_tx.send(());
                     backend_task.await.unwrap();
                     })
@@ -1167,24 +1128,24 @@ mod tests {
     fn stateful_session_exit_never_assumes_reader_state_is_reset() {
         assert_eq!(
             super::StatefulSessionExit::ClientDisconnected.disposition(),
-            super::StatefulConnectionDisposition::RetireClient
+            super::StatefulExitDisposition::RetireClient
         );
 
         assert_eq!(
             super::StatefulSessionExit::ClientReadError.disposition(),
-            super::StatefulConnectionDisposition::RetireClient
+            super::StatefulExitDisposition::RetireClient
         );
         assert_eq!(
             super::StatefulSessionExit::ClientRequestedQuit.disposition(),
-            super::StatefulConnectionDisposition::RetireClient
+            super::StatefulExitDisposition::RetireClient
         );
         assert_eq!(
             super::StatefulSessionExit::BackendDisconnected.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
         assert_eq!(
             super::StatefulSessionExit::BackendReadError.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
     }
 

@@ -1056,7 +1056,7 @@ impl ClientSession {
             Err(_) => return ArticleWindowSend::RetryAllSequentially,
         };
         if conn.is_borrowed_stateful() {
-            conn.release_unused_borrowed_stateful();
+            conn.release_idle();
             return ArticleWindowSend::RetryAllSequentially;
         }
 
@@ -1312,7 +1312,7 @@ impl ClientSession {
 
         if conn.has_pending_bytes() {
             conn.fail_client();
-        } else if conn.allows_batch_reuse() {
+        } else if !conn.is_borrowed_stateful() {
             *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
         } else {
             let _ = conn.complete_success();

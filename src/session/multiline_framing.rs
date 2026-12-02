@@ -290,7 +290,7 @@ pub(crate) async fn read_exchange_for_already_sent_request<'pool>(
     let borrowed_stateful = conn.is_borrowed_stateful();
     let mut response = ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
     if borrowed_stateful {
-        response.normalize_borrowed_article_number(request);
+        response.finalize_borrowed_stateful(request);
     }
     Ok(BackendResponseExchange::new(
         conn, response, pool, backend_id,
@@ -955,8 +955,7 @@ impl<'pool> BackendResponseExchange<'pool> {
         let mut response =
             ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
         if borrowed_stateful {
-            response.reject_borrowed_invalid_status_separator();
-            response.normalize_borrowed_article_number(request);
+            response.finalize_borrowed_stateful(request);
         }
         Ok(Self::new(conn, response, pool, backend_id))
     }
@@ -1295,30 +1294,7 @@ impl ClassifiedResponse {
         Ok(())
     }
 
-    pub(crate) fn reject_borrowed_invalid_status_separator(&mut self) {
-        let status_line_end = match &self.frame {
-            Ok(ResponseFrame::SingleLine {
-                status_line_end, ..
-            })
-            | Ok(ResponseFrame::Multiline {
-                status_line_end, ..
-            }) => *status_line_end,
-            Err(_) => return,
-        };
-        if !has_valid_status_line_separator(&self.buffer[..status_line_end.get()]) {
-            self.frame = Err(ResponseReadError::Invalid(smallvec::smallvec![
-                ResponseWarning::InvalidResponse
-            ]));
-        }
-    }
-
-    pub(crate) fn normalize_borrowed_article_number(
-        &mut self,
-        request: &crate::protocol::RequestContext,
-    ) {
-        if request.route_class() != crate::protocol::RequestRouteClass::ArticleByMessageId {
-            return;
-        }
+    pub(crate) fn finalize_borrowed_stateful(&mut self, request: &crate::protocol::RequestContext) {
         let (status, status_line_end) = match &self.frame {
             Ok(ResponseFrame::SingleLine {
                 status,
@@ -1331,7 +1307,15 @@ impl ClassifiedResponse {
             }) => (*status, *status_line_end),
             Err(_) => return,
         };
-        if !(220..=223).contains(&status.as_u16()) {
+        if !has_valid_status_line_separator(&self.buffer[..status_line_end.get()]) {
+            self.frame = Err(ResponseReadError::Invalid(smallvec::smallvec![
+                ResponseWarning::InvalidResponse
+            ]));
+            return;
+        }
+        if request.route_class() != crate::protocol::RequestRouteClass::ArticleByMessageId
+            || !(220..=223).contains(&status.as_u16())
+        {
             return;
         }
         let Some(span) =
@@ -6561,7 +6545,7 @@ mod tests {
                 ClassifiedResponse::read_for_test(&mut cursor, &request, pool.acquire())
                     .await
                     .expect("classified response");
-            response.normalize_borrowed_article_number(&request);
+            response.finalize_borrowed_stateful(&request);
 
             let rendered = response.single_line_bytes().unwrap_or(&response.buffer);
             assert_eq!(rendered, expected, "cmd={}", String::from_utf8_lossy(cmd));
@@ -6616,14 +6600,14 @@ mod tests {
             ClassifiedResponse::read_for_test(&mut invalid, &request, pool.acquire())
                 .await
                 .expect("classified response");
-        response.reject_borrowed_invalid_status_separator();
+        response.finalize_borrowed_stateful(&request);
         assert_eq!(response.status_code(), None);
 
         let mut valid = std::io::Cursor::new(b"111 20260520120000\r\n".as_slice());
         let mut response = ClassifiedResponse::read_for_test(&mut valid, &request, pool.acquire())
             .await
             .expect("classified response");
-        response.reject_borrowed_invalid_status_separator();
+        response.finalize_borrowed_stateful(&request);
         assert_eq!(response.status_code().map(|s| s.as_u16()), Some(111));
     }
 

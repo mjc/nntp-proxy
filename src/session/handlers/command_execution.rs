@@ -867,6 +867,23 @@ async fn complete_stat_probe(
 }
 
 impl ClientSession {
+    fn already_sent_transfer_error(
+        &self,
+        conn: crate::pool::ConnectionGuard,
+        backend_id: BackendId,
+        request: &RequestContext,
+        error: ResponseTransferError,
+        reuse_policy: PipelineReusePolicy,
+    ) -> AlreadySentResponseError {
+        AlreadySentResponseError::Transfer(self.handle_response_transfer_error_with_policy(
+            conn,
+            backend_id,
+            request,
+            error,
+            reuse_policy,
+        ))
+    }
+
     pub(super) fn handle_response_transfer_error(
         &self,
         conn: crate::pool::ConnectionGuard,
@@ -976,7 +993,7 @@ impl ClientSession {
             BackendConnectionOutcome::BackendHealthy => {
                 if let Some(slot) = backend_connection
                     && slot.is_none()
-                    && conn.allows_batch_reuse()
+                    && !conn.is_borrowed_stateful()
                 {
                     let status = conn.provider_status_counts();
                     debug!(
@@ -1383,41 +1400,29 @@ impl ClientSession {
                 .receiving()
                 .map_err(AlreadySentResponseError::Read)?;
             if let Err(error) = response.observe().await {
-                let conn = exchange.into_connection_after_failure();
-                return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error_with_policy(
-                        conn,
-                        backend_id,
-                        request,
-                        error,
-                        reuse_policy,
-                    ),
+                return Err(self.already_sent_transfer_error(
+                    exchange.into_connection_after_failure(),
+                    backend_id,
+                    request,
+                    error,
+                    reuse_policy,
                 ));
             }
             let conn = exchange.into_connection();
-            if let Err(error) = self
+            let write_result = match self
                 .send_430_to_client(client_write, backend_to_client_bytes)
                 .await
             {
-                return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error_with_policy(
-                        conn,
-                        backend_id,
-                        request,
-                        classify_response_write_err(error),
-                        reuse_policy,
-                    ),
-                ));
-            }
-            if let Err(error) = client_write.flush().await {
-                return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error_with_policy(
-                        conn,
-                        backend_id,
-                        request,
-                        classify_response_write_err(error),
-                        reuse_policy,
-                    ),
+                Ok(()) => client_write.flush().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = write_result {
+                return Err(self.already_sent_transfer_error(
+                    conn,
+                    backend_id,
+                    request,
+                    classify_response_write_err(error),
+                    reuse_policy,
                 ));
             }
             return Ok(conn);
@@ -1436,15 +1441,12 @@ impl ClientSession {
         {
             Ok(result) => result,
             Err(error) => {
-                let conn = exchange.into_connection_after_failure();
-                return Err(AlreadySentResponseError::Transfer(
-                    self.handle_response_transfer_error_with_policy(
-                        conn,
-                        backend_id,
-                        request,
-                        error,
-                        reuse_policy,
-                    ),
+                return Err(self.already_sent_transfer_error(
+                    exchange.into_connection_after_failure(),
+                    backend_id,
+                    request,
+                    error,
+                    reuse_policy,
                 ));
             }
         };
@@ -1454,14 +1456,12 @@ impl ClientSession {
         } = write_result;
         let conn = exchange.into_connection();
         if let Err(error) = client_write.flush().await {
-            return Err(AlreadySentResponseError::Transfer(
-                self.handle_response_transfer_error_with_policy(
-                    conn,
-                    backend_id,
-                    request,
-                    classify_response_write_err(error),
-                    reuse_policy,
-                ),
+            return Err(self.already_sent_transfer_error(
+                conn,
+                backend_id,
+                request,
+                classify_response_write_err(error),
+                reuse_policy,
             ));
         }
         self.record_response_metrics(
