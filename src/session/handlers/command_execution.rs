@@ -927,19 +927,17 @@ impl ClientSession {
                 );
                 conn.fail_client();
             }
-            BackendConnectionOutcome::BackendHealthy => {
-                if matches!(reuse_policy, PipelineReusePolicy::MultipleInFlight)
-                    || conn.is_borrowed_stateful()
-                {
+            BackendConnectionOutcome::BackendHealthy => match reuse_policy {
+                PipelineReusePolicy::MultipleInFlight => {
                     debug!(
                         client = %self.client_addr,
                         backend = backend_id.as_index(),
                         command_verb = ?request.verb(),
-                        borrowed_stateful = conn.is_borrowed_stateful(),
-                        "Response write error stops safe reuse or leaves pipelined requests in flight; retiring connection"
+                        "Response write error leaves pipelined requests in flight; retiring connection"
                     );
                     conn.fail_client();
-                } else {
+                }
+                PipelineReusePolicy::SingleInFlight => {
                     debug!(
                         client = %self.client_addr,
                         backend = backend_id.as_index(),
@@ -949,7 +947,7 @@ impl ClientSession {
                     conn.mark_response_complete();
                     conn.complete_success();
                 }
-            }
+            },
         }
 
         SessionError::from(error)
@@ -3434,6 +3432,113 @@ mod tests {
             accept_count.load(Ordering::SeqCst),
             2,
             "client write failure with queued backend bytes must retire the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_in_flight_client_disconnect_returns_borrowed_stateful_connection_to_owner() {
+        use super::PipelineReusePolicy;
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let (port, accept_count) = spawn_greeting_server().await;
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let owner_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut stateful_session = StatefulConnectionSession::new(owner_guard);
+        stateful_session.park();
+
+        let request = request_context(b"ARTICLE <test@example.com>\r\n");
+        let mut borrowed = provider
+            .checkout_connection_guard_for_request(&request)
+            .await
+            .unwrap()
+            .activate();
+        assert!(borrowed.is_borrowed_stateful());
+
+        // Simulate a completed backend frame whose client write failed on disconnect.
+        let _ = borrowed.stream_mut();
+        borrowed.mark_response_complete();
+        let err = ResponseTransferError::ClientDisconnect(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "client disconnected",
+        ));
+
+        let session_err = session.handle_response_transfer_error_with_policy(
+            borrowed,
+            BackendId::from_index(0),
+            &request,
+            err,
+            PipelineReusePolicy::SingleInFlight,
+        );
+        assert!(matches!(session_err, SessionError::ClientDisconnect(_)));
+
+        // SingleInFlight + BackendHealthy must return the clean socket back to its stateful owner.
+        stateful_session
+            .reclaim()
+            .await
+            .expect("single-in-flight client disconnect after complete frame must return borrowed socket to owner");
+        stateful_session.finish(StatefulExitDisposition::RetireClient);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn multiple_in_flight_client_disconnect_retires_borrowed_stateful_connection() {
+        use super::PipelineReusePolicy;
+        use crate::pool::{ReclaimError, StatefulConnectionSession};
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let (port, _accept_count) = spawn_greeting_server().await;
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let owner_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut stateful_session = StatefulConnectionSession::new(owner_guard);
+        stateful_session.park();
+
+        let request = request_context(b"ARTICLE <test@example.com>\r\n");
+        let mut borrowed = provider
+            .checkout_connection_guard_for_request(&request)
+            .await
+            .unwrap()
+            .activate();
+        assert!(borrowed.is_borrowed_stateful());
+
+        let _ = borrowed.stream_mut();
+        borrowed.mark_response_complete();
+        let err = ResponseTransferError::ClientDisconnect(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "client disconnected",
+        ));
+
+        let session_err = session.handle_response_transfer_error_with_policy(
+            borrowed,
+            BackendId::from_index(0),
+            &request,
+            err,
+            PipelineReusePolicy::MultipleInFlight,
+        );
+        assert!(matches!(session_err, SessionError::ClientDisconnect(_)));
+
+        // MultipleInFlight leaves pipelined responses unread, so it must still retire the slot.
+        assert_eq!(
+            stateful_session.reclaim().await.err(),
+            Some(ReclaimError::Retired)
         );
     }
 }

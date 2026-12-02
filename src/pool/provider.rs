@@ -526,17 +526,28 @@ impl DeadpoolConnectionProvider {
     ) -> Result<PooledConnection, crate::connection_error::ConnectionError> {
         use crate::connection_error::ConnectionError;
 
+        struct StatefulLoanWakeGuard<'a> {
+            provider: &'a DeadpoolConnectionProvider,
+        }
+
+        impl Drop for StatefulLoanWakeGuard<'_> {
+            fn drop(&mut self) {
+                if self.provider.can_borrow_parked_stateful() {
+                    self.provider.stateful_loans.notify_waiters();
+                }
+            }
+        }
+
+        // Notify waiting stateful borrowers on exit or cancellation if this checkout
+        // leaves the pool saturated with no idle deadpool slots.
+        let _wake_guard = StatefulLoanWakeGuard { provider: self };
+
         // Deadpool's wait timer ends when a slot is taken, and its create
         // timer starts then. A checkout that never takes a slot is an empty
         // pool. A setup that starts after the wait, including one that takes
         // the slot as the wait timer elapses, keeps the setup timeout.
         let err = match self.pool.get().await {
-            Ok(connection) => {
-                if self.can_borrow_parked_stateful() {
-                    self.stateful_loans.notify_waiters();
-                }
-                return Ok(connection);
-            }
+            Ok(connection) => return Ok(connection),
             Err(error) => match error {
                 deadpool::managed::PoolError::Backend(conn_err) => conn_err,
                 deadpool::managed::PoolError::Timeout(managed::TimeoutType::Wait) => {
@@ -995,6 +1006,7 @@ impl DeadpoolConnectionProvider {
         .await;
 
         self.pool.close();
+        self.stateful_loans.notify_waiters();
     }
 }
 
@@ -1930,5 +1942,82 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_millis(1)).await;
         task.await.unwrap();
         assert_eq!(completed.load(AtomicOrdering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn wait_and_borrow_wakes_when_transient_available_slot_is_consumed_or_cancelled() {
+        use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 2, None);
+
+        // Park slot #1 as stateful and leave slot #2 idle in deadpool (available == 1, size == 2).
+        let stateful_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut session = StatefulConnectionSession::new(stateful_guard);
+        session.park();
+
+        let conn2 = provider.pool.get().await.unwrap();
+        drop(conn2);
+        assert_eq!(provider.status_counts().available, 1);
+        assert!(!provider.can_borrow_parked_stateful());
+
+        // Case 1: wait_and_borrow sleeps while available > 0, then wakes when get_pooled_connection
+        // consumes the idle deadpool slot and exits with Ok.
+        let waiter_provider = provider.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_provider
+                .stateful_loans()
+                .wait_and_borrow(&waiter_provider)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        let held = provider.get_pooled_connection().await.unwrap();
+        let borrowed = tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+            .await
+            .expect("wait_and_borrow must wake when get_pooled_connection consumes last idle slot")
+            .unwrap();
+        borrowed.release();
+        drop(held);
+        assert_eq!(provider.status_counts().available, 1);
+
+        // Case 2: wait_and_borrow sleeps while available > 0; another caller consumes the idle
+        // deadpool slot directly and a concurrent get_pooled_connection future is dropped/cancelled
+        // while the pool is saturated -> drop guard must wake wait_and_borrow.
+        let waiter_provider = provider.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_provider
+                .stateful_loans()
+                .wait_and_borrow(&waiter_provider)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        let held = provider.pool.get().await.unwrap();
+        assert!(provider.can_borrow_parked_stateful());
+        {
+            let mut stalled_get = Box::pin(provider.get_pooled_connection());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(stalled_get.as_mut().poll(&mut cx), Poll::Pending));
+            drop(stalled_get);
+        }
+
+        let borrowed = tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+            .await
+            .expect("wait_and_borrow must wake when a pending get_pooled_connection is dropped")
+            .unwrap();
+        borrowed.release();
+        drop(held);
+
+        session.reclaim().await.unwrap();
+        session.finish(StatefulExitDisposition::RetireClient);
     }
 }
