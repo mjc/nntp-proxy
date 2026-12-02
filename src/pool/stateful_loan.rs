@@ -4,8 +4,8 @@
 //! bytes, its backend socket can be parked in [`StatefulLoanRegistry`] so
 //! cursor-preserving pooled requests may borrow it at pool saturation.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 use tracing::debug;
@@ -43,21 +43,38 @@ struct SlotKey {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerWaitState {
+    Idle,
+    WaitingToReclaim,
+}
+
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // Avoid boxing PooledConnection on the hot park/borrow path.
 enum SlotPhase {
     Active,
-    Parked(PooledConnection),
-    Borrowed { owner_waiting: bool },
-    CheckingLiveness { owner_waiting: bool },
+    /// Parked and linked in `ParkedQueue`; available to borrowers.
+    ParkedLendable(PooledConnection),
+    /// Returned by a borrower for a waking owner; unlinked from `ParkedQueue`.
+    ParkedForOwner(PooledConnection),
+    Borrowed(OwnerWaitState),
     OwnerExitedWhileBorrowed,
     Retired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueLink {
+    Unlinked,
+    Linked {
+        prev: Option<usize>,
+        next: Option<usize>,
+    },
 }
 
 #[derive(Debug)]
 struct SlotEntry {
     phase: SlotPhase,
-    in_queue: bool,
+    queue_link: QueueLink,
     owner_notify: Arc<Notify>,
     retired_notify: Arc<Notify>,
 }
@@ -69,10 +86,17 @@ struct SlotRecord {
 }
 
 #[derive(Debug, Default)]
+struct ParkedQueue {
+    head: Option<usize>,
+    tail: Option<usize>,
+    len: usize,
+}
+
+#[derive(Debug, Default)]
 struct RegistryInner {
     slots: Vec<SlotRecord>,
     free_ids: Vec<usize>,
-    queue: VecDeque<usize>,
+    parked_queue: ParkedQueue,
 }
 
 impl RegistryInner {
@@ -81,7 +105,7 @@ impl RegistryInner {
         let retired_notify = Arc::new(Notify::new());
         let entry = SlotEntry {
             phase: SlotPhase::Active,
-            in_queue: false,
+            queue_link: QueueLink::Unlinked,
             owner_notify: Arc::clone(&owner_notify),
             retired_notify: Arc::clone(&retired_notify),
         };
@@ -116,109 +140,263 @@ impl RegistryInner {
         record.entry.as_mut()
     }
 
-    fn push_to_queue(&mut self, index: usize) {
-        if let Some(entry) = self
-            .slots
-            .get_mut(index)
-            .and_then(|record| record.entry.as_mut())
-            && !entry.in_queue
-        {
-            entry.in_queue = true;
-            self.queue.push_back(index);
+    fn push_back(&mut self, index: usize) {
+        let old_tail = self.parked_queue.tail;
+        let entry = self.slots[index]
+            .entry
+            .as_ref()
+            .expect("queued slot must be live");
+        assert_eq!(
+            entry.queue_link,
+            QueueLink::Unlinked,
+            "cannot enqueue an already linked slot"
+        );
+        assert!(
+            matches!(entry.phase, SlotPhase::ParkedLendable(_)),
+            "only ParkedLendable slots may enter ParkedQueue"
+        );
+
+        if let Some(tail_idx) = old_tail {
+            let tail_entry = self.slots[tail_idx]
+                .entry
+                .as_mut()
+                .expect("queue tail slot must be live");
+            match &mut tail_entry.queue_link {
+                QueueLink::Linked { next, .. } => {
+                    debug_assert!(next.is_none());
+                    *next = Some(index);
+                }
+                QueueLink::Unlinked => unreachable!("queue tail must be linked"),
+            }
+        } else {
+            debug_assert!(self.parked_queue.head.is_none());
+            self.parked_queue.head = Some(index);
         }
+
+        self.parked_queue.tail = Some(index);
+        self.parked_queue.len += 1;
+        let entry = self.slots[index]
+            .entry
+            .as_mut()
+            .expect("queued slot must be live");
+        entry.queue_link = QueueLink::Linked {
+            prev: old_tail,
+            next: None,
+        };
     }
 
-    fn remove_from_queue(&mut self, index: usize) {
-        if let Some(entry) = self
+    fn unlink(&mut self, index: usize) -> bool {
+        let Some(entry) = self
             .slots
             .get_mut(index)
             .and_then(|record| record.entry.as_mut())
-            && entry.in_queue
-        {
-            entry.in_queue = false;
-            self.queue.retain(|&queued| queued != index);
+        else {
+            return false;
+        };
+        let QueueLink::Linked { prev, next } =
+            std::mem::replace(&mut entry.queue_link, QueueLink::Unlinked)
+        else {
+            return false;
+        };
+
+        match prev {
+            Some(prev_idx) => {
+                let prev_entry = self.slots[prev_idx]
+                    .entry
+                    .as_mut()
+                    .expect("linked predecessor slot must be live");
+                match &mut prev_entry.queue_link {
+                    QueueLink::Linked {
+                        next: prev_next, ..
+                    } => *prev_next = next,
+                    QueueLink::Unlinked => unreachable!("linked predecessor must be Linked"),
+                }
+            }
+            None => self.parked_queue.head = next,
         }
+
+        match next {
+            Some(next_idx) => {
+                let next_entry = self.slots[next_idx]
+                    .entry
+                    .as_mut()
+                    .expect("linked successor slot must be live");
+                match &mut next_entry.queue_link {
+                    QueueLink::Linked {
+                        prev: next_prev, ..
+                    } => *next_prev = prev,
+                    QueueLink::Unlinked => unreachable!("linked successor must be Linked"),
+                }
+            }
+            None => self.parked_queue.tail = prev,
+        }
+
+        self.parked_queue.len -= 1;
+        true
+    }
+
+    fn pop_front(&mut self) -> Option<usize> {
+        let head = self.parked_queue.head?;
+        let removed = self.unlink(head);
+        debug_assert!(removed);
+        Some(head)
     }
 
     fn free_slot(&mut self, key: SlotKey) -> Option<SlotEntry> {
-        let record = self.slots.get_mut(key.index)?;
-        if record.generation != key.generation {
+        let record = self.slots.get(key.index)?;
+        if record.generation != key.generation || record.entry.is_none() {
             return None;
         }
-        let mut entry = record.entry.take()?;
-        if entry.in_queue {
-            entry.in_queue = false;
-            self.queue.retain(|&queued| queued != key.index);
-        }
+        self.unlink(key.index);
+        let record = &mut self.slots[key.index];
+        let entry = record.entry.take()?;
         record.generation = record.generation.wrapping_add(1);
         self.free_ids.push(key.index);
         Some(entry)
     }
 
-    fn pop_parked_for_borrow(&mut self) -> Option<(SlotKey, PooledConnection)> {
-        while let Some(index) = self.queue.pop_front() {
-            let Some(record) = self.slots.get_mut(index) else {
-                continue;
-            };
-            let Some(entry) = record.entry.as_mut() else {
-                continue;
-            };
-            entry.in_queue = false;
-            let SlotPhase::Parked(_) = entry.phase else {
-                continue;
-            };
-            let old = std::mem::replace(
-                &mut entry.phase,
-                SlotPhase::Borrowed {
-                    owner_waiting: false,
-                },
-            );
-            let SlotPhase::Parked(conn) = old else {
-                unreachable!("matched Parked phase above");
-            };
-            return Some((
-                SlotKey {
-                    index,
-                    generation: record.generation,
-                },
-                conn,
-            ));
-        }
-        None
-    }
-
     fn take_parked(&mut self, key: SlotKey, next_phase: SlotPhase) -> Option<PooledConnection> {
-        let (phase_is_parked, in_queue) = {
-            let entry = self.slot_mut(key)?;
-            (matches_parked(&entry.phase), entry.in_queue)
-        };
-        if !phase_is_parked {
+        let is_parked = matches!(
+            self.slot_mut(key).map(|entry| &entry.phase),
+            Some(SlotPhase::ParkedLendable(_) | SlotPhase::ParkedForOwner(_))
+        );
+        if !is_parked {
             return None;
         }
-        if in_queue {
-            self.remove_from_queue(key.index);
-        }
+        let unlinked = self.unlink(key.index);
         let entry = self.slot_mut(key)?;
         let old = std::mem::replace(&mut entry.phase, next_phase);
-        let SlotPhase::Parked(conn) = old else {
-            unreachable!("checked Parked phase above");
+        match old {
+            SlotPhase::ParkedLendable(conn) => {
+                debug_assert!(unlinked);
+                Some(conn)
+            }
+            SlotPhase::ParkedForOwner(conn) => {
+                debug_assert!(!unlinked);
+                Some(conn)
+            }
+            _ => unreachable!("checked parked phase above"),
+        }
+    }
+
+    fn pop_parked_for_borrow(
+        &mut self,
+    ) -> Option<(SlotKey, PooledConnection, Arc<Notify>, Arc<Notify>)> {
+        let index = self.pop_front()?;
+        let record = &mut self.slots[index];
+        let entry = record
+            .entry
+            .as_mut()
+            .expect("popped parked slot must be live");
+        let old = std::mem::replace(&mut entry.phase, SlotPhase::Borrowed(OwnerWaitState::Idle));
+        let SlotPhase::ParkedLendable(conn) = old else {
+            unreachable!("ParkedQueue must only contain ParkedLendable slots");
         };
-        Some(conn)
+        Some((
+            SlotKey {
+                index,
+                generation: record.generation,
+            },
+            conn,
+            Arc::clone(&entry.owner_notify),
+            Arc::clone(&entry.retired_notify),
+        ))
+    }
+
+    #[cfg(test)]
+    fn assert_queue_invariants(&self) {
+        let mut visited = vec![false; self.slots.len()];
+        let mut forward = Vec::new();
+        let mut cursor = self.parked_queue.head;
+        let mut expected_prev = None;
+
+        while let Some(idx) = cursor {
+            assert!(!visited[idx], "cycle detected in ParkedQueue at slot {idx}");
+            visited[idx] = true;
+            forward.push(idx);
+
+            let entry = self.slots[idx]
+                .entry
+                .as_ref()
+                .expect("linked queue node must have live SlotEntry");
+            assert!(
+                matches!(entry.phase, SlotPhase::ParkedLendable(_)),
+                "linked slot {idx} must be in ParkedLendable phase"
+            );
+            let QueueLink::Linked { prev, next } = entry.queue_link else {
+                panic!("queued slot {idx} must have QueueLink::Linked");
+            };
+            assert_eq!(prev, expected_prev, "mismatched prev link at slot {idx}");
+            expected_prev = Some(idx);
+            cursor = next;
+        }
+
+        assert_eq!(
+            expected_prev, self.parked_queue.tail,
+            "ParkedQueue tail mismatch"
+        );
+        assert_eq!(
+            forward.len(),
+            self.parked_queue.len,
+            "ParkedQueue len mismatch"
+        );
+
+        let mut backward = Vec::new();
+        let mut back_cursor = self.parked_queue.tail;
+        let mut expected_next = None;
+        while let Some(idx) = back_cursor {
+            backward.push(idx);
+            let entry = self.slots[idx]
+                .entry
+                .as_ref()
+                .expect("backward linked queue node must have live SlotEntry");
+            let QueueLink::Linked { prev, next } = entry.queue_link else {
+                panic!("backward queued slot {idx} must have QueueLink::Linked");
+            };
+            assert_eq!(next, expected_next, "mismatched next link at slot {idx}");
+            expected_next = Some(idx);
+            back_cursor = prev;
+        }
+        assert_eq!(
+            expected_next, self.parked_queue.head,
+            "ParkedQueue backward head mismatch"
+        );
+        backward.reverse();
+        assert_eq!(
+            forward, backward,
+            "forward/backward queue traversal mismatch"
+        );
+
+        for (idx, record) in self.slots.iter().enumerate() {
+            let Some(entry) = record.entry.as_ref() else {
+                assert!(!visited[idx], "freed slot {idx} is still in ParkedQueue");
+                continue;
+            };
+            match (&entry.phase, entry.queue_link) {
+                (SlotPhase::ParkedLendable(_), QueueLink::Linked { .. }) => {
+                    assert!(
+                        visited[idx],
+                        "ParkedLendable slot {idx} is Linked but unreachable from head"
+                    );
+                }
+                (SlotPhase::ParkedLendable(_), QueueLink::Unlinked) => {
+                    panic!("ParkedLendable slot {idx} must be Linked");
+                }
+                (_, QueueLink::Linked { .. }) => {
+                    panic!("non-ParkedLendable slot {idx} must be Unlinked");
+                }
+                (_, QueueLink::Unlinked) => {
+                    assert!(
+                        !visited[idx],
+                        "Unlinked slot {idx} reached from ParkedQueue head"
+                    );
+                }
+            }
+        }
     }
 }
 
-const fn matches_parked(phase: &SlotPhase) -> bool {
-    match phase {
-        SlotPhase::Parked(_) => true,
-        SlotPhase::Active
-        | SlotPhase::Borrowed { .. }
-        | SlotPhase::CheckingLiveness { .. }
-        | SlotPhase::OwnerExitedWhileBorrowed
-        | SlotPhase::Retired => false,
-    }
-}
-
-/// RAII handle carried inside `ConnectionOrigin::BorrowedStateful` for an active loan.
+/// RAII handle carried inside `GuardedConnection::BorrowedStateful` for an active loan.
 #[derive(Debug)]
 pub(crate) struct BorrowedStatefulGuard {
     provider: DeadpoolConnectionProvider,
@@ -238,72 +416,76 @@ impl BorrowedStatefulGuard {
 
     pub(crate) fn retire(mut self) {
         if let Some(key) = self.key.take() {
-            let _ = self.provider.stateful_loans().retire_borrowed(key);
+            self.provider.stateful_loans().retire_borrowed(key);
         }
-    }
-
-    fn retire_during_borrow_check(mut self, conn: PooledConnection) {
-        let key = self
-            .key
-            .take()
-            .expect("borrowed stateful guard already consumed");
-        self.provider
-            .stateful_loans()
-            .retire_during_borrow_check(&self.provider, key, conn);
     }
 }
 
 impl Drop for BorrowedStatefulGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let _ = self.provider.stateful_loans().retire_borrowed(key);
+            self.provider.stateful_loans().retire_borrowed(key);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivenessPoll {
+    Healthy,
+    WaitForNotify,
+    Retired,
 }
 
 /// Queue and wakeup registry of parked idle stateful sockets.
 #[derive(Debug, Default)]
 pub(crate) struct StatefulLoanRegistry {
     inner: std::sync::Mutex<RegistryInner>,
+    /// Mirrors `inner.parked_queue.len` so `StatefulLoanWakeGuard` skips pool status
+    /// checks and `Notify` traffic when no stateful sockets are parked.
+    parked_lendable_count: AtomicUsize,
     borrower_notify: Notify,
 }
 
 impl StatefulLoanRegistry {
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
-        self.inner
+    fn with_inner<R>(&self, f: impl FnOnce(&mut RegistryInner) -> R) -> R {
+        let mut inner = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = f(&mut inner);
+        let new_len = inner.parked_queue.len;
+        if self.parked_lendable_count.load(Ordering::Relaxed) != new_len {
+            self.parked_lendable_count.store(new_len, Ordering::SeqCst);
+        }
+        result
+    }
+
+    pub(super) fn has_parked_lendable(&self) -> bool {
+        self.parked_lendable_count.load(Ordering::SeqCst) > 0
     }
 
     fn allocate_active(&self) -> (SlotKey, Arc<Notify>, Arc<Notify>) {
-        self.lock_inner().allocate_active()
+        self.with_inner(RegistryInner::allocate_active)
     }
 
     fn park(&self, key: SlotKey, conn: PooledConnection) {
-        {
-            let mut inner = self.lock_inner();
+        self.with_inner(|inner| {
             let entry = inner
                 .slot_mut(key)
                 .expect("parking stateful session must hold a live slot");
-            assert!(
-                !entry.in_queue,
+            assert_eq!(
+                entry.queue_link,
+                QueueLink::Unlinked,
                 "active stateful slot must not already be queued"
             );
             assert!(
-                match entry.phase {
-                    SlotPhase::Active => true,
-                    SlotPhase::Parked(_)
-                    | SlotPhase::Borrowed { .. }
-                    | SlotPhase::CheckingLiveness { .. }
-                    | SlotPhase::OwnerExitedWhileBorrowed
-                    | SlotPhase::Retired => false,
-                },
+                matches!(entry.phase, SlotPhase::Active),
                 "active stateful slot must not hold a parked or borrowed socket"
             );
-            entry.phase = SlotPhase::Parked(conn);
-            inner.push_to_queue(key.index);
-        }
-        self.borrower_notify.notify_waiters();
+            entry.phase = SlotPhase::ParkedLendable(conn);
+            inner.push_back(key.index);
+        });
+        self.borrower_notify.notify_one();
     }
 
     pub(super) fn notify_waiters(&self) {
@@ -314,30 +496,75 @@ impl StatefulLoanRegistry {
         &self,
         provider: &DeadpoolConnectionProvider,
     ) -> Option<IdleConnection> {
+        #[allow(clippy::large_enum_variant)]
+        enum BorrowAttempt {
+            Empty,
+            Borrowed {
+                key: SlotKey,
+                conn: PooledConnection,
+            },
+            Dead {
+                conn: PooledConnection,
+                owner_notify: Arc<Notify>,
+                retired_notify: Arc<Notify>,
+                err: deadpool::managed::RecycleError<crate::connection_error::ConnectionError>,
+            },
+        }
+
         loop {
             if !provider.can_borrow_parked_stateful() {
                 return None;
             }
-            let (key, mut conn) = self.lock_inner().pop_parked_for_borrow()?;
-            let borrowed_guard = BorrowedStatefulGuard {
-                provider: provider.clone(),
-                key: Some(key),
-            };
-            match check_tcp_alive(&mut conn) {
-                Ok(()) => {
+            let attempt = self.with_inner(|inner| {
+                let Some((key, mut conn, owner_notify, retired_notify)) =
+                    inner.pop_parked_for_borrow()
+                else {
+                    return BorrowAttempt::Empty;
+                };
+                match check_tcp_alive(&mut conn) {
+                    Ok(()) => BorrowAttempt::Borrowed { key, conn },
+                    Err(err) => {
+                        let entry = inner
+                            .slot_mut(key)
+                            .expect("popped slot must remain live under lock");
+                        entry.phase = SlotPhase::Retired;
+                        BorrowAttempt::Dead {
+                            conn,
+                            owner_notify,
+                            retired_notify,
+                            err,
+                        }
+                    }
+                }
+            });
+
+            match attempt {
+                BorrowAttempt::Empty => return None,
+                BorrowAttempt::Borrowed { key, conn } => {
+                    let borrowed_guard = BorrowedStatefulGuard {
+                        provider: provider.clone(),
+                        key: Some(key),
+                    };
                     return Some(IdleConnection::new_borrowed_stateful(
                         conn,
                         provider.clone(),
                         borrowed_guard,
                     ));
                 }
-                Err(err) => {
+                BorrowAttempt::Dead {
+                    conn,
+                    owner_notify,
+                    retired_notify,
+                    err,
+                } => {
                     debug!(
                         pool = %provider.name(),
                         error = %err,
                         "Parked stateful connection failed pre-borrow liveness check; retiring"
                     );
-                    borrowed_guard.retire_during_borrow_check(conn);
+                    owner_notify.notify_one();
+                    retired_notify.notify_waiters();
+                    provider.remove_with_cooldown(conn);
                 }
             }
         }
@@ -347,12 +574,40 @@ impl StatefulLoanRegistry {
         &self,
         provider: &DeadpoolConnectionProvider,
     ) -> IdleConnection {
+        struct BorrowWaitGuard<'a> {
+            registry: Option<&'a StatefulLoanRegistry>,
+            provider: &'a DeadpoolConnectionProvider,
+        }
+
+        impl BorrowWaitGuard<'_> {
+            fn disarm(&mut self) {
+                self.registry = None;
+            }
+        }
+
+        impl Drop for BorrowWaitGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(registry) = self.registry.take()
+                    && registry.has_parked_lendable()
+                    && self.provider.can_borrow_parked_stateful()
+                {
+                    registry.borrower_notify.notify_one();
+                }
+            }
+        }
+
+        let mut wait_guard = BorrowWaitGuard {
+            registry: Some(self),
+            provider,
+        };
+
         loop {
             let notified = self.borrower_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
             if let Some(conn) = self.try_borrow(provider) {
+                wait_guard.disarm();
                 return conn;
             }
 
@@ -375,44 +630,46 @@ impl StatefulLoanRegistry {
             ReEnqueued {
                 retired_notify: Arc<Notify>,
             },
-            OwnerExited(PooledConnection),
+            OwnerExited {
+                conn: PooledConnection,
+                retired_notify: Option<Arc<Notify>>,
+            },
         }
 
-        let outcome = {
-            let mut inner = self.lock_inner();
-            match inner.slot_mut(key) {
-                None => ReturnOutcome::OwnerExited(conn),
-                Some(entry) => match entry.phase {
-                    SlotPhase::Borrowed {
-                        owner_waiting: true,
-                    } => {
-                        entry.phase = SlotPhase::Parked(conn);
-                        ReturnOutcome::ReturnedToOwner {
-                            owner_notify: Arc::clone(&entry.owner_notify),
-                            retired_notify: Arc::clone(&entry.retired_notify),
-                        }
+        let outcome = self.with_inner(|inner| match inner.slot_mut(key) {
+            None => ReturnOutcome::OwnerExited {
+                conn,
+                retired_notify: None,
+            },
+            Some(entry) => match entry.phase {
+                SlotPhase::Borrowed(OwnerWaitState::WaitingToReclaim) => {
+                    entry.phase = SlotPhase::ParkedForOwner(conn);
+                    ReturnOutcome::ReturnedToOwner {
+                        owner_notify: Arc::clone(&entry.owner_notify),
+                        retired_notify: Arc::clone(&entry.retired_notify),
                     }
-                    SlotPhase::Borrowed {
-                        owner_waiting: false,
-                    } => {
-                        entry.phase = SlotPhase::Parked(conn);
-                        let retired_notify = Arc::clone(&entry.retired_notify);
-                        inner.push_to_queue(key.index);
-                        ReturnOutcome::ReEnqueued { retired_notify }
+                }
+                SlotPhase::Borrowed(OwnerWaitState::Idle) => {
+                    entry.phase = SlotPhase::ParkedLendable(conn);
+                    let retired_notify = Arc::clone(&entry.retired_notify);
+                    inner.push_back(key.index);
+                    ReturnOutcome::ReEnqueued { retired_notify }
+                }
+                SlotPhase::OwnerExitedWhileBorrowed => {
+                    let retired_notify = inner.free_slot(key).map(|entry| entry.retired_notify);
+                    ReturnOutcome::OwnerExited {
+                        conn,
+                        retired_notify,
                     }
-                    SlotPhase::OwnerExitedWhileBorrowed => {
-                        inner.free_slot(key);
-                        ReturnOutcome::OwnerExited(conn)
-                    }
-                    SlotPhase::Active
-                    | SlotPhase::Parked(_)
-                    | SlotPhase::CheckingLiveness { .. }
-                    | SlotPhase::Retired => {
-                        unreachable!("return_borrowed called on non-borrowed stateful slot")
-                    }
-                },
-            }
-        };
+                }
+                SlotPhase::Active
+                | SlotPhase::ParkedLendable(_)
+                | SlotPhase::ParkedForOwner(_)
+                | SlotPhase::Retired => {
+                    unreachable!("return_borrowed called on non-borrowed stateful slot")
+                }
+            },
+        });
 
         match outcome {
             ReturnOutcome::ReturnedToOwner {
@@ -424,15 +681,21 @@ impl StatefulLoanRegistry {
             }
             ReturnOutcome::ReEnqueued { retired_notify } => {
                 retired_notify.notify_waiters();
-                self.borrower_notify.notify_waiters();
+                self.borrower_notify.notify_one();
             }
-            ReturnOutcome::OwnerExited(conn) => {
+            ReturnOutcome::OwnerExited {
+                conn,
+                retired_notify,
+            } => {
+                if let Some(retired_notify) = retired_notify {
+                    retired_notify.notify_waiters();
+                }
                 provider.remove_without_cooldown(conn);
             }
         }
     }
 
-    fn retire_borrowed(&self, key: SlotKey) -> BorrowRetireDisposition {
+    fn retire_borrowed(&self, key: SlotKey) {
         enum RetireAction {
             OwnerExited {
                 retired_notify: Arc<Notify>,
@@ -444,41 +707,37 @@ impl StatefulLoanRegistry {
             AlreadyGone,
         }
 
-        let action = {
-            let mut inner = self.lock_inner();
-            match inner.slot_mut(key) {
-                None => RetireAction::AlreadyGone,
-                Some(entry) => match entry.phase {
-                    SlotPhase::OwnerExitedWhileBorrowed => {
-                        inner
-                            .free_slot(key)
-                            .map_or(RetireAction::AlreadyGone, |entry| {
-                                RetireAction::OwnerExited {
-                                    retired_notify: entry.retired_notify,
-                                }
-                            })
+        let action = self.with_inner(|inner| match inner.slot_mut(key) {
+            None => RetireAction::AlreadyGone,
+            Some(entry) => match entry.phase {
+                SlotPhase::OwnerExitedWhileBorrowed => {
+                    inner
+                        .free_slot(key)
+                        .map_or(RetireAction::AlreadyGone, |entry| {
+                            RetireAction::OwnerExited {
+                                retired_notify: entry.retired_notify,
+                            }
+                        })
+                }
+                SlotPhase::Borrowed(_) => {
+                    let owner_notify = Arc::clone(&entry.owner_notify);
+                    let retired_notify = Arc::clone(&entry.retired_notify);
+                    entry.phase = SlotPhase::Retired;
+                    RetireAction::OwnerAlive {
+                        owner_notify,
+                        retired_notify,
                     }
-                    SlotPhase::Borrowed { .. } => {
-                        let owner_notify = Arc::clone(&entry.owner_notify);
-                        let retired_notify = Arc::clone(&entry.retired_notify);
-                        entry.phase = SlotPhase::Retired;
-                        RetireAction::OwnerAlive {
-                            owner_notify,
-                            retired_notify,
-                        }
-                    }
-                    SlotPhase::Active
-                    | SlotPhase::Parked(_)
-                    | SlotPhase::CheckingLiveness { .. }
-                    | SlotPhase::Retired => RetireAction::AlreadyGone,
-                },
-            }
-        };
+                }
+                SlotPhase::Active
+                | SlotPhase::ParkedLendable(_)
+                | SlotPhase::ParkedForOwner(_)
+                | SlotPhase::Retired => RetireAction::AlreadyGone,
+            },
+        });
 
         match action {
             RetireAction::OwnerExited { retired_notify } => {
                 retired_notify.notify_waiters();
-                BorrowRetireDisposition::OwnerExited
             }
             RetireAction::OwnerAlive {
                 owner_notify,
@@ -486,155 +745,75 @@ impl StatefulLoanRegistry {
             } => {
                 owner_notify.notify_one();
                 retired_notify.notify_waiters();
-                BorrowRetireDisposition::OwnerAlive
             }
-            RetireAction::AlreadyGone => BorrowRetireDisposition::OwnerExited,
+            RetireAction::AlreadyGone => {}
         }
     }
 
-    fn retire_during_borrow_check(
-        &self,
-        provider: &DeadpoolConnectionProvider,
-        key: SlotKey,
-        conn: PooledConnection,
-    ) {
-        match self.retire_borrowed(key) {
-            BorrowRetireDisposition::OwnerExited => provider.remove_without_cooldown(conn),
-            BorrowRetireDisposition::OwnerAlive => provider.remove_with_cooldown(conn),
-        }
-    }
-
-    fn finish_liveness_check(
+    fn poll_parked_liveness(
         &self,
         key: SlotKey,
         provider: &DeadpoolConnectionProvider,
-        conn: PooledConnection,
-        liveness_result: deadpool::managed::RecycleResult<crate::connection_error::ConnectionError>,
         retired_notify: &Arc<Notify>,
-    ) -> LivenessLoop {
-        enum PostCheck {
-            ContinueSleep {
-                owner_notify: Option<Arc<Notify>>,
-                notify_borrowers: bool,
-            },
-            RetireWithCooldown {
+    ) -> LivenessPoll {
+        #[allow(clippy::large_enum_variant)]
+        enum PollAction {
+            Healthy,
+            WaitForNotify,
+            AlreadyRetired,
+            RetireDead {
                 conn: PooledConnection,
-                owner_notify: Option<Arc<Notify>>,
-            },
-            RetireWithoutCooldown {
-                conn: PooledConnection,
-                notify_retired: bool,
+                owner_notify: Arc<Notify>,
+                err: deadpool::managed::RecycleError<crate::connection_error::ConnectionError>,
             },
         }
 
-        let post = {
-            let mut inner = self.lock_inner();
-            match liveness_result {
-                Ok(()) => match inner.slot_mut(key) {
-                    None => PostCheck::RetireWithoutCooldown {
-                        conn,
-                        notify_retired: false,
-                    },
-                    Some(entry) => match entry.phase {
-                        SlotPhase::CheckingLiveness { owner_waiting } => {
-                            entry.phase = SlotPhase::Parked(conn);
-                            if owner_waiting {
-                                PostCheck::ContinueSleep {
-                                    owner_notify: Some(Arc::clone(&entry.owner_notify)),
-                                    notify_borrowers: false,
-                                }
-                            } else {
-                                inner.push_to_queue(key.index);
-                                PostCheck::ContinueSleep {
-                                    owner_notify: None,
-                                    notify_borrowers: true,
-                                }
-                            }
-                        }
-                        SlotPhase::OwnerExitedWhileBorrowed => {
-                            inner.free_slot(key);
-                            PostCheck::RetireWithoutCooldown {
+        let action = self.with_inner(|inner| {
+            let Some(entry) = inner.slot_mut(key) else {
+                return PollAction::AlreadyRetired;
+            };
+            match &mut entry.phase {
+                SlotPhase::Retired | SlotPhase::OwnerExitedWhileBorrowed => {
+                    PollAction::AlreadyRetired
+                }
+                SlotPhase::Active | SlotPhase::Borrowed(_) => PollAction::WaitForNotify,
+                SlotPhase::ParkedLendable(conn) | SlotPhase::ParkedForOwner(conn) => {
+                    match check_tcp_alive(conn) {
+                        Ok(()) => PollAction::Healthy,
+                        Err(err) => {
+                            let owner_notify = Arc::clone(&entry.owner_notify);
+                            let conn = inner
+                                .take_parked(key, SlotPhase::Retired)
+                                .expect("matched parked phase");
+                            PollAction::RetireDead {
                                 conn,
-                                notify_retired: false,
+                                owner_notify,
+                                err,
                             }
                         }
-                        SlotPhase::Active
-                        | SlotPhase::Parked(_)
-                        | SlotPhase::Borrowed { .. }
-                        | SlotPhase::Retired => {
-                            unreachable!("CheckingLiveness exclusively owns conn")
-                        }
-                    },
-                },
-                Err(err) => {
-                    debug!(
-                        pool = %provider.name(),
-                        error = %err,
-                        "Parked stateful connection failed idle liveness check; retiring"
-                    );
-                    match inner.slot_mut(key) {
-                        None => PostCheck::RetireWithoutCooldown {
-                            conn,
-                            notify_retired: false,
-                        },
-                        Some(entry) => match entry.phase {
-                            SlotPhase::CheckingLiveness { .. } => {
-                                let owner_notify = Arc::clone(&entry.owner_notify);
-                                entry.phase = SlotPhase::Retired;
-                                PostCheck::RetireWithCooldown {
-                                    conn,
-                                    owner_notify: Some(owner_notify),
-                                }
-                            }
-                            SlotPhase::OwnerExitedWhileBorrowed => {
-                                inner.free_slot(key);
-                                PostCheck::RetireWithoutCooldown {
-                                    conn,
-                                    notify_retired: true,
-                                }
-                            }
-                            SlotPhase::Active
-                            | SlotPhase::Parked(_)
-                            | SlotPhase::Borrowed { .. }
-                            | SlotPhase::Retired => {
-                                unreachable!("CheckingLiveness exclusively owns conn")
-                            }
-                        },
                     }
                 }
             }
-        };
+        });
 
-        match post {
-            PostCheck::ContinueSleep {
+        match action {
+            PollAction::Healthy => LivenessPoll::Healthy,
+            PollAction::WaitForNotify => LivenessPoll::WaitForNotify,
+            PollAction::AlreadyRetired => LivenessPoll::Retired,
+            PollAction::RetireDead {
+                conn,
                 owner_notify,
-                notify_borrowers,
+                err,
             } => {
-                if let Some(owner_notify) = owner_notify {
-                    owner_notify.notify_one();
-                }
-                if notify_borrowers {
-                    self.borrower_notify.notify_waiters();
-                }
-                LivenessLoop::Continue
-            }
-            PostCheck::RetireWithCooldown { conn, owner_notify } => {
-                if let Some(owner_notify) = owner_notify {
-                    owner_notify.notify_one();
-                }
+                debug!(
+                    pool = %provider.name(),
+                    error = %err,
+                    "Parked stateful connection failed idle liveness check; retiring"
+                );
+                owner_notify.notify_one();
                 retired_notify.notify_waiters();
                 provider.remove_with_cooldown(conn);
-                LivenessLoop::Stop
-            }
-            PostCheck::RetireWithoutCooldown {
-                conn,
-                notify_retired,
-            } => {
-                if notify_retired {
-                    retired_notify.notify_waiters();
-                }
-                provider.remove_without_cooldown(conn);
-                LivenessLoop::Stop
+                LivenessPoll::Retired
             }
         }
     }
@@ -650,54 +829,10 @@ impl StatefulLoanRegistry {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            #[allow(clippy::large_enum_variant)]
-            enum RetirementStep {
-                Return,
-                CheckLiveness(PooledConnection),
-                Wait,
-            }
-
-            let step = {
-                let mut inner = self.lock_inner();
-                match inner.slot_mut(key) {
-                    None => RetirementStep::Return,
-                    Some(entry) => match entry.phase {
-                        SlotPhase::Retired | SlotPhase::OwnerExitedWhileBorrowed => {
-                            RetirementStep::Return
-                        }
-                        SlotPhase::Parked(_) => {
-                            let conn = inner
-                                .take_parked(
-                                    key,
-                                    SlotPhase::CheckingLiveness {
-                                        owner_waiting: false,
-                                    },
-                                )
-                                .expect("matched Parked phase");
-                            RetirementStep::CheckLiveness(conn)
-                        }
-                        SlotPhase::Active
-                        | SlotPhase::Borrowed { .. }
-                        | SlotPhase::CheckingLiveness { .. } => RetirementStep::Wait,
-                    },
-                }
-            };
-
-            match step {
-                RetirementStep::Return => return,
-                RetirementStep::Wait => notified.await,
-                RetirementStep::CheckLiveness(mut conn) => {
-                    let check_result = check_tcp_alive(&mut conn);
-                    match self.finish_liveness_check(
-                        key,
-                        provider,
-                        conn,
-                        check_result,
-                        retired_notify,
-                    ) {
-                        LivenessLoop::Continue => {}
-                        LivenessLoop::Stop => return,
-                    }
+            match self.poll_parked_liveness(key, provider, retired_notify) {
+                LivenessPoll::Retired => return,
+                LivenessPoll::WaitForNotify => notified.await,
+                LivenessPoll::Healthy => {
                     tokio::select! {
                         () = &mut notified => {}
                         () = tokio::time::sleep(IDLE_LIVENESS_POLL_INTERVAL) => {}
@@ -708,29 +843,34 @@ impl StatefulLoanRegistry {
     }
 
     fn cancel_reclaim(&self, key: SlotKey) {
-        let should_notify_borrowers = {
-            let mut inner = self.lock_inner();
+        let should_notify_borrowers = self.with_inner(|inner| {
             let Some(entry) = inner.slot_mut(key) else {
-                return;
+                return false;
             };
             match &mut entry.phase {
-                SlotPhase::Borrowed { owner_waiting }
-                | SlotPhase::CheckingLiveness { owner_waiting } => {
-                    *owner_waiting = false;
+                SlotPhase::Borrowed(wait_state) => {
+                    *wait_state = OwnerWaitState::Idle;
                     false
                 }
-                SlotPhase::Parked(_) => {
-                    inner.push_to_queue(key.index);
+                SlotPhase::ParkedForOwner(_) => {
+                    let SlotPhase::ParkedForOwner(conn) =
+                        std::mem::replace(&mut entry.phase, SlotPhase::Active)
+                    else {
+                        unreachable!("matched ParkedForOwner");
+                    };
+                    entry.phase = SlotPhase::ParkedLendable(conn);
+                    inner.push_back(key.index);
                     true
                 }
-                SlotPhase::Active | SlotPhase::OwnerExitedWhileBorrowed | SlotPhase::Retired => {
-                    false
-                }
+                SlotPhase::ParkedLendable(_)
+                | SlotPhase::Active
+                | SlotPhase::OwnerExitedWhileBorrowed
+                | SlotPhase::Retired => false,
             }
-        };
+        });
 
         if should_notify_borrowers {
-            self.borrower_notify.notify_waiters();
+            self.borrower_notify.notify_one();
         }
     }
 
@@ -742,22 +882,26 @@ impl StatefulLoanRegistry {
     ) -> Result<PooledConnection, ReclaimError> {
         struct ReclaimCancelGuard<'a> {
             registry: &'a StatefulLoanRegistry,
-            key: SlotKey,
-            active: bool,
+            key: Option<SlotKey>,
+        }
+
+        impl ReclaimCancelGuard<'_> {
+            fn disarm(&mut self) {
+                self.key = None;
+            }
         }
 
         impl Drop for ReclaimCancelGuard<'_> {
             fn drop(&mut self) {
-                if self.active {
-                    self.registry.cancel_reclaim(self.key);
+                if let Some(key) = self.key.take() {
+                    self.registry.cancel_reclaim(key);
                 }
             }
         }
 
         let mut cancel_guard = ReclaimCancelGuard {
             registry: self,
-            key,
-            active: true,
+            key: Some(key),
         };
 
         loop {
@@ -769,39 +913,35 @@ impl StatefulLoanRegistry {
             enum ReclaimStep {
                 Take(PooledConnection),
                 Wait,
-                Retired,
+                Retired(Option<Arc<Notify>>),
             }
 
-            let step = {
-                let mut inner = self.lock_inner();
-                match inner.slot_mut(key) {
-                    None => ReclaimStep::Retired,
-                    Some(entry) => match &mut entry.phase {
-                        SlotPhase::Parked(_) => {
-                            let conn = inner
-                                .take_parked(key, SlotPhase::Active)
-                                .expect("matched Parked phase");
-                            ReclaimStep::Take(conn)
-                        }
-                        SlotPhase::Retired => {
-                            inner.free_slot(key);
-                            ReclaimStep::Retired
-                        }
-                        SlotPhase::Borrowed { owner_waiting }
-                        | SlotPhase::CheckingLiveness { owner_waiting } => {
-                            *owner_waiting = true;
-                            ReclaimStep::Wait
-                        }
-                        SlotPhase::Active | SlotPhase::OwnerExitedWhileBorrowed => {
-                            unreachable!("reclaim called on non-parked stateful slot")
-                        }
-                    },
-                }
-            };
+            let step = self.with_inner(|inner| match inner.slot_mut(key) {
+                None => ReclaimStep::Retired(None),
+                Some(entry) => match &mut entry.phase {
+                    SlotPhase::ParkedLendable(_) | SlotPhase::ParkedForOwner(_) => {
+                        let conn = inner
+                            .take_parked(key, SlotPhase::Active)
+                            .expect("matched parked phase");
+                        ReclaimStep::Take(conn)
+                    }
+                    SlotPhase::Retired => {
+                        let retired_notify = inner.free_slot(key).map(|entry| entry.retired_notify);
+                        ReclaimStep::Retired(retired_notify)
+                    }
+                    SlotPhase::Borrowed(wait_state) => {
+                        *wait_state = OwnerWaitState::WaitingToReclaim;
+                        ReclaimStep::Wait
+                    }
+                    SlotPhase::Active | SlotPhase::OwnerExitedWhileBorrowed => {
+                        unreachable!("reclaim called on non-parked stateful slot")
+                    }
+                },
+            });
 
             match step {
                 ReclaimStep::Take(mut conn) => {
-                    cancel_guard.active = false;
+                    cancel_guard.disarm();
                     match check_tcp_alive(&mut conn) {
                         Ok(()) => return Ok(conn),
                         Err(err) => {
@@ -811,8 +951,7 @@ impl StatefulLoanRegistry {
                                 "Parked stateful connection failed reclaim liveness check; retiring"
                             );
                             let retired_notify = self
-                                .lock_inner()
-                                .free_slot(key)
+                                .with_inner(|inner| inner.free_slot(key))
                                 .map(|entry| entry.retired_notify);
                             if let Some(retired_notify) = retired_notify {
                                 retired_notify.notify_waiters();
@@ -822,8 +961,11 @@ impl StatefulLoanRegistry {
                         }
                     }
                 }
-                ReclaimStep::Retired => {
-                    cancel_guard.active = false;
+                ReclaimStep::Retired(retired_notify) => {
+                    cancel_guard.disarm();
+                    if let Some(retired_notify) = retired_notify {
+                        retired_notify.notify_waiters();
+                    }
                     return Err(ReclaimError::Retired);
                 }
                 ReclaimStep::Wait => {
@@ -839,78 +981,133 @@ impl StatefulLoanRegistry {
         provider: &DeadpoolConnectionProvider,
         disposition: StatefulExitDisposition,
     ) {
-        let parked_conn = {
-            let mut inner = self.lock_inner();
+        #[allow(clippy::large_enum_variant)]
+        enum ReleaseOutcome {
+            None,
+            NotifyRetired(Arc<Notify>),
+            RemoveParked {
+                conn: PooledConnection,
+                retired_notify: Arc<Notify>,
+            },
+        }
+
+        let outcome = self.with_inner(|inner| {
             let Some(entry) = inner.slot_mut(key) else {
-                return;
+                return ReleaseOutcome::None;
             };
             match entry.phase {
-                SlotPhase::Borrowed { .. } | SlotPhase::CheckingLiveness { .. } => {
+                SlotPhase::Borrowed(_) => {
                     entry.phase = SlotPhase::OwnerExitedWhileBorrowed;
-                    None
+                    ReleaseOutcome::NotifyRetired(Arc::clone(&entry.retired_notify))
                 }
-                SlotPhase::Active | SlotPhase::Parked(_) | SlotPhase::Retired => {
+                SlotPhase::Active
+                | SlotPhase::ParkedLendable(_)
+                | SlotPhase::ParkedForOwner(_)
+                | SlotPhase::Retired => {
                     let entry = inner
                         .free_slot(key)
                         .expect("slot_mut just matched live slot");
                     match entry.phase {
-                        SlotPhase::Parked(conn) => Some(conn),
+                        SlotPhase::ParkedLendable(conn) | SlotPhase::ParkedForOwner(conn) => {
+                            ReleaseOutcome::RemoveParked {
+                                conn,
+                                retired_notify: entry.retired_notify,
+                            }
+                        }
                         SlotPhase::Active
                         | SlotPhase::Retired
-                        | SlotPhase::Borrowed { .. }
-                        | SlotPhase::CheckingLiveness { .. }
-                        | SlotPhase::OwnerExitedWhileBorrowed => None,
+                        | SlotPhase::Borrowed(_)
+                        | SlotPhase::OwnerExitedWhileBorrowed => {
+                            ReleaseOutcome::NotifyRetired(entry.retired_notify)
+                        }
                     }
                 }
-                SlotPhase::OwnerExitedWhileBorrowed => None,
+                SlotPhase::OwnerExitedWhileBorrowed => ReleaseOutcome::None,
             }
-        };
+        });
 
-        if let Some(conn) = parked_conn {
-            match disposition {
-                StatefulExitDisposition::RetireClient => {
-                    provider.remove_without_cooldown(conn);
-                }
-                StatefulExitDisposition::RetireBackend => {
-                    provider.remove_with_cooldown(conn);
+        match outcome {
+            ReleaseOutcome::None => {}
+            ReleaseOutcome::NotifyRetired(retired_notify) => {
+                retired_notify.notify_waiters();
+            }
+            ReleaseOutcome::RemoveParked {
+                conn,
+                retired_notify,
+            } => {
+                retired_notify.notify_waiters();
+                match disposition {
+                    StatefulExitDisposition::RetireClient => {
+                        provider.remove_without_cooldown(conn);
+                    }
+                    StatefulExitDisposition::RetireBackend => {
+                        provider.remove_with_cooldown(conn);
+                    }
                 }
             }
         }
     }
+
     #[cfg(test)]
     pub(super) fn queue_len(&self) -> usize {
-        self.lock_inner().queue.len()
+        self.with_inner(|inner| inner.parked_queue.len)
     }
 
     #[cfg(test)]
     pub(super) fn live_slot_count(&self) -> usize {
-        self.lock_inner()
-            .slots
-            .iter()
-            .filter(|record| record.entry.is_some())
-            .count()
+        self.with_inner(|inner| {
+            inner
+                .slots
+                .iter()
+                .filter(|record| record.entry.is_some())
+                .count()
+        })
+    }
+
+    #[cfg(test)]
+    fn assert_queue_invariants(&self) {
+        let len = self.with_inner(|inner| {
+            inner.assert_queue_invariants();
+            inner.parked_queue.len
+        });
+        assert_eq!(self.has_parked_lendable(), len > 0);
+    }
+
+    #[cfg(test)]
+    fn queued_slot_indices(&self) -> Vec<usize> {
+        self.with_inner(|inner| {
+            let mut indices = Vec::with_capacity(inner.parked_queue.len);
+            let mut cursor = inner.parked_queue.head;
+            while let Some(idx) = cursor {
+                indices.push(idx);
+                let entry = inner.slots[idx]
+                    .entry
+                    .as_ref()
+                    .expect("queued slot must be live");
+                let QueueLink::Linked { next, .. } = entry.queue_link else {
+                    panic!("queued slot must be Linked");
+                };
+                cursor = next;
+            }
+            indices
+        })
     }
 }
 
-enum BorrowRetireDisposition {
-    OwnerExited,
-    OwnerAlive,
-}
-
-enum LivenessLoop {
-    Continue,
-    Stop,
+#[allow(clippy::large_enum_variant)]
+enum SessionState {
+    Active { conn: ConnectionGuard, key: SlotKey },
+    Parked { key: SlotKey },
+    Closed,
 }
 
 /// Stateful session owner handle for a dedicated backend connection that can
 /// be lent to cursor-preserving pooled requests while idle.
 pub(crate) struct StatefulConnectionSession {
-    conn: Option<ConnectionGuard>,
+    state: SessionState,
     provider: DeadpoolConnectionProvider,
-    key: Option<SlotKey>,
     owner_notify: Arc<Notify>,
     retired_notify: Arc<Notify>,
-    finished: bool,
 }
 
 impl StatefulConnectionSession {
@@ -918,38 +1115,37 @@ impl StatefulConnectionSession {
         let provider = conn.provider().clone();
         let (key, owner_notify, retired_notify) = provider.stateful_loans().allocate_active();
         Self {
-            conn: Some(conn),
+            state: SessionState::Active { conn, key },
             provider,
-            key: Some(key),
             owner_notify,
             retired_notify,
-            finished: false,
         }
     }
 
     pub(crate) fn stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {
-        self.conn
-            .as_mut()
-            .expect("stateful session must hold active connection when accessing stream")
-            .stream_mut()
+        match &mut self.state {
+            SessionState::Active { conn, .. } => conn.stream_mut(),
+            SessionState::Parked { .. } | SessionState::Closed => {
+                panic!("stateful session must hold active connection when accessing stream")
+            }
+        }
     }
 
     pub(crate) fn can_park(&self) -> bool {
-        self.conn
-            .as_ref()
-            .is_some_and(|conn| conn.pending_bytes_len() == 0)
+        match &self.state {
+            SessionState::Active { conn, .. } => conn.pending_bytes_len() == 0,
+            SessionState::Parked { .. } | SessionState::Closed => false,
+        }
     }
 
     pub(crate) fn park(&mut self) {
-        let mut conn = self
-            .conn
-            .take()
-            .expect("stateful session must hold active connection before parking");
-        conn.mark_response_complete_if_in_flight();
+        let SessionState::Active { conn, key } =
+            std::mem::replace(&mut self.state, SessionState::Closed)
+        else {
+            panic!("stateful session must hold active connection before parking");
+        };
         let pooled = conn.into_parked_stateful_connection();
-        let key = self
-            .key
-            .expect("stateful session must hold slot key before parking");
+        self.state = SessionState::Parked { key };
         self.provider.stateful_loans().park(key, pooled);
     }
 
@@ -957,7 +1153,10 @@ impl StatefulConnectionSession {
         &self,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let provider = self.provider.clone();
-        let key = self.key;
+        let key = match self.state {
+            SessionState::Active { key, .. } | SessionState::Parked { key } => Some(key),
+            SessionState::Closed => None,
+        };
         let retired_notify = Arc::clone(&self.retired_notify);
         async move {
             let Some(key) = key else {
@@ -971,8 +1170,12 @@ impl StatefulConnectionSession {
     }
 
     pub(crate) async fn reclaim(&mut self) -> Result<(), ReclaimError> {
-        let Some(key) = self.key else {
-            return Err(ReclaimError::Retired);
+        let key = match self.state {
+            SessionState::Parked { key } => key,
+            SessionState::Active { .. } => {
+                panic!("stateful session must be parked before reclaiming")
+            }
+            SessionState::Closed => return Err(ReclaimError::Retired),
         };
         match self
             .provider
@@ -981,51 +1184,51 @@ impl StatefulConnectionSession {
             .await
         {
             Ok(pooled) => {
-                self.conn = Some(ConnectionGuard::from_reclaimed_stateful(
-                    pooled,
-                    self.provider.clone(),
-                ));
+                self.state = SessionState::Active {
+                    conn: ConnectionGuard::from_reclaimed_stateful(pooled, self.provider.clone()),
+                    key,
+                };
                 Ok(())
             }
             Err(ReclaimError::Retired) => {
-                self.key = None;
+                self.state = SessionState::Closed;
                 Err(ReclaimError::Retired)
             }
         }
     }
 
     pub(crate) fn finish(mut self, disposition: StatefulExitDisposition) {
-        self.finished = true;
         self.exit(disposition);
     }
 
     fn exit(&mut self, disposition: StatefulExitDisposition) {
-        let key = self.key.take();
-        if let Some(conn) = self.conn.take() {
-            if let Some(key) = key {
+        match std::mem::replace(&mut self.state, SessionState::Closed) {
+            SessionState::Active { conn, key } => {
+                self.provider.stateful_loans().release_on_owner_exit(
+                    key,
+                    &self.provider,
+                    disposition,
+                );
+                match disposition {
+                    StatefulExitDisposition::RetireClient => conn.fail_client(),
+                    StatefulExitDisposition::RetireBackend => conn.fail_backend(),
+                }
+            }
+            SessionState::Parked { key } => {
                 self.provider.stateful_loans().release_on_owner_exit(
                     key,
                     &self.provider,
                     disposition,
                 );
             }
-            match disposition {
-                StatefulExitDisposition::RetireClient => conn.fail_client(),
-                StatefulExitDisposition::RetireBackend => conn.fail_backend(),
-            }
-        } else if let Some(key) = key {
-            self.provider
-                .stateful_loans()
-                .release_on_owner_exit(key, &self.provider, disposition);
+            SessionState::Closed => {}
         }
     }
 }
 
 impl Drop for StatefulConnectionSession {
     fn drop(&mut self) {
-        if !self.finished {
-            self.exit(StatefulExitDisposition::RetireBackend);
-        }
+        self.exit(StatefulExitDisposition::RetireBackend);
     }
 }
 
@@ -1034,15 +1237,38 @@ mod tests {
     use super::*;
     use crate::protocol::RequestContext;
     use std::future::Future;
-    use std::task::{Context, Poll, Waker};
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll, Wake, Waker};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    async fn spawn_greeting_server() -> u16 {
+    struct FlagWaker(AtomicBool);
+
+    impl FlagWaker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(AtomicBool::new(false)))
+        }
+
+        fn was_woken(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn spawn_greeting_server_with_first_close(
+        close_first: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
+            let mut close_first = close_first;
             while let Ok((stream, _)) = listener.accept().await {
+                let mut close_rx = close_first.take();
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut reader = BufReader::new(read_half);
@@ -1052,7 +1278,15 @@ mod tests {
                     let mut line = String::new();
                     loop {
                         line.clear();
-                        match reader.read_line(&mut line).await {
+                        let read_res = if let Some(rx) = close_rx.as_mut() {
+                            tokio::select! {
+                                _ = rx => break,
+                                res = reader.read_line(&mut line) => res,
+                            }
+                        } else {
+                            reader.read_line(&mut line).await
+                        };
+                        match read_res {
                             Ok(0) | Err(_) => break,
                             Ok(_) => {
                                 let cmd = line.trim().to_ascii_uppercase();
@@ -1073,6 +1307,21 @@ mod tests {
         port
     }
 
+    async fn spawn_greeting_server() -> u16 {
+        spawn_greeting_server_with_first_close(None).await
+    }
+
+    async fn park_in_provider(provider: &DeadpoolConnectionProvider) -> StatefulConnectionSession {
+        let guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut session = StatefulConnectionSession::new(guard);
+        session.park();
+        session
+    }
+
     async fn park_session(
         port: u16,
         max_connections: usize,
@@ -1081,151 +1330,291 @@ mod tests {
             .max_connections(max_connections)
             .build()
             .unwrap();
-        let guard = provider
-            .checkout_connection_guard()
-            .await
-            .unwrap()
-            .activate();
-        let mut session = StatefulConnectionSession::new(guard);
-        session.park();
+        let session = park_in_provider(&provider).await;
         (provider, session)
     }
 
+    fn session_key(session: &StatefulConnectionSession) -> SlotKey {
+        match session.state {
+            SessionState::Active { key, .. } | SessionState::Parked { key } => key,
+            SessionState::Closed => panic!("closed session has no slot key"),
+        }
+    }
+
     #[tokio::test]
-    async fn try_borrow_concurrency_with_liveness_check_does_not_strand_parked_slot() {
+    async fn intrusive_queue_unlink_head_middle_tail_preserves_invariants() {
         let port = spawn_greeting_server().await;
-        let (provider, mut session) = park_session(port, 1).await;
+        let (provider, s1) = park_session(port, 3).await;
+        let mut s2 = park_in_provider(&provider).await;
+        let mut s3 = park_in_provider(&provider).await;
         let registry = provider.stateful_loans();
-        let key = session.key.expect("parked session must hold key");
 
-        assert_eq!(registry.queue_len(), 1);
-        assert_eq!(registry.live_slot_count(), 1);
+        let k1 = session_key(&s1);
+        let k2 = session_key(&s2);
+        let k3 = session_key(&s3);
 
-        // Simulate wait_for_retirement removing the parked slot for check_tcp_alive.
-        let mut conn = registry
-            .lock_inner()
-            .take_parked(
-                key,
-                SlotPhase::CheckingLiveness {
-                    owner_waiting: false,
-                },
-            )
-            .expect("parked slot must enter CheckingLiveness");
-        assert_eq!(registry.queue_len(), 0);
-
-        // Racing try_borrow must not corrupt or discard the live slot.
-        assert!(registry.try_borrow(&provider).is_none());
-
-        let provider_clone = provider.clone();
-        let waiter = tokio::spawn(async move {
-            provider_clone
-                .stateful_loans()
-                .wait_and_borrow(&provider_clone)
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
-
-        let liveness_ok = check_tcp_alive(&mut conn);
-        assert!(liveness_ok.is_ok());
-        assert!(matches!(
-            registry.finish_liveness_check(
-                key,
-                &provider,
-                conn,
-                liveness_ok,
-                &session.retired_notify,
-            ),
-            LivenessLoop::Continue
-        ));
-
-        let borrowed = tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
-            .await
-            .expect("waiting borrower must wake after liveness check restores parked slot")
-            .unwrap();
-        assert_eq!(registry.queue_len(), 0);
-        borrowed.release();
-        assert_eq!(registry.queue_len(), 1);
-
-        // Now race reclaim() with CheckingLiveness: socket must go directly to owner without enqueuing.
-        let mut conn = registry
-            .lock_inner()
-            .take_parked(
-                key,
-                SlotPhase::CheckingLiveness {
-                    owner_waiting: false,
-                },
-            )
-            .expect("parked slot must enter CheckingLiveness");
-        let reclaim_task = tokio::spawn({
-            let provider = provider.clone();
-            let owner_notify = Arc::clone(&session.owner_notify);
-            async move {
-                provider
-                    .stateful_loans()
-                    .reclaim(key, &provider, &owner_notify)
-                    .await
-            }
-        });
-        tokio::task::yield_now().await;
-
-        let liveness_ok = check_tcp_alive(&mut conn);
-        assert!(liveness_ok.is_ok());
-        let _ = registry.finish_liveness_check(
-            key,
-            &provider,
-            conn,
-            liveness_ok,
-            &session.retired_notify,
+        registry.assert_queue_invariants();
+        assert_eq!(
+            registry.queued_slot_indices(),
+            vec![k1.index, k2.index, k3.index]
         );
 
-        let reclaimed = tokio::time::timeout(std::time::Duration::from_millis(200), reclaim_task)
-            .await
-            .expect("reclaim must wake when CheckingLiveness restores parked slot")
-            .unwrap()
-            .expect("reclaim must succeed");
-        assert_eq!(registry.queue_len(), 0);
-        session.conn = Some(ConnectionGuard::from_reclaimed_stateful(
-            reclaimed,
-            provider.clone(),
-        ));
-        session.park();
-        assert_eq!(registry.queue_len(), 1);
+        // Unlink middle node via reclaim().
+        s2.reclaim().await.unwrap();
+        registry.assert_queue_invariants();
+        assert_eq!(registry.queued_slot_indices(), vec![k1.index, k3.index]);
 
-        // Verify reclaim cancellation while Borrowed resets owner_waiting and re-enqueues on return.
-        let article_req = RequestContext::parse(b"ARTICLE <a@b>\r\n").unwrap();
-        let borrowed = provider
-            .checkout_connection_guard_for_request(&article_req)
-            .await
-            .unwrap();
-        {
-            let mut reclaim_fut = Box::pin(session.reclaim());
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(matches!(reclaim_fut.as_mut().poll(&mut cx), Poll::Pending));
-            drop(reclaim_fut);
-        }
+        // Re-park at tail.
+        s2.park();
+        registry.assert_queue_invariants();
+        assert_eq!(
+            registry.queued_slot_indices(),
+            vec![k1.index, k3.index, k2.index]
+        );
+
+        // Unlink tail node via finish().
+        s2.finish(StatefulExitDisposition::RetireClient);
+        registry.assert_queue_invariants();
+        assert_eq!(registry.queued_slot_indices(), vec![k1.index, k3.index]);
+
+        // Saturate remaining pool slot so try_borrow can pop head.
+        let held = provider.get_pooled_connection().await.unwrap();
+        let borrowed = registry.try_borrow(&provider).unwrap();
+        registry.assert_queue_invariants();
+        assert_eq!(registry.queued_slot_indices(), vec![k3.index]);
+
+        // Returning borrowed slot pushes back at tail.
         borrowed.release();
-        assert_eq!(registry.queue_len(), 1);
+        registry.assert_queue_invariants();
+        assert_eq!(registry.queued_slot_indices(), vec![k3.index, k1.index]);
 
-        // Verify reclaim cancellation after return_borrowed already parked without enqueuing re-enqueues.
-        let borrowed = provider
-            .checkout_connection_guard_for_request(&article_req)
-            .await
-            .unwrap();
-        {
-            let mut reclaim_fut = Box::pin(session.reclaim());
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(matches!(reclaim_fut.as_mut().poll(&mut cx), Poll::Pending));
-            borrowed.release();
-            assert_eq!(registry.queue_len(), 0);
-            drop(reclaim_fut);
-        }
-        assert_eq!(registry.queue_len(), 1);
+        // Unlink head via reclaim().
+        s3.reclaim().await.unwrap();
+        registry.assert_queue_invariants();
+        assert_eq!(registry.queued_slot_indices(), vec![k1.index]);
 
-        session.reclaim().await.unwrap();
-        session.finish(StatefulExitDisposition::RetireClient);
+        // Unlink sole remaining node via finish().
+        s1.finish(StatefulExitDisposition::RetireClient);
+        registry.assert_queue_invariants();
+        assert!(registry.queued_slot_indices().is_empty());
+
+        s3.finish(StatefulExitDisposition::RetireClient);
+        drop(held);
         assert_eq!(registry.queue_len(), 0);
         assert_eq!(registry.live_slot_count(), 0);
+        registry.assert_queue_invariants();
+    }
+
+    #[tokio::test]
+    async fn healthy_poll_parked_liveness_preserves_order_and_does_not_wake_borrowers() {
+        let port = spawn_greeting_server().await;
+        let (provider, mut s1) = park_session(port, 3).await;
+        let mut s2 = park_in_provider(&provider).await;
+        let registry = provider.stateful_loans();
+
+        let k1 = session_key(&s1);
+        let k2 = session_key(&s2);
+
+        // Pool capacity is 3 with 2 parked slots, so wait_and_borrow sleeps.
+        let flag_waker = FlagWaker::new();
+        let waker = Waker::from(Arc::clone(&flag_waker));
+        let mut cx = Context::from_waker(&waker);
+        let mut wait_fut = Box::pin(registry.wait_and_borrow(&provider));
+        assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!flag_waker.was_woken());
+
+        assert_eq!(
+            registry.poll_parked_liveness(k1, &provider, &s1.retired_notify),
+            LivenessPoll::Healthy
+        );
+        assert!(!flag_waker.was_woken());
+        registry.assert_queue_invariants();
+        assert_eq!(registry.queued_slot_indices(), vec![k1.index, k2.index]);
+
+        // Also check ParkedForOwner in-place liveness tick does not enqueue or wake borrowers.
+        drop(wait_fut);
+        let held = provider.get_pooled_connection().await.unwrap();
+        let borrowed = registry.try_borrow(&provider).unwrap();
+        drop(held);
+        let retired_notify = Arc::clone(&s1.retired_notify);
+        {
+            let mut reclaim_fut = Box::pin(s1.reclaim());
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                reclaim_fut.as_mut().poll(&mut noop_cx),
+                Poll::Pending
+            ));
+            borrowed.release();
+            assert_eq!(registry.queued_slot_indices(), vec![k2.index]);
+
+            let flag_waker = FlagWaker::new();
+            let waker = Waker::from(Arc::clone(&flag_waker));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait_fut = Box::pin(registry.wait_and_borrow(&provider));
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(!flag_waker.was_woken());
+
+            assert_eq!(
+                registry.poll_parked_liveness(k1, &provider, &retired_notify),
+                LivenessPoll::Healthy
+            );
+            assert!(!flag_waker.was_woken());
+            registry.assert_queue_invariants();
+            assert_eq!(registry.queued_slot_indices(), vec![k2.index]);
+            drop(wait_fut);
+        }
+        // Dropping reclaim_fut above re-enqueued s1; reclaim it cleanly before exit.
+        s1.reclaim().await.unwrap();
+        s1.finish(StatefulExitDisposition::RetireClient);
+        s2.reclaim().await.unwrap();
+        s2.finish(StatefulExitDisposition::RetireClient);
+        registry.assert_queue_invariants();
+    }
+
+    #[tokio::test]
+    async fn unhealthy_poll_parked_liveness_retires_dead_slot_and_notifies_owner() {
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let port = spawn_greeting_server_with_first_close(Some(close_rx)).await;
+        let (provider, mut s1) = park_session(port, 2).await;
+        let mut s2 = park_in_provider(&provider).await;
+        let registry = provider.stateful_loans();
+
+        let k1 = session_key(&s1);
+        let k2 = session_key(&s2);
+
+        let retired_notify = Arc::clone(&s1.retired_notify);
+        let owner_notify = Arc::clone(&s1.owner_notify);
+        let retired_notified = retired_notify.notified();
+        let owner_notified = owner_notify.notified();
+        tokio::pin!(retired_notified);
+        tokio::pin!(owner_notified);
+        retired_notified.as_mut().enable();
+        owner_notified.as_mut().enable();
+
+        close_tx.send(()).unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match registry.poll_parked_liveness(k1, &provider, &retired_notify) {
+                LivenessPoll::Retired => break,
+                LivenessPoll::Healthy => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "dead backend TCP socket was not detected by poll_parked_liveness"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                LivenessPoll::WaitForNotify => {
+                    panic!("parked slot should not report WaitForNotify");
+                }
+            }
+        }
+
+        tokio::time::timeout(std::time::Duration::from_millis(50), retired_notified)
+            .await
+            .expect("retired_notify must wake on unhealthy poll");
+        tokio::time::timeout(std::time::Duration::from_millis(50), owner_notified)
+            .await
+            .expect("owner_notify must wake on unhealthy poll");
+
+        registry.assert_queue_invariants();
+        assert_eq!(registry.queued_slot_indices(), vec![k2.index]);
+        assert_eq!(s1.reclaim().await.err(), Some(ReclaimError::Retired));
+
+        s2.reclaim().await.unwrap();
+        s2.finish(StatefulExitDisposition::RetireClient);
+        assert_eq!(registry.queue_len(), 0);
+        assert_eq!(registry.live_slot_count(), 0);
+        registry.assert_queue_invariants();
+    }
+
+    #[tokio::test]
+    async fn reclaim_cancellation_handles_borrowed_parked_for_owner_and_parked_lendable() {
+        let port = spawn_greeting_server().await;
+        let article_req = RequestContext::parse(b"ARTICLE <a@b>\r\n").unwrap();
+
+        // 1. Cancellation while Borrowed resets OwnerWaitState::Idle and re-enqueues on return.
+        {
+            let (provider, mut session) = park_session(port, 1).await;
+            let registry = provider.stateful_loans();
+            let borrowed = provider
+                .checkout_connection_guard_for_request(&article_req)
+                .await
+                .unwrap();
+            {
+                let mut reclaim_fut = Box::pin(session.reclaim());
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(matches!(reclaim_fut.as_mut().poll(&mut cx), Poll::Pending));
+                drop(reclaim_fut);
+            }
+            borrowed.release();
+            assert_eq!(registry.queue_len(), 1);
+            registry.assert_queue_invariants();
+
+            // 2. Cancellation while ParkedForOwner re-enqueues and wakes a pinned borrower.
+            let borrowed = provider
+                .checkout_connection_guard_for_request(&article_req)
+                .await
+                .unwrap();
+            let mut reclaim_fut = Box::pin(session.reclaim());
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                reclaim_fut.as_mut().poll(&mut noop_cx),
+                Poll::Pending
+            ));
+            borrowed.release();
+            assert_eq!(registry.queue_len(), 0);
+            registry.assert_queue_invariants();
+
+            let flag_waker = FlagWaker::new();
+            let waker = Waker::from(Arc::clone(&flag_waker));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait_fut = Box::pin(registry.wait_and_borrow(&provider));
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(!flag_waker.was_woken());
+
+            drop(reclaim_fut);
+            assert!(flag_waker.was_woken());
+            assert_eq!(registry.queue_len(), 1);
+            registry.assert_queue_invariants();
+
+            let Poll::Ready(borrowed2) = wait_fut.as_mut().poll(&mut cx) else {
+                panic!("borrower must borrow re-enqueued slot after ParkedForOwner cancel");
+            };
+            borrowed2.release();
+            session.reclaim().await.unwrap();
+            session.finish(StatefulExitDisposition::RetireClient);
+            assert_eq!(registry.queue_len(), 0);
+            assert_eq!(registry.live_slot_count(), 0);
+        }
+
+        // 3. Cancellation while already ParkedLendable does not spuriously wake borrowers.
+        {
+            let (provider, mut session) = park_session(port, 2).await;
+            let registry = provider.stateful_loans();
+            let key = session_key(&session);
+            let idle = provider.get_pooled_connection().await.unwrap();
+            drop(idle);
+            assert!(!provider.can_borrow_parked_stateful());
+
+            let flag_waker = FlagWaker::new();
+            let waker = Waker::from(Arc::clone(&flag_waker));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait_fut = Box::pin(registry.wait_and_borrow(&provider));
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(!flag_waker.was_woken());
+
+            registry.cancel_reclaim(key);
+            assert!(!flag_waker.was_woken());
+            assert_eq!(registry.queue_len(), 1);
+            registry.assert_queue_invariants();
+
+            drop(wait_fut);
+            session.reclaim().await.unwrap();
+            session.finish(StatefulExitDisposition::RetireClient);
+            assert_eq!(registry.queue_len(), 0);
+            assert_eq!(registry.live_slot_count(), 0);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1243,10 +1632,12 @@ mod tests {
             session.finish(StatefulExitDisposition::RetireClient);
             assert_eq!(provider.stateful_loans().queue_len(), 0);
             assert_eq!(provider.stateful_loans().live_slot_count(), 1);
+            provider.stateful_loans().assert_queue_invariants();
 
             borrowed.release();
             assert_eq!(provider.stateful_loans().queue_len(), 0);
             assert_eq!(provider.stateful_loans().live_slot_count(), 0);
+            provider.stateful_loans().assert_queue_invariants();
         }
 
         // Concurrent ordering race between return_borrowed and release_on_owner_exit.
@@ -1274,6 +1665,7 @@ mod tests {
             r2.unwrap();
             assert_eq!(provider.stateful_loans().queue_len(), 0);
             assert_eq!(provider.stateful_loans().live_slot_count(), 0);
+            provider.stateful_loans().assert_queue_invariants();
         }
     }
 }

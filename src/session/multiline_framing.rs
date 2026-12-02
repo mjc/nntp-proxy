@@ -287,11 +287,7 @@ pub(crate) async fn read_exchange_for_already_sent_request<'pool>(
         }
     }
 
-    let borrowed_stateful = conn.is_borrowed_stateful();
-    let mut response = ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
-    if borrowed_stateful {
-        response.finalize_borrowed_stateful(request);
-    }
+    let response = ClassifiedResponse::read_for_guard(&mut conn, request, buffer).await?;
     Ok(BackendResponseExchange::new(
         conn, response, pool, backend_id,
     ))
@@ -489,10 +485,16 @@ impl FramedSingleLineChunk {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyFramingValidity {
+    Valid,
+    Malformed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FramedResponseForRequest {
     response: BackendChunkRange,
-    malformed: bool,
+    validity: ReplyFramingValidity,
 }
 
 impl FramedResponseForRequest {
@@ -637,7 +639,7 @@ impl BackendResponseOrder {
     /// Whether any tracked backend reply completed via malformed/overlong framing.
     #[inline]
     pub(crate) const fn has_malformed_reply(&self) -> bool {
-        self.inner.saw_malformed_reply
+        self.inner.has_malformed_reply()
     }
 
     /// Convert raw backend bytes into ordered client writes.
@@ -745,7 +747,7 @@ impl TestResponseReader {
                     }
                 }
             }
-            if self.tracker.saw_malformed_reply {
+            if self.tracker.has_malformed_reply() {
                 anyhow::bail!(
                     "Malformed or unsolicited NNTP backend response (partial={:?})",
                     String::from_utf8_lossy(&self.current)
@@ -765,10 +767,24 @@ impl TestResponseReader {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StreamFramingHealth {
+    #[default]
+    Clean,
+    Malformed,
+}
+
 #[derive(Default, Debug)]
 struct BackendReplyTracker {
     pending: VecDeque<PendingRequestFrame>,
-    saw_malformed_reply: bool,
+    framing_health: StreamFramingHealth,
+}
+
+impl BackendReplyTracker {
+    #[inline]
+    const fn has_malformed_reply(&self) -> bool {
+        matches!(self.framing_health, StreamFramingHealth::Malformed)
+    }
 }
 
 #[derive(Debug)]
@@ -951,12 +967,7 @@ impl<'pool> BackendResponseExchange<'pool> {
         pool: &'pool crate::pool::BufferPool,
         backend_id: crate::types::BackendId,
     ) -> anyhow::Result<Self> {
-        let borrowed_stateful = conn.is_borrowed_stateful();
-        let mut response =
-            ClassifiedResponse::read_unbound(conn.stream_mut(), request, buffer).await?;
-        if borrowed_stateful {
-            response.finalize_borrowed_stateful(request);
-        }
+        let response = ClassifiedResponse::read_for_guard(&mut conn, request, buffer).await?;
         Ok(Self::new(conn, response, pool, backend_id))
     }
 
@@ -1294,7 +1305,20 @@ impl ClassifiedResponse {
         Ok(())
     }
 
-    pub(crate) fn finalize_borrowed_stateful(&mut self, request: &crate::protocol::RequestContext) {
+    async fn read_for_guard(
+        conn: &mut crate::pool::ConnectionGuard,
+        request: &crate::protocol::RequestContext,
+        buffer: crate::pool::PooledBuffer,
+    ) -> anyhow::Result<Self> {
+        let borrowed_stateful = conn.is_borrowed_stateful();
+        let mut response = Self::read_unbound(conn.stream_mut(), request, buffer).await?;
+        if borrowed_stateful {
+            response.finalize_borrowed_stateful(request);
+        }
+        Ok(response)
+    }
+
+    fn finalize_borrowed_stateful(&mut self, request: &crate::protocol::RequestContext) {
         let (status, status_line_end) = match &self.frame {
             Ok(ResponseFrame::SingleLine {
                 status,
@@ -2354,7 +2378,7 @@ impl BackendReplyTracker {
 
         while offset.get() < chunk.len() {
             let Some(front) = self.pending.front_mut() else {
-                self.saw_malformed_reply = true;
+                self.framing_health = StreamFramingHealth::Malformed;
                 output.push(BackendReplyBytes::ForwardUntracked(&chunk[offset.get()..]));
                 break;
             };
@@ -2364,8 +2388,8 @@ impl BackendReplyTracker {
             };
 
             offset = framed.end();
-            if framed.malformed {
-                self.saw_malformed_reply = true;
+            if framed.validity == ReplyFramingValidity::Malformed {
+                self.framing_health = StreamFramingHealth::Malformed;
             }
             output.push(BackendReplyBytes::CompletedTrackedReply(
                 framed.backend_bytes(chunk),
@@ -2406,7 +2430,7 @@ impl PendingRequestFrame {
                 {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
-                        malformed: true,
+                        validity: ReplyFramingValidity::Malformed,
                     });
                 }
                 self.status_line
@@ -2418,13 +2442,13 @@ impl PendingRequestFrame {
                 else {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
-                        malformed: true,
+                        validity: ReplyFramingValidity::Malformed,
                     });
                 };
                 if !crate::protocol::request_kind_has_response_body(self.kind, status) {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
-                        malformed: false,
+                        validity: ReplyFramingValidity::Valid,
                     });
                 }
 
@@ -2438,7 +2462,7 @@ impl PendingRequestFrame {
                             offset,
                             end.after(ChunkConsumed(consumed)),
                         ),
-                        malformed: false,
+                        validity: ReplyFramingValidity::Valid,
                     }),
                     None => {
                         self.state = PendingRequestFrameState::ReadingMultiline { framer };
@@ -2449,14 +2473,14 @@ impl PendingRequestFrame {
             PendingRequestFrameState::DiscardingOverlongStatusLine => {
                 memchr::memchr(b'\n', offset_bytes).map(|pos| FramedResponseForRequest {
                     response: BackendChunkRange::new(offset, offset.after(ChunkConsumed(pos + 1))),
-                    malformed: true,
+                    validity: ReplyFramingValidity::Malformed,
                 })
             }
             PendingRequestFrameState::ReadingMultiline { framer } => framer
                 .advance_to_next_terminator_end(offset_bytes)
                 .map(|consumed| FramedResponseForRequest {
                     response: BackendChunkRange::new(offset, offset.after(ChunkConsumed(consumed))),
-                    malformed: false,
+                    validity: ReplyFramingValidity::Valid,
                 }),
         }
     }

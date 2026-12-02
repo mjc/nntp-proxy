@@ -532,7 +532,9 @@ impl DeadpoolConnectionProvider {
 
         impl Drop for StatefulLoanWakeGuard<'_> {
             fn drop(&mut self) {
-                if self.provider.can_borrow_parked_stateful() {
+                if self.provider.stateful_loans.has_parked_lendable()
+                    && self.provider.can_borrow_parked_stateful()
+                {
                     self.provider.stateful_loans.notify_waiters();
                 }
             }
@@ -1948,7 +1950,16 @@ mod tests {
     async fn wait_and_borrow_wakes_when_transient_available_slot_is_consumed_or_cancelled() {
         use crate::pool::{StatefulConnectionSession, StatefulExitDisposition};
         use std::future::Future;
-        use std::task::{Context, Poll, Waker};
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
 
         let addr = spawn_mock_nntp_server().await;
         let provider = provider_with_cooldown(addr, 2, None);
@@ -1969,53 +1980,67 @@ mod tests {
 
         // Case 1: wait_and_borrow sleeps while available > 0, then wakes when get_pooled_connection
         // consumes the idle deadpool slot and exits with Ok.
-        let waiter_provider = provider.clone();
-        let waiter = tokio::spawn(async move {
-            waiter_provider
-                .stateful_loans()
-                .wait_and_borrow(&waiter_provider)
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
+        {
+            let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&woken));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait_fut = Box::pin(provider.stateful_loans().wait_and_borrow(&provider));
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(!woken.0.load(Ordering::SeqCst));
 
-        let held = provider.get_pooled_connection().await.unwrap();
-        let borrowed = tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
-            .await
-            .expect("wait_and_borrow must wake when get_pooled_connection consumes last idle slot")
-            .unwrap();
-        borrowed.release();
-        drop(held);
-        assert_eq!(provider.status_counts().available, 1);
+            let held = provider.get_pooled_connection().await.unwrap();
+            assert!(provider.can_borrow_parked_stateful());
+            assert!(
+                woken.0.load(Ordering::SeqCst),
+                "StatefulLoanWakeGuard must wake wait_and_borrow when last idle slot is consumed"
+            );
+
+            let Poll::Ready(borrowed) = wait_fut.as_mut().poll(&mut cx) else {
+                panic!("wait_and_borrow must borrow parked slot after wake");
+            };
+            borrowed.release();
+            drop(held);
+            assert_eq!(provider.status_counts().available, 1);
+        }
 
         // Case 2: wait_and_borrow sleeps while available > 0; another caller consumes the idle
         // deadpool slot directly and a concurrent get_pooled_connection future is dropped/cancelled
         // while the pool is saturated -> drop guard must wake wait_and_borrow.
-        let waiter_provider = provider.clone();
-        let waiter = tokio::spawn(async move {
-            waiter_provider
-                .stateful_loans()
-                .wait_and_borrow(&waiter_provider)
-                .await
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
-
-        let held = provider.pool.get().await.unwrap();
-        assert!(provider.can_borrow_parked_stateful());
         {
-            let mut stalled_get = Box::pin(provider.get_pooled_connection());
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(matches!(stalled_get.as_mut().poll(&mut cx), Poll::Pending));
-            drop(stalled_get);
-        }
+            let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&woken));
+            let mut cx = Context::from_waker(&waker);
+            let mut wait_fut = Box::pin(provider.stateful_loans().wait_and_borrow(&provider));
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(!woken.0.load(Ordering::SeqCst));
 
-        let borrowed = tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
-            .await
-            .expect("wait_and_borrow must wake when a pending get_pooled_connection is dropped")
-            .unwrap();
-        borrowed.release();
-        drop(held);
+            let held = provider.pool.get().await.unwrap();
+            assert!(provider.can_borrow_parked_stateful());
+            assert!(
+                !woken.0.load(Ordering::SeqCst),
+                "direct pool.get() must not wake wait_and_borrow"
+            );
+
+            let mut stalled_get = Box::pin(provider.get_pooled_connection());
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                stalled_get.as_mut().poll(&mut noop_cx),
+                Poll::Pending
+            ));
+            assert!(!woken.0.load(Ordering::SeqCst));
+            drop(stalled_get);
+
+            assert!(
+                woken.0.load(Ordering::SeqCst),
+                "dropping cancelled get_pooled_connection must wake wait_and_borrow"
+            );
+
+            let Poll::Ready(borrowed) = wait_fut.as_mut().poll(&mut cx) else {
+                panic!("wait_and_borrow must borrow parked slot after cancellation wake");
+            };
+            borrowed.release();
+            drop(held);
+        }
 
         session.reclaim().await.unwrap();
         session.finish(StatefulExitDisposition::RetireClient);

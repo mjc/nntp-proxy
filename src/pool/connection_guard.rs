@@ -67,6 +67,28 @@ const _SALVAGE_NO_LOOP: () = {
     assert_no_timeout_loop(1, MAX_CONNECTION_SALVAGE_MS);
 };
 
+enum GuardedConnection {
+    Pool(PooledConnection),
+    BorrowedStateful {
+        conn: PooledConnection,
+        borrowed: BorrowedStatefulGuard,
+    },
+}
+
+impl GuardedConnection {
+    const fn as_ref(&self) -> &PooledConnection {
+        match self {
+            Self::Pool(conn) | Self::BorrowedStateful { conn, .. } => conn,
+        }
+    }
+
+    const fn as_mut(&mut self) -> &mut PooledConnection {
+        match self {
+            Self::Pool(conn) | Self::BorrowedStateful { conn, .. } => conn,
+        }
+    }
+}
+
 /// RAII guard for pooled connections.
 ///
 /// Automatically removes an unreleased connection from the pool on drop. Drop
@@ -77,15 +99,9 @@ const _SALVAGE_NO_LOOP: () = {
 /// Follows the same pattern as `CommandGuard` from `src/router/mod.rs`.
 #[must_use]
 pub struct ConnectionGuard {
-    conn: Option<PooledConnection>,
+    state: Option<GuardedConnection>,
     provider: DeadpoolConnectionProvider,
     phase: ConnectionPhase,
-    origin: ConnectionOrigin,
-}
-
-enum ConnectionOrigin {
-    Pool,
-    BorrowedStateful(BorrowedStatefulGuard),
 }
 
 /// A checked-out connection that has not started protocol I/O.
@@ -106,18 +122,37 @@ enum ConnectionPhase {
 }
 
 impl ConnectionGuard {
+    fn return_clean(mut self, caller: &str) {
+        match self
+            .state
+            .take()
+            .unwrap_or_else(|| panic!("{caller} called on consumed guard"))
+        {
+            GuardedConnection::Pool(conn) => drop(conn),
+            GuardedConnection::BorrowedStateful { conn, borrowed } => {
+                borrowed.return_borrowed(conn);
+            }
+        }
+    }
+
+    fn take_for_retirement(&mut self) -> Option<PooledConnection> {
+        match self.state.take()? {
+            GuardedConnection::Pool(conn) => Some(conn),
+            GuardedConnection::BorrowedStateful { conn, borrowed } => {
+                borrowed.retire();
+                Some(conn)
+            }
+        }
+    }
+
     /// Release an idle checkout without starting an exchange.
-    pub(crate) fn release_idle(mut self) {
+    pub(crate) fn release_idle(self) {
         assert_eq!(
             self.phase,
             ConnectionPhase::Idle,
             "cannot release a connection after I/O began"
         );
-        let conn = self.conn.take().expect("ConnectionGuard already consumed");
-        match std::mem::replace(&mut self.origin, ConnectionOrigin::Pool) {
-            ConnectionOrigin::Pool => drop(conn),
-            ConnectionOrigin::BorrowedStateful(borrowed) => borrowed.return_borrowed(conn),
-        }
+        self.return_clean("ConnectionGuard::release_idle()");
     }
 
     /// Return connection to pool after a successful exchange.
@@ -128,7 +163,7 @@ impl ConnectionGuard {
     /// # Panics
     ///
     /// Panics if the guard has already been consumed (double-release).
-    pub(crate) fn complete_success(mut self) {
+    pub(crate) fn complete_success(self) {
         assert_eq!(
             self.phase,
             ConnectionPhase::Complete,
@@ -139,14 +174,7 @@ impl ConnectionGuard {
             0,
             "complete_success() requires no queued backend response bytes"
         );
-        let conn = self
-            .conn
-            .take()
-            .expect("ConnectionGuard::complete_success() called on consumed guard");
-        match std::mem::replace(&mut self.origin, ConnectionOrigin::Pool) {
-            ConnectionOrigin::Pool => drop(conn),
-            ConnectionOrigin::BorrowedStateful(borrowed) => borrowed.return_borrowed(conn),
-        }
+        self.return_clean("ConnectionGuard::complete_success()");
     }
 
     /// Close and remove the connection without applying replacement cooldown.
@@ -159,14 +187,8 @@ impl ConnectionGuard {
     /// Panics if the guard has already been consumed.
     pub(crate) fn fail_client(mut self) {
         let conn = self
-            .conn
-            .take()
+            .take_for_retirement()
             .expect("ConnectionGuard::fail_client() called on consumed guard");
-        if let ConnectionOrigin::BorrowedStateful(borrowed) =
-            std::mem::replace(&mut self.origin, ConnectionOrigin::Pool)
-        {
-            borrowed.retire();
-        }
         self.provider.remove_without_cooldown(conn);
     }
 
@@ -181,54 +203,42 @@ impl ConnectionGuard {
     /// Panics if the guard has already been consumed.
     pub(crate) fn fail_backend(mut self) {
         let conn = self
-            .conn
-            .take()
+            .take_for_retirement()
             .expect("ConnectionGuard::fail_backend() called on consumed guard");
-        if let ConnectionOrigin::BorrowedStateful(borrowed) =
-            std::mem::replace(&mut self.origin, ConnectionOrigin::Pool)
-        {
-            borrowed.retire();
-        }
         self.provider.remove_with_cooldown(conn);
     }
 
     #[must_use]
     pub(crate) const fn is_borrowed_stateful(&self) -> bool {
-        match self.origin {
-            ConnectionOrigin::Pool => false,
-            ConnectionOrigin::BorrowedStateful(_) => true,
-        }
-    }
-
-    pub(crate) fn mark_response_complete_if_in_flight(&mut self) {
-        if let ConnectionPhase::InFlight = self.phase {
-            self.phase = ConnectionPhase::Complete;
-        }
+        matches!(self.state, Some(GuardedConnection::BorrowedStateful { .. }))
     }
 
     pub(super) const fn provider(&self) -> &DeadpoolConnectionProvider {
         &self.provider
     }
 
+    /// Extract the underlying pooled connection when parking a stateful session.
+    ///
+    /// Stateful sessions verify idle response boundaries via `SessionLoopState`
+    /// rather than calling `mark_response_complete` on the guard after every reply,
+    /// so `Idle`, `InFlight`, and `Complete` phases are all valid here when
+    /// unborrowed and free of queued backend bytes.
     pub(super) fn into_parked_stateful_connection(mut self) -> PooledConnection {
-        assert!(
-            !self.is_borrowed_stateful(),
-            "cannot park a borrowed stateful connection as an owner"
-        );
-        match self.phase {
-            ConnectionPhase::Idle | ConnectionPhase::Complete => {}
-            ConnectionPhase::InFlight => {
-                panic!("cannot park a stateful connection while a response is in flight");
-            }
-        }
         assert_eq!(
             self.pending_bytes_len(),
             0,
             "cannot park a stateful connection with queued backend bytes"
         );
-        self.conn
+        match self
+            .state
             .take()
             .expect("ConnectionGuard already consumed before parking")
+        {
+            GuardedConnection::Pool(conn) => conn,
+            GuardedConnection::BorrowedStateful { .. } => {
+                panic!("cannot park a borrowed stateful connection as an owner");
+            }
+        }
     }
 
     pub(super) fn from_reclaimed_stateful(
@@ -236,10 +246,9 @@ impl ConnectionGuard {
         provider: DeadpoolConnectionProvider,
     ) -> Self {
         Self {
-            conn: Some(conn),
+            state: Some(GuardedConnection::Pool(conn)),
             provider,
             phase: ConnectionPhase::Idle,
-            origin: ConnectionOrigin::Pool,
         }
     }
 
@@ -250,9 +259,10 @@ impl ConnectionGuard {
     /// Panics if the guard has already been consumed.
     pub(crate) fn get_mut(&mut self) -> &mut PooledConnection {
         self.phase = ConnectionPhase::InFlight;
-        self.conn
+        self.state
             .as_mut()
             .expect("ConnectionGuard already consumed")
+            .as_mut()
     }
     /// Get mutable access to the protocol stream without exposing the pool object.
     pub(crate) fn stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {
@@ -266,9 +276,10 @@ impl ConnectionGuard {
     /// reads and writes continue to use [`Self::stream_mut`], which records
     /// that the guard has entered an exchange.
     pub(crate) fn health_check_stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {
-        self.conn
+        self.state
             .as_mut()
             .expect("ConnectionGuard already consumed")
+            .as_mut()
     }
 
     /// Record that the framer consumed the complete response for this guard.
@@ -297,13 +308,16 @@ impl ConnectionGuard {
 
     /// Transfer ownership to the bounded health-check path without claiming success.
     pub(crate) fn into_connection_for_health_check(mut self) -> PooledConnection {
-        assert!(
-            !self.is_borrowed_stateful(),
-            "borrowed stateful connections must never enter deadpool salvage"
-        );
-        self.conn
+        match self
+            .state
             .take()
             .expect("ConnectionGuard::into_connection_for_health_check() called on consumed guard")
+        {
+            GuardedConnection::Pool(conn) => conn,
+            GuardedConnection::BorrowedStateful { .. } => {
+                panic!("borrowed stateful connections must never enter deadpool salvage");
+            }
+        }
     }
 
     /// Get shared reference to the connection
@@ -312,9 +326,10 @@ impl ConnectionGuard {
     ///
     /// Panics if the guard has already been consumed.
     pub(crate) const fn get(&self) -> &PooledConnection {
-        self.conn
+        self.state
             .as_ref()
             .expect("ConnectionGuard already consumed")
+            .as_ref()
     }
 
     #[must_use]
@@ -343,10 +358,9 @@ impl IdleConnection {
     pub(crate) const fn new(conn: PooledConnection, provider: DeadpoolConnectionProvider) -> Self {
         Self {
             guard: ConnectionGuard {
-                conn: Some(conn),
+                state: Some(GuardedConnection::Pool(conn)),
                 provider,
                 phase: ConnectionPhase::Idle,
-                origin: ConnectionOrigin::Pool,
             },
         }
     }
@@ -359,10 +373,9 @@ impl IdleConnection {
     ) -> Self {
         Self {
             guard: ConnectionGuard {
-                conn: Some(conn),
+                state: Some(GuardedConnection::BorrowedStateful { conn, borrowed }),
                 provider,
                 phase: ConnectionPhase::Idle,
-                origin: ConnectionOrigin::BorrowedStateful(borrowed),
             },
         }
     }
@@ -383,12 +396,7 @@ impl Drop for ConnectionGuard {
         // Cancellation can drop an exchange between reads. Cleanup must run
         // in debug builds too; panicking here would drop the pool object
         // normally and return an unfinished connection to the pool.
-        if let Some(conn) = self.conn.take() {
-            if let ConnectionOrigin::BorrowedStateful(borrowed) =
-                std::mem::replace(&mut self.origin, ConnectionOrigin::Pool)
-            {
-                borrowed.retire();
-            }
+        if let Some(conn) = self.take_for_retirement() {
             tracing::debug!(
                 connection_type = conn.connection_type(),
                 pending_bytes = conn.pending_bytes_len(),
@@ -905,7 +913,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response, "111 20240101000000\r\n");
-        borrowed.mark_response_complete_if_in_flight();
+        borrowed.mark_response_complete();
         borrowed.complete_success();
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
 

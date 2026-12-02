@@ -1312,10 +1312,10 @@ impl ClientSession {
 
         if conn.has_pending_bytes() {
             conn.fail_client();
-        } else if !conn.is_borrowed_stateful() {
-            *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
-        } else {
+        } else if conn.is_borrowed_stateful() {
             conn.complete_success();
+        } else {
+            *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
         }
         client_writer.get_mut().flush().await?;
         Ok(())
