@@ -17,7 +17,7 @@ This file is mandatory guidance for AI agents working in this repository.
 
 ## Architecture Snapshot
 
-- Runtime: tokio async, rustls backend TLS, jemalloc allocator.
+- Runtime: tokio async, rustls backend TLS, standard system allocator.
 - Routing modes: hybrid, per-command, and stateful.
 - Connection pooling: deadpool-backed, pre-authenticated backend connections.
 - Caching: availability tracking plus optional memory/foyer hybrid payload cache.
