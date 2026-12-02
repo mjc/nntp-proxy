@@ -185,14 +185,26 @@ async fn test_hybrid_mode_command_error_in_stateful_mode() -> Result<()> {
     Ok(())
 }
 
-async fn spawn_stateful_cursor_mock(
+#[derive(Clone, Default)]
+struct StatefulCursorMockOptions {
     drop_on_boom: bool,
-) -> Result<(
-    u16,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-)> {
+    slow_article_gate: Option<(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
+}
+
+struct StatefulCursorMock {
+    port: u16,
+    accept_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    group_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    mode_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    quit_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn spawn_stateful_cursor_mock(
+    options: StatefulCursorMockOptions,
+) -> Result<StatefulCursorMock> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncBufReadExt;
@@ -202,16 +214,20 @@ async fn spawn_stateful_cursor_mock(
     let accept_count = Arc::new(AtomicUsize::new(0));
     let group_count = Arc::new(AtomicUsize::new(0));
     let mode_count = Arc::new(AtomicUsize::new(0));
+    let quit_count = Arc::new(AtomicUsize::new(0));
 
     let accepts = Arc::clone(&accept_count);
     let groups = Arc::clone(&group_count);
     let modes = Arc::clone(&mode_count);
+    let quits = Arc::clone(&quit_count);
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             accepts.fetch_add(1, Ordering::SeqCst);
             let groups = Arc::clone(&groups);
             let modes = Arc::clone(&modes);
+            let quits = Arc::clone(&quits);
+            let options = options.clone();
             tokio::spawn(async move {
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = tokio::io::BufReader::new(read_half);
@@ -261,10 +277,17 @@ async fn spawn_stateful_cursor_mock(
                                 } else {
                                     b"412 no newsgroup selected\r\n"
                                 }
-                            } else if drop_on_boom && upper == "ARTICLE <BOOM@EXAMPLE.COM>" {
+                            } else if options.drop_on_boom && upper == "ARTICLE <BOOM@EXAMPLE.COM>"
+                            {
                                 drop(write_half);
                                 drop(reader);
                                 break;
+                            } else if upper == "ARTICLE <SLOW@EXAMPLE.COM>" {
+                                if let Some((started, release)) = &options.slow_article_gate {
+                                    started.notify_one();
+                                    release.notified().await;
+                                }
+                                b"220 99 <slow@example.com>\r\nSubject: Slow\r\n\r\nBody Slow\r\n.\r\n"
                             } else if upper == "STAT <ONE@EXAMPLE.COM>" {
                                 b"223 42 <one@example.com>\r\n"
                             } else if upper == "HEAD <ONE@EXAMPLE.COM>" {
@@ -282,6 +305,7 @@ async fn spawn_stateful_cursor_mock(
                             } else if upper == "HELP" {
                                 b"100 help text follows\r\nHELP\r\n.\r\n"
                             } else if upper == "QUIT" {
+                                quits.fetch_add(1, Ordering::SeqCst);
                                 let _ = write_half.write_all(b"205 goodbye\r\n").await;
                                 break;
                             } else {
@@ -297,7 +321,13 @@ async fn spawn_stateful_cursor_mock(
         }
     });
 
-    Ok((port, accept_count, group_count, mode_count))
+    Ok(StatefulCursorMock {
+        port,
+        accept_count,
+        group_count,
+        mode_count,
+        quit_count,
+    })
 }
 
 struct SingleSocketProxy {
@@ -305,13 +335,15 @@ struct SingleSocketProxy {
     accept_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     group_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     mode_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    quit_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-async fn spawn_single_socket_proxy(drop_on_boom: bool) -> Result<SingleSocketProxy> {
-    let (mock_port, accept_count, group_count, mode_count) =
-        spawn_stateful_cursor_mock(drop_on_boom).await?;
+async fn spawn_single_socket_proxy_with(
+    options: StatefulCursorMockOptions,
+) -> Result<SingleSocketProxy> {
+    let mock = spawn_stateful_cursor_mock(options).await?;
 
-    let server = Server::builder("127.0.0.1", Port::try_new(mock_port).unwrap())
+    let server = Server::builder("127.0.0.1", Port::try_new(mock.port).unwrap())
         .name("Single Socket Backend")
         .max_connections(MaxConnections::try_new(1).unwrap())
         .compress(Some(false))
@@ -330,10 +362,19 @@ async fn spawn_single_socket_proxy(drop_on_boom: bool) -> Result<SingleSocketPro
 
     Ok(SingleSocketProxy {
         addr,
-        accept_count,
-        group_count,
-        mode_count,
+        accept_count: mock.accept_count,
+        group_count: mock.group_count,
+        mode_count: mock.mode_count,
+        quit_count: mock.quit_count,
     })
+}
+
+async fn spawn_single_socket_proxy(drop_on_boom: bool) -> Result<SingleSocketProxy> {
+    spawn_single_socket_proxy_with(StatefulCursorMockOptions {
+        drop_on_boom,
+        slow_article_gate: None,
+    })
+    .await
 }
 
 async fn connect_client(
@@ -467,12 +508,15 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
     assert_eq!(proxy.group_count.load(Ordering::SeqCst), 1);
 
-    // Client A quits, retiring its stateful backend socket so Client C unblocks with a fresh socket
-    // and no newsgroup cursor leaks to a later client.
+    // Client A quits while parked, retiring its stateful backend socket locally without backend
+    // QUIT or replacement cooldown so Client C unblocks with a fresh socket and no cursor leaks.
     client_a.write_all(b"QUIT\r\n").await?;
-    let _ = reader_a
-        .read_response(&mut client_a, RequestKind::Quit)
-        .await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Quit)
+            .await?,
+        "205 Connection closing\r\n"
+    );
 
     assert_eq!(
         newgroups_fut.await?,
@@ -480,6 +524,7 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     );
     assert_eq!(proxy.mode_count.load(Ordering::SeqCst), 1);
     assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.quit_count.load(Ordering::SeqCst), 0);
     client_c.write_all(b"QUIT\r\n").await?;
     let _ = reader_c
         .read_response(&mut client_c, RequestKind::Quit)
@@ -539,6 +584,79 @@ async fn test_borrowed_stateful_backend_disconnect_retires_slot_and_recovers_poo
         "111 20260520120000\r\n"
     );
     assert!(proxy.accept_count.load(Ordering::SeqCst) >= 2);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_parked_stateful_quit_while_borrowed_completes_borrow_without_cooldown() -> Result<()>
+{
+    use nntp_proxy::protocol::RequestKind;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let proxy = spawn_single_socket_proxy_with(StatefulCursorMockOptions {
+        drop_on_boom: false,
+        slow_article_gate: Some((Arc::clone(&started), Arc::clone(&release))),
+    })
+    .await?;
+
+    // Client A enters stateful mode and parks its sole backend socket.
+    let (mut client_a, mut reader_a) = connect_client(&proxy.addr).await?;
+    client_a.write_all(b"GROUP alt.test\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Group)
+            .await?,
+        "211 100 1 100 alt.test\r\n"
+    );
+
+    // Client B borrows the parked socket and pauses inside the backend response.
+    let (mut client_b, mut reader_b) = connect_client(&proxy.addr).await?;
+    client_b
+        .write_all(b"ARTICLE <slow@example.com>\r\n")
+        .await?;
+    timeout(Duration::from_secs(2), started.notified()).await?;
+
+    // Client A sends QUIT (with a trailing pipelined command) while Client B holds the loan.
+    // The proxy must reply 205 locally, ignore trailing commands, and not forward QUIT.
+    client_a.write_all(b"QUIT\r\nDATE\r\n").await?;
+    assert_eq!(
+        reader_a
+            .read_response(&mut client_a, RequestKind::Quit)
+            .await?,
+        "205 Connection closing\r\n"
+    );
+    let mut eof_buf = [0_u8; 64];
+    assert_eq!(
+        timeout(Duration::from_secs(1), client_a.read(&mut eof_buf)).await??,
+        0,
+        "stateful client should disconnect immediately after local QUIT"
+    );
+
+    // Release Client B's borrowed request; it must finish cleanly before the socket retires.
+    release.notify_one();
+    assert_eq!(
+        reader_b
+            .read_response(&mut client_b, RequestKind::Article)
+            .await?,
+        "220 0 <slow@example.com>\r\nSubject: Slow\r\n\r\nBody Slow\r\n.\r\n"
+    );
+    assert_eq!(proxy.quit_count.load(Ordering::SeqCst), 0);
+
+    // Next client acquires a fresh backend socket immediately without replacement cooldown.
+    let (mut client_c, mut reader_c) = connect_client(&proxy.addr).await?;
+    client_c.write_all(b"DATE\r\n").await?;
+    assert_eq!(
+        reader_c
+            .read_response(&mut client_c, RequestKind::Date)
+            .await?,
+        "111 20260520120000\r\n"
+    );
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.quit_count.load(Ordering::SeqCst), 0);
 
     Ok(())
 }

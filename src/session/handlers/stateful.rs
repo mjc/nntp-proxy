@@ -2018,7 +2018,7 @@ mod tests {
 
         assert_eq!(
             result.disposition(),
-            super::StatefulConnectionDisposition::RetireClient
+            super::StatefulExitDisposition::RetireClient
         );
         drop(client_reader);
     }
@@ -2082,7 +2082,7 @@ mod tests {
 
         assert_eq!(
             result.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
     }
 
@@ -2147,7 +2147,7 @@ mod tests {
 
         assert_eq!(
             result.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
         drop(client_reader);
     }
@@ -2212,7 +2212,7 @@ mod tests {
 
         assert_eq!(
             result.disposition(),
-            super::StatefulConnectionDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireBackend
         );
         drop(client_reader);
     }
