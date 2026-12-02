@@ -339,14 +339,14 @@ impl ClientSession {
         }
     }
 
-    fn queued_complete_command_line<R>(reader: &tokio::io::BufReader<R>) -> bool
+    pub(super) fn queued_complete_command_line<R>(reader: &tokio::io::BufReader<R>) -> bool
     where
         R: tokio::io::AsyncRead + Unpin,
     {
         memchr::memchr(b'\n', reader.buffer()).is_some()
     }
 
-    fn refill_available_client_bytes<R>(
+    pub(super) fn refill_available_client_bytes<R>(
         reader: &mut tokio::io::BufReader<R>,
     ) -> std::io::Result<bool>
     where

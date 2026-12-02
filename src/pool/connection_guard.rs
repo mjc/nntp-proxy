@@ -213,7 +213,7 @@ impl ConnectionGuard {
         matches!(self.state, Some(GuardedConnection::BorrowedStateful { .. }))
     }
 
-    pub(super) const fn provider(&self) -> &DeadpoolConnectionProvider {
+    pub(crate) const fn provider(&self) -> &DeadpoolConnectionProvider {
         &self.provider
     }
 

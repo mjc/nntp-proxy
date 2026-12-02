@@ -314,10 +314,9 @@ enum ActiveBurstExit {
     SessionExit(StatefulSessionExit),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IdleParking {
+enum IdleParking<'a> {
     Disabled,
-    Enabled,
+    Enabled(&'a crate::pool::StatefulLoanRegistry),
 }
 
 struct StatefulLoopContext<R, W> {
@@ -805,6 +804,7 @@ impl ClientSession {
         W: tokio::io::AsyncWrite + Unpin,
     {
         let mut session_conn = crate::pool::StatefulConnectionSession::new(conn_guard);
+        let loan_registry = session_conn.clone_loan_registry();
         let mut ctx = StatefulLoopContext {
             client_stream: BufferedClientStream::new(client_reader),
             client_write,
@@ -815,7 +815,10 @@ impl ClientSession {
         };
 
         let loop_result: std::result::Result<StatefulSessionExit, StatefulLoopError> = loop {
-            let initial_forward = if session_conn.can_park() && ctx.is_idle_for_parking() {
+            let initial_forward = if session_conn.can_park()
+                && ctx.is_idle_for_parking()
+                && session_conn.has_waiting_borrowers()
+            {
                 match self.run_parked_wait(&mut session_conn, &mut ctx).await {
                     Ok(ParkedWaitOutcome::Forward(request)) => Some(request),
                     Ok(ParkedWaitOutcome::Exit(exit)) => break Ok(exit),
@@ -826,7 +829,7 @@ impl ClientSession {
             };
 
             let parking = if session_conn.can_park() {
-                IdleParking::Enabled
+                IdleParking::Enabled(&loan_registry)
             } else {
                 IdleParking::Disabled
             };
@@ -865,7 +868,7 @@ impl ClientSession {
     async fn run_active_burst<R, W, BR, BW>(
         &self,
         ctx: &mut StatefulLoopContext<R, W>,
-        parking: IdleParking,
+        parking: IdleParking<'_>,
         backend_read: &mut BR,
         backend_write: &mut BW,
         initial_forward: Option<RequestContext>,
@@ -949,14 +952,33 @@ impl ClientSession {
                 pending_backend_writes = 0;
             }
 
-            if parking == IdleParking::Enabled
-                && pending_backend_writes == 0
-                && ctx.is_idle_for_parking()
-            {
-                return Ok(ActiveBurstExit::Idle);
-            }
+            let loan_registry = match parking {
+                IdleParking::Enabled(registry)
+                    if pending_backend_writes == 0 && ctx.is_idle_for_parking() =>
+                {
+                    Some(registry)
+                }
+                IdleParking::Enabled(_) | IdleParking::Disabled => None,
+            };
+            let borrower_arrived = async {
+                if let Some(registry) = loan_registry {
+                    let notified = registry.borrower_arrived_notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if registry.has_waiting_borrowers() {
+                        return;
+                    }
+                    notified.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
 
             tokio::select! {
+                () = borrower_arrived, if loan_registry.is_some() => {
+                    return Ok(ActiveBurstExit::Idle);
+                }
+
                 // Client → Backend
                 result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
                     match self
@@ -3178,5 +3200,104 @@ mod tests {
     async fn owner_disconnect_after_pipelined_bytes_during_reclaim_exits_without_waiting_for_borrower()
      {
         assert_owner_eof_exits_during_reclaim_with_borrower(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uncontended_stateful_session_avoids_idle_parking_until_borrower_arrives() {
+        use crate::protocol::RequestContext;
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncReadExt;
+
+        let (port, accept_count, backend) = spawn_mock_reclaim_backend().await;
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let session = test_session();
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (mut client_read, mut client_write) = tokio::io::split(client_end);
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        let expected = b"111 20260526101010\r\n";
+        for _ in 0..2 {
+            client_write.write_all(b"DATE\r\n").await.unwrap();
+            client_write.flush().await.unwrap();
+            let mut reply = vec![0u8; expected.len()];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                client_read.read_exact(&mut reply),
+            )
+            .await
+            .expect("timed out reading DATE reply")
+            .unwrap();
+            assert_eq!(reply, expected);
+            tokio::task::yield_now().await;
+            assert!(
+                !provider.stateful_loans_arc().has_parked_lendable(),
+                "uncontended stateful session should not park when no borrowers are waiting"
+            );
+        }
+
+        // Now a borrower arrives at saturation: the idle stateful session must wake, park, and lend.
+        let date_req = RequestContext::parse(b"DATE\r\n").unwrap();
+        let mut borrowed = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            provider.checkout_connection_guard_for_request(&date_req),
+        )
+        .await
+        .expect("timed out borrowing idle stateful socket on demand")
+        .unwrap()
+        .activate();
+        assert!(borrowed.is_borrowed_stateful());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        borrowed.stream_mut().write_all(b"DATE\r\n").await.unwrap();
+        borrowed.stream_mut().flush().await.unwrap();
+        let response = crate::session::TestResponseReader::new()
+            .read_response(borrowed.stream_mut(), crate::protocol::RequestKind::Date)
+            .await
+            .unwrap();
+        assert_eq!(response, "111 20260526101010\r\n");
+        borrowed.mark_response_complete();
+        borrowed.complete_success();
+
+        // Owner reclaims and continues cleanly, then exits on QUIT.
+        client_write.write_all(b"DATE\r\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        let mut reply = vec![0u8; expected.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_read.read_exact(&mut reply),
+        )
+        .await
+        .expect("timed out reading DATE reply after reclaim")
+        .unwrap();
+        assert_eq!(reply, expected);
+
+        client_write.write_all(b"QUIT\r\n").await.unwrap();
+        client_write.flush().await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("proxy did not exit after QUIT")
+            .unwrap()
+            .unwrap();
+        backend.abort();
     }
 }

@@ -444,6 +444,10 @@ pub(crate) struct StatefulLoanRegistry {
     /// checks and `Notify` traffic when no stateful sockets are parked.
     parked_lendable_count: AtomicUsize,
     borrower_notify: Notify,
+    /// Number of `AllowIdleStatefulBorrow` callers currently waiting for a loan.
+    waiting_borrowers: AtomicUsize,
+    /// Wakes unparked idle stateful sessions when a borrower starts waiting.
+    borrower_arrived_notify: Notify,
 }
 
 impl StatefulLoanRegistry {
@@ -489,8 +493,20 @@ impl StatefulLoanRegistry {
         })
     }
 
-    pub(super) fn has_parked_lendable(&self) -> bool {
+    pub(crate) fn has_parked_lendable(&self) -> bool {
         self.parked_lendable_count.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn has_waiting_borrowers(&self) -> bool {
+        self.waiting_borrowers.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn borrower_arrived_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.borrower_arrived_notify.notified()
+    }
+
+    pub(super) fn notify_borrower_arrived(&self) {
+        self.borrower_arrived_notify.notify_waiters();
     }
 
     fn allocate_active(&self) -> (SlotKey, Arc<Notify>, Arc<Notify>) {
@@ -604,31 +620,38 @@ impl StatefulLoanRegistry {
         provider: &DeadpoolConnectionProvider,
     ) -> IdleConnection {
         struct BorrowWaitGuard<'a> {
-            registry: Option<&'a StatefulLoanRegistry>,
+            registry: &'a StatefulLoanRegistry,
             provider: &'a DeadpoolConnectionProvider,
+            notify_next_on_cancel: bool,
         }
 
         impl BorrowWaitGuard<'_> {
             fn disarm(&mut self) {
-                self.registry = None;
+                self.notify_next_on_cancel = false;
             }
         }
 
         impl Drop for BorrowWaitGuard<'_> {
             fn drop(&mut self) {
-                if let Some(registry) = self.registry.take()
-                    && registry.has_parked_lendable()
+                self.registry
+                    .waiting_borrowers
+                    .fetch_sub(1, Ordering::SeqCst);
+                if self.notify_next_on_cancel
+                    && self.registry.has_parked_lendable()
                     && self.provider.can_borrow_parked_stateful()
                 {
-                    registry.borrower_notify.notify_one();
+                    self.registry.borrower_notify.notify_one();
                 }
             }
         }
 
+        self.waiting_borrowers.fetch_add(1, Ordering::SeqCst);
         let mut wait_guard = BorrowWaitGuard {
-            registry: Some(self),
+            registry: self,
             provider,
+            notify_next_on_cancel: true,
         };
+        self.borrower_arrived_notify.notify_waiters();
 
         loop {
             let notified = self.borrower_notify.notified();
@@ -1165,6 +1188,14 @@ impl StatefulConnectionSession {
             SessionState::Active { conn, .. } => conn.pending_bytes_len() == 0,
             SessionState::Parked { .. } | SessionState::Closed => false,
         }
+    }
+
+    pub(crate) fn has_waiting_borrowers(&self) -> bool {
+        self.provider.stateful_loans().has_waiting_borrowers()
+    }
+
+    pub(crate) fn clone_loan_registry(&self) -> Arc<StatefulLoanRegistry> {
+        self.provider.stateful_loans_arc()
     }
 
     pub(crate) fn park(&mut self) {
