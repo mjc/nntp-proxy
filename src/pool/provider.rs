@@ -252,11 +252,14 @@ impl StatefulLoanSlot {
 
         let mut rx = self.watch_tx.subscribe();
         loop {
+            // Mark the current watch sequence as seen before inspecting state.phase
+            // so transitions happening after check_parked_liveness releases the
+            // mutex advance watch_tx past rx and wake rx.changed().
+            let _ = rx.borrow_and_update();
             let phase = self.check_parked_liveness(provider);
             match phase {
                 LoanSlotPhase::Retired => return,
                 LoanSlotPhase::Available => {
-                    let _ = rx.borrow_and_update();
                     tokio::select! {
                         changed = rx.changed() => {
                             if changed.is_err() {
@@ -267,7 +270,6 @@ impl StatefulLoanSlot {
                     }
                 }
                 _ => {
-                    let _ = rx.borrow_and_update();
                     if rx.changed().await.is_err() {
                         return;
                     }

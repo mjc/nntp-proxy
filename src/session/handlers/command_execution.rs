@@ -464,13 +464,11 @@ impl ClientSession {
                     Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
                 };
 
-                let status_code = exchange.status_code();
-                let Ok(conn) = exchange.observe_and_reuse().await else {
+                let Some(status_code) = complete_stat_probe(exchange).await else {
                     return RetryStatProbeOutcome::Unavailable(backend_id);
                 };
-                let _ = conn.complete_success();
 
-                if status_code.is_some_and(|status| status.as_u16() == 430) {
+                if status_code.as_u16() == 430 {
                     RetryStatProbeOutcome::Missing(backend_id)
                 } else {
                     RetryStatProbeOutcome::Present
@@ -588,13 +586,11 @@ impl ClientSession {
                         Ok(exchange) => exchange,
                         Err(_) => return,
                     };
-                    let status_code = exchange.status_code();
-                    let Ok(conn) = exchange.observe_and_reuse().await else {
+                    let Some(status_code) = complete_stat_probe(exchange).await else {
                         return;
                     };
-                    let _ = conn.complete_success();
 
-                    if status_code.is_some_and(|status| status.as_u16() == 430)
+                    if status_code.as_u16() == 430
                         && let Ok(msg_id) = crate::types::MessageId::new(msg_id_text)
                     {
                         cache
@@ -854,6 +850,19 @@ pub(super) struct AlreadySentRequestContext<'a> {
     pub availability: &'a mut crate::cache::ArticleAvailability,
     pub backend_to_client_bytes: &'a mut BackendToClientBytes,
     pub reuse_policy: PipelineReusePolicy,
+}
+
+async fn complete_stat_probe(
+    exchange: crate::session::backend::BackendResponseExchange<'_>,
+) -> Option<StatusCode> {
+    let status_code = exchange.status_code();
+    let conn = exchange.observe_and_reuse().await.ok()?;
+    if conn.has_pending_bytes() {
+        conn.fail_backend();
+        return None;
+    }
+    let _ = conn.complete_success();
+    status_code
 }
 
 impl ClientSession {

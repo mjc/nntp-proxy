@@ -2263,6 +2263,7 @@ impl BackendReplyTracker {
 
         while offset.get() < chunk.len() {
             let Some(front) = self.pending.front_mut() else {
+                self.saw_malformed_reply = true;
                 output.push(BackendReplyBytes::ForwardUntracked(&chunk[offset.get()..]));
                 break;
             };
@@ -2319,7 +2320,10 @@ impl PendingRequestFrame {
                 }
                 self.status_line
                     .extend_from_slice(&chunk[offset.get()..end.get()]);
+                let has_valid_separator =
+                    matches!(self.status_line.get(3), Some(b' ' | b'\t' | b'\r' | b'\n'));
                 let Some(status) = crate::protocol::StatusCode::parse(self.status_line.as_slice())
+                    .filter(|_| has_valid_separator)
                 else {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
@@ -6472,6 +6476,15 @@ mod tests {
         malformed_order.push_request(crate::protocol::RequestKind::Date);
         let _ = malformed_order.client_writes_for_backend_read(b"NOT_A_CODE\r\n");
         assert!(malformed_order.has_malformed_reply());
+
+        let mut bad_separator = BackendResponseOrder::default();
+        bad_separator.push_request(crate::protocol::RequestKind::Date);
+        let _ = bad_separator.client_writes_for_backend_read(b"111garbage\r\n");
+        assert!(bad_separator.has_malformed_reply());
+
+        let mut unsolicited = BackendResponseOrder::default();
+        let _ = unsolicited.client_writes_for_backend_read(b"400 unexpected\r\n");
+        assert!(unsolicited.has_malformed_reply());
     }
 }
 

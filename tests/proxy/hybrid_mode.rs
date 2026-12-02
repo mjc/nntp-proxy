@@ -185,6 +185,35 @@ async fn test_hybrid_mode_command_error_in_stateful_mode() -> Result<()> {
     Ok(())
 }
 
+async fn read_buffered_nntp_response<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    multiline: bool,
+) -> Result<String> {
+    use tokio::io::AsyncBufReadExt;
+    let mut out = String::new();
+    let n = timeout(Duration::from_secs(2), reader.read_line(&mut out))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out reading NNTP status line"))??;
+    if n == 0 {
+        anyhow::bail!("Unexpected EOF reading NNTP status line");
+    }
+    if multiline {
+        loop {
+            let start = out.len();
+            let n = timeout(Duration::from_secs(2), reader.read_line(&mut out))
+                .await
+                .map_err(|_| anyhow::anyhow!("Timed out reading NNTP body line"))??;
+            if n == 0 {
+                anyhow::bail!("Unexpected EOF inside NNTP multiline body (partial={out:?})");
+            }
+            if &out[start..] == ".\r\n" {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn read_nntp_response(client: &mut TcpStream, multiline: bool) -> Result<String> {
     let mut out = Vec::new();
     let mut chunk = [0_u8; 4096];
@@ -379,23 +408,19 @@ async fn test_idle_stateful_socket_serves_cursor_preserving_pooled_commands_and_
     client_b
         .write_all(b"ARTICLE <one@example.com>\r\nARTICLE <two@example.com>\r\n")
         .await?;
-    let pipelined_first = read_nntp_response(&mut client_b, true).await?;
-    let pipelined_second = if let Some(rest) = pipelined_first
-        .strip_prefix("220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n")
-        && !rest.is_empty()
     {
-        rest.to_string()
-    } else {
+        let mut reader = tokio::io::BufReader::new(&mut client_b);
+        let pipelined_first = read_buffered_nntp_response(&mut reader, true).await?;
         assert_eq!(
             pipelined_first,
             "220 0 <one@example.com>\r\nSubject: One\r\n\r\nBody One\r\n.\r\n"
         );
-        read_nntp_response(&mut client_b, true).await?
-    };
-    assert_eq!(
-        pipelined_second,
-        "220 0 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
-    );
+        let pipelined_second = read_buffered_nntp_response(&mut reader, true).await?;
+        assert_eq!(
+            pipelined_second,
+            "220 0 <two@example.com>\r\nSubject: Two\r\n\r\nBody Two\r\n.\r\n"
+        );
+    }
 
     for (cmd, multiline, expected) in [
         (
