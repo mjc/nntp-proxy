@@ -4,6 +4,7 @@
 //! The store can be saved to and loaded from disk as JSON.
 
 use anyhow::{Context, Result};
+use crossbeam::utils::CachePadded;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::fs;
@@ -112,7 +113,6 @@ pub(crate) struct PersistedPipeline {
 // BackendStore - Persistable per-backend atomics
 // ============================================================================
 
-#[repr(align(64))]
 #[derive(Debug, Default)]
 struct BackendCounterStripe {
     total_commands: AtomicU64,
@@ -154,7 +154,7 @@ impl BackendCounterStripe {
 /// Live gauges (`active_connections`, `health_status`) are kept separately on `BackendMetrics`.
 #[derive(Debug)]
 pub struct BackendStore {
-    stripes: Box<[BackendCounterStripe; METRICS_COUNTER_STRIPES]>,
+    stripes: Box<[CachePadded<BackendCounterStripe>; METRICS_COUNTER_STRIPES]>,
 }
 
 impl Default for BackendStore {
@@ -176,7 +176,7 @@ impl BackendStore {
         self.stripes
             .iter()
             .map(|stripe| field(stripe).load(Ordering::Relaxed))
-            .sum()
+            .fold(0u64, u64::wrapping_add)
     }
 
     #[inline]
@@ -455,7 +455,6 @@ impl BackendStore {
 // MetricsStore - Persistable metrics storage
 // ============================================================================
 
-#[repr(align(64))]
 #[derive(Debug, Default)]
 struct PipelineCounterStripe {
     batches: AtomicU64,
@@ -483,10 +482,9 @@ pub struct MetricsStore {
     pub backend_stores: Vec<BackendStore>,
     /// User metrics (keyed by username) - uses `DashMap` for concurrent access
     pub user_metrics: dashmap::DashMap<String, Arc<UserMetrics>>,
-    pipeline_stripes: Box<[PipelineCounterStripe; METRICS_COUNTER_STRIPES]>,
+    pipeline_stripes: Box<[CachePadded<PipelineCounterStripe>; METRICS_COUNTER_STRIPES]>,
 }
 
-#[repr(align(64))]
 #[derive(Debug, Default)]
 struct UserCounterStripe {
     bytes_sent: AtomicU64,
@@ -513,7 +511,7 @@ pub struct UserMetrics {
     pub username: String,
     pub active_connections: AtomicUsize, // Not persisted (live gauge)
     pub total_connections: AtomicU64,
-    stripes: Box<[UserCounterStripe; METRICS_COUNTER_STRIPES]>,
+    stripes: Box<[CachePadded<UserCounterStripe>; METRICS_COUNTER_STRIPES]>,
 }
 
 impl Default for UserMetrics {
@@ -543,7 +541,7 @@ impl UserMetrics {
         self.stripes
             .iter()
             .map(|stripe| field(stripe).load(Ordering::Relaxed))
-            .sum()
+            .fold(0u64, u64::wrapping_add)
     }
 
     #[inline]
@@ -711,7 +709,7 @@ impl MetricsStore {
         self.pipeline_stripes
             .iter()
             .map(|stripe| field(stripe).load(Ordering::Relaxed))
-            .sum()
+            .fold(0u64, u64::wrapping_add)
     }
 
     #[inline]
@@ -1558,5 +1556,72 @@ mod tests {
                 .iter()
                 .all(|s| s.batches.load(Ordering::Relaxed) == 0)
         );
+    }
+
+    #[test]
+    fn test_striped_counters_wrap_on_sum_after_u64_max_restore() {
+        let backend = BackendStore::default();
+        backend.restore_from(&PersistedBackend {
+            name: "wrap-backend".to_string(),
+            total_commands: u64::MAX,
+            bytes_sent: u64::MAX,
+            bytes_received: 0,
+            errors: 0,
+            errors_4xx: 0,
+            errors_5xx: 0,
+            article_bytes_total: 0,
+            article_count: 0,
+            ttfb_micros_total: 0,
+            ttfb_count: 0,
+            send_micros_total: 0,
+            recv_micros_total: 0,
+            connection_failures: 0,
+        });
+        backend.stripes[1]
+            .total_commands
+            .fetch_add(3, Ordering::Relaxed);
+        backend.stripes[1]
+            .bytes_sent
+            .fetch_add(1, Ordering::Relaxed);
+        assert_eq!(backend.total_commands(), 2);
+        assert_eq!(backend.bytes_sent(), 0);
+        let persisted_backend = backend.to_persisted("wrap-backend");
+        assert_eq!(persisted_backend.total_commands, 2);
+        assert_eq!(persisted_backend.bytes_sent, 0);
+
+        let user = UserMetrics::new("wrap-user".to_string());
+        user.restore_from(&PersistedUser {
+            username: "wrap-user".to_string(),
+            total_connections: 1,
+            bytes_sent: u64::MAX,
+            bytes_received: 0,
+            total_commands: u64::MAX,
+            errors: 0,
+        });
+        user.stripes[1]
+            .total_commands
+            .fetch_add(4, Ordering::Relaxed);
+        user.stripes[1].bytes_sent.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(user.total_commands(), 3);
+        assert_eq!(user.bytes_sent(), 0);
+        let user_stats = user.to_user_stats();
+        assert_eq!(user_stats.total_commands.get(), 3);
+        assert_eq!(user_stats.bytes_sent.as_u64(), 0);
+
+        let store = MetricsStore::new(1);
+        store.restore_pipeline_from(&PersistedPipeline {
+            batches: u64::MAX,
+            commands: u64::MAX,
+            requests_queued: 0,
+            requests_completed: 0,
+        });
+        store.pipeline_stripes[1]
+            .batches
+            .fetch_add(2, Ordering::Relaxed);
+        store.pipeline_stripes[1]
+            .commands
+            .fetch_add(1, Ordering::Relaxed);
+        assert_eq!(store.pipeline_batches(), 1);
+        assert_eq!(store.pipeline_commands(), 0);
     }
 }

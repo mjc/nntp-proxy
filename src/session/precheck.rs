@@ -350,8 +350,7 @@ fn classify_precheck_result(
     let backend_id = backend.backend_id();
     deps.metrics.record_command(backend_id);
     if let Some((ttfb, send, recv)) = timings {
-        deps.metrics.record_ttfb_micros(backend_id, ttfb);
-        deps.metrics.record_send_recv_micros(backend_id, send, recv);
+        deps.metrics.record_timing(backend_id, ttfb, send, recv);
     }
 
     match status_code.as_u16() {

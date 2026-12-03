@@ -5,7 +5,9 @@
 
 use super::{BackendLease, release_backend_lease};
 
-use crate::protocol::{RequestContext, RequestKind, RequestResponseMetadata, StatusCode};
+use crate::protocol::{
+    RequestContext, RequestKind, RequestResponseMetadata, ResponseWireLen, StatusCode,
+};
 use crate::router::{ArticleBackend, BackendSelector, SuppressedBackends};
 use crate::session::SessionError;
 use crate::session::response_transfer::{
@@ -921,12 +923,12 @@ impl ClientSession {
         }
     }
 
-    fn record_passthrough_response_completion(
+    fn record_passthrough_cache_action_and_metadata(
         &self,
         backend_id: BackendId,
         request: &RequestContext,
         status_code: StatusCode,
-        bytes_written: u64,
+        wire_len: ResponseWireLen,
     ) -> RequestResponseMetadata {
         let article_request = crate::command::CommandHandler::article_lookup_request(request);
         let cache_action = determine_cache_action_for_request(
@@ -940,6 +942,22 @@ impl ClientSession {
             status_code,
         };
         self.apply_cache_action(cache_action, params, backend_id, None);
+        RequestResponseMetadata::new(status_code, wire_len)
+    }
+
+    fn record_passthrough_response_completion(
+        &self,
+        backend_id: BackendId,
+        request: &RequestContext,
+        status_code: StatusCode,
+        bytes_written: u64,
+    ) -> RequestResponseMetadata {
+        let metadata = self.record_passthrough_cache_action_and_metadata(
+            backend_id,
+            request,
+            status_code,
+            usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
+        );
         self.record_response_metrics(
             backend_id,
             request,
@@ -947,10 +965,7 @@ impl ClientSession {
             request.request_wire_len().as_u64(),
             bytes_written,
         );
-        RequestResponseMetadata::new(
-            status_code,
-            usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
-        )
+        metadata
     }
 
     fn record_already_sent_passthrough_completion(
@@ -987,18 +1002,12 @@ impl ClientSession {
 
         for (offset, meta) in responses.iter().enumerate() {
             let request = batch.request_mut(start_index + offset);
-            let article_request = crate::command::CommandHandler::article_lookup_request(request);
-            let cache_action = determine_cache_action_for_request(
-                article_request,
-                meta.status_code,
-                self.cache.payload_policy(),
-            );
-            let params = ResponseWriteParams {
+            let metadata = self.record_passthrough_cache_action_and_metadata(
+                backend_id,
                 request,
-                article_request,
-                status_code: meta.status_code,
-            };
-            self.apply_cache_action(cache_action, params, backend_id, None);
+                meta.status_code,
+                meta.wire_len.into(),
+            );
 
             let cmd_bytes = request.request_wire_len().as_u64();
             let resp_bytes = meta.wire_len as u64;
@@ -1015,7 +1024,6 @@ impl ClientSession {
                 MetricsAction::None => {}
             }
 
-            let metadata = RequestResponseMetadata::new(meta.status_code, meta.wire_len.into());
             request.record_backend_response(backend_id, metadata);
             *backend_to_client_bytes = backend_to_client_bytes.add(metadata.wire_len().get());
         }

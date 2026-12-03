@@ -374,33 +374,45 @@ where
     Ok(in_flight)
 }
 
+struct SentWindowCommandsGuard<M: FnMut(u64)> {
+    sent: usize,
+    record_commands: M,
+}
+
+impl<M: FnMut(u64)> Drop for SentWindowCommandsGuard<M> {
+    fn drop(&mut self) {
+        if self.sent > 0 {
+            (self.record_commands)(self.sent as u64);
+        }
+    }
+}
+
 async fn write_coalesced_window_requests_from<'a, W, F, M>(
     writer: &mut W,
     requests: &mut [ArticleWindowRequest],
     start_index: usize,
     in_flight: usize,
     request_at: F,
-    mut record_commands: M,
+    record_commands: M,
 ) -> std::io::Result<usize>
 where
     W: tokio::io::AsyncWrite + Unpin,
     F: Fn(usize) -> &'a crate::protocol::RequestContext,
     M: FnMut(u64),
 {
-    let mut newly_sent = 0usize;
-    let result = write_coalesced_window_requests_inner(
+    let mut guard = SentWindowCommandsGuard {
+        sent: 0,
+        record_commands,
+    };
+    write_coalesced_window_requests_inner(
         writer,
         requests,
         start_index,
         in_flight,
-        &mut newly_sent,
+        &mut guard.sent,
         request_at,
     )
-    .await;
-    if newly_sent > 0 {
-        record_commands(newly_sent as u64);
-    }
-    result
+    .await
 }
 
 enum ArticleWindowRequest {
@@ -2650,5 +2662,115 @@ mod tests {
             .find(|u| u.username == crate::constants::user::ANONYMOUS)
             .expect("anonymous user stats present");
         assert_eq!(anon.total_commands.get(), 3);
+    }
+
+    struct PendingAfterBytesWriter {
+        remaining_bytes: usize,
+        first_write_done: Arc<tokio::sync::Notify>,
+        notified: bool,
+        written: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for PendingAfterBytesWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.remaining_bytes == 0 {
+                if !self.notified {
+                    self.notified = true;
+                    self.first_write_done.notify_one();
+                }
+                return std::task::Poll::Pending;
+            }
+            let take = self.remaining_bytes.min(buf.len());
+            self.remaining_bytes -= take;
+            self.written.extend_from_slice(&buf[..take]);
+            if self.remaining_bytes == 0 && !self.notified {
+                self.notified = true;
+                self.first_write_done.notify_one();
+            }
+            std::task::Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_coalesced_window_requests_from_records_sent_command_on_cancellation() {
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(client_addr),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 1),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .build();
+        assert!(session.set_username("alice".to_string()).is_new());
+
+        let requests = [
+            RequestContext::parse(b"ARTICLE <cancel0@example.com>\r\n").unwrap(),
+            RequestContext::parse(b"ARTICLE <cancel1@example.com>\r\n").unwrap(),
+        ];
+        let cmd0_len = requests[0].request_wire_len().get();
+        let mut routes = vec![send_upstream_route(), send_upstream_route()];
+        let first_write_done = Arc::new(tokio::sync::Notify::new());
+        let mut writer = PendingAfterBytesWriter {
+            remaining_bytes: cmd0_len,
+            first_write_done: Arc::clone(&first_write_done),
+            notified: false,
+            written: Vec::new(),
+        };
+        let backend_id = BackendId::from_index(0);
+
+        tokio::select! {
+            biased;
+            res = super::write_coalesced_window_requests_from(
+                &mut writer,
+                &mut routes,
+                0,
+                0,
+                |idx| &requests[idx],
+                |count| {
+                    session.metrics.record_commands(backend_id, count);
+                    session.record_user_commands(count);
+                },
+            ) => {
+                panic!("writer remained pending after first command; got {res:?}");
+            }
+            () = first_write_done.notified() => {}
+        }
+
+        assert!(matches!(
+            routes[0],
+            super::ArticleWindowRequest::SendUpstream { sent: true, .. }
+        ));
+        assert!(matches!(
+            routes[1],
+            super::ArticleWindowRequest::SendUpstream { sent: false, .. }
+        ));
+
+        let snapshot = session.metrics.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].total_commands.get(), 1);
+        let alice = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == "alice")
+            .expect("authenticated user stats present");
+        assert_eq!(alice.total_commands.get(), 1);
     }
 }

@@ -31,9 +31,7 @@ fn main() -> Result<()> {
         let file_level = nntp_proxy::Config::default().proxy.log_file_level;
         let _ = nntp_proxy::logging::init_logging(UiMode::Tui, &file_level, false, false);
         let threads = args.common.threads;
-        return RuntimeConfig::from_args(threads)
-            .build_runtime()?
-            .block_on(tui::run_attached_tui(connect_addr));
+        return RuntimeConfig::from_args(threads).block_on(tui::run_attached_tui(connect_addr))?;
     }
 
     let startup_tui = if ui_mode == UiMode::Tui {
@@ -98,14 +96,14 @@ fn main() -> Result<()> {
         }
     }
 
-    runtime_config.build_runtime()?.block_on(run_proxy(
+    runtime_config.block_on(run_proxy(
         args,
         config,
         &mut launch,
         ui_mode,
         log_buffer,
         startup_tui,
-    ))
+    ))?
 }
 
 async fn run_proxy(
