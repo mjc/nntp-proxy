@@ -28,8 +28,9 @@ enum PendingBackendInput {
     },
     Pooled {
         buffer: crate::pool::PooledBuffer,
-        range: Range<usize>,
-        pos: usize,
+        start: u32,
+        end: u32,
+        pos: u32,
     },
 }
 
@@ -42,10 +43,11 @@ impl PendingBackendInput {
         }
     }
 
-    const fn pooled(buffer: crate::pool::PooledBuffer, range: Range<usize>) -> Self {
+    const fn pooled(buffer: crate::pool::PooledBuffer, start: u32, end: u32) -> Self {
         Self::Pooled {
             buffer,
-            range,
+            start,
+            end,
             pos: 0,
         }
     }
@@ -53,7 +55,9 @@ impl PendingBackendInput {
     fn remaining(&self) -> usize {
         match self {
             Self::Copied { bytes, pos } => bytes.len().saturating_sub(*pos),
-            Self::Pooled { range, pos, .. } => range.len().saturating_sub(*pos),
+            Self::Pooled {
+                start, end, pos, ..
+            } => (*end - *start).saturating_sub(*pos) as usize,
         }
     }
 
@@ -70,13 +74,101 @@ impl PendingBackendInput {
                 *pos += n;
                 n
             }
-            Self::Pooled { buffer, range, pos } => {
-                let available = &buffer.as_ref()[range.start + *pos..range.end];
+            Self::Pooled {
+                buffer,
+                start,
+                end,
+                pos,
+            } => {
+                let read_start = *start as usize + *pos as usize;
+                let available = &buffer.as_ref()[read_start..*end as usize];
                 let n = available.len().min(buf.remaining());
                 buf.put_slice(&available[..n]);
-                *pos += n;
+                *pos += n as u32;
                 n
             }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingInputQueue {
+    front: Option<PendingBackendInput>,
+    // Keep the rare multi-segment overflow queue behind a single pointer so ConnectionStream stays compact.
+    #[allow(clippy::box_collection)]
+    overflow: Option<Box<VecDeque<PendingBackendInput>>>,
+}
+
+impl PendingInputQueue {
+    const fn new() -> Self {
+        Self {
+            front: None,
+            overflow: None,
+        }
+    }
+
+    fn overflow_mut(&mut self) -> &mut VecDeque<PendingBackendInput> {
+        let overflow = self.overflow.get_or_insert_with(|| {
+            crate::pool::buffer::record_pending_backend_byte_heap_fallback();
+            Box::new(VecDeque::with_capacity(4))
+        });
+        if overflow.len() == overflow.capacity() {
+            crate::pool::buffer::record_pending_backend_byte_heap_fallback();
+        }
+        overflow
+    }
+
+    fn push_front(&mut self, segment: PendingBackendInput) {
+        if let Some(displaced) = self.front.replace(segment) {
+            self.overflow_mut().push_front(displaced);
+        }
+    }
+
+    fn push_back(&mut self, segment: PendingBackendInput) {
+        if self.front.is_none() {
+            self.front = Some(segment);
+        } else {
+            self.overflow_mut().push_back(segment);
+        }
+    }
+
+    const fn front(&self) -> Option<&PendingBackendInput> {
+        self.front.as_ref()
+    }
+
+    const fn front_mut(&mut self) -> Option<&mut PendingBackendInput> {
+        self.front.as_mut()
+    }
+
+    fn pop_front(&mut self) -> Option<PendingBackendInput> {
+        let popped = self.front.take()?;
+        self.front = self.overflow.as_mut().and_then(|queue| queue.pop_front());
+        Some(popped)
+    }
+
+    fn has_non_empty(&self) -> bool {
+        self.front
+            .as_ref()
+            .is_some_and(|segment| !segment.is_empty())
+            || self
+                .overflow
+                .as_ref()
+                .is_some_and(|queue| queue.iter().any(|segment| !segment.is_empty()))
+    }
+
+    fn total_remaining(&self) -> usize {
+        self.front
+            .as_ref()
+            .map_or(0, PendingBackendInput::remaining)
+            + self.overflow.as_ref().map_or(0, |queue| {
+                queue.iter().map(PendingBackendInput::remaining).sum()
+            })
+    }
+
+    fn clear(&mut self) {
+        self.front = None;
+        if let Some(overflow) = &mut self.overflow {
+            overflow.clear();
         }
     }
 }
@@ -122,7 +214,7 @@ impl std::fmt::Debug for TestStream {
 #[derive(Debug)]
 pub struct ConnectionStream {
     transport: ConnectionTransport,
-    pending_input: VecDeque<PendingBackendInput>,
+    pending_input: PendingInputQueue,
 }
 
 fn ensure_pending_bytes_capacity(current: usize, additional: usize) -> anyhow::Result<()> {
@@ -168,7 +260,7 @@ impl ConnectionStream {
     fn new(transport: ConnectionTransport) -> Self {
         Self {
             transport,
-            pending_input: VecDeque::new(),
+            pending_input: PendingInputQueue::new(),
         }
     }
 
@@ -353,11 +445,15 @@ impl ConnectionStream {
             range.end <= buffer.initialized(),
             "pending pooled range exceeds initialized buffer"
         );
+        let start = u32::try_from(range.start)
+            .map_err(|_| anyhow::anyhow!("pending pooled range start exceeds u32::MAX"))?;
+        let end = u32::try_from(range.end)
+            .map_err(|_| anyhow::anyhow!("pending pooled range end exceeds u32::MAX"))?;
         // A pipelined read may contain an arbitrarily large prefix of the next
         // response. Unlike copied pending bytes, this retains one already
         // pool-bounded allocation and does not grow memory with the range size.
         self.pending_input
-            .push_front(PendingBackendInput::pooled(buffer, range));
+            .push_front(PendingBackendInput::pooled(buffer, start, end));
         Ok(())
     }
 
@@ -371,28 +467,30 @@ impl ConnectionStream {
         ) {
             return None;
         }
-        let PendingBackendInput::Pooled { buffer, range, pos } = self
+        let PendingBackendInput::Pooled {
+            buffer,
+            start,
+            end,
+            pos,
+        } = self
             .pending_input
             .pop_front()
             .expect("leading pending input was checked as pooled")
         else {
             unreachable!("leading pending input was checked as pooled")
         };
-        debug_assert!(pos <= range.len());
-        Some((buffer, range.start + pos..range.end))
+        debug_assert!(pos <= end - start);
+        Some((buffer, (start as usize + pos as usize)..(end as usize)))
     }
 
     #[must_use]
     pub fn has_pending_bytes(&self) -> bool {
-        self.pending_input.iter().any(|segment| !segment.is_empty())
+        self.pending_input.has_non_empty()
     }
 
     #[must_use]
     pub fn pending_bytes_len(&self) -> usize {
-        self.pending_input
-            .iter()
-            .map(PendingBackendInput::remaining)
-            .sum()
+        self.pending_input.total_remaining()
     }
 
     pub fn clear_pending_bytes(&mut self) {
@@ -1113,12 +1211,111 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn first_pooled_pending_handoff_stays_inline_without_heap_fallback() {
+        crate::pool::buffer::reset_hot_path_allocation_metrics();
+        let (server, _client) = tokio::io::duplex(16);
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(1024).unwrap(), 1);
+        let mut pending = pool.acquire();
+        pending.copy_from_slice(b"220 first\r\n223 second\r\n");
+
+        let mut conn = ConnectionStream::for_test(server);
+        conn.queue_pooled_pending_bytes_first(pending, 11..23)
+            .unwrap();
+
+        assert!(
+            conn.pending_input.overflow.is_none(),
+            "first pooled handoff should stay in inline front slot without allocating overflow queue"
+        );
+        assert_eq!(conn.pending_bytes_len(), 12);
+
+        let metrics = crate::pool::buffer::hot_path_allocation_metrics_snapshot();
+        assert_eq!(metrics.pending_backend_byte_heap_fallbacks, 0);
+
+        let (taken, range) = conn
+            .take_leading_pooled_pending_input()
+            .expect("inline pooled segment should be takeable");
+        assert_eq!(&taken[range], b"223 second\r\n");
+        assert!(conn.pending_input.overflow.is_none());
+        assert!(!conn.has_pending_bytes());
+        drop(taken);
+        assert_eq!(pool.available_buffers(), 1);
+
+        let metrics = crate::pool::buffer::hot_path_allocation_metrics_snapshot();
+        assert_eq!(metrics.pending_backend_byte_heap_fallbacks, 0);
+    }
+
+    #[tokio::test]
+    async fn overflow_pending_input_records_fallback_and_preserves_order() {
+        crate::pool::buffer::reset_hot_path_allocation_metrics();
+        let (server, _client) = tokio::io::duplex(16);
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(1024).unwrap(), 3);
+        let mut conn = ConnectionStream::for_test(server);
+
+        let mut seg1 = pool.acquire();
+        seg1.copy_from_slice(b"B");
+        conn.queue_pooled_pending_bytes_first(seg1, 0..1).unwrap();
+        assert!(conn.pending_input.overflow.is_none());
+        assert_eq!(
+            crate::pool::buffer::hot_path_allocation_metrics_snapshot()
+                .pending_backend_byte_heap_fallbacks,
+            0
+        );
+
+        let mut seg2 = pool.acquire();
+        seg2.copy_from_slice(b"A");
+        conn.queue_pooled_pending_bytes_first(seg2, 0..1).unwrap();
+        assert!(conn.pending_input.overflow.is_some());
+        assert_eq!(
+            crate::pool::buffer::hot_path_allocation_metrics_snapshot()
+                .pending_backend_byte_heap_fallbacks,
+            1
+        );
+
+        // Queue copied bytes at the back and another copied segment at the front.
+        conn.queue_pending_bytes(b"C").unwrap();
+        conn.queue_pending_bytes_first(b"0").unwrap();
+        let mut seg0 = pool.acquire();
+        seg0.copy_from_slice(b"!");
+        conn.queue_pooled_pending_bytes_first(seg0, 0..1).unwrap();
+
+        // Expected order: "!" (pooled), "0" (copied), "A" (pooled), "B" (pooled), "C" (copied).
+        let (taken, range) = conn
+            .take_leading_pooled_pending_input()
+            .expect("leading pooled segment");
+        assert_eq!(&taken[range], b"!");
+        assert!(
+            conn.take_leading_pooled_pending_input().is_none(),
+            "copied segment '0' should now be at front"
+        );
+
+        let mut one = [0u8; 1];
+        conn.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"0");
+
+        let (taken, range) = conn
+            .take_leading_pooled_pending_input()
+            .expect("segment A should be promoted to front");
+        assert_eq!(&taken[range], b"A");
+
+        let (taken, range) = conn
+            .take_leading_pooled_pending_input()
+            .expect("segment B should be promoted to front");
+        assert_eq!(&taken[range], b"B");
+
+        conn.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"C");
+        assert!(!conn.has_pending_bytes());
+    }
+
     #[test]
     fn connection_stream_size_stays_compact() {
         let size = std::mem::size_of::<ConnectionStream>();
         assert!(
-            size <= 128,
-            "ConnectionStream grew to {size} bytes; keep cold pending buffers off the inline layout"
+            size <= 144,
+            "ConnectionStream grew to {size} bytes; keep pending input compact"
         );
     }
 }

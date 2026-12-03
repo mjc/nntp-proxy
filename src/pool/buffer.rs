@@ -44,12 +44,7 @@ use tracing::{debug, info, warn};
 /// ```
 pub struct PooledBuffer {
     buffer: BufferStorage,
-    pool: Arc<ArrayQueue<BytesMut>>,
-    pool_size: Arc<AtomicUsize>,
-    allocated_count: Arc<AtomicUsize>,
-    max_pool_size: usize,
-    expected_capacity: usize,
-    writable_len: usize,
+    bucket: Arc<BufferPoolBucket>,
     acquired_at: Instant,
     source: PooledBufferSource,
     counts_toward_pool: bool,
@@ -156,7 +151,7 @@ enum RetainedPrefix {
 #[derive(Default)]
 struct BufferStorage {
     bytes: BytesMut,
-    visible_from: usize,
+    visible_from: u32,
     retained_prefix: RetainedPrefix,
 }
 
@@ -176,7 +171,7 @@ impl BufferStorage {
 
     #[inline]
     fn initialized_len(&self) -> usize {
-        self.bytes.len() - self.visible_from
+        self.bytes.len() - self.visible_from as usize
     }
 
     #[inline]
@@ -188,7 +183,7 @@ impl BufferStorage {
 
     #[inline]
     fn as_slice(&self) -> &[u8] {
-        &self.bytes[self.visible_from..]
+        &self.bytes[self.visible_from as usize..]
     }
 
     fn copy_from_slice(&mut self, data: &[u8]) {
@@ -206,10 +201,11 @@ impl BufferStorage {
             range.start < range.end && range.end <= self.initialized_len(),
             "exposed range must be non-empty and inside initialized bytes"
         );
-        let start = self.visible_from + range.start;
-        let end = self.visible_from + range.end;
+        let visible_from = self.visible_from as usize;
+        let start = visible_from + range.start;
+        let end = visible_from + range.end;
         self.bytes.truncate(end);
-        self.visible_from = start;
+        self.visible_from = u32::try_from(start).expect("retained buffer offset exceeds u32::MAX");
         self.retained_prefix = RetainedPrefix::Retained;
     }
 
@@ -218,25 +214,28 @@ impl BufferStorage {
             span.start < span.end && span.end <= self.initialized_len(),
             "span must be non-empty and inside initialized bytes"
         );
-        let abs_start = self.visible_from + span.start;
-        let abs_end = self.visible_from + span.end;
+        let visible_from = self.visible_from as usize;
+        let abs_start = visible_from + span.start;
+        let abs_end = visible_from + span.end;
         let shift = span.len() - 1;
         if shift > 0 {
             self.bytes
-                .copy_within(self.visible_from..abs_start, self.visible_from + shift);
-            self.visible_from += shift;
+                .copy_within(visible_from..abs_start, visible_from + shift);
+            self.visible_from =
+                u32::try_from(visible_from + shift).expect("buffer offset exceeds u32::MAX");
         }
         self.bytes[abs_end - 1] = b'0';
     }
 
     fn compact_visible(&mut self) {
         self.retained_prefix = RetainedPrefix::None;
-        if self.visible_from == 0 {
+        let visible_from = self.visible_from as usize;
+        if visible_from == 0 {
             return;
         }
 
         let len = self.initialized_len();
-        self.bytes.copy_within(self.visible_from.., 0);
+        self.bytes.copy_within(visible_from.., 0);
         self.bytes.truncate(len);
         self.visible_from = 0;
     }
@@ -256,7 +255,7 @@ impl BufferStorage {
     }
 
     fn take(&mut self) -> BytesMut {
-        let visible_from = std::mem::take(&mut self.visible_from);
+        let visible_from = std::mem::take(&mut self.visible_from) as usize;
         self.retained_prefix = RetainedPrefix::None;
         let mut bytes = std::mem::take(&mut self.bytes);
         if visible_from == 0 {
@@ -343,10 +342,10 @@ impl PooledBuffer {
 
     #[inline]
     fn read_limit(&self) -> usize {
-        if self.writable_len == 0 {
+        if self.bucket.writable_len == 0 {
             self.buffer.capacity()
         } else {
-            self.writable_len
+            self.bucket.writable_len
         }
     }
 
@@ -541,14 +540,15 @@ impl Drop for PooledBuffer {
         record_buffer_hold(self.source, held_micros);
         maybe_log_buffer_hold(self.source, held_micros, self.buffer.capacity());
 
-        if self.buffer.capacity() != self.expected_capacity {
+        let expected_capacity = self.bucket.expected_capacity.load(Ordering::Relaxed);
+        if expected_capacity != 0 && self.buffer.capacity() != expected_capacity {
             debug!(
                 "Dropping resized pooled buffer instead of returning it to the pool (capacity {} != expected {})",
                 self.buffer.capacity(),
-                self.expected_capacity
+                expected_capacity
             );
             if self.counts_toward_pool {
-                self.allocated_count.fetch_sub(1, Ordering::Relaxed);
+                self.bucket.allocated_count.fetch_sub(1, Ordering::Relaxed);
             }
             return;
         }
@@ -560,9 +560,9 @@ impl Drop for PooledBuffer {
         }
 
         // Atomically return buffer to pool if pool is not full
-        let mut current_size = self.pool_size.load(Ordering::Relaxed);
-        while current_size < self.max_pool_size {
-            match self.pool_size.compare_exchange_weak(
+        let mut current_size = self.bucket.pool_size.load(Ordering::Relaxed);
+        while current_size < self.bucket.max_pool_size {
+            match self.bucket.pool_size.compare_exchange_weak(
                 current_size,
                 current_size + 1,
                 Ordering::Relaxed,
@@ -570,12 +570,12 @@ impl Drop for PooledBuffer {
             ) {
                 Ok(_) => {
                     let buffer = self.buffer.take();
-                    match self.pool.push(buffer) {
+                    match self.bucket.pool.push(buffer) {
                         Ok(()) => return,
                         Err(buffer) => {
                             self.buffer.restore(buffer);
-                            self.pool_size.fetch_sub(1, Ordering::Relaxed);
-                            self.allocated_count.fetch_sub(1, Ordering::Relaxed);
+                            self.bucket.pool_size.fetch_sub(1, Ordering::Relaxed);
+                            self.bucket.allocated_count.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
                     }
@@ -586,7 +586,7 @@ impl Drop for PooledBuffer {
             }
         }
         // If pool is full, buffer is dropped
-        self.allocated_count.fetch_sub(1, Ordering::Relaxed);
+        self.bucket.allocated_count.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1167,19 +1167,63 @@ impl ChunkedResponse {
 ///
 /// Uses bounded `ArrayQueue`s so queue slots are allocated once at startup and
 /// buffer return does not allocate linked queue blocks on the forwarding path.
+#[derive(Debug)]
+struct BufferPoolBucket {
+    pool: ArrayQueue<BytesMut>,
+    pool_size: AtomicUsize,
+    allocated_count: AtomicUsize,
+    max_pool_size: usize,
+    writable_len: usize,
+    expected_capacity: AtomicUsize,
+}
+
+impl BufferPoolBucket {
+    fn new(max_pool_size: usize, writable_len: usize) -> Self {
+        Self {
+            pool: ArrayQueue::new(max_pool_size.max(1)),
+            pool_size: AtomicUsize::new(0),
+            allocated_count: AtomicUsize::new(0),
+            max_pool_size,
+            writable_len,
+            expected_capacity: AtomicUsize::new(0),
+        }
+    }
+
+    fn record_expected_capacity(&self, capacity: usize) {
+        if self.expected_capacity.load(Ordering::Relaxed) == 0 {
+            let _ = self.expected_capacity.compare_exchange(
+                0,
+                capacity,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn try_reserve_slot(&self) -> bool {
+        let mut allocated = self.allocated_count.load(Ordering::Relaxed);
+        while allocated < self.max_pool_size {
+            match self.allocated_count.compare_exchange_weak(
+                allocated,
+                allocated + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(new_allocated) => allocated = new_allocated,
+            }
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BufferPool {
-    pool: Arc<ArrayQueue<BytesMut>>,
-    buffer_size: BufferSize,
-    max_pool_size: usize,
-    pool_size: Arc<AtomicUsize>,
-    allocated_count: Arc<AtomicUsize>,
+    regular: Arc<BufferPoolBucket>,
     // Capture buffer pool (for accumulating streaming data)
-    capture_pool: Arc<ArrayQueue<BytesMut>>,
+    capture: Arc<BufferPoolBucket>,
+    buffer_size: BufferSize,
     capture_capacity: usize,
-    max_capture_pool_size: usize,
-    capture_pool_size: Arc<AtomicUsize>,
-    capture_allocated_count: Arc<AtomicUsize>,
 }
 
 impl BufferPool {
@@ -1228,10 +1272,6 @@ impl BufferPool {
     /// that remain visible through fallback metrics.
     #[must_use]
     pub fn new(buffer_size: BufferSize, max_pool_size: usize) -> Self {
-        let pool = Arc::new(ArrayQueue::new(max_pool_size.max(1)));
-        let pool_size = Arc::new(AtomicUsize::new(0));
-        let allocated_count = Arc::new(AtomicUsize::new(0));
-
         info!(
             "Creating lazy buffer pool for up to {} buffers of {}KB each ({}MB max resident after use)",
             max_pool_size,
@@ -1240,17 +1280,11 @@ impl BufferPool {
         );
 
         Self {
-            pool,
-            buffer_size,
-            max_pool_size,
-            pool_size,
-            allocated_count,
+            regular: Arc::new(BufferPoolBucket::new(max_pool_size, buffer_size.get())),
             // Initialize capture pool as empty (will be configured via with_capture_pool)
-            capture_pool: Arc::new(ArrayQueue::new(1)),
+            capture: Arc::new(BufferPoolBucket::new(0, 0)),
+            buffer_size,
             capture_capacity: 0,
-            max_capture_pool_size: 0,
-            capture_pool_size: Arc::new(AtomicUsize::new(0)),
-            capture_allocated_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1262,9 +1296,7 @@ impl BufferPool {
     /// * `count` - Maximum number of capture buffers to pool
     #[must_use]
     pub fn with_capture_pool(mut self, capacity: usize, count: usize) -> Self {
-        self.capture_pool = Arc::new(ArrayQueue::new(count.max(1)));
-        self.capture_pool_size = Arc::new(AtomicUsize::new(0));
-        self.capture_allocated_count = Arc::new(AtomicUsize::new(0));
+        self.capture = Arc::new(BufferPoolBucket::new(count, 0));
 
         info!(
             "Creating lazy capture buffer pool for up to {} buffers of {}KB each ({}MB max resident after use)",
@@ -1274,7 +1306,6 @@ impl BufferPool {
         );
 
         self.capture_capacity = capacity;
-        self.max_capture_pool_size = count;
 
         self
     }
@@ -1296,13 +1327,14 @@ impl BufferPool {
     /// Get the current number of available buffers in the pool
     #[must_use]
     pub fn available_buffers(&self) -> usize {
-        self.pool_size.load(Ordering::Relaxed)
+        self.regular.pool_size.load(Ordering::Relaxed)
     }
 
     /// Get the number of buffers currently in use
     #[must_use]
     pub fn buffers_in_use(&self) -> usize {
-        self.allocated_count
+        self.regular
+            .allocated_count
             .load(Ordering::Relaxed)
             .saturating_sub(self.available_buffers())
     }
@@ -1312,7 +1344,7 @@ impl BufferPool {
     pub fn stats(&self) -> (usize, usize, usize) {
         let available = self.available_buffers();
         let in_use = self.buffers_in_use();
-        (available, in_use, self.max_pool_size)
+        (available, in_use, self.regular.max_pool_size)
     }
 
     /// Get a buffer from the pool or create a new one (lock-free)
@@ -1339,57 +1371,20 @@ impl BufferPool {
         fallback: bool,
         counts_toward_pool: bool,
     ) -> PooledBuffer {
-        let expected_capacity = buffer.capacity();
+        self.regular.record_expected_capacity(buffer.capacity());
         PooledBuffer {
-            expected_capacity,
             buffer: BufferStorage::new(buffer),
-            pool: Arc::clone(&self.pool),
-            pool_size: Arc::clone(&self.pool_size),
-            allocated_count: Arc::clone(&self.allocated_count),
-            max_pool_size: self.max_pool_size,
-            writable_len: self.buffer_size.get(),
+            bucket: Arc::clone(&self.regular),
             acquired_at: Instant::now(),
             source: PooledBufferSource::regular(fallback),
             counts_toward_pool,
         }
     }
 
-    fn try_reserve_regular_slot(&self) -> bool {
-        let mut allocated = self.allocated_count.load(Ordering::Relaxed);
-        while allocated < self.max_pool_size {
-            match self.allocated_count.compare_exchange_weak(
-                allocated,
-                allocated + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(new_allocated) => allocated = new_allocated,
-            }
-        }
-        false
-    }
-
-    fn try_reserve_capture_slot(&self) -> bool {
-        let mut allocated = self.capture_allocated_count.load(Ordering::Relaxed);
-        while allocated < self.max_capture_pool_size {
-            match self.capture_allocated_count.compare_exchange_weak(
-                allocated,
-                allocated + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(new_allocated) => allocated = new_allocated,
-            }
-        }
-        false
-    }
-
     fn acquire_now(&self) -> PooledBuffer {
-        self.pool.pop().map_or_else(
+        self.regular.pool.pop().map_or_else(
             || {
-                if self.try_reserve_regular_slot() {
+                if self.regular.try_reserve_slot() {
                     return self.wrap_regular_buffer(
                         Self::create_aligned_buffer(self.buffer_size.get()),
                         false,
@@ -1401,7 +1396,7 @@ impl BufferPool {
                     .regular_pool_fallback_allocations
                     .fetch_add(1, Ordering::Relaxed);
                 warn!(
-                    max_pool_size = self.max_pool_size,
+                    max_pool_size = self.regular.max_pool_size,
                     buffer_size = self.buffer_size.get(),
                     "Regular buffer pool exhausted; allocating fallback buffer"
                 );
@@ -1412,7 +1407,7 @@ impl BufferPool {
                 )
             },
             |buffer| {
-                self.pool_size.fetch_sub(1, Ordering::Relaxed);
+                self.regular.pool_size.fetch_sub(1, Ordering::Relaxed);
                 // Buffer from pool is logically empty and has the expected allocation
                 // capacity (enforced on return).
                 debug_assert_eq!(buffer.len(), 0);
@@ -1433,7 +1428,7 @@ impl BufferPool {
     /// instead of allocating.
     #[cfg(test)]
     pub(crate) fn try_acquire(&self) -> Option<PooledBuffer> {
-        let buffer = self.pool.pop().map_or_else(
+        let buffer = self.regular.pool.pop().map_or_else(
             || {
                 hot_path_allocation_metrics()
                     .regular_pool_exhaustions
@@ -1442,7 +1437,7 @@ impl BufferPool {
             },
             Some,
         )?;
-        self.pool_size.fetch_sub(1, Ordering::Relaxed);
+        self.regular.pool_size.fetch_sub(1, Ordering::Relaxed);
         debug_assert_eq!(buffer.len(), 0);
         Some(self.wrap_regular_buffer(buffer, false, true))
     }
@@ -1452,7 +1447,7 @@ impl BufferPool {
     /// Returns a `PooledBuffer` backed by a pooled capture buffer.
     /// Used for accumulating streaming data (e.g., caching articles).
     pub(crate) fn acquire_capture_now(&self) -> PooledBuffer {
-        let acquisition = self.capture_pool.pop().map_or_else(
+        let acquisition = self.capture.pool.pop().map_or_else(
             || {
                 let capacity = if self.capture_capacity > 0 {
                     self.capture_capacity
@@ -1460,7 +1455,7 @@ impl BufferPool {
                     self.buffer_size.get()
                 };
 
-                if self.try_reserve_capture_slot() {
+                if self.capture.try_reserve_slot() {
                     return BufferAcquisition {
                         buffer: BytesMut::with_capacity(capacity),
                         fallback: false,
@@ -1472,7 +1467,7 @@ impl BufferPool {
                     .capture_pool_fallback_allocations
                     .fetch_add(1, Ordering::Relaxed);
                 warn!(
-                    max_pool_size = self.max_capture_pool_size,
+                    max_pool_size = self.capture.max_pool_size,
                     capacity, "Capture buffer pool exhausted; allocating fallback buffer"
                 );
                 // Pool exhausted - allocate a visible fallback buffer.
@@ -1483,7 +1478,7 @@ impl BufferPool {
                 }
             },
             |mut buffer| {
-                self.capture_pool_size.fetch_sub(1, Ordering::Relaxed);
+                self.capture.pool_size.fetch_sub(1, Ordering::Relaxed);
                 // Clear but keep capacity for reuse.
                 buffer.clear();
                 BufferAcquisition {
@@ -1494,15 +1489,11 @@ impl BufferPool {
             },
         );
 
-        let expected_capacity = acquisition.buffer.capacity();
+        self.capture
+            .record_expected_capacity(acquisition.buffer.capacity());
         PooledBuffer {
-            expected_capacity,
             buffer: BufferStorage::new(acquisition.buffer),
-            pool: Arc::clone(&self.capture_pool),
-            pool_size: Arc::clone(&self.capture_pool_size),
-            allocated_count: Arc::clone(&self.capture_allocated_count),
-            max_pool_size: self.max_capture_pool_size,
-            writable_len: 0,
+            bucket: Arc::clone(&self.capture),
             acquired_at: Instant::now(),
             source: PooledBufferSource::capture(acquisition.fallback),
             counts_toward_pool: acquisition.counts_toward_pool,
@@ -2099,8 +2090,8 @@ mod tests {
     fn test_capture_pool_lazily_allocates_configured_count() {
         let pool = BufferPool::new(BufferSize::try_new(1024).unwrap(), 1).with_capture_pool(8, 4);
 
-        assert_eq!(pool.capture_pool_size.load(Ordering::Relaxed), 0);
-        assert_eq!(pool.capture_allocated_count.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.capture.pool_size.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.capture.allocated_count.load(Ordering::Relaxed), 0);
 
         let buffers = [
             pool.acquire_capture(),
@@ -2109,12 +2100,12 @@ mod tests {
             pool.acquire_capture(),
         ];
 
-        assert_eq!(pool.capture_pool_size.load(Ordering::Relaxed), 0);
-        assert_eq!(pool.capture_allocated_count.load(Ordering::Relaxed), 4);
+        assert_eq!(pool.capture.pool_size.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.capture.allocated_count.load(Ordering::Relaxed), 4);
         assert!(buffers.iter().all(|buffer| buffer.capacity() == 8));
         drop(buffers);
 
-        assert_eq!(pool.capture_pool_size.load(Ordering::Relaxed), 4);
+        assert_eq!(pool.capture.pool_size.load(Ordering::Relaxed), 4);
     }
 
     #[test]

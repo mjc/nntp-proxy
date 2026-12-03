@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(trailing.route_class(), RequestRouteClass::Stateful);
     }
     #[test]
-    fn pipeline_products_keep_the_inline_batch_capacity() {
+    fn pipeline_products_keep_compact_reused_batch_storage() {
         let batch_size = std::mem::size_of::<RequestBatch>();
         let tail_size = std::mem::size_of::<BatchTail>();
         assert_eq!(MAX_PIPELINE_DEPTH, 32);
