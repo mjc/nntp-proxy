@@ -124,6 +124,67 @@ struct CommandExecutionParams<'a> {
 
 const IDLE_BATCH_LEASE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// Session-owned reusable idle timer for retained per-command backend leases.
+///
+/// Keeping one pinned `Sleep` armed across fast request bursts avoids
+/// per-request timer-wheel insert/cancel churn and the reactor `eventfd` wakeup
+/// Tokio triggers when registering an earlier deadline on every `d=1` request.
+#[derive(Default)]
+struct IdleLeaseTimer {
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    armed: bool,
+    saw_activity_since_arm: bool,
+}
+
+impl IdleLeaseTimer {
+    #[inline]
+    fn note_activity(&mut self) {
+        if self.armed {
+            self.saw_activity_since_arm = true;
+        }
+    }
+
+    #[inline]
+    fn arm_if_needed(&mut self) {
+        if !self.armed {
+            let deadline = tokio::time::Instant::now() + IDLE_BATCH_LEASE_HOLD_TIMEOUT;
+            match self.sleep.as_mut() {
+                Some(sleep) => sleep.as_mut().reset(deadline),
+                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+            self.armed = true;
+            self.saw_activity_since_arm = false;
+        }
+    }
+
+    #[inline]
+    fn poll_sleep(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let sleep = self
+            .sleep
+            .as_mut()
+            .expect("idle lease timer must be armed before polling");
+        std::future::Future::poll(sleep.as_mut(), cx)
+    }
+
+    /// Return `true` when no activity occurred since arming and the lease should
+    /// be released; otherwise re-arm for another idle interval.
+    fn on_elapsed(&mut self) -> bool {
+        if self.saw_activity_since_arm {
+            let deadline = tokio::time::Instant::now() + IDLE_BATCH_LEASE_HOLD_TIMEOUT;
+            self.sleep
+                .as_mut()
+                .expect("idle lease timer must be initialized when elapsed")
+                .as_mut()
+                .reset(deadline);
+            self.saw_activity_since_arm = false;
+            false
+        } else {
+            self.armed = false;
+            true
+        }
+    }
+}
+
 #[derive(Default)]
 struct BatchBackendConnection {
     conn: Option<BackendLease>,
@@ -539,6 +600,7 @@ impl ClientSession {
         ));
         let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
         let mut backend_connection = BatchBackendConnection::default();
+        let mut idle_timer = IdleLeaseTimer::default();
 
         loop {
             if !self
@@ -548,6 +610,7 @@ impl ClientSession {
                     &mut batch,
                     state.transfer_metrics(),
                     &mut backend_connection,
+                    &mut idle_timer,
                 )
                 .await
             {
@@ -603,7 +666,10 @@ impl ClientSession {
         client_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
         metrics: TransferMetrics,
         backend_connection: &mut BatchBackendConnection,
+        idle_timer: &mut IdleLeaseTimer,
     ) -> bool {
+        idle_timer.note_activity();
+
         let Some(lease) = backend_connection.slot().as_ref() else {
             return true;
         };
@@ -647,11 +713,18 @@ impl ClientSession {
             if lease.has_checkout_waiters() {
                 true
             } else {
-                tokio::select! {
-                    biased;
-                    () = &mut waiter_notified => true,
-                    ready = client_reader.get_ref().readable() => ready.is_err(),
-                    () = tokio::time::sleep(IDLE_BATCH_LEASE_HOLD_TIMEOUT) => true,
+                idle_timer.arm_if_needed();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut waiter_notified => break true,
+                        ready = client_reader.get_ref().readable() => break ready.is_err(),
+                        () = std::future::poll_fn(|cx| idle_timer.poll_sleep(cx)) => {
+                            if idle_timer.on_elapsed() {
+                                break true;
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -687,9 +760,15 @@ impl ClientSession {
         batch: &mut crate::session::handlers::pipeline::RequestBatch,
         metrics: TransferMetrics,
         backend_connection: &mut BatchBackendConnection,
+        idle_timer: &mut IdleLeaseTimer,
     ) -> bool {
         if !self
-            .prepare_retained_lease_for_next_batch(client_reader, metrics, backend_connection)
+            .prepare_retained_lease_for_next_batch(
+                client_reader,
+                metrics,
+                backend_connection,
+                idle_timer,
+            )
             .await
         {
             return false;
@@ -1784,10 +1863,12 @@ mod tests {
         let started = tokio::time::Instant::now();
         let metrics = crate::types::TransferMetrics::zero();
 
+        let mut idle_timer = super::IdleLeaseTimer::default();
         let holder_fut = session.prepare_retained_lease_for_next_batch(
             &mut client_reader,
             metrics,
             &mut batch_conn,
+            &mut idle_timer,
         );
         let waiter_fut = async {
             tokio::task::yield_now().await;
@@ -1802,5 +1883,34 @@ mod tests {
             "waiter notification must release retained lease immediately without advancing 20ms idle timer"
         );
         acquired.release();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_lease_timer_releases_after_idle_and_extends_on_activity() {
+        let mut timer = super::IdleLeaseTimer::default();
+        timer.arm_if_needed();
+
+        tokio::time::advance(Duration::from_millis(10)).await;
+        timer.note_activity();
+        tokio::time::advance(Duration::from_millis(10)).await;
+
+        std::future::poll_fn(|cx| timer.poll_sleep(cx)).await;
+        assert!(
+            !timer.on_elapsed(),
+            "activity within the first 20ms window must re-arm instead of releasing"
+        );
+
+        tokio::time::advance(Duration::from_millis(19)).await;
+        let early_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(timer.poll_sleep(cx).is_ready()))
+                .await;
+        assert!(!early_poll, "re-armed timer must not fire before 20ms");
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        std::future::poll_fn(|cx| timer.poll_sleep(cx)).await;
+        assert!(
+            timer.on_elapsed(),
+            "subsequent idle 20ms window with no activity must release the lease"
+        );
     }
 }

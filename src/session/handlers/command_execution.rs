@@ -532,19 +532,13 @@ impl ClientSession {
         availability: &crate::cache::ArticleAvailability,
         unavailable_backends: SuppressedBackends,
     ) {
-        if !matches!(request.kind(), RequestKind::Article | RequestKind::Body)
+        if !router.has_non_primary_tiers()
+            || !matches!(request.kind(), RequestKind::Article | RequestKind::Body)
             || request.is_stat()
             || !request.has_message_id()
         {
             return;
         }
-
-        let Some(stat_request) = Self::stat_probe_request(request) else {
-            return;
-        };
-        let Some(msg_id_text) = request.message_id().map(str::to_owned) else {
-            return;
-        };
 
         let mut candidates = Vec::new();
         for tier in router.tiers().filter(|tier| *tier > 0) {
@@ -567,6 +561,13 @@ impl ClientSession {
         if candidates.is_empty() {
             return;
         }
+
+        let Some(stat_request) = Self::stat_probe_request(request) else {
+            return;
+        };
+        let Some(msg_id_text) = request.message_id().map(str::to_owned) else {
+            return;
+        };
 
         let router = Arc::clone(router);
         let cache = Arc::clone(&self.cache);
@@ -2636,6 +2637,39 @@ mod tests {
             has_backend_1,
             "tier-1 backend should be marked missing from STAT=430"
         );
+    }
+
+    #[tokio::test]
+    async fn first_attempt_skips_stat_prefetch_when_only_primary_tier_exists() {
+        let session = test_session();
+        let (port0, stat0, body0) = spawn_stat_missing_probe_server().await;
+        let router = router_with_tiered_backends([(
+            DeadpoolConnectionProvider::builder("127.0.0.1", port0)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap(),
+            0,
+        )]);
+        assert!(!router.has_non_primary_tiers());
+
+        let request = request_context(b"BODY <primary-only@example.com>\r\n");
+        let availability = ArticleAvailability::new();
+        let unavailable_backends = SuppressedBackends::empty();
+
+        session.spawn_non_primary_tier_stat_prefetch(
+            &router,
+            &request,
+            &availability,
+            unavailable_backends,
+        );
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(stat0.load(Ordering::SeqCst), 0);
+        assert_eq!(body0.load(Ordering::SeqCst), 0);
+        let msg_id =
+            MessageId::new("<primary-only@example.com>".to_string()).expect("valid message id");
+        assert!(session.cache.get(&msg_id).await.is_none());
     }
 
     #[test]

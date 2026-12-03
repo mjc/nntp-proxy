@@ -567,6 +567,13 @@ impl BackendSelector {
         self.sorted_tiers.iter().copied()
     }
 
+    /// Return whether any backend is configured in a non-primary tier (`tier > 0`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_non_primary_tiers(&self) -> bool {
+        self.sorted_tiers.last().is_some_and(|&tier| tier > 0)
+    }
+
     /// Iterate backend IDs within a tier.
     pub(crate) fn backend_ids_in_tier(&self, tier: u8) -> impl Iterator<Item = BackendId> + '_ {
         self.backends
@@ -2016,5 +2023,39 @@ mod tests {
             decision,
             ArticleRouteDecision::BackpressureDelay(Duration::from_millis(1))
         );
+    }
+
+    #[test]
+    fn has_non_primary_tiers_tracks_whether_any_tier_exceeds_zero() {
+        let mut selector = BackendSelector::new();
+        assert!(!selector.has_non_primary_tiers());
+
+        selector.add_backend(
+            ServerName::try_new("primary".to_string()).unwrap(),
+            crate::pool::DeadpoolConnectionProvider::new(
+                "localhost".to_string(),
+                119,
+                "primary".to_string(),
+                4,
+                None,
+                None,
+            ),
+            0,
+        );
+        assert!(!selector.has_non_primary_tiers());
+
+        selector.add_backend(
+            ServerName::try_new("backup".to_string()).unwrap(),
+            crate::pool::DeadpoolConnectionProvider::new(
+                "localhost".to_string(),
+                119,
+                "backup".to_string(),
+                4,
+                None,
+                None,
+            ),
+            1,
+        );
+        assert!(selector.has_non_primary_tiers());
     }
 }

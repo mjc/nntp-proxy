@@ -4596,6 +4596,84 @@ mod tests {
                 });
             }
         }
+
+        #[tokio::test]
+        async fn packed_large_retained_prefix_streams_without_full_tail_compaction() {
+            let pool = pool(16 * 1024);
+            let (_, first_wire) = framing_pipeline_fixture(1, 8000);
+            let (second_cmd, second_wire) = framing_pipeline_fixture(2, 12000);
+            let (_, third_wire) = framing_pipeline_fixture(3, 512);
+            assert!(first_wire.len() < 16 * 1024);
+            let packed_second_prefix_len = 16 * 1024 - first_wire.len();
+            assert!(
+                packed_second_prefix_len > 4096,
+                "packed second response prefix ({packed_second_prefix_len}) should exceed 4 KiB compact limit"
+            );
+
+            let mut full_stream = Vec::new();
+            full_stream.extend_from_slice(&first_wire);
+            full_stream.extend_from_slice(&second_wire);
+            full_stream.extend_from_slice(&third_wire);
+
+            let mut initial_buf = pool.acquire();
+            initial_buf.copy_from_slice(&full_stream[..16 * 1024]);
+            let mut conn = crate::stream::ConnectionStream::for_test(ScriptedBackend::new(
+                &full_stream[16 * 1024..],
+                &[4096, 4096, 4096, 4096],
+            ));
+
+            let first_req =
+                crate::protocol::RequestContext::parse(b"BODY <first@example.com>\r\n").unwrap();
+            let mut first_classified =
+                ClassifiedResponse::read_for_test(&mut conn, &first_req, initial_buf)
+                    .await
+                    .unwrap();
+            let mut first_writer = Vec::new();
+            first_classified
+                .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                .unwrap()
+                .write(&mut first_writer)
+                .await
+                .unwrap();
+            assert_eq!(first_writer, first_wire);
+
+            let second_buf = take_queued_input_or_acquire_empty(&mut conn, &pool);
+            assert_eq!(second_buf.initialized(), packed_second_prefix_len);
+            let second_req = crate::protocol::RequestContext::parse(&second_cmd).unwrap();
+            let mut second_classified =
+                ClassifiedResponse::read_for_test(&mut conn, &second_req, second_buf)
+                    .await
+                    .unwrap();
+            assert!(
+                second_classified.buffer.retained_append_permit().is_none(),
+                "large full-tail retained prefix must stream directly instead of compacting"
+            );
+            let mut second_writer = Vec::new();
+            second_classified
+                .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                .unwrap()
+                .write(&mut second_writer)
+                .await
+                .unwrap();
+            assert_eq!(second_writer, second_wire);
+
+            let third_buf = take_queued_input_or_acquire_empty(&mut conn, &pool);
+            let third_req =
+                crate::protocol::RequestContext::parse(b"BODY <third@example.com>\r\n").unwrap();
+            let mut third_classified =
+                ClassifiedResponse::read_for_test(&mut conn, &third_req, third_buf)
+                    .await
+                    .unwrap();
+            let mut third_writer = Vec::new();
+            third_classified
+                .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                .unwrap()
+                .write(&mut third_writer)
+                .await
+                .unwrap();
+            assert_eq!(third_writer, third_wire);
+            assert_backend_eof(&mut conn).await;
+        }
     }
 
     struct FailingWriter;

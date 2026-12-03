@@ -870,7 +870,8 @@ impl RequestContext {
         (self.verb.len() + usize::from(!self.args.is_empty()) + self.args.len() + 2).into()
     }
 
-    /// Write the typed request as NNTP wire bytes without building a command buffer.
+    /// Write the typed request as NNTP wire bytes, coalescing typical commands
+    /// onto a stack buffer so the backend write stays a single `write_all`.
     ///
     /// # Errors
     /// Returns any I/O error from writing the request bytes to `writer`.
@@ -878,6 +879,25 @@ impl RequestContext {
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
+        const STACK_WIRE_BUF_LEN: usize = 512;
+
+        let wire_len = self.request_wire_len().get();
+        if wire_len <= STACK_WIRE_BUF_LEN {
+            let mut buf = [0u8; STACK_WIRE_BUF_LEN];
+            let verb = self.verb();
+            buf[..verb.len()].copy_from_slice(verb);
+            let mut offset = verb.len();
+            let args = self.args();
+            if !args.is_empty() {
+                buf[offset] = b' ';
+                offset += 1;
+                buf[offset..offset + args.len()].copy_from_slice(args);
+                offset += args.len();
+            }
+            buf[offset..offset + 2].copy_from_slice(b"\r\n");
+            return tokio::io::AsyncWriteExt::write_all(writer, &buf[..wire_len]).await;
+        }
+
         use std::io::IoSlice;
 
         if self.args().is_empty() {
@@ -1362,13 +1382,56 @@ mod tests {
     }
 
     #[test]
-    fn typed_request_context_uses_vectored_write() {
-        let ctx = request_context(b"ARTICLE <a@b>\r\n");
+    fn typed_request_context_uses_contiguous_write_up_to_512_and_vectored_above() {
+        let with_args = request_context(b"ARTICLE <a@b>\r\n");
         let mut out = CountingWriter::default();
-
-        block_on(ctx.write_wire_to(&mut out)).unwrap();
-
+        block_on(with_args.write_wire_to(&mut out)).unwrap();
         assert_eq!(out.bytes, b"ARTICLE <a@b>\r\n");
+        assert_eq!(out.writes, 1);
+        assert_eq!(out.vectored_writes, 0);
+
+        let no_args = request_context(b"DATE\r\n");
+        let mut out = CountingWriter::default();
+        block_on(no_args.write_wire_to(&mut out)).unwrap();
+        assert_eq!(out.bytes, b"DATE\r\n");
+        assert_eq!(out.writes, 1);
+        assert_eq!(out.vectored_writes, 0);
+
+        // Exact 512-byte boundary with args: "BODY " (5) + 505 args + "\r\n" (2) = 512
+        let exact_args = vec![b'x'; 505];
+        let exact_ctx = RequestContext::from_verb_args(b"BODY", &exact_args);
+        assert_eq!(exact_ctx.request_wire_len().get(), 512);
+        let mut exact_expected = b"BODY ".to_vec();
+        exact_expected.extend_from_slice(&exact_args);
+        exact_expected.extend_from_slice(b"\r\n");
+        let mut out = CountingWriter::default();
+        block_on(exact_ctx.write_wire_to(&mut out)).unwrap();
+        assert_eq!(out.bytes, exact_expected);
+        assert_eq!(out.writes, 1);
+        assert_eq!(out.vectored_writes, 0);
+
+        // Above 512 bytes with args falls back to write_all_vectored
+        let long_args = vec![b'y'; 506];
+        let long_ctx = RequestContext::from_verb_args(b"BODY", &long_args);
+        assert_eq!(long_ctx.request_wire_len().get(), 513);
+        let mut long_expected = b"BODY ".to_vec();
+        long_expected.extend_from_slice(&long_args);
+        long_expected.extend_from_slice(b"\r\n");
+        let mut out = CountingWriter::default();
+        block_on(long_ctx.write_wire_to(&mut out)).unwrap();
+        assert_eq!(out.bytes, long_expected);
+        assert_eq!(out.writes, 0);
+        assert_eq!(out.vectored_writes, 1);
+
+        // Above 512 bytes without args also falls back to write_all_vectored
+        let long_verb = vec![b'Z'; 511];
+        let long_no_args_ctx = RequestContext::from_verb_args(&long_verb, b"");
+        assert_eq!(long_no_args_ctx.request_wire_len().get(), 513);
+        let mut long_no_args_expected = long_verb;
+        long_no_args_expected.extend_from_slice(b"\r\n");
+        let mut out = CountingWriter::default();
+        block_on(long_no_args_ctx.write_wire_to(&mut out)).unwrap();
+        assert_eq!(out.bytes, long_no_args_expected);
         assert_eq!(out.writes, 0);
         assert_eq!(out.vectored_writes, 1);
     }
