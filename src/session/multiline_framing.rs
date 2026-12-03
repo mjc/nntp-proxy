@@ -2707,15 +2707,62 @@ mod vector_scanner {
             .position(|bytes| bytes == TERMINATOR)
     }
 
-    #[cfg(any(
-        test,
-        feature = "framing-bench",
-        all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            not(target_feature = "avx512bw")
-        )
+    /// Scan 128-byte windows by OR-folding four 32-byte `b'\r'` masks and stepping by
+    /// 124 bytes so any 5-byte terminator crossing a step boundary is fully contained
+    /// in the next window or the `TERMINATOR_FINDER` tail.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
     ))]
+    #[inline(always)]
+    pub(super) fn find_folded_avx2(data: &[u8]) -> Option<usize> {
+        use std::arch::x86_64::{
+            __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+            _mm256_set1_epi8,
+        };
+
+        const WINDOW: usize = 128;
+        const STEP: usize = 124;
+
+        let mut remaining = data;
+        // SAFETY: `target_feature = "avx2"` is enabled for this function's cfg.
+        let cr = unsafe { _mm256_set1_epi8(b'\r'.cast_signed()) };
+
+        while remaining.len() >= WINDOW {
+            let ptr = remaining.as_ptr();
+            // SAFETY: `remaining.len() >= WINDOW` (128 bytes), so unaligned 32-byte
+            // loads at offsets 0, 32, 64, and 96 stay within `remaining`.
+            let mask = unsafe {
+                let v0 = _mm256_loadu_si256(ptr.cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+                let v2 = _mm256_loadu_si256(ptr.add(64).cast::<__m256i>());
+                let v3 = _mm256_loadu_si256(ptr.add(96).cast::<__m256i>());
+
+                let c0 = _mm256_cmpeq_epi8(v0, cr);
+                let c1 = _mm256_cmpeq_epi8(v1, cr);
+                let c2 = _mm256_cmpeq_epi8(v2, cr);
+                let c3 = _mm256_cmpeq_epi8(v3, cr);
+
+                let folded = _mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3));
+                _mm256_movemask_epi8(folded).cast_unsigned()
+            };
+
+            if (mask & mask.rotate_right(3)) != 0
+                && let Some(lane) = first_match(&remaining[..WINDOW])
+            {
+                return Some(data.len() - remaining.len() + lane);
+            }
+
+            remaining = &remaining[STEP..];
+        }
+
+        TERMINATOR_FINDER
+            .find(remaining)
+            .map(|start| data.len() - remaining.len() + start)
+    }
+
+    #[cfg(any(test, feature = "framing-bench"))]
     #[inline(always)]
     pub(super) fn find_repeat<const WIDTH: usize, const FIRST: usize, const BYTE: u8>(
         data: &[u8],
@@ -2816,7 +2863,7 @@ mod vector_scanner {
         }
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512bw")))]
         {
-            find_repeat::<128, 0, b'\r'>(data)
+            find_folded_avx2(data)
         }
     }
 }
@@ -3401,6 +3448,215 @@ pub(super) mod scanner_experiment {
                     check(input.first_read(capacity).bytes());
                     check(input.final_read(capacity).bytes());
                 }
+            }
+        }
+
+        fn assert_production_matches_finder(data: &[u8]) {
+            let expected_ends: Vec<usize> = TERMINATOR_FINDER
+                .find_iter(data)
+                .map(|start| start + TERMINATOR.len())
+                .collect();
+            let actual_ends: Vec<usize> = super::super::terminator_ends_in_chunk(data).collect();
+            assert_eq!(actual_ends, expected_ends, "len={}", data.len());
+            assert_eq!(
+                benchmark_production_scanner(data),
+                benchmark_memchr_scanner(data)
+            );
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "avx512bw")
+            ))]
+            assert_eq!(
+                super::super::vector_scanner::find_folded_avx2(data),
+                TERMINATOR_FINDER.find(data)
+            );
+        }
+
+        #[test]
+        fn vector_scanner_preserves_folded_lane_candidates_and_block_overlap() {
+            // 1. Realistic 768 KiB and 1 MiB bodies (yEnc, printable, mixed, and large
+            // step-boundary offsets with preceding cross-lane false positives).
+            let yenc_768k = ScannerBenchmarkInput::new_yenc(768 * 1024, 2);
+            assert_eq!(
+                benchmark_production_scanner(yenc_768k.bytes()),
+                yenc_768k.expected()
+            );
+            assert_production_matches_finder(yenc_768k.bytes());
+
+            let mixed_768k = ScannerBenchmarkInput::mixed_yenc(768 * 1024, 2);
+            assert_eq!(
+                benchmark_production_scanner(mixed_768k.bytes()),
+                mixed_768k.expected()
+            );
+            assert_production_matches_finder(mixed_768k.bytes());
+
+            let body_1m = ScannerBenchmarkInput::new(1024 * 1024, 2);
+            assert_eq!(
+                benchmark_production_scanner(body_1m.bytes()),
+                body_1m.expected()
+            );
+            assert_production_matches_finder(body_1m.bytes());
+
+            for body_size in [768 * 1024usize, 1024 * 1024] {
+                let step_base = (body_size / 124) * 124;
+                for boundary_offset in 120usize..=127 {
+                    let mut buf = vec![b'x'; step_base + boundary_offset + TERMINATOR.len() + 8];
+                    // Plant a cross-lane mod-32 CR collision in the first window.
+                    buf[10] = b'\r';
+                    buf[32 + 13] = b'\r';
+                    let term_pos = step_base + boundary_offset;
+                    buf[term_pos..term_pos + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+                    assert_production_matches_finder(&buf);
+                }
+            }
+
+            // 2. All 124 block endings, overlap positions 124..128, and input alignments 0..64.
+            for alignment in 0usize..64 {
+                let mut storage = vec![b'x'; alignment + 260];
+                for pos in 0usize..128 {
+                    let data = &mut storage[alignment..];
+                    data[pos..pos + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+                    assert_production_matches_finder(data);
+                    data[pos..pos + TERMINATOR.len()].fill(b'x');
+
+                    let second_pos = 124 + pos;
+                    if second_pos + TERMINATOR.len() <= data.len() {
+                        data[second_pos..second_pos + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+                        assert_production_matches_finder(data);
+                        data[second_pos..second_pos + TERMINATOR.len()].fill(b'x');
+                    }
+                }
+            }
+
+            // Short tails (< 128 bytes remaining after stepping by 124).
+            for alignment in 0usize..32 {
+                for total_len in 125usize..=140 {
+                    let mut storage = vec![b'x'; alignment + total_len];
+                    for pos in 120usize..=total_len - TERMINATOR.len() {
+                        let data = &mut storage[alignment..];
+                        data[pos..pos + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+                        assert_production_matches_finder(data);
+                        data[pos..pos + TERMINATOR.len()].fill(b'x');
+                    }
+                }
+            }
+
+            // 3. Folded-lane false positives (two `\r` bytes in distinct 32-byte lanes
+            // colliding mod 32 at distance 3, including wraparound 29..31) followed by
+            // a real terminator in the same window, next window, or tail.
+            for lane1 in 0usize..4 {
+                for lane2 in 0usize..4 {
+                    if lane1 == lane2 {
+                        continue;
+                    }
+                    for bit in 0usize..32 {
+                        let p1 = lane1 * 32 + bit;
+                        let p2 = lane2 * 32 + ((bit + 3) % 32);
+
+                        // False positive only -> must return None.
+                        let mut no_match = vec![b'x'; 256];
+                        no_match[p1] = b'\r';
+                        no_match[p2] = b'\r';
+                        assert_production_matches_finder(&no_match);
+
+                        // False positive followed by real terminator in next window & tail.
+                        for term_pos in [124usize, 127, 250, 260] {
+                            let mut with_later = vec![b'x'; term_pos + TERMINATOR.len() + 3];
+                            with_later[p1] = b'\r';
+                            with_later[p2] = b'\r';
+                            with_later[term_pos..term_pos + TERMINATOR.len()]
+                                .copy_from_slice(TERMINATOR);
+                            assert_production_matches_finder(&with_later);
+                        }
+
+                        // False positive followed by real terminator in the same 128-byte window.
+                        let mut with_same_window = vec![b'x'; 256];
+                        with_same_window[p1] = b'\r';
+                        with_same_window[p2] = b'\r';
+                        with_same_window[119..119 + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+                        assert_production_matches_finder(&with_same_window);
+                    }
+                }
+            }
+
+            // Near-miss byte patterns at lane and step boundaries before a real terminator.
+            for near_pos in [0usize, 29, 30, 31, 61, 62, 63, 93, 94, 95, 120, 124, 127] {
+                for near in [b"\r\n.\rX", b"\r\nX\r\n", b"\rX.\r\n", b"\rXX\rX"] {
+                    let mut buf = vec![b'x'; 260];
+                    buf[near_pos..near_pos + 5].copy_from_slice(near);
+                    buf[200..205].copy_from_slice(TERMINATOR);
+                    check(&buf);
+                }
+            }
+
+            // 4. Terminators split across 32-byte lane boundaries (29, 30, 31) and
+            // across the 124-byte step boundary (120..127).
+            let boundary_offsets = [
+                28usize, 29, 30, 31, 32, 60, 61, 62, 63, 64, 92, 93, 94, 95, 96, 120, 121, 122,
+                123, 124, 125, 126, 127,
+            ];
+            for alignment in 0usize..32 {
+                for &pos in &boundary_offsets {
+                    for total_len in [pos + TERMINATOR.len(), pos + TERMINATOR.len() + 1, 128, 256]
+                    {
+                        if pos + TERMINATOR.len() > total_len {
+                            continue;
+                        }
+                        let mut storage = vec![b'x'; alignment + total_len];
+                        storage[alignment + pos..alignment + pos + TERMINATOR.len()]
+                            .copy_from_slice(TERMINATOR);
+                        assert_production_matches_finder(&storage[alignment..]);
+                    }
+                }
+            }
+            // Full cross-scanner `check` on boundary offsets at alignment 0 and 17.
+            for alignment in [0usize, 17] {
+                for &pos in &boundary_offsets {
+                    let mut storage = vec![b'x'; alignment + 260];
+                    storage[alignment + pos..alignment + pos + TERMINATOR.len()]
+                        .copy_from_slice(TERMINATOR);
+                    check(&storage[alignment..]);
+                }
+            }
+
+            // 5. Multiple packed terminators inside the same 128-byte window:
+            // must return the earliest terminator first and yield all in order.
+            for (first, second) in [
+                (0usize, 5),
+                (10, 29),
+                (29, 34),
+                (30, 93),
+                (31, 123),
+                (61, 120),
+                (118, 123),
+                (120, 125),
+            ] {
+                let mut buf = vec![b'x'; 256];
+                // Add an earlier cross-lane false positive before `first` when possible.
+                if first >= 40 {
+                    buf[1] = b'\r';
+                    buf[32 + 4] = b'\r';
+                }
+                buf[first..first + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+                buf[second..second + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+
+                assert_eq!(
+                    super::super::terminator_ends_in_chunk(&buf).next(),
+                    Some(first + TERMINATOR.len()),
+                    "must return earliest terminator ({first} before {second})"
+                );
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    not(target_feature = "avx512bw")
+                ))]
+                assert_eq!(
+                    super::super::vector_scanner::find_folded_avx2(&buf),
+                    Some(first),
+                    "find_folded_avx2 must return earliest terminator ({first} before {second})"
+                );
+                check(&buf);
             }
         }
 
