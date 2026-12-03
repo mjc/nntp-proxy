@@ -1033,6 +1033,8 @@ pub(crate) async fn wait_for_watch_true(rx: &mut tokio::sync::watch::Receiver<bo
 pub(crate) enum ConnectionIngress {
     Listener(tokio::net::TcpListener),
     Dispatched(tokio::sync::mpsc::UnboundedReceiver<sharded::DispatchedConnection>),
+    #[cfg(test)]
+    Test(tokio::sync::mpsc::UnboundedReceiver<Result<Option<IngressConnection>>>),
 }
 
 type IngressConnection = (
@@ -1065,6 +1067,8 @@ impl ConnectionIngress {
                 }
                 Ok(None)
             }
+            #[cfg(test)]
+            Self::Test(rx) => rx.recv().await.unwrap_or(Ok(None)),
         }
     }
 }
@@ -1104,13 +1108,13 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
     let uses_per_command = routing_mode.supports_per_command_routing();
     let mut client_tasks = tokio::task::JoinSet::new();
 
-    loop {
+    let ingress_result = loop {
         tokio::select! {
             biased;
 
             () = shutdown_rx.wait() => {
                 info!("Shutdown initiated, stopping accept loop");
-                break;
+                break Ok(());
             }
 
             Some(join_result) = client_tasks.join_next(), if !client_tasks.is_empty() => {
@@ -1122,9 +1126,16 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
             }
 
             accept_result = ingress.next() => {
-                let Some((stream, addr, guard)) = accept_result? else {
-                    info!("Connection dispatch channel closed, stopping worker loop");
-                    break;
+                let (stream, addr, guard) = match accept_result {
+                    Ok(Some(conn)) => conn,
+                    Ok(None) => {
+                        info!("Connection dispatch channel closed, stopping worker loop");
+                        break Ok(());
+                    }
+                    Err(err) => {
+                        error!("Ingress error, stopping accept loop: {:?}", err);
+                        break Err(err);
+                    }
                 };
                 let proxy = proxy.clone();
 
@@ -1148,7 +1159,7 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
                 client_tasks.spawn(client_task);
             }
         }
-    }
+    };
 
     client_tasks.abort_all();
     let drain_deadline =
@@ -1189,7 +1200,7 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
     }
     info!("Proxy shutdown complete");
 
-    Ok(())
+    ingress_result
 }
 
 // ============================================================================
@@ -1854,6 +1865,99 @@ mod tests {
                     .expect("client socket should close when session is aborted");
             assert!(matches!(read_result, Ok(0) | Err(_)));
         }
+    }
+
+    async fn assert_ingress_error_drains_and_shuts_down(pool_shutdown: AcceptPoolShutdown) {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        let proxy = Arc::new(
+            crate::NntpProxy::new_sync(
+                crate::create_default_config(),
+                crate::RoutingMode::PerCommand,
+            )
+            .unwrap(),
+        );
+        assert!(
+            proxy
+                .connection_providers()
+                .iter()
+                .all(|provider| provider.max_size() > 0),
+            "connection pools should start active before shutdown"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let ingress_loop = tokio::spawn(run_ingress_loop_with_shutdown(
+            Arc::clone(&proxy),
+            ConnectionIngress::Test(ingress_rx),
+            AcceptShutdown::Mpsc(shutdown_rx),
+            crate::RoutingMode::PerCommand,
+            pool_shutdown,
+        ));
+
+        let client_connect = tokio::net::TcpStream::connect(addr);
+        let server_accept = listener.accept();
+        let (client_res, accept_res) = tokio::join!(client_connect, server_accept);
+        let mut client = client_res.unwrap();
+        let (server_stream, peer_addr) = accept_res.unwrap();
+        drop(listener);
+
+        ingress_tx
+            .send(Ok(Some((server_stream, peer_addr, None))))
+            .unwrap();
+
+        let mut greeting = String::new();
+        BufReader::new(&mut client)
+            .read_line(&mut greeting)
+            .await
+            .unwrap();
+        let status = crate::protocol::StatusCode::parse(greeting.as_bytes())
+            .expect("greeting should start with an NNTP status code")
+            .into_inner();
+        assert!(
+            status == crate::protocol::codes::POSTING_ALLOWED
+                || status == crate::protocol::codes::NO_POSTING
+        );
+
+        ingress_tx
+            .send(Err(anyhow::anyhow!("simulated ingress failure")))
+            .unwrap();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(3), ingress_loop)
+            .await
+            .expect("ingress loop should stop promptly on fatal ingress error")
+            .unwrap()
+            .expect_err("fatal ingress error should be propagated after shutdown");
+        assert!(format!("{err:#}").contains("simulated ingress failure"));
+
+        let mut byte = [0; 1];
+        let read_result =
+            tokio::time::timeout(std::time::Duration::from_secs(3), client.read(&mut byte))
+                .await
+                .expect("client socket should close when active session is drained");
+        assert!(matches!(read_result, Ok(0) | Err(_)));
+
+        assert!(
+            proxy
+                .connection_providers()
+                .iter()
+                .all(|provider| provider.max_size() == 0),
+            "connection pools should be shut down even when ingress exits with an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingress_error_drains_clients_and_runs_full_shutdown() {
+        assert_ingress_error_drains_and_shuts_down(AcceptPoolShutdown::FullProxy).await;
+    }
+
+    #[tokio::test]
+    async fn test_ingress_error_drains_clients_and_runs_pool_shutdown() {
+        assert_ingress_error_drains_and_shuts_down(AcceptPoolShutdown::PoolsOnly).await;
     }
 
     // Builder pattern tests
