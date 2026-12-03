@@ -65,6 +65,7 @@ fn parse_status_from_response(raw: &str) -> StatusCode {
 struct MockSpliceBackend {
     port: u16,
     accepts: Arc<AtomicUsize>,
+    huge_second_chunk_gate: tokio::sync::watch::Sender<bool>,
     _handle: tokio::task::JoinHandle<()>,
 }
 
@@ -73,10 +74,12 @@ async fn spawn_splice_backend() -> Result<MockSpliceBackend> {
     let port = listener.local_addr()?.port();
     let accepts = Arc::new(AtomicUsize::new(0));
     let accepts_clone = Arc::clone(&accepts);
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
 
     let handle = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             accepts_clone.fetch_add(1, Ordering::SeqCst);
+            let mut conn_gate_rx = gate_rx.clone();
             tokio::spawn(async move {
                 if stream.write_all(b"200 MockSplice Ready\r\n").await.is_err() {
                     return;
@@ -103,22 +106,33 @@ async fn spawn_splice_backend() -> Result<MockSpliceBackend> {
                         let _ = writer.write_all(b"205 Goodbye\r\n").await;
                         break;
                     } else if let Some(msg_id) = trimmed.split_whitespace().nth(1) {
-                        let response = if msg_id.contains("missing") {
-                            b"430 No such article\r\n".to_vec()
-                        } else if msg_id.contains("1m") {
-                            let idx = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
-                            build_yenc_article(msg_id, 1024 * 1024, idx)
-                        } else if msg_id.contains("4k") {
-                            let idx = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
-                            build_small_article(msg_id, 4096, b'a'.wrapping_add(idx % 20))
-                        } else if msg_id.contains("huge") {
-                            build_yenc_article(msg_id, 2 * 1024 * 1024, 9)
+                        if msg_id.contains("huge") {
+                            let full = build_yenc_article(msg_id, 2 * 1024 * 1024, 9);
+                            let split = (768 * 1024).min(full.len());
+                            if writer.write_all(&full[..split]).await.is_err() {
+                                break;
+                            }
+                            let _ = writer.flush().await;
+                            let _ = conn_gate_rx.wait_for(|&go| go).await;
+                            if writer.write_all(&full[split..]).await.is_err() {
+                                break;
+                            }
                         } else {
-                            let idx = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
-                            build_yenc_article(msg_id, 768 * 1024, idx)
-                        };
-                        if writer.write_all(&response).await.is_err() {
-                            break;
+                            let response = if msg_id.contains("missing") {
+                                b"430 No such article\r\n".to_vec()
+                            } else if msg_id.contains("1m") {
+                                let idx = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+                                build_yenc_article(msg_id, 1024 * 1024, idx)
+                            } else if msg_id.contains("4k") {
+                                let idx = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+                                build_small_article(msg_id, 4096, b'a'.wrapping_add(idx % 20))
+                            } else {
+                                let idx = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+                                build_yenc_article(msg_id, 768 * 1024, idx)
+                            };
+                            if writer.write_all(&response).await.is_err() {
+                                break;
+                            }
                         }
                     } else if writer.write_all(b"500 Unknown\r\n").await.is_err() {
                         break;
@@ -137,6 +151,7 @@ async fn spawn_splice_backend() -> Result<MockSpliceBackend> {
     Ok(MockSpliceBackend {
         port,
         accepts,
+        huge_second_chunk_gate: gate_tx,
         _handle: handle,
     })
 }
@@ -356,7 +371,9 @@ async fn splice_e2e_small_4k_hysteresis_and_disconnect_retires_backend() -> Resu
     drop(abort_client);
     drop(client);
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = backend.huge_second_chunk_gate.send(true);
+    tokio::time::sleep(Duration::from_millis(25)).await;
 
     // 3. A new client using the single-slot backend must receive a clean connection and exact response.
     let mut healthy_client = connect_and_read_greeting(proxy_port).await?;
@@ -377,8 +394,8 @@ async fn splice_e2e_small_4k_hysteresis_and_disconnect_retires_backend() -> Resu
         build_yenc_article("<healthy-after-abort@test>", 768 * 1024, idx).as_slice()
     );
     assert!(
-        backend.accepts.load(Ordering::SeqCst) >= accepts_before_abort,
-        "backend connection accounting remained valid after abort"
+        backend.accepts.load(Ordering::SeqCst) > accepts_before_abort,
+        "aborted splice must retire the backend connection and open a fresh one"
     );
 
     Ok(())

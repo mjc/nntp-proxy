@@ -386,7 +386,8 @@ impl BufferStorage {
     fn fill_from_pipe(
         &mut self,
         read_len: usize,
-        read_fn: impl FnOnce(&mut [std::mem::MaybeUninit<u8>]) -> std::io::Result<usize>,
+        pipe: &mut crate::stream::SplicePipePair,
+        op: SplicePipeReadOp,
     ) -> std::io::Result<usize> {
         self.clear();
         if read_len == 0 {
@@ -399,7 +400,10 @@ impl BufferStorage {
             return Ok(0);
         }
 
-        let read = read_fn(&mut spare[..read_len])?;
+        let read = match op {
+            SplicePipeReadOp::Tee => pipe.tee_and_read_into_uninit(&mut spare[..read_len])?,
+            SplicePipeReadOp::Drain => pipe.read_from_p1_into_uninit(&mut spare[..read_len])?,
+        };
         assert!(read <= read_len, "pipe read exceeded spare slice length");
         // SAFETY: `SplicePipePair` initialized exactly `read` bytes in `spare`.
         unsafe {
@@ -407,6 +411,12 @@ impl BufferStorage {
         }
         Ok(read)
     }
+}
+
+#[cfg(target_os = "linux")]
+enum SplicePipeReadOp {
+    Tee,
+    Drain,
 }
 
 impl PooledBufferSource {
@@ -469,7 +479,7 @@ impl PooledBuffer {
     ) -> std::io::Result<usize> {
         let limit = self.read_limit();
         self.buffer
-            .fill_from_pipe(limit, |spare| pipe.tee_and_read_into_uninit(spare))
+            .fill_from_pipe(limit, pipe, SplicePipeReadOp::Tee)
     }
 
     #[cfg(target_os = "linux")]
@@ -479,7 +489,7 @@ impl PooledBuffer {
     ) -> std::io::Result<usize> {
         let limit = self.read_limit();
         self.buffer
-            .fill_from_pipe(limit, |spare| pipe.read_from_p1_into_uninit(spare))
+            .fill_from_pipe(limit, pipe, SplicePipeReadOp::Drain)
     }
 
     /// Read from an `AsyncRead` source, automatically tracking initialized bytes
@@ -1654,6 +1664,11 @@ impl BufferPool {
     #[cfg(target_os = "linux")]
     pub(crate) fn release_splice_pipe(&self, pair: crate::stream::SplicePipePair) {
         self.splice_pipes.release(pair);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mark_splice_unsupported(&self) {
+        self.splice_pipes.mark_unsupported();
     }
 }
 

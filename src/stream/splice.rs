@@ -10,12 +10,25 @@ use rustix::pipe::{
 };
 use std::io;
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 
 const PREFERRED_PIPE_SIZES: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
-const DEFAULT_MAX_IDLE_PIPE_PAIRS: usize = 32;
+const DEFAULT_MAX_IDLE_PIPE_PAIRS: usize = 8;
+
+/// Returns `true` when Linux denied `splice(2)` or `tee(2)` due to kernel or
+/// sandbox policy (`ENOSYS`, `EPERM`, or `EACCES`).
+pub(crate) fn is_splice_syscall_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == Errno::NOSYS.raw_os_error()
+                || code == Errno::PERM.raw_os_error()
+                || code == Errno::ACCESS.raw_os_error()
+    )
+}
 
 fn configure_pipe_size(fd: &OwnedFd) -> io::Result<()> {
     for size in PREFERRED_PIPE_SIZES {
@@ -81,7 +94,6 @@ impl SplicePipePair {
 
     /// Number of bytes currently buffered in `p1`.
     #[inline]
-    #[cfg(test)]
     pub(crate) const fn buffered(&self) -> usize {
         self.p1_buffered
     }
@@ -340,6 +352,7 @@ impl SplicePipePair {
 pub(crate) struct SplicePipePool {
     idle: Mutex<Vec<SplicePipePair>>,
     max_idle: usize,
+    unsupported: AtomicBool,
 }
 
 impl Default for SplicePipePool {
@@ -353,14 +366,27 @@ impl SplicePipePool {
         Self {
             idle: Mutex::new(Vec::with_capacity(max_idle)),
             max_idle,
+            unsupported: AtomicBool::new(false),
         }
+    }
+
+    /// Permanently disable splice pipe acquisition on this pool after a syscall
+    /// policy denial (`ENOSYS`/`EPERM`/`EACCES`) and close any idle pipe pairs.
+    pub(crate) fn mark_unsupported(&self) {
+        self.unsupported.store(true, Ordering::Relaxed);
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.clear();
     }
 
     /// Pop an idle pipe pair or allocate a fresh one.
     ///
-    /// Returns `None` if pipe allocation fails (e.g. `EMFILE`/`ENFILE`) so
-    /// callers can fall back to buffered forwarding.
+    /// Returns `None` if splicing has been disabled on this pool or pipe
+    /// allocation fails (e.g. `EMFILE`/`ENFILE`) so callers can fall back to
+    /// buffered forwarding.
     pub(crate) fn acquire(&self) -> Option<SplicePipePair> {
+        if self.unsupported.load(Ordering::Relaxed) {
+            return None;
+        }
         let popped = {
             let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
             idle.pop()
@@ -372,9 +398,10 @@ impl SplicePipePool {
         SplicePipePair::new().ok()
     }
 
-    /// Return `pair` to the pool only when `pair.is_empty()` and capacity remains.
+    /// Return `pair` to the pool only when `pair.is_empty()`, splicing remains
+    /// enabled, and capacity remains.
     pub(crate) fn release(&self, pair: SplicePipePair) {
-        if !pair.is_empty() || self.max_idle == 0 {
+        if !pair.is_empty() || self.max_idle == 0 || self.unsupported.load(Ordering::Relaxed) {
             return;
         }
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
@@ -546,5 +573,38 @@ mod tests {
             1,
             "non-empty pipe pair must be dropped instead of returned to pool"
         );
+    }
+
+    #[test]
+    fn splice_syscall_unsupported_classification_and_pool_latch() {
+        assert_eq!(DEFAULT_MAX_IDLE_PIPE_PAIRS, 8);
+
+        for errno in [Errno::NOSYS, Errno::PERM, Errno::ACCESS] {
+            let err = io::Error::from(errno);
+            assert!(
+                is_splice_syscall_unsupported(&err),
+                "expected {errno:?} to mark splice syscall unsupported"
+            );
+        }
+        for errno in [Errno::INVAL, Errno::PIPE, Errno::AGAIN] {
+            let err = io::Error::from(errno);
+            assert!(
+                !is_splice_syscall_unsupported(&err),
+                "expected {errno:?} not to latch global splice disable"
+            );
+        }
+
+        let pool = SplicePipePool::default();
+        let pair = pool.acquire().expect("initial acquire succeeds");
+        pool.release(pair);
+        assert_eq!(pool.idle_len(), 1);
+
+        pool.mark_unsupported();
+        assert_eq!(pool.idle_len(), 0);
+        assert!(pool.acquire().is_none());
+
+        let fresh = SplicePipePair::new().unwrap();
+        pool.release(fresh);
+        assert_eq!(pool.idle_len(), 0);
     }
 }

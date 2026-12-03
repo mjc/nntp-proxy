@@ -243,6 +243,52 @@ struct PerCommandLoopState {
 const MAX_UPSTREAM_ARTICLE_WINDOW: usize = 16;
 const WINDOW_COALESCE_BUF_LEN: usize = 4096;
 
+async fn flush_coalesced_window_buffer<W, M>(
+    writer: &mut W,
+    buf: &[u8],
+    spans: &[(usize, usize)],
+    requests: &mut [ArticleWindowRequest],
+    record_command: &mut M,
+    in_flight: &mut usize,
+) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    M: FnMut(),
+{
+    let total = spans.last().map_or(0, |&(_, end)| end);
+    let mut written = 0usize;
+    let mut next_span = 0usize;
+    while written < total {
+        match writer.write(&buf[written..total]).await {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write coalesced window requests",
+                ));
+            }
+            Ok(n) => {
+                written += n;
+                while let Some(&(route_index, end_offset)) = spans.get(next_span) {
+                    if written < end_offset {
+                        break;
+                    }
+                    if let ArticleWindowRequest::SendUpstream { sent, .. } =
+                        &mut requests[route_index]
+                    {
+                        *sent = true;
+                    }
+                    record_command();
+                    *in_flight += 1;
+                    next_span += 1;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 async fn write_coalesced_window_requests<'a, W, F, M>(
     writer: &mut W,
     requests: &mut [ArticleWindowRequest],
@@ -255,50 +301,70 @@ where
     M: FnMut(),
 {
     let mut buf = [0u8; WINDOW_COALESCE_BUF_LEN];
+    let mut spans = [(0usize, 0usize); MAX_UPSTREAM_ARTICLE_WINDOW];
     let mut buffered = 0usize;
     let mut buffered_count = 0usize;
     let mut in_flight = 0usize;
 
-    for (i, request_route) in requests.iter_mut().enumerate() {
-        if in_flight == MAX_UPSTREAM_ARTICLE_WINDOW {
+    for i in 0..requests.len() {
+        if in_flight + buffered_count == MAX_UPSTREAM_ARTICLE_WINDOW {
             break;
         }
-        if let ArticleWindowRequest::SendUpstream { sent, .. } = request_route {
-            let request = request_at(i);
-            let wire_len = request.request_wire_len().get();
-            if wire_len > WINDOW_COALESCE_BUF_LEN {
-                if buffered > 0 {
-                    writer.write_all(&buf[..buffered]).await?;
-                    for _ in 0..buffered_count {
-                        record_command();
-                    }
-                    buffered = 0;
-                    buffered_count = 0;
-                }
-                request.write_wire_to(writer).await?;
-                record_command();
-            } else {
-                if buffered + wire_len > WINDOW_COALESCE_BUF_LEN {
-                    writer.write_all(&buf[..buffered]).await?;
-                    for _ in 0..buffered_count {
-                        record_command();
-                    }
-                    buffered = 0;
-                    buffered_count = 0;
-                }
-                buffered += request.write_wire_into(&mut buf[buffered..]);
-                buffered_count += 1;
+        if !requests[i].needs_upstream_request() {
+            continue;
+        }
+        let request = request_at(i);
+        let wire_len = request.request_wire_len().get();
+        if wire_len > WINDOW_COALESCE_BUF_LEN {
+            if buffered > 0 {
+                flush_coalesced_window_buffer(
+                    writer,
+                    &buf,
+                    &spans[..buffered_count],
+                    requests,
+                    &mut record_command,
+                    &mut in_flight,
+                )
+                .await?;
+                buffered = 0;
+                buffered_count = 0;
             }
-            *sent = true;
+            request.write_wire_to(writer).await?;
+            if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
+                *sent = true;
+            }
+            record_command();
             in_flight += 1;
+        } else {
+            if buffered + wire_len > WINDOW_COALESCE_BUF_LEN {
+                flush_coalesced_window_buffer(
+                    writer,
+                    &buf,
+                    &spans[..buffered_count],
+                    requests,
+                    &mut record_command,
+                    &mut in_flight,
+                )
+                .await?;
+                buffered = 0;
+                buffered_count = 0;
+            }
+            buffered += request.write_wire_into(&mut buf[buffered..]);
+            spans[buffered_count] = (i, buffered);
+            buffered_count += 1;
         }
     }
 
     if buffered > 0 {
-        writer.write_all(&buf[..buffered]).await?;
-        for _ in 0..buffered_count {
-            record_command();
-        }
+        flush_coalesced_window_buffer(
+            writer,
+            &buf,
+            &spans[..buffered_count],
+            requests,
+            &mut record_command,
+            &mut in_flight,
+        )
+        .await?;
     }
     writer.flush().await?;
     Ok(in_flight)
@@ -1486,7 +1552,9 @@ impl ClientSession {
                                 "Unsent upstream window request write failed; retrying unread requests sequentially"
                             );
                             #[cfg(target_os = "linux")]
-                            drop(splice_cursor.take());
+                            if let Some(cursor) = splice_cursor.take() {
+                                cursor.release_or_drop(&self.buffer_pool);
+                            }
                             conn.take()
                                 .expect("backend connection is live")
                                 .fail_backend();
@@ -1747,7 +1815,9 @@ impl ClientSession {
                         "Upstream window refill write failed; retrying unread requests sequentially"
                     );
                     #[cfg(target_os = "linux")]
-                    drop(splice_cursor.take());
+                    if let Some(cursor) = splice_cursor.take() {
+                        cursor.release_or_drop(&self.buffer_pool);
+                    }
                     conn.take()
                         .expect("backend connection is live")
                         .fail_backend();
@@ -2346,5 +2416,77 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
         assert_eq!(boundary_writer.chunks.len(), 1);
         assert_eq!(boundary_recorded, 10);
+    }
+
+    struct PartialWriteFailWriter {
+        remaining_bytes: usize,
+        written: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for PartialWriteFailWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.remaining_bytes == 0 {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated partial write failure",
+                )));
+            }
+            let take = self.remaining_bytes.min(buf.len());
+            self.remaining_bytes -= take;
+            self.written.extend_from_slice(&buf[..take]);
+            std::task::Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn window_burst_partial_write_accounts_only_complete_commands() {
+        let requests = [
+            RequestContext::parse(b"ARTICLE <one@example.com>\r\n").unwrap(),
+            RequestContext::parse(b"ARTICLE <two@example.com>\r\n").unwrap(),
+        ];
+        let cmd0_len = requests[0].request_wire_len().get();
+        let mut routes = vec![send_upstream_route(), send_upstream_route()];
+        let mut writer = PartialWriteFailWriter {
+            remaining_bytes: cmd0_len + 5,
+            written: Vec::new(),
+        };
+        let mut recorded_commands = 0usize;
+
+        let err = super::write_coalesced_window_requests(
+            &mut writer,
+            &mut routes,
+            |i| &requests[i],
+            || recorded_commands += 1,
+        )
+        .await
+        .expect_err("partial write followed by BrokenPipe must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(recorded_commands, 1);
+        assert!(matches!(
+            routes[0],
+            super::ArticleWindowRequest::SendUpstream { sent: true, .. }
+        ));
+        assert!(matches!(
+            routes[1],
+            super::ArticleWindowRequest::SendUpstream { sent: false, .. }
+        ));
     }
 }

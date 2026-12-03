@@ -404,7 +404,14 @@ impl ClientSession {
                     request.record_backend_response(backend_id, response);
                     return Ok(BackendAttemptResult::Success);
                 }
-                SplicedDirectOutcome::FallbackAttempt(attempt) => *attempt,
+                SplicedDirectOutcome::FallbackAttempt(attempt) => {
+                    let Some(attempt) = self.finalize_prepared_backend_attempt(
+                        provider, backend_id, request, state, *attempt,
+                    ) else {
+                        return Ok(BackendAttemptResult::BackendUnavailable);
+                    };
+                    attempt
+                }
                 SplicedDirectOutcome::BackendUnavailable => {
                     return Ok(BackendAttemptResult::BackendUnavailable);
                 }
@@ -829,34 +836,28 @@ impl ClientSession {
             pool: &self.buffer_pool,
             backend_id,
             cursor,
+            sample_timing,
         })
         .await
         {
             Ok(SplicedForwardOutcome::Forwarded {
-                mut conn,
+                conn,
                 cursor,
                 status_code,
                 bytes_written,
+                first_read_at,
                 ..
             }) => {
-                if let (Some(start), Some(after_send)) = (start, after_send) {
-                    let after_recv = std::time::Instant::now();
+                if let (Some(start), Some(after_send), Some(first_read_at)) =
+                    (start, after_send, first_read_at)
+                {
                     self.record_timing_metrics(
                         backend_id,
-                        duration_micros_u64(after_recv.saturating_duration_since(start)),
+                        duration_micros_u64(first_read_at.saturating_duration_since(start)),
                         duration_micros_u64(after_send.saturating_duration_since(start)),
-                        duration_micros_u64(after_recv.saturating_duration_since(after_send)),
+                        duration_micros_u64(first_read_at.saturating_duration_since(after_send)),
                     );
                 }
-
-                let drain_ok = if cursor.is_empty() {
-                    cursor.release_or_drop(&self.buffer_pool);
-                    true
-                } else {
-                    cursor
-                        .drain_into_pending(conn.stream_mut(), &self.buffer_pool)
-                        .is_ok()
-                };
 
                 self.record_spliced_passthrough_outcome(
                     backend_id,
@@ -864,7 +865,8 @@ impl ClientSession {
                     status_code,
                     bytes_written,
                 );
-                if drain_ok {
+                if cursor.is_empty() {
+                    cursor.release_or_drop(&self.buffer_pool);
                     self.release_or_reuse_connection(
                         conn,
                         backend_id,
@@ -872,6 +874,15 @@ impl ClientSession {
                         Some(backend_connection),
                     );
                 } else {
+                    warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        msg_id = ?request.message_id_value(),
+                        remaining_bytes = cursor.remaining_bytes(),
+                        "Spliced d=1 response left trailing backend bytes; retiring connection"
+                    );
+                    drop(cursor);
                     conn.fail_client();
                 }
 
@@ -905,9 +916,14 @@ impl ClientSession {
                     }
                     Err(error)
                 }
-                SplicedForwardError::AfterClientDelivery { conn, error } => Ok(Err(
-                    self.handle_response_transfer_error(conn, backend_id, request, error)
-                )),
+                SplicedForwardError::AfterClientDelivery { conn, error } => Ok(Err(self
+                    .handle_spliced_response_transfer_error(
+                        conn,
+                        backend_id,
+                        request,
+                        error,
+                        PipelineReusePolicy::SingleInFlight,
+                    ))),
             },
         }
     }
@@ -987,34 +1003,42 @@ impl ClientSession {
             }
         };
 
+        *state.client_to_backend_bytes = state.client_to_backend_bytes.add(request_wire_len);
+        Ok(self.finalize_prepared_backend_attempt(provider, backend_id, request, state, attempt))
+    }
+
+    fn finalize_prepared_backend_attempt<'a>(
+        &'a self,
+        provider: &crate::pool::DeadpoolConnectionProvider,
+        backend_id: BackendId,
+        request: &RequestContext,
+        state: &mut ArticleAttemptState<'_>,
+        attempt: PreparedBackendAttempt<'a>,
+    ) -> Option<PreparedBackendAttempt<'a>> {
         if let Some((ttfb, send, recv)) = attempt.timings {
             self.record_timing_metrics(backend_id, ttfb, send, recv);
         }
-        *state.client_to_backend_bytes = state.client_to_backend_bytes.add(request_wire_len);
 
-        let status_code = match attempt.exchange.status_code() {
-            Some(status_code) => status_code,
-            None => {
-                attempt.exchange.log_warnings(self.client_addr);
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    "Backend attempt read bytes but could not parse a status code"
-                );
-                let response = attempt.exchange.into_invalid_response();
-                self.handle_invalid_backend_response(
-                    backend_id,
-                    InvalidBackendResponseContext {
-                        provider,
-                        request,
-                        response,
-                    },
-                );
-                state.unavailable_backends.suppress(backend_id);
-                return Ok(None);
-            }
+        let Some(status_code) = attempt.exchange.status_code() else {
+            attempt.exchange.log_warnings(self.client_addr);
+            trace!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                msg_id = ?request.message_id_value(),
+                "Backend attempt read bytes but could not parse a status code"
+            );
+            let response = attempt.exchange.into_invalid_response();
+            self.handle_invalid_backend_response(
+                backend_id,
+                InvalidBackendResponseContext {
+                    provider,
+                    request,
+                    response,
+                },
+            );
+            state.unavailable_backends.suppress(backend_id);
+            return None;
         };
 
         trace!(
@@ -1028,7 +1052,7 @@ impl ClientSession {
             "Backend attempt received classifiable response bytes"
         );
 
-        Ok(Some(attempt))
+        Some(attempt)
     }
 
     fn handle_invalid_backend_response(
@@ -1198,6 +1222,37 @@ impl ClientSession {
             error,
             reuse_policy,
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn handle_spliced_response_transfer_error(
+        &self,
+        conn: crate::pool::ConnectionGuard,
+        backend_id: BackendId,
+        request: &RequestContext,
+        error: ResponseTransferError,
+        reuse_policy: PipelineReusePolicy,
+    ) -> SessionError {
+        match error {
+            ResponseTransferError::ClientDisconnect(io_err) if !conn.response_is_complete() => {
+                debug!(
+                    client = %self.client_addr,
+                    backend = backend_id.as_index(),
+                    command_verb = ?request.verb(),
+                    error = %io_err,
+                    "Client disconnected mid-splice; retiring incomplete backend connection without cooldown"
+                );
+                conn.fail_client();
+                SessionError::ClientDisconnect(io_err)
+            }
+            other => self.handle_response_transfer_error_with_policy(
+                conn,
+                backend_id,
+                request,
+                other,
+                reuse_policy,
+            ),
+        }
     }
 
     pub(super) fn handle_response_transfer_error(
@@ -1692,6 +1747,7 @@ impl ClientSession {
             pool: &self.buffer_pool,
             backend_id,
             cursor,
+            sample_timing: false,
         })
         .await
         {
@@ -1731,14 +1787,17 @@ impl ClientSession {
                     }
                     Err(AlreadySentResponseError::Read(error))
                 }
-                SplicedForwardError::AfterClientDelivery { conn, error } => Err(self
-                    .already_sent_transfer_error(
-                        conn,
-                        backend_id,
-                        context.request,
-                        error,
-                        reuse_policy,
-                    )),
+                SplicedForwardError::AfterClientDelivery { conn, error } => {
+                    Err(AlreadySentResponseError::Transfer(
+                        self.handle_spliced_response_transfer_error(
+                            conn,
+                            backend_id,
+                            context.request,
+                            error,
+                            reuse_policy,
+                        ),
+                    ))
+                }
             },
         }
     }
@@ -4234,5 +4293,215 @@ mod tests {
             .join()
             .unwrap();
         assert!(first_on_new_thread);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn d1_splice_fallback_invalid_status_suppresses_primary_and_recovers() {
+        const INVALID_REPLY: &[u8] = b"GARBAGE_NOT_AN_NNTP_STATUS\r\n";
+        const VALID_REPLY: &[u8] = b"220 0 <recover@example.com> article follows\r\nbody\r\n.\r\n";
+
+        let (bad_port, bad_commands) = spawn_article_response_server(INVALID_REPLY).await;
+        let (good_port, good_commands) = spawn_article_response_server(VALID_REPLY).await;
+
+        let bad_provider = DeadpoolConnectionProvider::builder("127.0.0.1", bad_port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let good_provider = DeadpoolConnectionProvider::builder("127.0.0.1", good_port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let router = router_with_tiered_backends([(bad_provider, 0), (good_provider, 0)]);
+
+        let session = test_session();
+        let mut request = request_context(b"ARTICLE <recover@example.com>\r\n");
+        let req_wire_len = request.request_wire_len().get();
+        let (mut client_writer, mut client_read, _client_write) = client_writer_pair().await;
+        let mut availability = ArticleAvailability::new();
+        let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+        let mut backend_connection = None;
+        let mut unavailable_backends = SuppressedBackends::empty();
+        let mut state = ArticleAttemptState {
+            availability: &mut availability,
+            client_to_backend_bytes: &mut client_to_backend_bytes,
+            backend_connection: &mut backend_connection,
+            unavailable_backends: &mut unavailable_backends,
+        };
+
+        let first = session
+            .try_backend_for_article_with_transfer_mode(
+                &router,
+                &mut request,
+                &mut client_writer,
+                &mut state,
+                false,
+                crate::session::handlers::PassthroughTransferMode::SpliceLargeBodies,
+            )
+            .await
+            .expect("invalid status on splice fallback must not error session or panic");
+        assert!(matches!(first, BackendAttemptResult::BackendUnavailable));
+        assert!(
+            state
+                .unavailable_backends
+                .contains(BackendId::from_index(0))
+        );
+        assert_eq!(state.client_to_backend_bytes.as_u64(), req_wire_len as u64);
+        assert_eq!(bad_commands.load(Ordering::SeqCst), 1);
+
+        let second = session
+            .try_backend_for_article_with_transfer_mode(
+                &router,
+                &mut request,
+                &mut client_writer,
+                &mut state,
+                true,
+                crate::session::handlers::PassthroughTransferMode::SpliceLargeBodies,
+            )
+            .await
+            .expect("second eligible backend must recover");
+        assert!(matches!(second, BackendAttemptResult::Success));
+        assert_eq!(good_commands.load(Ordering::SeqCst), 1);
+        finalize_backend_connection(&mut backend_connection);
+
+        let mut received = vec![0u8; VALID_REPLY.len()];
+        client_read.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, VALID_REPLY);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mid_splice_client_disconnect_retires_via_fail_client_without_error_metrics() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&accepts);
+        let (chunk2_tx, chunk2_rx) = tokio::sync::watch::channel(false);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
+                let mut gate_rx = chunk2_rx.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        match crate::protocol::RequestContext::parse(line.as_bytes())
+                            .map(|req| req.kind())
+                        {
+                            Some(crate::protocol::RequestKind::Compress) => {
+                                let _ = write_half.write_all(b"500 Not supported\r\n").await;
+                            }
+                            Some(crate::protocol::RequestKind::Mode) => {
+                                let _ = write_half.write_all(b"200 Posting allowed\r\n").await;
+                            }
+                            Some(crate::protocol::RequestKind::Quit) => {
+                                let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                break;
+                            }
+                            Some(crate::protocol::RequestKind::Article) => {
+                                let mut chunk1 = b"220 0 <mid-abort@example.com>\r\n".to_vec();
+                                chunk1.extend(std::iter::repeat_n(b'X', 64 * 1024));
+                                if write_half.write_all(&chunk1).await.is_err() {
+                                    break;
+                                }
+                                let _ = write_half.flush().await;
+                                let _ = gate_rx.wait_for(|&go| go).await;
+                                let mut chunk2 = vec![b'Y'; 128 * 1024];
+                                chunk2.extend_from_slice(b"\r\n.\r\n");
+                                if write_half.write_all(&chunk2).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {
+                                let _ = write_half.write_all(b"500 Unknown\r\n").await;
+                            }
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let mut server_cfg =
+            crate::config::Server::builder("127.0.0.1", crate::types::Port::try_new(port).unwrap())
+                .name("mid-abort-backend")
+                .max_connections(crate::types::MaxConnections::try_new(2).unwrap())
+                .build()
+                .unwrap();
+        server_cfg.replacement_cooldown = Some(Duration::from_secs(10));
+        server_cfg.compress = Some(false);
+        let provider =
+            DeadpoolConnectionProvider::from_server_config(&server_cfg, 64 * 1024, 64 * 1024)
+                .unwrap();
+        let router = router_with_backend(provider.clone());
+        let session = test_session();
+
+        let mut request = request_context(b"ARTICLE <mid-abort@example.com>\r\n");
+        let (mut client_writer, mut client_read, client_write) = client_writer_pair().await;
+        let mut availability = ArticleAvailability::new();
+        let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+        let mut backend_connection = None;
+        let mut unavailable_backends = SuppressedBackends::empty();
+        let mut state = ArticleAttemptState {
+            availability: &mut availability,
+            client_to_backend_bytes: &mut client_to_backend_bytes,
+            backend_connection: &mut backend_connection,
+            unavailable_backends: &mut unavailable_backends,
+        };
+
+        let killer = tokio::spawn(async move {
+            let mut prefix = [0u8; 64];
+            client_read.read_exact(&mut prefix).await.unwrap();
+            drop(client_read);
+            drop(client_write);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = chunk2_tx.send(true);
+        });
+
+        let err = session
+            .try_backend_for_article_with_transfer_mode(
+                &router,
+                &mut request,
+                &mut client_writer,
+                &mut state,
+                false,
+                crate::session::handlers::PassthroughTransferMode::SpliceLargeBodies,
+            )
+            .await
+            .err()
+            .expect("mid-splice disconnect must return Err(ClientDisconnect)");
+        killer.await.unwrap();
+
+        assert!(
+            matches!(err, SessionError::ClientDisconnect(_)),
+            "expected SessionError::ClientDisconnect, got {err:?}"
+        );
+        assert_eq!(
+            session.metrics.snapshot(None).backend_stats[0].errors.get(),
+            0,
+            "mid-splice client disconnect must not charge backend error metrics"
+        );
+        assert_eq!(
+            provider.status_counts().max_size,
+            2,
+            "mid-splice client disconnect must retire via fail_client() without cooldown"
+        );
+        assert!(
+            !state
+                .unavailable_backends
+                .contains(BackendId::from_index(0))
+        );
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "dirty mid-splice connection must be retired rather than returned to pool"
+        );
     }
 }
