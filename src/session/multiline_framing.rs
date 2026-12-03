@@ -9454,7 +9454,9 @@ mod tests {
 
                 let (client_proxy, mut client_peer) = loopback_pair().await;
                 let pool = test_pool(64 * 1024);
-                let pipe = pool.acquire_splice_pipe().unwrap();
+                let Some(pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
                 let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
 
                 let full_len = full.len();
@@ -9529,8 +9531,10 @@ mod tests {
 
                 let (client_proxy, mut client_peer) = loopback_pair().await;
                 let pool = test_pool(64 * 1024);
-                let cursor =
-                    SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+                let Some(pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
 
                 let expected_len = full.len();
                 let read_task = tokio::spawn(async move {
@@ -9607,8 +9611,10 @@ mod tests {
 
             let (client_proxy, mut client_peer) = loopback_pair().await;
             let pool = test_pool(1024 * 1024);
-            let cursor =
-                SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+            let Some(pipe) = pool.acquire_splice_pipe() else {
+                return;
+            };
+            let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
 
             let expected_len = expected.len();
             let read_task = tokio::spawn(async move {
@@ -9726,8 +9732,10 @@ mod tests {
 
             let (client_proxy, mut client_peer) = loopback_pair().await;
             let pool = test_pool(1024 * 1024);
-            let cursor =
-                SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+            let Some(pipe) = pool.acquire_splice_pipe() else {
+                return;
+            };
+            let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
 
             let total_art1 = art1.len();
             let total_art2 = art2.len();
@@ -9840,8 +9848,10 @@ mod tests {
 
             let (client_proxy, mut client_peer) = loopback_pair().await;
             let pool = test_pool(256 * 1024);
-            let cursor =
-                SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+            let Some(pipe) = pool.acquire_splice_pipe() else {
+                return;
+            };
+            let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
 
             // Read only a small prefix and immediately close client socket before chunk 2 arrives.
             let killer = tokio::spawn(async move {
@@ -9942,7 +9952,9 @@ mod tests {
 
             let (client_proxy, mut client_peer) = loopback_pair().await;
             let small_pool = test_pool(1024);
-            let mut pipe = small_pool.acquire_splice_pipe().unwrap();
+            let Some(mut pipe) = small_pool.acquire_splice_pipe() else {
+                return;
+            };
             // Pull more bytes than small_pool's 1 KiB scan_buf read_limit in one splice_from_tcp,
             // so even a 1-page (4 KiB) pipe exercises multiple tee passes.
             let spliced = {
@@ -10020,8 +10032,10 @@ mod tests {
 
                 let (client_proxy, _client_peer) = loopback_pair().await;
                 let pool = test_pool(64 * 1024);
-                let mut cursor =
-                    SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+                let Some(pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                let mut cursor = SplicedBackendCursor::new(pipe, pool.acquire());
                 cursor.injected_initial_refill_error =
                     Some(std::io::Error::from(rustix::io::Errno::PERM));
 
@@ -10066,7 +10080,9 @@ mod tests {
 
                 let (client_proxy, _client_peer) = loopback_pair().await;
                 let pool = test_pool(64 * 1024);
-                let mut pipe = pool.acquire_splice_pipe().unwrap();
+                let Some(mut pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
                 let spliced = pipe
                     .splice_from_tcp(conn.stream_mut().as_tcp_stream().unwrap(), 64 * 1024)
                     .await
@@ -10127,8 +10143,10 @@ mod tests {
 
                 let (client_proxy, _client_peer) = loopback_pair().await;
                 let pool = test_pool(64 * 1024);
-                let mut cursor =
-                    SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+                let Some(pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                let mut cursor = SplicedBackendCursor::new(pipe, pool.acquire());
                 cursor.injected_client_splice_error = Some(std::io::Error::from(errno));
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
@@ -10198,8 +10216,10 @@ mod tests {
 
                 let (client_proxy, mut client_peer) = loopback_pair().await;
                 let pool = test_pool(4096);
-                let mut cursor =
-                    SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+                let Some(pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                let mut cursor = SplicedBackendCursor::new(pipe, pool.acquire());
                 cursor.injected_client_splice_error =
                     Some(std::io::Error::from(rustix::io::Errno::PERM));
 

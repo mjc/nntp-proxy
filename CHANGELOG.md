@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking (library metrics API)**: `BackendStore`, `UserMetrics`, and `MetricsStore` replace public `AtomicU64` counter fields with `CachePadded` per-thread striped storage and method accessors; `UserMetrics::new` is no longer `const`.
+- `RuntimeConfig::block_on` scopes single-threaded Linux CPU pinning and blocking-pool affinity exclusion to the `block_on` call without narrowing the constructor thread's affinity mask.
+- Linux splice pipe pairs budget total live pipe capacity across `48 MiB` (`1 MiB` down to `64 KiB` per pipe under concurrent demand), and TLS backends bypass spliced passthrough setup.
+
 ## [0.6.0] - 2026-11-05
 
 ### Added
