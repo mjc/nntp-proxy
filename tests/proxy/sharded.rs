@@ -404,15 +404,17 @@ async fn sharded_workers_share_negative_availability_and_payload_cache() {
     let missing_id = "<missing-on-tier0@example.com>";
     let cached_id = "<cached-article@example.com>";
 
+    let tier0_host = crate::test_helpers::independent_provider_host(0);
+    let tier1_host = crate::test_helpers::independent_provider_host(1);
     let (port0, hits0, handle0) =
         spawn_counting_mock_backend("127.0.0.1", "tier0", Some(missing_id)).await;
-    let (port1, hits1, handle1) = spawn_counting_mock_backend("127.0.0.2", "tier1", None).await;
+    let (port1, hits1, handle1) = spawn_counting_mock_backend("127.0.0.1", "tier1", None).await;
 
     let workers = 4usize;
     let config = sharded_config(
         &[
-            ("127.0.0.1", port0, "tier0", 16),
-            ("127.0.0.2", port1, "tier1", 16),
+            (&tier0_host, port0, "tier0", 16),
+            (&tier1_host, port1, "tier1", 16),
         ],
         true,
     );
@@ -544,15 +546,17 @@ async fn sharded_workers_route_stateful_connections_across_workers() {
 async fn sharded_workers_share_negative_availability_in_availability_only_mode() {
     let missing_id = "<missing-only-on-tier0@example.com>";
 
+    let tier0_host = crate::test_helpers::independent_provider_host(0);
+    let tier1_host = crate::test_helpers::independent_provider_host(1);
     let (port0, hits0, handle0) =
         spawn_counting_mock_backend("127.0.0.1", "tier0", Some(missing_id)).await;
-    let (port1, hits1, handle1) = spawn_counting_mock_backend("127.0.0.2", "tier1", None).await;
+    let (port1, hits1, handle1) = spawn_counting_mock_backend("127.0.0.1", "tier1", None).await;
 
     let workers = 4usize;
     let config = sharded_config(
         &[
-            ("127.0.0.1", port0, "tier0", 16),
-            ("127.0.0.2", port1, "tier1", 16),
+            (&tier0_host, port0, "tier0", 16),
+            (&tier1_host, port1, "tier1", 16),
         ],
         false,
     );

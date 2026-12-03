@@ -1189,6 +1189,16 @@ pub(super) struct AlreadySentRequestContext<'a> {
     pub reuse_policy: PipelineReusePolicy,
 }
 
+pub(super) struct PackedWindowForwardContext<'a> {
+    pub backend: &'a ArticleBackend,
+    pub batch: &'a mut super::pipeline::RequestBatch,
+    pub start_index: usize,
+    pub consecutive_sent: usize,
+    pub in_flight: usize,
+    pub first_availability: &'a mut crate::cache::ArticleAvailability,
+    pub backend_to_client_bytes: &'a mut BackendToClientBytes,
+}
+
 async fn complete_stat_probe(
     exchange: crate::session::backend::BackendResponseExchange<'_>,
 ) -> Option<StatusCode> {
@@ -1824,6 +1834,151 @@ impl ClientSession {
             .await
     }
 
+    pub(super) async fn forward_packed_window_responses<W>(
+        &self,
+        conn: crate::pool::ConnectionGuard,
+        client_write: &mut W,
+        context: PackedWindowForwardContext<'_>,
+    ) -> Result<(crate::pool::ConnectionGuard, usize), AlreadySentResponseError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let PackedWindowForwardContext {
+            backend,
+            batch,
+            start_index,
+            consecutive_sent,
+            in_flight,
+            first_availability,
+            backend_to_client_bytes,
+        } = context;
+        let backend_id = backend.backend_id();
+        let outcome = backend::read_packed_window_responses(
+            conn,
+            consecutive_sent,
+            |offset| batch.context(start_index + offset).request(),
+            &self.buffer_pool,
+            backend_id,
+        )
+        .await
+        .map_err(AlreadySentResponseError::Read)?;
+
+        match outcome {
+            backend::PackedWindowReadOutcome::SingleExchange(exchange) => {
+                let reuse_policy = if in_flight > 1 {
+                    PipelineReusePolicy::MultipleInFlight
+                } else {
+                    PipelineReusePolicy::SingleInFlight
+                };
+                let next_conn = self
+                    .complete_already_sent_exchange(
+                        exchange,
+                        client_write,
+                        AlreadySentRequestContext {
+                            backend,
+                            request: batch.request_mut(start_index),
+                            availability: first_availability,
+                            backend_to_client_bytes,
+                            reuse_policy,
+                        },
+                    )
+                    .await?;
+                Ok((next_conn, 1))
+            }
+            backend::PackedWindowReadOutcome::PackedBatch {
+                mut conn,
+                buffer,
+                write_range,
+                leftover_range,
+                responses,
+            } => {
+                let count = responses.len();
+                let reuse_policy = if in_flight > count {
+                    PipelineReusePolicy::MultipleInFlight
+                } else {
+                    PipelineReusePolicy::SingleInFlight
+                };
+                let write_len = write_range.len();
+                let write_result = match client_write.write_all(&buffer[write_range]).await {
+                    Ok(()) => client_write.flush().await,
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = write_result {
+                    let cleanup = if leftover_range.is_empty() {
+                        Ok(())
+                    } else {
+                        conn.stream_mut()
+                            .queue_pooled_pending_bytes_first(buffer, leftover_range)
+                            .map_err(ResponseTransferError::Io)
+                    };
+                    let transfer_err =
+                        ResponseTransferError::from_client_write_after_cleanup(err, cleanup);
+                    if !matches!(
+                        transfer_err,
+                        ResponseTransferError::ClientWriteUnpreserved(_)
+                    ) {
+                        conn.mark_response_complete();
+                    }
+                    return Err(self.already_sent_transfer_error(
+                        conn,
+                        backend_id,
+                        batch.context(start_index).request(),
+                        transfer_err,
+                        reuse_policy,
+                    ));
+                }
+
+                backend::record_packed_window_write_stats(write_len);
+
+                if !leftover_range.is_empty() {
+                    if let Err(err) = conn
+                        .stream_mut()
+                        .queue_pooled_pending_bytes_first(buffer, leftover_range)
+                    {
+                        conn.fail_client();
+                        return Err(AlreadySentResponseError::Transfer(SessionError::Backend(
+                            err,
+                        )));
+                    }
+                } else if count == in_flight {
+                    conn.mark_response_complete();
+                }
+
+                for (offset, meta) in responses.iter().enumerate() {
+                    let request = batch.request_mut(start_index + offset);
+                    let article_request =
+                        crate::command::CommandHandler::article_lookup_request(request);
+                    let cache_action = determine_cache_action_for_request(
+                        article_request,
+                        meta.status_code,
+                        self.cache.payload_policy(),
+                    );
+                    let write_params = ResponseWriteParams {
+                        request,
+                        article_request,
+                        status_code: meta.status_code,
+                    };
+                    self.apply_cache_action(cache_action, write_params, backend_id, None);
+                    let resp_bytes = meta.wire_len as u64;
+                    self.record_response_metrics(
+                        backend_id,
+                        request,
+                        meta.status_code,
+                        request.request_wire_len().as_u64(),
+                        resp_bytes,
+                    );
+                    let response_meta =
+                        RequestResponseMetadata::new(meta.status_code, meta.wire_len.into());
+                    request.record_backend_response(backend_id, response_meta);
+                    *backend_to_client_bytes =
+                        backend_to_client_bytes.add(response_meta.wire_len().get());
+                }
+
+                Ok((conn, count))
+            }
+        }
+    }
+
     async fn complete_already_sent_exchange<W>(
         &self,
         mut exchange: crate::session::backend::BackendResponseExchange<'_>,
@@ -2244,10 +2399,12 @@ impl ClientSession {
 
 #[cfg(test)]
 mod tests {
+    use super::AlreadySentResponseError;
     use super::ArticleAttemptState;
     use super::AuthoritativeArticleMissing;
     use super::BackendAttemptResult;
     use super::BackendLease;
+    use super::PackedWindowForwardContext;
     use super::PreparedBackendAttempt;
     use super::ResponseWriteContext;
     use super::ResponseWriteParams;
@@ -2261,7 +2418,8 @@ mod tests {
     use crate::session::SessionError;
     use crate::session::routing::CacheAction;
     use crate::types::{
-        BackendId, BufferSize, ClientAddress, ClientToBackendBytes, MessageId, ServerName,
+        BackendId, BackendToClientBytes, BufferSize, ClientAddress, ClientToBackendBytes,
+        MessageId, ServerName,
     };
     use std::pin::Pin;
     use std::sync::Arc;
@@ -4503,5 +4661,144 @@ mod tests {
             2,
             "dirty mid-splice connection must be retired rather than returned to pool"
         );
+    }
+
+    #[tokio::test]
+    async fn packed_window_client_disconnect_retires_dirty_without_error_metrics() {
+        let session = test_session();
+        let (port, accept_count) = spawn_greeting_server().await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(2)
+            .build()
+            .unwrap();
+
+        let resp0 = b"220 0 <pack-err-0@example.com>\r\nBody 0\r\n.\r\n";
+        let resp1 = b"220 0 <pack-err-1@example.com>\r\nBody 1\r\n.\r\n";
+        let partial2 = b"220 0 <pack-err-2@example.com>\r\nPartial";
+
+        // Case 1: Client disconnect during packed write with remaining in-flight / leftover
+        // retires the backend via fail_client() without charging backend error metrics or cooldown.
+        {
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let mut buf = session.buffer_pool.acquire();
+            buf.copy_from_slice(
+                &[resp0.as_slice(), resp1.as_slice(), partial2.as_slice()].concat(),
+            );
+            let len = buf.initialized();
+            conn.stream_mut()
+                .queue_pooled_pending_bytes_first(buf, 0..len)
+                .unwrap();
+
+            let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+            batch.push_for_test(request_context(b"ARTICLE <pack-err-0@example.com>\r\n"));
+            batch.push_for_test(request_context(b"ARTICLE <pack-err-1@example.com>\r\n"));
+            batch.push_for_test(request_context(b"ARTICLE <pack-err-2@example.com>\r\n"));
+
+            let backend_id = BackendId::from_index(0);
+            let mut availability = crate::cache::ArticleAvailability::new();
+            let backend = ArticleBackend::from_availability(backend_id, &availability).unwrap();
+            let mut bytes = BackendToClientBytes::default();
+            let mut writer = WriteFailWriter;
+
+            let err = session
+                .forward_packed_window_responses(
+                    conn,
+                    &mut writer,
+                    PackedWindowForwardContext {
+                        backend: &backend,
+                        batch: &mut batch,
+                        start_index: 0,
+                        consecutive_sent: 3,
+                        in_flight: 3,
+                        first_availability: &mut availability,
+                        backend_to_client_bytes: &mut bytes,
+                    },
+                )
+                .await
+                .err()
+                .expect("client write failure must return error");
+
+            assert!(matches!(
+                err,
+                AlreadySentResponseError::Transfer(SessionError::ClientDisconnect(_))
+            ));
+            assert_eq!(
+                session.metrics.snapshot(None).backend_stats[0].errors.get(),
+                0
+            );
+            assert_eq!(provider.status_counts().max_size, 2);
+
+            let fresh = provider.checkout_connection_guard().await.unwrap();
+            fresh.release();
+            assert_eq!(
+                accept_count.load(Ordering::SeqCst),
+                2,
+                "dirty packed connection with remaining in-flight/leftover must be retired"
+            );
+        }
+
+        // Case 2: Client disconnect when all in-flight responses were packed cleanly with no
+        // leftover bytes reuses the healthy backend connection without opening a new one.
+        {
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let mut buf = session.buffer_pool.acquire();
+            buf.copy_from_slice(&[resp0.as_slice(), resp1.as_slice()].concat());
+            let len = buf.initialized();
+            conn.stream_mut()
+                .queue_pooled_pending_bytes_first(buf, 0..len)
+                .unwrap();
+
+            let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+            batch.push_for_test(request_context(b"ARTICLE <pack-err-0@example.com>\r\n"));
+            batch.push_for_test(request_context(b"ARTICLE <pack-err-1@example.com>\r\n"));
+
+            let backend_id = BackendId::from_index(0);
+            let mut availability = crate::cache::ArticleAvailability::new();
+            let backend = ArticleBackend::from_availability(backend_id, &availability).unwrap();
+            let mut bytes = BackendToClientBytes::default();
+            let mut writer = WriteFailWriter;
+
+            let err = session
+                .forward_packed_window_responses(
+                    conn,
+                    &mut writer,
+                    PackedWindowForwardContext {
+                        backend: &backend,
+                        batch: &mut batch,
+                        start_index: 0,
+                        consecutive_sent: 2,
+                        in_flight: 2,
+                        first_availability: &mut availability,
+                        backend_to_client_bytes: &mut bytes,
+                    },
+                )
+                .await
+                .err()
+                .expect("client write failure must return error");
+
+            assert!(matches!(
+                err,
+                AlreadySentResponseError::Transfer(SessionError::ClientDisconnect(_))
+            ));
+            assert_eq!(
+                session.metrics.snapshot(None).backend_stats[0].errors.get(),
+                0
+            );
+            let reused = provider.checkout_connection_guard().await.unwrap();
+            reused.release();
+            assert_eq!(
+                accept_count.load(Ordering::SeqCst),
+                2,
+                "cleanly completed packed connection with no leftovers must be reused"
+            );
+        }
     }
 }

@@ -293,6 +293,22 @@ async fn write_coalesced_window_requests<'a, W, F, M>(
     writer: &mut W,
     requests: &mut [ArticleWindowRequest],
     request_at: F,
+    record_command: M,
+) -> std::io::Result<usize>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    F: Fn(usize) -> &'a crate::protocol::RequestContext,
+    M: FnMut(),
+{
+    write_coalesced_window_requests_from(writer, requests, 0, 0, request_at, record_command).await
+}
+
+async fn write_coalesced_window_requests_from<'a, W, F, M>(
+    writer: &mut W,
+    requests: &mut [ArticleWindowRequest],
+    start_index: usize,
+    mut in_flight: usize,
+    request_at: F,
     mut record_command: M,
 ) -> std::io::Result<usize>
 where
@@ -304,13 +320,13 @@ where
     let mut spans = [(0usize, 0usize); MAX_UPSTREAM_ARTICLE_WINDOW];
     let mut buffered = 0usize;
     let mut buffered_count = 0usize;
-    let mut in_flight = 0usize;
+    let mut wrote_any = false;
 
-    for i in 0..requests.len() {
+    for i in start_index..requests.len() {
         if in_flight + buffered_count == MAX_UPSTREAM_ARTICLE_WINDOW {
             break;
         }
-        if !requests[i].needs_upstream_request() {
+        if !requests[i].needs_unsent_upstream_request() {
             continue;
         }
         let request = request_at(i);
@@ -353,6 +369,7 @@ where
             spans[buffered_count] = (i, buffered);
             buffered_count += 1;
         }
+        wrote_any = true;
     }
 
     if buffered > 0 {
@@ -366,7 +383,9 @@ where
         )
         .await?;
     }
-    writer.flush().await?;
+    if wrote_any {
+        writer.flush().await?;
+    }
     Ok(in_flight)
 }
 
@@ -383,6 +402,10 @@ enum ArticleWindowRequest {
 impl ArticleWindowRequest {
     const fn needs_upstream_request(&self) -> bool {
         matches!(self, Self::SendUpstream { .. })
+    }
+
+    const fn needs_unsent_upstream_request(&self) -> bool {
+        matches!(self, Self::SendUpstream { sent: false, .. })
     }
 }
 
@@ -1130,29 +1153,19 @@ impl ClientSession {
 
         state.auth_access = self.authentication_access(state.auth_access);
 
-        let command_result = batch
-            .with_context_mut(i, |mut request| async {
-                let result = self
-                    .process_single_command(CommandExecutionParams {
-                        request: &mut request,
-                        auth_access: state.auth_access,
-                        router,
-                        client_writer,
-                        backend_connection: backend_connection.slot(),
-                        auth_username: &mut state.auth_username,
-                        client_to_backend_bytes: state.client_to_backend_bytes,
-                        backend_to_client_bytes: &mut state.backend_to_client_bytes,
-                        transfer_mode: &mut state.transfer_mode,
-                    })
-                    .await;
-                (request, result)
+        let command_result = self
+            .process_single_command(CommandExecutionParams {
+                request: batch.request_mut(i),
+                auth_access: state.auth_access,
+                router,
+                client_writer,
+                backend_connection: backend_connection.slot(),
+                auth_username: &mut state.auth_username,
+                client_to_backend_bytes: state.client_to_backend_bytes,
+                backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                transfer_mode: &mut state.transfer_mode,
             })
-            .await
-            .map_err(|_| {
-                SessionError::Backend(anyhow::anyhow!(
-                    "pipelineable request lost its pipelineability during execution"
-                ))
-            })?;
+            .await;
         match command_result? {
             SingleCommandResult::Continue => {}
             SingleCommandResult::Quit => {
@@ -1218,19 +1231,9 @@ impl ClientSession {
     ) -> Result<ArticleWindowRouting<'a>, SessionError> {
         let mut requests = SmallVec::new();
         for i in 0..batch.len() {
-            let availability = batch
-                .with_context_mut(i, |mut request| async {
-                    let availability = self
-                        .load_cached_article_availability(&mut request)
-                        .await;
-                    (request, availability)
-                })
-                .await
-                .map_err(|_| {
-                    SessionError::Backend(anyhow::anyhow!(
-                        "upstream window request lost its pipelineability while loading cached availability"
-                    ))
-                })?;
+            let availability = self
+                .load_cached_article_availability(batch.request_mut(i))
+                .await;
             let Some(backend) = crate::router::ArticleBackend::from_availability_slot(
                 target.backend_id,
                 target.availability_slot,
@@ -1489,7 +1492,7 @@ impl ClientSession {
         let mut has_unflushed_known_missing = false;
         let mut i = 0;
         while i < requests.len() {
-            match &mut requests[i] {
+            let (step, was_upstream) = match &requests[i] {
                 ArticleWindowRequest::KnownMissing => {
                     if in_flight == 0
                         && let Some(finished_conn) = conn.take()
@@ -1520,13 +1523,9 @@ impl ClientSession {
                     )
                     .await?;
                     has_unflushed_known_missing = true;
+                    (1usize, false)
                 }
-                ArticleWindowRequest::SendUpstream {
-                    backend,
-                    availability,
-                    guard,
-                    sent,
-                } => {
+                ArticleWindowRequest::SendUpstream { sent, .. } => {
                     if !*sent {
                         let request = batch.context(i).request();
                         self.metrics.record_command(backend_id);
@@ -1566,15 +1565,12 @@ impl ClientSession {
                             .await?;
                             return Ok(());
                         }
-                        *sent = true;
+                        if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
+                            *sent = true;
+                        }
                         in_flight += 1;
                     }
                     let response_conn = conn.take().expect("backend connection is live");
-                    let reuse_policy = if in_flight > 1 {
-                        crate::session::handlers::command_execution::PipelineReusePolicy::MultipleInFlight
-                    } else {
-                        crate::session::handlers::command_execution::PipelineReusePolicy::SingleInFlight
-                    };
                     #[cfg(target_os = "linux")]
                     let (response_conn, active_splice_cursor) = {
                         let mut response_conn = response_conn;
@@ -1630,207 +1626,294 @@ impl ClientSession {
                             (response_conn, None)
                         }
                     };
-                    let result = batch
-                        .with_context_mut(i, |mut request| async {
-                            #[cfg(target_os = "linux")]
-                            let result = if let Some(cursor) = active_splice_cursor {
-                                Box::pin(self.forward_spliced_response_for_already_sent_request(
-                                    response_conn,
-                                    client_writer,
-                                    cursor,
-                                    crate::session::handlers::command_execution::AlreadySentRequestContext {
-                                        backend,
-                                        request: &mut request,
-                                        availability,
-                                        backend_to_client_bytes: &mut state.backend_to_client_bytes,
-                                        reuse_policy,
-                                    },
-                                ))
-                                .await
-                            } else {
-                                self.forward_response_for_already_sent_request(
-                                    response_conn,
-                                    client_writer.get_mut(),
-                                    crate::session::handlers::command_execution::AlreadySentRequestContext {
-                                        backend,
-                                        request: &mut request,
-                                        availability,
-                                        backend_to_client_bytes: &mut state.backend_to_client_bytes,
-                                        reuse_policy,
-                                    },
+
+                    #[cfg(target_os = "linux")]
+                    let can_pack =
+                        active_splice_cursor.is_none() && !self.cache.stores_payload_responses();
+                    #[cfg(not(target_os = "linux"))]
+                    let can_pack = !self.cache.stores_payload_responses();
+
+                    let consecutive_sent = if can_pack {
+                        requests[i..]
+                            .iter()
+                            .take(MAX_UPSTREAM_ARTICLE_WINDOW)
+                            .take_while(|route| {
+                                matches!(
+                                    route,
+                                    ArticleWindowRequest::SendUpstream { sent: true, .. }
                                 )
-                                .await
-                                .map(|next_conn| (next_conn, None))
-                            };
-                            #[cfg(not(target_os = "linux"))]
-                            let result = self
-                                .forward_response_for_already_sent_request(
-                                    response_conn,
-                                    client_writer.get_mut(),
-                                    crate::session::handlers::command_execution::AlreadySentRequestContext {
-                                        backend,
-                                        request: &mut request,
-                                        availability,
-                                        backend_to_client_bytes: &mut state.backend_to_client_bytes,
-                                        reuse_policy,
-                                    },
-                                )
-                                .await;
-                            (request, result)
-                        })
-                        .await
-                        .map_err(|_| {
-                            SessionError::Backend(anyhow::anyhow!(
-                                "upstream window request lost its pipelineability while forwarding its response"
-                            ))
-                        })?;
-                    match result {
-                        #[cfg(target_os = "linux")]
-                        Ok((next_conn, next_cursor)) => {
-                            conn = Some(next_conn);
-                            splice_cursor = next_cursor;
-                            has_unflushed_known_missing = false;
-                            let completed_request = batch.context(i).request();
-                            if let Some(meta) = completed_request.response_metadata() {
-                                state.transfer_mode.observe_passthrough_response(
-                                    completed_request,
-                                    meta.status(),
-                                    meta.wire_len().get() as u64,
-                                    self.cache.stores_payload_responses(),
-                                );
-                            }
-                            guard
-                                .take()
-                                .expect("sent request retains its command guard")
-                                .complete();
-                            in_flight -= 1;
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        Ok(next_conn) => {
-                            conn = Some(next_conn);
-                            has_unflushed_known_missing = false;
-                            guard
-                                .take()
-                                .expect("sent request retains its command guard")
-                                .complete();
-                            in_flight -= 1;
-                        }
-                        Err(
-                            crate::session::handlers::command_execution::AlreadySentResponseError::Read(
-                                error,
-                            ),
-                        ) => {
-                            debug!(
-                                client = %self.client_addr,
-                                backend = backend_id.as_index(),
-                                error = %error,
-                                "Upstream window response read failed; retrying unread requests sequentially"
-                            );
-                            drop(requests);
-                            self.execute_pipelineable_commands_with_recorded_request_bytes_from(
-                                AccountedPipelineCommandIndex(i),
-                                PipelineCommandParams {
-                                    router,
-                                    client_writer,
-                                    state,
+                            })
+                            .count()
+                    } else {
+                        1
+                    };
+
+                    if consecutive_sent >= 2 {
+                        let (first_backend, mut first_availability) = match &requests[i] {
+                            ArticleWindowRequest::SendUpstream {
+                                backend,
+                                availability,
+                                ..
+                            } => (*backend, *availability),
+                            ArticleWindowRequest::KnownMissing => unreachable!("checked above"),
+                        };
+                        let packed_result = self
+                            .forward_packed_window_responses(
+                                response_conn,
+                                client_writer.get_mut(),
+                                crate::session::handlers::command_execution::PackedWindowForwardContext {
+                                    backend: &first_backend,
                                     batch,
-                                    backend_connection,
+                                    start_index: i,
+                                    consecutive_sent,
+                                    in_flight,
+                                    first_availability: &mut first_availability,
+                                    backend_to_client_bytes: &mut state.backend_to_client_bytes,
                                 },
                             )
-                            .await?;
-                            return Ok(());
+                            .await;
+                        if let ArticleWindowRequest::SendUpstream { availability, .. } =
+                            &mut requests[i]
+                        {
+                            *availability = first_availability;
                         }
-                        Err(
-                            crate::session::handlers::command_execution::AlreadySentResponseError::Transfer(
-                                error,
-                            ),
-                        ) => {
-                            return Err(error);
+                        match packed_result {
+                            Ok((next_conn, completed_count)) => {
+                                conn = Some(next_conn);
+                                has_unflushed_known_missing = false;
+                                for offset in 0..completed_count {
+                                    let idx = i + offset;
+                                    let completed_request = batch.context(idx).request();
+                                    if let Some(meta) = completed_request.response_metadata() {
+                                        state.transfer_mode.observe_passthrough_response(
+                                            completed_request,
+                                            meta.status(),
+                                            meta.wire_len().get() as u64,
+                                            self.cache.stores_payload_responses(),
+                                        );
+                                    }
+                                    let ArticleWindowRequest::SendUpstream { guard, .. } =
+                                        &mut requests[idx]
+                                    else {
+                                        unreachable!(
+                                            "packed window covers only SendUpstream entries"
+                                        );
+                                    };
+                                    guard
+                                        .take()
+                                        .expect("sent request retains its command guard")
+                                        .complete();
+                                }
+                                in_flight -= completed_count;
+                                (completed_count, true)
+                            }
+                            Err(
+                                crate::session::handlers::command_execution::AlreadySentResponseError::Read(
+                                    error,
+                                ),
+                            ) => {
+                                debug!(
+                                    client = %self.client_addr,
+                                    backend = backend_id.as_index(),
+                                    error = %error,
+                                    "Upstream window response read failed; retrying unread requests sequentially"
+                                );
+                                drop(requests);
+                                self.execute_pipelineable_commands_with_recorded_request_bytes_from(
+                                    AccountedPipelineCommandIndex(i),
+                                    PipelineCommandParams {
+                                        router,
+                                        client_writer,
+                                        state,
+                                        batch,
+                                        backend_connection,
+                                    },
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                            Err(
+                                crate::session::handlers::command_execution::AlreadySentResponseError::Transfer(
+                                    error,
+                                ),
+                            ) => {
+                                return Err(error);
+                            }
                         }
-                    }
-                }
-            }
-
-            if matches!(
-                &requests[i],
-                ArticleWindowRequest::SendUpstream { sent: true, .. }
-            ) {
-                let mut refilled = false;
-                let mut refill_error = None;
-                while in_flight < MAX_UPSTREAM_ARTICLE_WINDOW {
-                    let next_unsent = requests.iter().enumerate().skip(i + 1).find_map(
-                        |(index, request_route)| {
-                            matches!(
-                                request_route,
-                                ArticleWindowRequest::SendUpstream { sent: false, .. }
+                    } else {
+                        let reuse_policy = if in_flight > 1 {
+                            crate::session::handlers::command_execution::PipelineReusePolicy::MultipleInFlight
+                        } else {
+                            crate::session::handlers::command_execution::PipelineReusePolicy::SingleInFlight
+                        };
+                        let ArticleWindowRequest::SendUpstream {
+                            backend,
+                            availability,
+                            guard,
+                            ..
+                        } = &mut requests[i]
+                        else {
+                            unreachable!("matched SendUpstream above");
+                        };
+                        let context =
+                            crate::session::handlers::command_execution::AlreadySentRequestContext {
+                                backend,
+                                request: batch.request_mut(i),
+                                availability,
+                                backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                                reuse_policy,
+                            };
+                        #[cfg(target_os = "linux")]
+                        let result = if let Some(cursor) = active_splice_cursor {
+                            Box::pin(self.forward_spliced_response_for_already_sent_request(
+                                response_conn,
+                                client_writer,
+                                cursor,
+                                context,
+                            ))
+                            .await
+                        } else {
+                            self.forward_response_for_already_sent_request(
+                                response_conn,
+                                client_writer.get_mut(),
+                                context,
                             )
-                            .then_some(index)
-                        },
-                    );
-                    let Some(next_index) = next_unsent else {
-                        break;
-                    };
-                    let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[next_index]
-                    else {
-                        unreachable!("selected an upstream request")
-                    };
-                    let request = batch.context(next_index).request();
-                    self.metrics.record_command(backend_id);
-                    self.metrics.user_command(self.username());
-                    if let Err(error) = request
-                        .write_wire_to(
-                            conn.as_mut()
-                                .expect("backend connection is live")
-                                .stream_mut(),
+                            .await
+                            .map(|next_conn| (next_conn, None))
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let result = self
+                            .forward_response_for_already_sent_request(
+                                response_conn,
+                                client_writer.get_mut(),
+                                context,
+                            )
+                            .await;
+                        match result {
+                            #[cfg(target_os = "linux")]
+                            Ok((next_conn, next_cursor)) => {
+                                conn = Some(next_conn);
+                                splice_cursor = next_cursor;
+                                has_unflushed_known_missing = false;
+                                let completed_request = batch.context(i).request();
+                                if let Some(meta) = completed_request.response_metadata() {
+                                    state.transfer_mode.observe_passthrough_response(
+                                        completed_request,
+                                        meta.status(),
+                                        meta.wire_len().get() as u64,
+                                        self.cache.stores_payload_responses(),
+                                    );
+                                }
+                                guard
+                                    .take()
+                                    .expect("sent request retains its command guard")
+                                    .complete();
+                                in_flight -= 1;
+                                (1usize, true)
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            Ok(next_conn) => {
+                                conn = Some(next_conn);
+                                has_unflushed_known_missing = false;
+                                guard
+                                    .take()
+                                    .expect("sent request retains its command guard")
+                                    .complete();
+                                in_flight -= 1;
+                                (1usize, true)
+                            }
+                            Err(
+                                crate::session::handlers::command_execution::AlreadySentResponseError::Read(
+                                    error,
+                                ),
+                            ) => {
+                                debug!(
+                                    client = %self.client_addr,
+                                    backend = backend_id.as_index(),
+                                    error = %error,
+                                    "Upstream window response read failed; retrying unread requests sequentially"
+                                );
+                                drop(requests);
+                                self.execute_pipelineable_commands_with_recorded_request_bytes_from(
+                                    AccountedPipelineCommandIndex(i),
+                                    PipelineCommandParams {
+                                        router,
+                                        client_writer,
+                                        state,
+                                        batch,
+                                        backend_connection,
+                                    },
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                            Err(
+                                crate::session::handlers::command_execution::AlreadySentResponseError::Transfer(
+                                    error,
+                                ),
+                            ) => {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+            };
+
+            if was_upstream
+                && in_flight < MAX_UPSTREAM_ARTICLE_WINDOW
+                && requests[i + step..]
+                    .iter()
+                    .any(ArticleWindowRequest::needs_unsent_upstream_request)
+            {
+                let refill_result = write_coalesced_window_requests_from(
+                    conn.as_mut()
+                        .expect("backend connection is live")
+                        .stream_mut(),
+                    &mut requests,
+                    i + step,
+                    in_flight,
+                    |idx| batch.context(idx).request(),
+                    || {
+                        self.metrics.record_command(backend_id);
+                        self.metrics.user_command(self.username());
+                    },
+                )
+                .await;
+                match refill_result {
+                    Ok(new_in_flight) => {
+                        in_flight = new_in_flight;
+                    }
+                    Err(error) => {
+                        debug!(
+                            client = %self.client_addr,
+                            backend = backend_id.as_index(),
+                            error = %error,
+                            "Upstream window refill write failed; retrying unread requests sequentially"
+                        );
+                        #[cfg(target_os = "linux")]
+                        if let Some(cursor) = splice_cursor.take() {
+                            cursor.release_or_drop(&self.buffer_pool);
+                        }
+                        conn.take()
+                            .expect("backend connection is live")
+                            .fail_backend();
+                        drop(requests);
+                        self.execute_pipelineable_commands_with_recorded_request_bytes_from(
+                            AccountedPipelineCommandIndex(i + step),
+                            PipelineCommandParams {
+                                router,
+                                client_writer,
+                                state,
+                                batch,
+                                backend_connection,
+                            },
                         )
-                        .await
-                    {
-                        refill_error = Some(error);
-                        break;
+                        .await?;
+                        return Ok(());
                     }
-                    *sent = true;
-                    in_flight += 1;
-                    refilled = true;
-                }
-                if refill_error.is_none() && refilled {
-                    refill_error = conn
-                        .as_mut()
-                        .expect("backend connection is live")
-                        .stream_mut()
-                        .flush()
-                        .await
-                        .err();
-                }
-                if let Some(error) = refill_error {
-                    debug!(
-                        client = %self.client_addr,
-                        backend = backend_id.as_index(),
-                        error = %error,
-                        "Upstream window refill write failed; retrying unread requests sequentially"
-                    );
-                    #[cfg(target_os = "linux")]
-                    if let Some(cursor) = splice_cursor.take() {
-                        cursor.release_or_drop(&self.buffer_pool);
-                    }
-                    conn.take()
-                        .expect("backend connection is live")
-                        .fail_backend();
-                    drop(requests);
-                    self.execute_pipelineable_commands_with_recorded_request_bytes_from(
-                        AccountedPipelineCommandIndex(i + 1),
-                        PipelineCommandParams {
-                            router,
-                            client_writer,
-                            state,
-                            batch,
-                            backend_connection,
-                        },
-                    )
-                    .await?;
-                    return Ok(());
                 }
             }
-            i += 1;
+            i += step;
         }
         #[cfg(target_os = "linux")]
         if let Some(cursor) = splice_cursor.take() {

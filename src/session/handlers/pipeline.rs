@@ -9,7 +9,6 @@ use crate::protocol::RequestContext;
 use crate::session::ClientSession;
 use anyhow::Result;
 use futures::FutureExt;
-use std::future::Future;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 /// Maximum pipeline depth (number of commands read from client buffer at once)
@@ -21,7 +20,7 @@ const COMMAND_LINE_CAPACITY: usize = crate::protocol::MAX_COMMAND_LINE_OCTETS;
 /// Construction stays with the batch reader so stateful commands cannot enter
 /// the concurrent batch executor.
 #[derive(Debug)]
-pub(super) struct PipelineableRequest(Option<RequestContext>);
+pub(super) struct PipelineableRequest(RequestContext);
 
 impl PipelineableRequest {
     #[expect(
@@ -30,41 +29,20 @@ impl PipelineableRequest {
     )]
     fn partition(request: RequestContext) -> Result<Self, RequestContext> {
         if request.is_pipelineable() {
-            Ok(Self(Some(request)))
+            Ok(Self(request))
         } else {
             Err(request)
         }
     }
 
-    pub(super) fn request(&self) -> &RequestContext {
-        self.0.as_ref().expect("pipelineable request was consumed")
+    pub(super) const fn request(&self) -> &RequestContext {
+        &self.0
     }
 
-    pub(super) async fn with_request_mut<F, Fut, T>(
-        &mut self,
-        f: F,
-    ) -> Result<T, PipelineInvariantError>
-    where
-        F: FnOnce(RequestContext) -> Fut,
-        Fut: Future<Output = (RequestContext, T)>,
-    {
-        let request = self
-            .0
-            .take()
-            .expect("pipelineable request was already consumed");
-        let (request, result) = f(request).await;
-        let pipelineable = request.is_pipelineable();
-        self.0 = Some(request);
-        if pipelineable {
-            Ok(result)
-        } else {
-            Err(PipelineInvariantError)
-        }
+    pub(super) const fn request_mut(&mut self) -> &mut RequestContext {
+        &mut self.0
     }
 }
-
-#[derive(Debug)]
-pub(super) struct PipelineInvariantError;
 
 #[expect(
     clippy::large_enum_variant,
@@ -185,17 +163,17 @@ impl RequestBatch {
     pub(super) fn context(&self, i: usize) -> &PipelineableRequest {
         &self.contexts[i]
     }
-    /// Mutably access a pipelineable request while preserving its admission invariant.
-    pub(super) async fn with_context_mut<F, Fut, T>(
-        &mut self,
-        i: usize,
-        f: F,
-    ) -> Result<T, PipelineInvariantError>
-    where
-        F: FnOnce(RequestContext) -> Fut,
-        Fut: Future<Output = (RequestContext, T)>,
-    {
-        self.contexts[i].with_request_mut(f).await
+
+    /// Mutably access a pipelineable request in-place.
+    pub(super) fn request_mut(&mut self, i: usize) -> &mut RequestContext {
+        self.contexts[i].request_mut()
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_for_test(&mut self, request: RequestContext) {
+        self.push_context(
+            PipelineableRequest::partition(request).expect("test request must be pipelineable"),
+        );
     }
     /// Get the trailing typed context if present.
     #[cfg(test)]

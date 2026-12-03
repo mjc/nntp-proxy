@@ -673,3 +673,429 @@ async fn per_command_adaptive_precheck_releases_retained_lease_before_checkout()
 
     Ok(())
 }
+
+fn synthetic_4k_article_response(msgid: &str, seed: usize) -> String {
+    let header =
+        format!("220 0 {msgid}\r\nFrom: user{seed}@example.com\r\nSubject: Part {seed}\r\n\r\n");
+    let line_payload = format!("Line-{seed:03}-{}", "X".repeat(120));
+    let mut body = String::with_capacity(4300);
+    body.push_str(&header);
+    while body.len() < 4096 {
+        body.push_str(&line_payload);
+        body.push_str("\r\n");
+    }
+    body.push_str(".\r\n");
+    body
+}
+
+async fn spawn_d32_article_backend(
+    missing_mod_7: bool,
+) -> Result<(
+    u16,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let article_hits = Arc::new(AtomicUsize::new(0));
+    let accepts_clone = Arc::clone(&accepts);
+    let hits_clone = Arc::clone(&article_hits);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accepts_clone.fetch_add(1, Ordering::SeqCst);
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                if w.write_all(b"200 D32Backend Ready\r\n").await.is_err() {
+                    return;
+                }
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                let mut out_buf = Vec::with_capacity(16 * 4500);
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    loop {
+                        let trimmed = line.trim();
+                        if trimmed.eq_ignore_ascii_case("QUIT") {
+                            if !out_buf.is_empty() {
+                                let _ = w.write_all(&out_buf).await;
+                                out_buf.clear();
+                            }
+                            let _ = w.write_all(b"205 Goodbye\r\n").await;
+                            return;
+                        }
+                        if trimmed.eq_ignore_ascii_case("MODE READER") {
+                            out_buf.extend_from_slice(b"200 Posting allowed\r\n");
+                        } else if trimmed.eq_ignore_ascii_case("DATE") {
+                            out_buf.extend_from_slice(b"111 20261202000000\r\n");
+                        } else if let Some(msgid) = trimmed.strip_prefix("ARTICLE ") {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let idx: usize = msgid
+                                .trim_start_matches('<')
+                                .split('@')
+                                .next()
+                                .and_then(|s| s.rsplit('-').next())
+                                .and_then(|n| n.parse().ok())
+                                .unwrap_or(0);
+                            if missing_mod_7 && idx % 7 == 3 {
+                                out_buf.extend_from_slice(b"430 No such article\r\n");
+                            } else {
+                                out_buf.extend_from_slice(
+                                    synthetic_4k_article_response(msgid, idx).as_bytes(),
+                                );
+                            }
+                        } else {
+                            out_buf.extend_from_slice(b"500 Unknown command\r\n");
+                        }
+
+                        if reader.buffer().contains(&b'\n') {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if !out_buf.is_empty() {
+                        if w.write_all(&out_buf).await.is_err() {
+                            return;
+                        }
+                        out_buf.clear();
+                    }
+                }
+            });
+        }
+    });
+
+    let mut readiness = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    crate::test_helpers::read_line_from_stream(&mut readiness, "d32 backend readiness").await?;
+    drop(readiness);
+
+    Ok((port, accepts, article_hits, handle))
+}
+
+#[tokio::test]
+async fn per_command_d32_4k_article_batch_delivers_all_32_byte_exact() -> Result<()> {
+    let (port, accepts, hits, handle) = spawn_d32_article_backend(false).await?;
+    let accepts_before = accepts.load(Ordering::SeqCst);
+    let config = Config {
+        servers: vec![create_test_server_config_with_max_connections(
+            "127.0.0.1",
+            port,
+            "D32Backend",
+            1,
+        )],
+        cache: None,
+        memory: Memory {
+            buffer_pool_size: 256 * 1024,
+            buffer_pool_count: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let provider = proxy.connection_providers()[0].clone();
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    let mut client = connect_and_read_greeting(proxy_port).await?;
+    let mut reader = TestResponseReader::new();
+
+    let mut batch_wire = String::new();
+    let mut expected = Vec::with_capacity(32);
+    for k in 0..32usize {
+        let msgid = format!("<d32-{k}@example.com>");
+        batch_wire.push_str(&format!("ARTICLE {msgid}\r\n"));
+        expected.push(synthetic_4k_article_response(&msgid, k));
+    }
+    client.write_all(batch_wire.as_bytes()).await?;
+    client.flush().await?;
+
+    let kinds = vec![RequestKind::Article; 32];
+    let replies = tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.read_responses(&mut client, &kinds),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out reading d=32 4 KiB article responses"))??;
+
+    assert_eq!(replies.len(), 32);
+    for (k, (actual, want)) in replies.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(actual, want, "response {k} mismatch");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 32);
+    assert_eq!(accepts.load(Ordering::SeqCst), accepts_before + 1);
+
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while provider.status_counts().available != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("backend slot did not return clean after d=32 batch"))?;
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_command_d32_mixed_220_430_220_batch_records_430_availability_and_preserves_order()
+-> Result<()> {
+    let (port, _accepts, hits, handle) = spawn_d32_article_backend(true).await?;
+    let config = Config {
+        servers: vec![create_test_server_config_with_max_connections(
+            "127.0.0.1",
+            port,
+            "D32MixedBackend",
+            1,
+        )],
+        cache: Some(Cache {
+            adaptive_precheck: false,
+            store_article_bodies: false,
+            ..Default::default()
+        }),
+        memory: Memory {
+            buffer_pool_size: 256 * 1024,
+            buffer_pool_count: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    let mut client = connect_and_read_greeting(proxy_port).await?;
+    let mut reader = TestResponseReader::new();
+
+    let mut batch_wire = String::new();
+    let mut expected = Vec::with_capacity(32);
+    for k in 0..32usize {
+        let msgid = format!("<mix-{k}@example.com>");
+        batch_wire.push_str(&format!("ARTICLE {msgid}\r\n"));
+        if k % 7 == 3 {
+            expected.push("430 No such article\r\n".to_string());
+        } else {
+            expected.push(synthetic_4k_article_response(&msgid, k));
+        }
+    }
+    client.write_all(batch_wire.as_bytes()).await?;
+    client.flush().await?;
+
+    let kinds = vec![RequestKind::Article; 32];
+    let replies = tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.read_responses(&mut client, &kinds),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out reading mixed d=32 batch"))??;
+
+    for (k, (actual, want)) in replies.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(actual, want, "first mixed batch response {k} mismatch");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 32);
+
+    // Allow async availability writes to finish, then replay the same d=32 batch.
+    // All 5 missing IDs (3, 10, 17, 24, 31) must be served locally without hitting backend.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.write_all(batch_wire.as_bytes()).await?;
+    client.flush().await?;
+
+    let replay_replies = tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.read_responses(&mut client, &kinds),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out reading replayed mixed d=32 batch"))??;
+
+    for (k, (actual, want)) in replay_replies.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(actual, want, "replayed mixed batch response {k} mismatch");
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        32 + 27,
+        "missing articles from first mixed d=32 batch must be cached as 430"
+    );
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_command_client_disconnect_during_packed_write_retires_backend_without_error_metrics()
+-> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_port = listener.local_addr()?.port();
+    let backend_received = Arc::new(tokio::sync::Notify::new());
+    let backend_send_now = Arc::new(tokio::sync::Notify::new());
+    let received_notify = Arc::clone(&backend_received);
+    let send_notify = Arc::clone(&backend_send_now);
+
+    let first_article_conn = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let first_conn_flag = Arc::clone(&first_article_conn);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let first_conn_flag = Arc::clone(&first_conn_flag);
+            let received_notify = Arc::clone(&received_notify);
+            let send_notify = Arc::clone(&send_notify);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                if w.write_all(b"200 DisconnectBackend Ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                let mut article_count = 0usize;
+                let mut is_first_session = None;
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.eq_ignore_ascii_case("QUIT") {
+                        let _ = w.write_all(b"205 Goodbye\r\n").await;
+                        break;
+                    }
+                    if trimmed.eq_ignore_ascii_case("MODE READER") {
+                        let _ = w.write_all(b"200 Posting allowed\r\n").await;
+                        continue;
+                    }
+                    if trimmed.eq_ignore_ascii_case("DATE") {
+                        let _ = w.write_all(b"111 20261202000000\r\n").await;
+                        continue;
+                    }
+                    if let Some(msgid) = trimmed.strip_prefix("ARTICLE ") {
+                        let is_first = *is_first_session
+                            .get_or_insert_with(|| first_conn_flag.swap(false, Ordering::SeqCst));
+                        if is_first {
+                            article_count += 1;
+                            if article_count == 16 {
+                                received_notify.notify_one();
+                                send_notify.notified().await;
+                                let mut payload = Vec::new();
+                                for k in 0..4usize {
+                                    payload.extend_from_slice(
+                                        synthetic_4k_article_response(
+                                            &format!("<dc-{k}@example.com>"),
+                                            k,
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
+                                // Send packed batch with large body so client close triggers BrokenPipe/ECONNRESET.
+                                for _ in 0..16 {
+                                    if w.write_all(&payload).await.is_err() {
+                                        return;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                return;
+                            }
+                        } else {
+                            let resp = synthetic_4k_article_response(msgid, 99);
+                            if w.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    } else {
+                        let _ = w.write_all(b"500 Unknown command\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    let config = Config {
+        servers: vec![create_test_server_config_with_max_connections(
+            "127.0.0.1",
+            backend_port,
+            "DisconnectBackend",
+            1,
+        )],
+        cache: None,
+        memory: Memory {
+            buffer_pool_size: 256 * 1024,
+            buffer_pool_count: 8,
+            socket_send_buffer_size: 4096,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let metrics = proxy.metrics().clone();
+    let provider = proxy.connection_providers()[0].clone();
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    // Drain readiness probe before starting test client.
+    let mut probe = connect_and_read_greeting(proxy_port).await?;
+    drop(probe.write_all(b"QUIT\r\n").await);
+    drop(probe);
+
+    // Wait for pool slot to be available after probe.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Wait: first_conn above tracks backend accepts; prewarmed pool connects on startup or first demand.
+    // Connect client 1, send 32 ARTICLE commands, wait until backend has 16, then drop client 1.
+    let socket1 = TcpSocket::new_v4()?;
+    socket1.set_recv_buffer_size(4096)?;
+    let mut client1 = socket1
+        .connect(format!("127.0.0.1:{proxy_port}").parse()?)
+        .await?;
+    let mut reader1 = TestResponseReader::new();
+    let greeting = reader1
+        .read_response(&mut client1, RequestKind::Date)
+        .await?;
+    assert!(StatusCode::parse(greeting.as_bytes()).is_some_and(|s| s.is_greeting()));
+
+    let mut batch_wire = String::new();
+    for k in 0..32usize {
+        batch_wire.push_str(&format!("ARTICLE <dc-{k}@example.com>\r\n"));
+    }
+    client1.write_all(batch_wire.as_bytes()).await?;
+    client1.flush().await?;
+
+    tokio::time::timeout(Duration::from_secs(2), backend_received.notified())
+        .await
+        .map_err(|_| anyhow::anyhow!("backend did not receive first 16 commands"))?;
+    drop(client1);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    backend_send_now.notify_one();
+
+    // A healthy follow-up client must succeed without cooldown or backend error metrics.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut client2 = connect_and_read_greeting(proxy_port).await?;
+    let mut reader2 = TestResponseReader::new();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_command_with_reader(
+            &mut client2,
+            &mut reader2,
+            "ARTICLE <healthy@example.com>",
+            RequestKind::Article,
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("follow-up client stalled after client disconnect"))??;
+    assert_response_status(&reply, 220, "follow-up ARTICLE");
+    assert_eq!(metrics.snapshot(None).backend_stats[0].errors.get(), 0);
+    assert_eq!(provider.status_counts().max_size, 1);
+
+    handle.abort();
+    Ok(())
+}

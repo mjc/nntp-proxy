@@ -293,6 +293,115 @@ pub(crate) async fn read_exchange_for_already_sent_request<'pool>(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackedWindowResponseMeta {
+    pub(crate) status_code: crate::protocol::StatusCode,
+    pub(crate) wire_len: usize,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "retain inline packed response metadata without allocating"
+)]
+pub(crate) enum PackedWindowReadOutcome<'pool> {
+    PackedBatch {
+        conn: crate::pool::ConnectionGuard,
+        buffer: crate::pool::PooledBuffer,
+        write_range: Range<usize>,
+        leftover_range: Range<usize>,
+        responses: SmallVec<[PackedWindowResponseMeta; 16]>,
+    },
+    SingleExchange(BackendResponseExchange<'pool>),
+}
+
+pub(crate) fn record_packed_window_write_stats(bytes_written: usize) {
+    let mut stats = ResponseWriteStats::default();
+    stats.add_chunk(bytes_written);
+    stats.record();
+}
+
+/// Read up to `max_count` (capped at 16) consecutive complete 2xx multiline
+/// responses already present in one pooled backend read buffer, falling back
+/// to a single-response exchange when fewer than two complete responses fit.
+pub(crate) async fn read_packed_window_responses<'pool, 'req, F>(
+    mut conn: crate::pool::ConnectionGuard,
+    max_count: usize,
+    request_at: F,
+    pool: &'pool crate::pool::BufferPool,
+    backend_id: crate::types::BackendId,
+) -> anyhow::Result<PackedWindowReadOutcome<'pool>>
+where
+    F: Fn(usize) -> &'req crate::protocol::RequestContext,
+{
+    let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
+    if buffer.initialized() == 0 {
+        let n = buffer.read_from(conn.stream_mut()).await?;
+        if n == 0 {
+            anyhow::bail!("Backend connection closed unexpectedly");
+        }
+    }
+
+    if max_count < 2 || conn.is_borrowed_stateful() {
+        return Ok(PackedWindowReadOutcome::SingleExchange(
+            BackendResponseExchange::read(conn, request_at(0), buffer, pool, backend_id).await?,
+        ));
+    }
+
+    let filled = buffer.initialized();
+    let mut offset = 0usize;
+    let mut responses: SmallVec<[PackedWindowResponseMeta; 16]> = SmallVec::new();
+    {
+        let slice = &buffer[..filled];
+        let limit = max_count.min(16);
+        for k in 0..limit {
+            if offset >= filled {
+                break;
+            }
+            let tail = &slice[offset..];
+            let Some(status_line_end) = status_line_len(tail) else {
+                break;
+            };
+            let parsed = parse_response_status(tail);
+            let Some(status_code) = parsed.status_code else {
+                break;
+            };
+            if !status_code.is_success() || !request_at(k).has_response_body(status_code) {
+                break;
+            }
+            let mut framer = MultilineFramer::default();
+            framer.update(&tail[..status_line_end]);
+            match framer.split_chunk(
+                &tail[status_line_end..],
+                PackedPendingBytesPolicy::AllowIfStatusPrefix,
+            ) {
+                Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
+                    let wire_len = status_line_end + consumed.0;
+                    responses.push(PackedWindowResponseMeta {
+                        status_code,
+                        wire_len,
+                    });
+                    offset += wire_len;
+                }
+                Ok(ChunkProgress::Incomplete) | Err(_) => break,
+            }
+        }
+    }
+
+    if responses.len() >= 2 {
+        return Ok(PackedWindowReadOutcome::PackedBatch {
+            conn,
+            buffer,
+            write_range: 0..offset,
+            leftover_range: offset..filled,
+            responses,
+        });
+    }
+
+    Ok(PackedWindowReadOutcome::SingleExchange(
+        BackendResponseExchange::read(conn, request_at(0), buffer, pool, backend_id).await?,
+    ))
+}
+
 async fn write_response_chunk_preserving_suffix_on_error<W>(
     writer: &mut W,
     io_buffer: &mut crate::pool::PooledBuffer,
@@ -7856,6 +7965,376 @@ mod tests {
             size <= 600,
             "BackendResponseExchange grew to {size} bytes; keep connection and response state compact"
         );
+    }
+
+    async fn spawn_packed_test_backend() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    if w.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        if let Some(req) = crate::protocol::RequestContext::parse(line.as_bytes()) {
+                            match req.kind() {
+                                crate::protocol::RequestKind::Compress => {
+                                    let _ = w.write_all(b"500 Not supported\r\n").await;
+                                }
+                                crate::protocol::RequestKind::Mode => {
+                                    let _ = w.write_all(b"200 Posting allowed\r\n").await;
+                                }
+                                crate::protocol::RequestKind::Date => {
+                                    let _ = w.write_all(b"111 20261202000000\r\n").await;
+                                }
+                                crate::protocol::RequestKind::Quit => {
+                                    let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    fn seed_packed_input(
+        conn: &mut crate::pool::ConnectionGuard,
+        pool: &crate::pool::BufferPool,
+        bytes: &[u8],
+    ) {
+        let mut buf = pool.acquire();
+        buf.copy_from_slice(bytes);
+        let len = buf.initialized();
+        conn.stream_mut()
+            .queue_pooled_pending_bytes_first(buf, 0..len)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_packed_window_responses_packs_complete_2xx_and_preserves_incomplete_tail() {
+        let (port, server) = spawn_packed_test_backend().await;
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4);
+        let requests: Vec<_> = (0..4)
+            .map(|k| {
+                crate::protocol::RequestContext::parse(
+                    format!("ARTICLE <packed-{k}@example.com>\r\n").as_bytes(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let resp0 = b"220 0 <packed-0@example.com>\r\nSubject: zero\r\n\r\nBody 0\r\n.\r\n";
+        let resp1 = b"220 0 <packed-1@example.com>\r\nSubject: one\r\n\r\nBody 1\r\n.\r\n";
+        let resp2 = b"220 0 <packed-2@example.com>\r\nSubject: two\r\n\r\nBody 2\r\n.\r\n";
+        let partial3 = b"220 0 <packed-3@example.com>\r\nSubject: three\r\n\r\nPartial body";
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(resp0);
+        combined.extend_from_slice(resp1);
+        combined.extend_from_slice(resp2);
+        combined.extend_from_slice(partial3);
+        seed_packed_input(&mut conn, &pool, &combined);
+
+        let outcome = read_packed_window_responses(
+            conn,
+            requests.len(),
+            |i| &requests[i],
+            &pool,
+            crate::types::BackendId::from_index(0),
+        )
+        .await
+        .unwrap();
+
+        let PackedWindowReadOutcome::PackedBatch {
+            conn,
+            buffer,
+            write_range,
+            leftover_range,
+            responses,
+        } = outcome
+        else {
+            panic!("expected PackedBatch");
+        };
+
+        assert_eq!(responses.len(), 3);
+        assert_eq!(
+            responses[0],
+            PackedWindowResponseMeta {
+                status_code: crate::protocol::StatusCode::new(220),
+                wire_len: resp0.len(),
+            }
+        );
+        assert_eq!(
+            responses[1],
+            PackedWindowResponseMeta {
+                status_code: crate::protocol::StatusCode::new(220),
+                wire_len: resp1.len(),
+            }
+        );
+        assert_eq!(
+            responses[2],
+            PackedWindowResponseMeta {
+                status_code: crate::protocol::StatusCode::new(220),
+                wire_len: resp2.len(),
+            }
+        );
+        let expected_write: Vec<u8> =
+            [resp0.as_slice(), resp1.as_slice(), resp2.as_slice()].concat();
+        assert_eq!(&buffer[write_range], expected_write.as_slice());
+        assert_eq!(&buffer[leftover_range], partial3.as_slice());
+
+        conn.fail_client();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_packed_window_responses_stops_before_430_and_falls_back_when_430_is_first() {
+        let (port, server) = spawn_packed_test_backend().await;
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4);
+        let requests: Vec<_> = (0..4)
+            .map(|k| {
+                crate::protocol::RequestContext::parse(
+                    format!("ARTICLE <mix-{k}@example.com>\r\n").as_bytes(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let resp0 = b"220 0 <mix-0@example.com>\r\nBody 0\r\n.\r\n";
+        let resp1 = b"220 0 <mix-1@example.com>\r\nBody 1\r\n.\r\n";
+        let resp2_430 = b"430 No such article\r\n";
+        let resp3 = b"220 0 <mix-3@example.com>\r\nBody 3\r\n.\r\n";
+
+        let combined = [
+            resp0.as_slice(),
+            resp1.as_slice(),
+            resp2_430.as_slice(),
+            resp3.as_slice(),
+        ]
+        .concat();
+        seed_packed_input(&mut conn, &pool, &combined);
+
+        let PackedWindowReadOutcome::PackedBatch {
+            mut conn,
+            buffer,
+            write_range,
+            leftover_range,
+            responses,
+        } = read_packed_window_responses(
+            conn,
+            requests.len(),
+            |i| &requests[i],
+            &pool,
+            crate::types::BackendId::from_index(0),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected PackedBatch before 430");
+        };
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(
+            &buffer[write_range],
+            [resp0.as_slice(), resp1.as_slice()].concat().as_slice()
+        );
+        assert_eq!(
+            &buffer[leftover_range.clone()],
+            [resp2_430.as_slice(), resp3.as_slice()].concat().as_slice()
+        );
+
+        conn.stream_mut()
+            .queue_pooled_pending_bytes_first(buffer, leftover_range)
+            .unwrap();
+
+        let PackedWindowReadOutcome::SingleExchange(mut exchange_430) =
+            read_packed_window_responses(
+                conn,
+                2,
+                |i| &requests[2 + i],
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("430 first must fall back to SingleExchange");
+        };
+
+        assert_eq!(
+            exchange_430.status_code(),
+            Some(crate::protocol::StatusCode::new(430))
+        );
+        exchange_430.receiving().unwrap().observe().await.unwrap();
+        let conn = exchange_430.into_connection();
+
+        let mut exchange3 = read_exchange_for_already_sent_request(
+            conn,
+            &requests[3],
+            &pool,
+            crate::types::BackendId::from_index(0),
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        exchange3
+            .receiving()
+            .unwrap()
+            .write(&mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, resp3);
+        exchange3.into_connection().complete_success();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_packed_window_responses_falls_back_for_single_complete_or_borrowed_stateful() {
+        let (port, server) = spawn_packed_test_backend().await;
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4);
+        let requests: Vec<_> = (0..2)
+            .map(|k| {
+                crate::protocol::RequestContext::parse(
+                    format!("ARTICLE <fb-{k}@example.com>\r\n").as_bytes(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let resp0 = b"220 0 <fb-0@example.com>\r\nBody 0\r\n.\r\n";
+        let resp1 = b"220 0 <fb-1@example.com>\r\nBody 1\r\n.\r\n";
+
+        // Case 1: Fewer than 2 complete responses fit -> SingleExchange preserves tail.
+        {
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let partial1 = b"220 0 <fb-1@example.com>\r\nPartial";
+            seed_packed_input(
+                &mut conn,
+                &pool,
+                &[resp0.as_slice(), partial1.as_slice()].concat(),
+            );
+
+            let PackedWindowReadOutcome::SingleExchange(mut exchange) =
+                read_packed_window_responses(
+                    conn,
+                    2,
+                    |i| &requests[i],
+                    &pool,
+                    crate::types::BackendId::from_index(0),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("single complete response must return SingleExchange");
+            };
+            let mut out = Vec::new();
+            exchange.receiving().unwrap().write(&mut out).await.unwrap();
+            assert_eq!(out, resp0);
+            let conn = exchange.into_connection();
+            assert_eq!(conn.pending_bytes_len(), partial1.len());
+            conn.fail_client();
+        }
+
+        // Case 2: Borrowed stateful connection always falls back to SingleExchange.
+        {
+            let owner_guard = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let mut parked = crate::pool::StatefulConnectionSession::new(owner_guard);
+            parked.park();
+
+            let mut conn = provider
+                .checkout_connection_guard_for_request(&requests[0])
+                .await
+                .unwrap()
+                .activate();
+            assert!(conn.is_borrowed_stateful());
+            seed_packed_input(
+                &mut conn,
+                &pool,
+                &[resp0.as_slice(), resp1.as_slice()].concat(),
+            );
+
+            let PackedWindowReadOutcome::SingleExchange(mut exchange) =
+                read_packed_window_responses(
+                    conn,
+                    2,
+                    |i| &requests[i],
+                    &pool,
+                    crate::types::BackendId::from_index(0),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("borrowed stateful connection must fall back to SingleExchange");
+            };
+            let mut out = Vec::new();
+            exchange.receiving().unwrap().write(&mut out).await.unwrap();
+            assert_eq!(out, resp0);
+            let conn = exchange.into_connection();
+            let mut exchange1 = read_exchange_for_already_sent_request(
+                conn,
+                &requests[1],
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap();
+            let mut out1 = Vec::new();
+            exchange1
+                .receiving()
+                .unwrap()
+                .write(&mut out1)
+                .await
+                .unwrap();
+            assert_eq!(out1, resp1);
+            exchange1.into_connection().complete_success();
+
+            parked.reclaim().await.unwrap();
+            parked.finish(crate::pool::StatefulExitDisposition::RetireClient);
+        }
+
+        server.abort();
     }
 
     #[cfg(target_os = "linux")]
