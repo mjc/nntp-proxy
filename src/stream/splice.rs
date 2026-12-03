@@ -188,13 +188,12 @@ impl SplicePipePair {
     }
 
     #[cfg(test)]
-    fn read_via_uninit(
-        &mut self,
-        dst: &mut [u8],
-        read: impl FnOnce(&mut Self, &mut [MaybeUninit<u8>]) -> io::Result<usize>,
-    ) -> io::Result<usize> {
+    fn read_via_uninit(&mut self, dst: &mut [u8], op: TestPipeReadOp) -> io::Result<usize> {
         let mut uninit = vec![MaybeUninit::uninit(); dst.len()];
-        let n = read(self, &mut uninit)?;
+        let n = match op {
+            TestPipeReadOp::Tee => self.tee_and_read_into_uninit(&mut uninit)?,
+            TestPipeReadOp::Drain => self.read_from_p1_into_uninit(&mut uninit)?,
+        };
         for (slot, byte) in dst[..n].iter_mut().zip(&uninit[..n]) {
             // SAFETY: `*_uninit` guarantees the returned `..n` prefix was initialized.
             *slot = unsafe { byte.assume_init() };
@@ -204,7 +203,7 @@ impl SplicePipePair {
 
     #[cfg(test)]
     fn tee_and_read_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        self.read_via_uninit(dst, Self::tee_and_read_into_uninit)
+        self.read_via_uninit(dst, TestPipeReadOp::Tee)
     }
 
     /// Duplicate up to `min(p1_buffered, dst.len())` bytes via `tee` into `p2`
@@ -321,7 +320,7 @@ impl SplicePipePair {
 
     #[cfg(test)]
     fn read_from_p1_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        self.read_via_uninit(dst, Self::read_from_p1_into_uninit)
+        self.read_via_uninit(dst, TestPipeReadOp::Drain)
     }
 
     /// Drain up to `min(p1_buffered, dst.len())` bytes from `p1` into uninitialized storage.
@@ -350,6 +349,12 @@ impl SplicePipePair {
     }
 }
 
+#[cfg(test)]
+enum TestPipeReadOp {
+    Tee,
+    Drain,
+}
+
 /// Bounded LIFO pool of empty [`SplicePipePair`] instances.
 ///
 /// Only empty pipe pairs are accepted back on release; non-empty pairs are
@@ -359,6 +364,8 @@ pub(crate) struct SplicePipePool {
     idle: Mutex<Vec<SplicePipePair>>,
     max_idle: usize,
     unsupported: AtomicBool,
+    #[cfg(test)]
+    deny_acquire: AtomicBool,
 }
 
 impl Default for SplicePipePool {
@@ -373,7 +380,14 @@ impl SplicePipePool {
             idle: Mutex::new(Vec::with_capacity(max_idle)),
             max_idle,
             unsupported: AtomicBool::new(false),
+            #[cfg(test)]
+            deny_acquire: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deny_acquire_for_test(&self, denied: bool) {
+        self.deny_acquire.store(denied, Ordering::Release);
     }
 
     /// Returns `true` when splice has been permanently disabled on this pool.
@@ -396,6 +410,10 @@ impl SplicePipePool {
     /// allocation fails (e.g. `EMFILE`/`ENFILE`) so callers can fall back to
     /// buffered forwarding.
     pub(crate) fn acquire(&self) -> Option<SplicePipePair> {
+        #[cfg(test)]
+        if self.deny_acquire.load(Ordering::Acquire) {
+            return None;
+        }
         if self.unsupported.load(Ordering::Acquire) {
             return None;
         }

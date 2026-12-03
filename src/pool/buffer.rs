@@ -1675,6 +1675,11 @@ impl BufferPool {
     pub(crate) fn mark_splice_unsupported(&self) {
         self.splice_pipes.mark_unsupported();
     }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_splice_acquire_denied_for_test(&self, denied: bool) {
+        self.splice_pipes.set_deny_acquire_for_test(denied);
+    }
 }
 
 #[cfg(test)]

@@ -83,6 +83,27 @@ impl PassthroughTransferMode {
         let _ = bytes;
     }
 
+    pub(super) fn observe_streaming_chunk(
+        &mut self,
+        accumulated_response_bytes: &mut u64,
+        chunk_len: u64,
+        completed: bool,
+    ) {
+        *accumulated_response_bytes = accumulated_response_bytes.saturating_add(chunk_len);
+        #[cfg(target_os = "linux")]
+        {
+            if *accumulated_response_bytes >= Self::LARGE_BODY_ACTIVATION_THRESHOLD {
+                *self = Self::SpliceLargeBodies;
+            } else if completed && *accumulated_response_bytes < Self::SMALL_BODY_FALLBACK_THRESHOLD
+            {
+                *self = Self::Buffered;
+            }
+        }
+        if completed {
+            *accumulated_response_bytes = 0;
+        }
+    }
+
     pub(super) fn observe_passthrough_response(
         &mut self,
         request: &crate::protocol::RequestContext,
@@ -164,5 +185,56 @@ mod tests {
         // < 32 KiB switches back to Buffered.
         mode.observe_passthrough_response(&article, ok_article, 4096, false);
         assert_eq!(mode, PassthroughTransferMode::Buffered);
+    }
+
+    #[test]
+    fn passthrough_transfer_mode_streaming_chunks_accumulate_per_response() {
+        let mut mode = PassthroughTransferMode::default();
+        let mut accumulated = 0u64;
+
+        // 3 x 16 KiB = 48 KiB stays Buffered mid-article.
+        for _ in 0..3 {
+            mode.observe_streaming_chunk(&mut accumulated, 16 * 1024, false);
+            assert_eq!(mode, PassthroughTransferMode::Buffered);
+        }
+        assert_eq!(accumulated, 48 * 1024);
+
+        // 4th 16 KiB chunk reaches 64 KiB and activates SpliceLargeBodies immediately.
+        mode.observe_streaming_chunk(&mut accumulated, 16 * 1024, false);
+        #[cfg(target_os = "linux")]
+        assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+        assert_eq!(accumulated, 64 * 1024);
+
+        // Continue accumulating up to 764 KiB including a small 4 KiB pipe read; stays SpliceLargeBodies.
+        for _ in 0..43 {
+            mode.observe_streaming_chunk(&mut accumulated, 16 * 1024, false);
+            #[cfg(target_os = "linux")]
+            assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+        }
+        mode.observe_streaming_chunk(&mut accumulated, 12 * 1024, false);
+        assert_eq!(accumulated, 764 * 1024);
+        #[cfg(target_os = "linux")]
+        assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+
+        // Final 4 KiB chunk completes the 768 KiB response: stays SpliceLargeBodies and resets accumulator.
+        mode.observe_streaming_chunk(&mut accumulated, 4 * 1024, true);
+        #[cfg(target_os = "linux")]
+        assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+        assert_eq!(accumulated, 0);
+
+        // A 48 KiB response in 16 KiB chunks stays in SpliceLargeBodies (hysteresis band).
+        mode.observe_streaming_chunk(&mut accumulated, 16 * 1024, false);
+        mode.observe_streaming_chunk(&mut accumulated, 16 * 1024, false);
+        #[cfg(target_os = "linux")]
+        assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+        mode.observe_streaming_chunk(&mut accumulated, 16 * 1024, true);
+        #[cfg(target_os = "linux")]
+        assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+        assert_eq!(accumulated, 0);
+
+        // A subsequent complete 4 KiB response reverts to Buffered and resets accumulator.
+        mode.observe_streaming_chunk(&mut accumulated, 4 * 1024, true);
+        assert_eq!(mode, PassthroughTransferMode::Buffered);
+        assert_eq!(accumulated, 0);
     }
 }

@@ -313,6 +313,12 @@ pub(crate) struct PackedWindowBatch {
 pub(crate) enum PackedWindowWriteError {
     /// Writing or flushing the batch failed; the caller decides pool fate
     /// using the returned connection guard and packed response count.
+    ///
+    /// When cleanup preserves any trailing suffix, `conn.mark_response_complete()`
+    /// only records that the backend finished sending the `count` packed
+    /// responses; callers must still enforce `PipelineReusePolicy::MultipleInFlight`
+    /// whenever `in_flight > count` because remaining pipelined replies may
+    /// still arrive on the socket.
     ClientWrite {
         conn: Box<crate::pool::ConnectionGuard>,
         error: crate::session::response_transfer::ResponseTransferError,
@@ -382,6 +388,10 @@ impl PackedWindowBatch {
                 crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
                     err, cleanup,
                 );
+            // Marking response-complete here reflects full backend receipt of
+            // the `count` packed responses (plus preserving any leftover suffix);
+            // callers must still enforce `PipelineReusePolicy::MultipleInFlight`
+            // whenever `in_flight > count`.
             if !matches!(
                 transfer_err,
                 crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(_)
@@ -782,7 +792,7 @@ enum OrderedResponse {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OrderedClientWrite<'a> {
-    Backend(&'a [u8]),
+    Backend { bytes: &'a [u8], completed: bool },
     Local(&'static [u8]),
 }
 
@@ -790,7 +800,7 @@ impl OrderedClientWrite<'_> {
     #[must_use]
     pub(crate) const fn as_bytes(&self) -> &[u8] {
         match *self {
-            Self::Backend(bytes) => bytes,
+            Self::Backend { bytes, .. } => bytes,
             Self::Local(bytes) => bytes,
         }
     }
@@ -898,7 +908,10 @@ impl BackendResponseOrder {
         for reply in self.inner.accept_backend_bytes(backend_read) {
             match reply {
                 BackendReplyBytes::CompletedTrackedReply(bytes) => {
-                    writes.push(OrderedClientWrite::Backend(bytes));
+                    writes.push(OrderedClientWrite::Backend {
+                        bytes,
+                        completed: true,
+                    });
                     if matches!(self.ordered.front(), Some(OrderedResponse::Backend)) {
                         self.ordered.pop_front();
                     }
@@ -907,7 +920,10 @@ impl BackendResponseOrder {
                     }
                 }
                 BackendReplyBytes::ForwardUntracked(bytes) => {
-                    writes.push(OrderedClientWrite::Backend(bytes));
+                    writes.push(OrderedClientWrite::Backend {
+                        bytes,
+                        completed: false,
+                    });
                 }
             }
         }
@@ -916,7 +932,7 @@ impl BackendResponseOrder {
             writes
                 .iter()
                 .filter_map(|write| match write {
-                    OrderedClientWrite::Backend(bytes) => Some(bytes.len()),
+                    OrderedClientWrite::Backend { bytes, .. } => Some(bytes.len()),
                     OrderedClientWrite::Local(_) => None,
                 })
                 .sum::<usize>(),
@@ -3285,7 +3301,7 @@ pub(super) mod scanner_experiment {
         let mut written = 0usize;
         for chunk in input.bytes().chunks(chunk_size) {
             for bytes in order.client_writes_for_backend_read(chunk) {
-                assert!(matches!(bytes, super::OrderedClientWrite::Backend(_)));
+                assert!(matches!(bytes, super::OrderedClientWrite::Backend { .. }));
                 written += bytes.len();
             }
         }
@@ -7443,7 +7459,13 @@ mod tests {
             !writes.spilled(),
             "normal ordered backend reads should not allocate a heap writes vec"
         );
-        assert!(matches!(writes[0], OrderedClientWrite::Backend(_)));
+        assert!(matches!(
+            writes[0],
+            OrderedClientWrite::Backend {
+                completed: true,
+                ..
+            }
+        ));
         assert!(matches!(writes[1], OrderedClientWrite::Local(_)));
         assert_eq!(writes[0].as_bytes(), b"111 20260520120000\r\n");
         assert_eq!(writes[1].as_bytes(), b"205 Goodbye\r\n");
@@ -7470,24 +7492,60 @@ mod tests {
             writes.as_slice(),
             [
                 OrderedClientWrite::Local(b"200 Ready\r\n"),
-                OrderedClientWrite::Backend(b"220 0 <a@test>\r\nbody\r\n.\r\n"),
+                OrderedClientWrite::Backend {
+                    bytes: b"220 0 <a@test>\r\nbody\r\n.\r\n",
+                    completed: true,
+                },
                 OrderedClientWrite::Local(b"281 Authentication accepted\r\n"),
-                OrderedClientWrite::Backend(b"111 20260520120000\r\n"),
+                OrderedClientWrite::Backend {
+                    bytes: b"111 20260520120000\r\n",
+                    completed: true,
+                },
                 OrderedClientWrite::Local(b"205 Goodbye\r\n"),
-                OrderedClientWrite::Backend(b"200 Trailing\r\n"),
+                OrderedClientWrite::Backend {
+                    bytes: b"200 Trailing\r\n",
+                    completed: false,
+                },
             ]
         );
 
         let backend_bytes: Vec<u8> = writes
             .iter()
             .filter_map(|write| match write {
-                OrderedClientWrite::Backend(bytes) => Some(*bytes),
+                OrderedClientWrite::Backend { bytes, .. } => Some(*bytes),
                 OrderedClientWrite::Local(_) => None,
             })
             .flatten()
             .copied()
             .collect();
         assert_eq!(backend_bytes, backend_read);
+    }
+
+    #[test]
+    fn backend_response_order_marks_partial_chunks_incomplete_until_terminator() {
+        let article = crate::protocol::RequestContext::parse(b"ARTICLE <a@test>\r\n").unwrap();
+        let mut order = BackendResponseOrder::default();
+        order.push_request(article.kind());
+
+        let first = b"220 0 <a@test>\r\nfirst chunk\r\n";
+        let first_writes = order.client_writes_for_backend_read(first);
+        assert_eq!(
+            first_writes.as_slice(),
+            [OrderedClientWrite::Backend {
+                bytes: first,
+                completed: false,
+            }]
+        );
+
+        let second = b"second chunk\r\n.\r\n";
+        let second_writes = order.client_writes_for_backend_read(second);
+        assert_eq!(
+            second_writes.as_slice(),
+            [OrderedClientWrite::Backend {
+                bytes: second,
+                completed: true,
+            }]
+        );
     }
 
     #[test]

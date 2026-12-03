@@ -400,6 +400,7 @@ struct StatefulLoopContext<R, W> {
     backend_id: crate::types::BackendId,
     quit_state: QuitState,
     transfer_mode: super::PassthroughTransferMode,
+    current_reply_bytes: u64,
 }
 
 impl<R: tokio::io::AsyncRead, W> StatefulLoopContext<R, W> {
@@ -673,28 +674,38 @@ impl ClientSession {
         }
     }
 
-    async fn write_stateful_backend_bytes<W>(
+    async fn write_stateful_backend_bytes<R, W>(
         &self,
-        client_write: &mut W,
+        ctx: &mut StatefulLoopContext<R, W>,
         buffer: &crate::pool::PooledBuffer,
         len: usize,
-        state: &mut crate::session::state::SessionLoopState,
     ) -> std::result::Result<(), StatefulLoopError>
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
-        for write in state.client_writes_for_backend_read(&buffer[..len]) {
-            client_write
+        for write in ctx.state.client_writes_for_backend_read(&buffer[..len]) {
+            ctx.client_write
                 .write_all(write.as_ref())
                 .await
                 .map_err(|error| StatefulLoopError::client(error.into()))?;
-            state.add_backend_to_client(write.len() as u64);
+            ctx.state.add_backend_to_client(write.len() as u64);
+            if let crate::session::multiline_framing::OrderedClientWrite::Backend {
+                bytes,
+                completed,
+            } = write
+            {
+                ctx.transfer_mode.observe_streaming_chunk(
+                    &mut ctx.current_reply_bytes,
+                    bytes.len() as u64,
+                    completed,
+                );
+            }
         }
-        client_write
+        ctx.client_write
             .flush()
             .await
             .map_err(|error| StatefulLoopError::client(error.into()))?;
-        self.commit_pending_auth_publication(state);
+        self.commit_pending_auth_publication(&mut ctx.state);
         Ok(())
     }
 
@@ -839,23 +850,19 @@ impl ClientSession {
         }
     }
 
-    async fn handle_stateful_backend_read<W>(
+    async fn handle_stateful_backend_read<R, W>(
         &self,
         read_result: Result<Option<(crate::pool::PooledBuffer, usize)>>,
-        client_write: &mut W,
-        state: &mut crate::session::state::SessionLoopState,
-        transfer_mode: &mut super::PassthroughTransferMode,
+        ctx: &mut StatefulLoopContext<R, W>,
     ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
         match read_result {
             Ok(Some((buffer, len))) => {
-                transfer_mode.observe_byte_count(len as u64);
                 // Complete output after select! returns so client readiness cannot
                 // cancel a partially completed write.
-                self.write_stateful_backend_bytes(client_write, &buffer, len, state)
-                    .await?;
+                self.write_stateful_backend_bytes(ctx, &buffer, len).await?;
                 Ok(None)
             }
             Ok(None) => Ok(Some(StatefulSessionExit::BackendDisconnected)),
@@ -877,13 +884,7 @@ impl ClientSession {
         BR: StatefulBackendRead,
     {
         let read_result = self.read_stateful_backend_bytes(backend_read).await;
-        self.handle_stateful_backend_read(
-            read_result,
-            &mut ctx.client_write,
-            &mut ctx.state,
-            &mut ctx.transfer_mode,
-        )
-        .await
+        self.handle_stateful_backend_read(read_result, ctx).await
     }
 
     #[cfg(target_os = "linux")]
@@ -920,9 +921,8 @@ impl ClientSession {
         }
 
         let Some(mut pipe) = self.buffer_pool.acquire_splice_pipe() else {
-            return self
-                .read_and_handle_buffered_stateful_backend(backend_read, ctx)
-                .await;
+            ctx.transfer_mode = super::PassthroughTransferMode::Buffered;
+            return Ok(None);
         };
 
         let mut scan_buf = self.buffer_pool.acquire();
@@ -937,9 +937,7 @@ impl ClientSession {
                 self.buffer_pool.release_splice_pipe(pipe);
                 return Ok(Some(StatefulSessionExit::BackendDisconnected));
             }
-            Ok(n) => {
-                ctx.transfer_mode.observe_byte_count(n as u64);
-            }
+            Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 self.buffer_pool.release_splice_pipe(pipe);
                 return Ok(None);
@@ -947,9 +945,7 @@ impl ClientSession {
             Err(err) if crate::stream::is_splice_syscall_unsupported(&err) => {
                 self.buffer_pool.mark_splice_unsupported();
                 self.buffer_pool.release_splice_pipe(pipe);
-                return self
-                    .read_and_handle_buffered_stateful_backend(backend_read, ctx)
-                    .await;
+                return Ok(None);
             }
             Err(err) => {
                 self.buffer_pool.release_splice_pipe(pipe);
@@ -982,13 +978,8 @@ impl ClientSession {
                                 return Ok(Some(StatefulSessionExit::BackendReadError));
                             }
                             Ok(got) => {
-                                self.write_stateful_backend_bytes(
-                                    &mut ctx.client_write,
-                                    &scan_buf,
-                                    got,
-                                    &mut ctx.state,
-                                )
-                                .await?;
+                                self.write_stateful_backend_bytes(ctx, &scan_buf, got)
+                                    .await?;
                             }
                             Err(read_err) => {
                                 warn!(client = %self.client_addr, error = %read_err, "Backend read error");
@@ -1015,9 +1006,12 @@ impl ClientSession {
                             .map_err(|error| StatefulLoopError::client(error.into()))?;
                         ctx.state.add_backend_to_client(bytes.len() as u64);
                     }
-                    OrderedClientWrite::Backend(slice) => {
-                        let fallback_to_userspace = if client_splice_denied {
-                            true
+                    OrderedClientWrite::Backend {
+                        bytes: slice,
+                        completed,
+                    } => {
+                        let unsent_slice = if client_splice_denied {
+                            Some(slice)
                         } else {
                             let before = pipe.buffered();
                             let client_tcp = ctx
@@ -1025,28 +1019,32 @@ impl ClientSession {
                                 .as_plain_tcp()
                                 .expect("spliced stateful path requires plain TCP client stream");
                             match pipe.splice_to_tcp(client_tcp, slice.len()).await {
-                                Ok(_) => false,
-                                Err(err)
-                                    if crate::stream::is_splice_syscall_unsupported(&err)
-                                        && pipe.buffered() == before =>
-                                {
+                                Ok(_) => None,
+                                Err(err) if crate::stream::is_splice_syscall_unsupported(&err) => {
+                                    let sent =
+                                        before.saturating_sub(pipe.buffered()).min(slice.len());
                                     self.buffer_pool.mark_splice_unsupported();
                                     client_splice_denied = true;
-                                    true
+                                    Some(&slice[sent..])
                                 }
                                 Err(err) => return Err(StatefulLoopError::client(err.into())),
                             }
                         };
-                        if fallback_to_userspace {
+                        if let Some(remaining) = unsent_slice {
                             wrote_userspace = true;
                             Self::write_and_discard_spliced_slice(
                                 &mut ctx.client_write,
                                 &mut pipe,
-                                slice,
+                                remaining,
                             )
                             .await?;
                         }
                         ctx.state.add_backend_to_client(slice.len() as u64);
+                        ctx.transfer_mode.observe_streaming_chunk(
+                            &mut ctx.current_reply_bytes,
+                            slice.len() as u64,
+                            completed,
+                        );
                     }
                 }
             }
@@ -1087,6 +1085,7 @@ impl ClientSession {
             backend_id,
             quit_state: QuitState::Active,
             transfer_mode: super::PassthroughTransferMode::Buffered,
+            current_reply_bytes: 0,
         };
 
         let loop_result: std::result::Result<StatefulSessionExit, StatefulLoopError> = loop {
@@ -1351,14 +1350,8 @@ impl ClientSession {
                             }
                         }
                         BackendSelectReady::Buffered(read_result) => {
-                            if let Some(exit) = self
-                                .handle_stateful_backend_read(
-                                    read_result,
-                                    &mut ctx.client_write,
-                                    &mut ctx.state,
-                                    &mut ctx.transfer_mode,
-                                )
-                                .await?
+                            if let Some(exit) =
+                                self.handle_stateful_backend_read(read_result, ctx).await?
                             {
                                 return Ok(ActiveBurstExit::SessionExit(exit));
                             }
@@ -1440,6 +1433,7 @@ mod tests {
                 backend_id,
                 quit_state: super::QuitState::Active,
                 transfer_mode: super::super::PassthroughTransferMode::Buffered,
+                current_reply_bytes: 0,
             };
 
             let exit = match self
@@ -3721,6 +3715,234 @@ mod tests {
             .expect("proxy did not exit after QUIT")
             .unwrap()
             .unwrap();
+        backend.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spliced_stateful_fallback_returns_to_select_and_observes_client_eof() {
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let (backend_stream, _backend_server_stream) = tokio::join!(
+            tokio::net::TcpStream::connect(backend_addr),
+            backend_listener.accept(),
+        );
+        let backend_stream = backend_stream.unwrap();
+        let _backend_server_stream = _backend_server_stream.unwrap().0;
+        let (mut backend_read, mut backend_write) = backend_stream.into_split();
+
+        let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let (client_stream, proxy_client) = tokio::join!(
+            tokio::net::TcpStream::connect(client_addr),
+            client_listener.accept(),
+        );
+        let client_stream = client_stream.unwrap();
+        let (proxy_client_read, proxy_client_write) = proxy_client.unwrap().0.into_split();
+
+        let session = test_session();
+        session.buffer_pool.mark_splice_unsupported();
+
+        let mut state = SessionLoopState::new(false);
+        state.mark_backend_request_sent(crate::protocol::RequestKind::Article);
+
+        let mut ctx = super::StatefulLoopContext {
+            client_stream: super::BufferedClientStream::new(BufReader::new(proxy_client_read)),
+            client_write: proxy_client_write,
+            command_reader: super::StatefulCommandReader::new(),
+            state,
+            backend_id: BackendId::from_index(0),
+            quit_state: super::QuitState::Active,
+            transfer_mode: super::super::PassthroughTransferMode::SpliceLargeBodies,
+            current_reply_bytes: 64 * 1024,
+        };
+
+        // Simulates readable() firing on a paused backend when splice is disabled/denied:
+        // must NOT block on a buffered backend read outside tokio::select!.
+        let fallback_outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            session.handle_spliced_stateful_backend_readable(&mut backend_read, &mut ctx, Ok(())),
+        )
+        .await
+        .expect("splice fallback stalled reading from paused backend")
+        .unwrap();
+        assert!(fallback_outcome.is_none());
+        assert_eq!(
+            ctx.transfer_mode,
+            super::super::PassthroughTransferMode::Buffered
+        );
+
+        drop(client_stream);
+        let burst_exit = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.run_active_burst(
+                &mut ctx,
+                super::IdleParking::Disabled,
+                &mut backend_read,
+                &mut backend_write,
+                None,
+            ),
+        )
+        .await
+        .expect("stateful loop stalled instead of observing client EOF")
+        .unwrap();
+        assert!(matches!(
+            burst_exit,
+            super::ActiveBurstExit::SessionExit(super::StatefulSessionExit::ClientDisconnected)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spliced_stateful_pipe_fallback_releases_backend_on_client_eof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+        let (partial_sent_tx, partial_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut partial_sent_tx = Some(partial_sent_tx);
+
+        let header = b"220 0 <large@example.com>\r\n";
+        let body = vec![b'a'; 64 * 1024];
+        let trailing_partial = b"more-partial-body\r\n";
+        let total_partial_len = header.len() + body.len() + trailing_partial.len();
+
+        let backend = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let conn_num = accepts.fetch_add(1, Ordering::SeqCst);
+                let (read_half, mut write_half) = stream.into_split();
+                if write_half.write_all(b"200 Mock Ready\r\n").await.is_err() {
+                    continue;
+                }
+                if conn_num == 0 {
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let is_article = crate::protocol::RequestContext::parse(&line)
+                                    .is_some_and(|r| {
+                                        r.kind() == crate::protocol::RequestKind::Article
+                                    });
+                                if !is_article {
+                                    if write_half.write_all(b"200 OK\r\n").await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                write_half.write_all(header).await.unwrap();
+                                write_half.write_all(&body).await.unwrap();
+                                write_half.flush().await.unwrap();
+                                if let Some(tx) = partial_sent_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                // Send a second partial chunk after SpliceLargeBodies is active, then pause.
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                let _ = write_half.write_all(trailing_partial).await;
+                                let _ = write_half.flush().await;
+                                break;
+                            }
+                        }
+                    }
+                    tokio::spawn(async move {
+                        let _keep_open = (reader, write_half);
+                        std::future::pending::<()>().await;
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(read_half);
+                        let mut line = Vec::new();
+                        loop {
+                            line.clear();
+                            match reader.read_until(b'\n', &mut line).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if write_half.write_all(b"200 OK\r\n").await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let conn_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let (client_stream, proxy_client) = tokio::join!(
+            tokio::net::TcpStream::connect(client_addr),
+            client_listener.accept(),
+        );
+        let mut client_stream = client_stream.unwrap();
+        let (proxy_client_read, proxy_client_write) = proxy_client.unwrap().0.into_split();
+
+        let session = test_session();
+        session.buffer_pool.set_splice_acquire_denied_for_test(true);
+
+        let proxy = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop_with_guard(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    conn_guard,
+                    SessionLoopState::new(false),
+                    BackendId::from_index(0),
+                )
+                .await
+        });
+
+        client_stream
+            .write_all(b"ARTICLE <large@example.com>\r\n")
+            .await
+            .unwrap();
+        client_stream.flush().await.unwrap();
+        partial_sent_rx.await.unwrap();
+
+        let mut received = vec![0u8; total_partial_len];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_stream.read_exact(&mut received),
+        )
+        .await
+        .expect("timed out reading partial large article")
+        .unwrap();
+
+        // Client closes while backend is still paused mid-article.
+        drop(client_stream);
+
+        let metrics = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
+            .await
+            .expect("stateful loop stalled on paused backend after splice fallback")
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed on client EOF");
+        assert_eq!(metrics.backend_to_client, (total_partial_len as u64).into());
+
+        // Backend connection was retired/released cleanly so a new checkout succeeds immediately.
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            provider.checkout_connection_guard(),
+        )
+        .await
+        .expect("timed out checking out backend connection after stateful exit")
+        .unwrap();
+        fresh.release();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
         backend.abort();
     }
 }
