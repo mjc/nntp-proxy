@@ -6,7 +6,6 @@
 //! If a response is incomplete, the same framer state is fed the next backend
 //! buffer until it can produce a typed complete or incomplete response chunk.
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -678,7 +677,34 @@ enum OrderedResponse {
     Local(&'static [u8]),
 }
 
-pub(crate) type OrderedClientWrites<'a> = SmallVec<[Cow<'a, [u8]>; 4]>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderedClientWrite<'a> {
+    Backend(&'a [u8]),
+    Local(&'static [u8]),
+}
+
+impl OrderedClientWrite<'_> {
+    #[must_use]
+    pub(crate) const fn as_bytes(&self) -> &[u8] {
+        match *self {
+            Self::Backend(bytes) => bytes,
+            Self::Local(bytes) => bytes,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+}
+
+impl AsRef<[u8]> for OrderedClientWrite<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+pub(crate) type OrderedClientWrites<'a> = SmallVec<[OrderedClientWrite<'a>; 4]>;
 pub(crate) type ReadyDeferredReplies = SmallVec<[&'static [u8]; 2]>;
 
 /// Request-aware ordering layer for pipelined backend bytes and local replies.
@@ -753,35 +779,46 @@ impl BackendResponseOrder {
 
     /// Convert raw backend bytes into ordered client writes.
     ///
-    /// Returned borrowed slices are already complete responses for their
-    /// registered requests; any local replies unblocked by those responses are
-    /// returned as owned buffers in the same order.
+    /// Returned backend slices borrow from `backend_read` in exact wire order;
+    /// any local replies unblocked by completed tracked replies are interleaved
+    /// as `OrderedClientWrite::Local`.
     pub(crate) fn client_writes_for_backend_read<'a>(
         &mut self,
         backend_read: &'a [u8],
     ) -> OrderedClientWrites<'a> {
-        let mut writes = SmallVec::new();
+        let mut writes: OrderedClientWrites<'a> = SmallVec::new();
 
         for reply in self.take_ready_deferred_replies() {
-            writes.push(Cow::Borrowed(reply));
+            writes.push(OrderedClientWrite::Local(reply));
         }
 
         for reply in self.inner.accept_backend_bytes(backend_read) {
             match reply {
                 BackendReplyBytes::CompletedTrackedReply(bytes) => {
-                    writes.push(Cow::Borrowed(bytes));
+                    writes.push(OrderedClientWrite::Backend(bytes));
                     if matches!(self.ordered.front(), Some(OrderedResponse::Backend)) {
                         self.ordered.pop_front();
                     }
                     for reply in self.take_ready_deferred_replies() {
-                        writes.push(Cow::Borrowed(reply));
+                        writes.push(OrderedClientWrite::Local(reply));
                     }
                 }
                 BackendReplyBytes::ForwardUntracked(bytes) => {
-                    writes.push(Cow::Borrowed(bytes));
+                    writes.push(OrderedClientWrite::Backend(bytes));
                 }
             }
         }
+
+        debug_assert_eq!(
+            writes
+                .iter()
+                .filter_map(|write| match write {
+                    OrderedClientWrite::Backend(bytes) => Some(bytes.len()),
+                    OrderedClientWrite::Local(_) => None,
+                })
+                .sum::<usize>(),
+            backend_read.len()
+        );
 
         writes
     }
@@ -3145,7 +3182,7 @@ pub(super) mod scanner_experiment {
         let mut written = 0usize;
         for chunk in input.bytes().chunks(chunk_size) {
             for bytes in order.client_writes_for_backend_read(chunk) {
-                assert!(matches!(bytes, std::borrow::Cow::Borrowed(_)));
+                assert!(matches!(bytes, super::OrderedClientWrite::Backend(_)));
                 written += bytes.len();
             }
         }
@@ -4888,7 +4925,7 @@ mod tests {
             let actual = state
                 .client_writes_for_backend_read(backend)
                 .into_iter()
-                .flat_map(|bytes| bytes.into_owned())
+                .flat_map(|bytes| bytes.as_bytes().to_vec())
                 .collect::<Vec<_>>();
 
             assert_eq!(
@@ -4952,7 +4989,7 @@ mod tests {
                         let mut actual = Vec::new();
                         for chunk in fragments(&stream, cuts) {
                             for bytes in state.client_writes_for_backend_read(chunk) {
-                                actual.extend_from_slice(&bytes);
+                                actual.extend_from_slice(bytes.as_bytes());
                             }
                             delivered += chunk.len();
                             prop_assert_eq!(&actual, &expected_client_prefix(&records, &vec![LOCAL.to_vec(); 2], delivered),
@@ -5001,7 +5038,7 @@ mod tests {
                                     Pending::Backend { record, delivered } => Some(&records[*record].wire[*delivered..]),
                                     Pending::Local => None,
                                 }).flatten().copied().take(amount).collect::<Vec<_>>();
-                                for bytes in state.client_writes_for_backend_read(&input) { actual.extend_from_slice(&bytes); }
+                                for bytes in state.client_writes_for_backend_read(&input) { actual.extend_from_slice(bytes.as_bytes()); }
                                 let mut left = input.len();
                                 while left > 0 {
                                     let Some(Pending::Backend { record, delivered }) = model.front_mut() else { unreachable!() };
@@ -5192,7 +5229,7 @@ mod tests {
                         let mut actual = Vec::new();
                         for chunk in fragments(&stream[..limit], schedule) {
                             for write in state.client_writes_for_backend_read(chunk) {
-                                actual.extend_from_slice(&write);
+                                actual.extend_from_slice(write.as_bytes());
                             }
                             delivered += chunk.len();
                             let expected = expected_client_prefix(&records, &locals, delivered);
@@ -5201,7 +5238,7 @@ mod tests {
                             prop_assert_eq!(state.has_deferred_replies(), delivered < stream.len());
                         }
                         for write in state.client_writes_for_backend_read(&stream[limit..]) {
-                            actual.extend_from_slice(&write);
+                            actual.extend_from_slice(write.as_bytes());
                         }
                         prop_assert_eq!(actual, expected_client_prefix(&records, &locals, stream.len()));
                         prop_assert!(!state.has_pending_backend_replies());
@@ -7257,8 +7294,8 @@ mod tests {
         let writes = order.client_writes_for_backend_read(b"111 20260520120000\r\n");
 
         assert_eq!(writes.len(), 2);
-        assert_eq!(&writes[0][..], b"111 20260520120000\r\n");
-        assert_eq!(&writes[1][..], b"205 Goodbye\r\n");
+        assert_eq!(writes[0].as_bytes(), b"111 20260520120000\r\n");
+        assert_eq!(writes[1].as_bytes(), b"205 Goodbye\r\n");
         assert!(!order.has_pending_backend_replies());
         assert!(!order.has_deferred_replies());
     }
@@ -7273,12 +7310,12 @@ mod tests {
 
         let first = order.client_writes_for_backend_read(b"221 1 Subject\r\nvalue\r\n");
         assert_eq!(first.len(), 1);
-        assert_eq!(&first[0][..], b"221 1 Subject\r\nvalue\r\n");
+        assert_eq!(first[0].as_bytes(), b"221 1 Subject\r\nvalue\r\n");
 
         let second = order.client_writes_for_backend_read(b".\r\n");
         assert_eq!(second.len(), 2);
-        assert_eq!(&second[0][..], b".\r\n");
-        assert_eq!(&second[1][..], b"205 Goodbye\r\n");
+        assert_eq!(second[0].as_bytes(), b".\r\n");
+        assert_eq!(second[1].as_bytes(), b"205 Goodbye\r\n");
         assert!(!order.has_pending_backend_replies());
         assert!(!order.has_deferred_replies());
     }
@@ -7296,10 +7333,51 @@ mod tests {
             !writes.spilled(),
             "normal ordered backend reads should not allocate a heap writes vec"
         );
-        assert!(matches!(writes[0], std::borrow::Cow::Borrowed(_)));
-        assert!(matches!(writes[1], std::borrow::Cow::Borrowed(_)));
-        assert_eq!(&writes[0][..], b"111 20260520120000\r\n");
-        assert_eq!(&writes[1][..], b"205 Goodbye\r\n");
+        assert!(matches!(writes[0], OrderedClientWrite::Backend(_)));
+        assert!(matches!(writes[1], OrderedClientWrite::Local(_)));
+        assert_eq!(writes[0].as_bytes(), b"111 20260520120000\r\n");
+        assert_eq!(writes[1].as_bytes(), b"205 Goodbye\r\n");
+    }
+
+    #[test]
+    fn backend_response_order_preserves_backend_byte_sum_with_interleaved_local_replies() {
+        let article = crate::protocol::RequestContext::parse(b"ARTICLE <a@test>\r\n").unwrap();
+        let date = crate::protocol::RequestContext::parse(b"DATE\r\n").unwrap();
+        let mut order = BackendResponseOrder::default();
+
+        // Pre-existing ready deferred reply before any backend bytes arrive, plus
+        // deferred 281 and 205 interleaved between pipelined backend replies.
+        order.push_deferred_reply(b"200 Ready\r\n");
+        order.push_request(article.kind());
+        order.push_deferred_reply(b"281 Authentication accepted\r\n");
+        order.push_request(date.kind());
+        order.push_deferred_reply(b"205 Goodbye\r\n");
+
+        let backend_read = b"220 0 <a@test>\r\nbody\r\n.\r\n111 20260520120000\r\n200 Trailing\r\n";
+        let writes = order.client_writes_for_backend_read(backend_read);
+
+        assert_eq!(
+            writes.as_slice(),
+            [
+                OrderedClientWrite::Local(b"200 Ready\r\n"),
+                OrderedClientWrite::Backend(b"220 0 <a@test>\r\nbody\r\n.\r\n"),
+                OrderedClientWrite::Local(b"281 Authentication accepted\r\n"),
+                OrderedClientWrite::Backend(b"111 20260520120000\r\n"),
+                OrderedClientWrite::Local(b"205 Goodbye\r\n"),
+                OrderedClientWrite::Backend(b"200 Trailing\r\n"),
+            ]
+        );
+
+        let backend_bytes: Vec<u8> = writes
+            .iter()
+            .filter_map(|write| match write {
+                OrderedClientWrite::Backend(bytes) => Some(*bytes),
+                OrderedClientWrite::Local(_) => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(backend_bytes, backend_read);
     }
 
     #[test]
@@ -7314,8 +7392,11 @@ mod tests {
         let writes = order.client_writes_for_backend_read(backend_read);
 
         assert_eq!(writes.len(), 2);
-        assert_eq!(&writes[0][..], b"100 Help follows\r\nfirst line\r\n.\r\n");
-        assert_eq!(&writes[1][..], b"111 20260520120000\r\n");
+        assert_eq!(
+            writes[0].as_bytes(),
+            b"100 Help follows\r\nfirst line\r\n.\r\n"
+        );
+        assert_eq!(writes[1].as_bytes(), b"111 20260520120000\r\n");
         assert!(!order.has_pending_backend_replies());
     }
 

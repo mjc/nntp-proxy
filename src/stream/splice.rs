@@ -104,6 +104,48 @@ impl SplicePipePair {
         self.p1_buffered
     }
 
+    /// Non-blockingly splice up to `min(max_len, capacity)` bytes from `tcp` into `p1`.
+    ///
+    /// Returns `Err(WouldBlock)` immediately when the socket is not readable so
+    /// callers in `tokio::select!` loops can re-enter `select!` without blocking.
+    ///
+    /// # Panics
+    /// Panics if `p1` is not empty before the splice, because a full or partial
+    /// `p1` would make `EAGAIN` ambiguous between socket readiness and pipe space.
+    pub(crate) fn try_splice_from_tcp(
+        &mut self,
+        tcp: &TcpStream,
+        max_len: usize,
+    ) -> io::Result<usize> {
+        assert_eq!(
+            self.p1_buffered, 0,
+            "try_splice_from_tcp requires empty p1 pipe"
+        );
+        let want = max_len.min(self.capacity);
+        if want == 0 {
+            return Ok(0);
+        }
+
+        let n = tcp.try_io(Interest::READABLE, || {
+            loop {
+                match splice(
+                    tcp,
+                    None,
+                    &self.p1_write,
+                    None,
+                    want,
+                    SpliceFlags::NONBLOCK | SpliceFlags::MOVE,
+                ) {
+                    Ok(n) => return Ok(n),
+                    Err(err) if err == Errno::INTR => continue,
+                    Err(err) => return Err(io::Error::from(err)),
+                }
+            }
+        })?;
+        self.p1_buffered += n;
+        Ok(n)
+    }
+
     /// Splice up to `min(max_len, capacity)` bytes from `tcp` into `p1`.
     ///
     /// # Panics
@@ -118,33 +160,14 @@ impl SplicePipePair {
             self.p1_buffered, 0,
             "splice_from_tcp requires empty p1 pipe"
         );
-        let want = max_len.min(self.capacity);
-        if want == 0 {
+        if max_len.min(self.capacity) == 0 {
             return Ok(0);
         }
 
         loop {
             tcp.readable().await?;
-            match tcp.try_io(Interest::READABLE, || {
-                loop {
-                    match splice(
-                        tcp,
-                        None,
-                        &self.p1_write,
-                        None,
-                        want,
-                        SpliceFlags::NONBLOCK | SpliceFlags::MOVE,
-                    ) {
-                        Ok(n) => return Ok(n),
-                        Err(err) if err == Errno::INTR => continue,
-                        Err(err) => return Err(io::Error::from(err)),
-                    }
-                }
-            }) {
-                Ok(n) => {
-                    self.p1_buffered += n;
-                    return Ok(n);
-                }
+            match self.try_splice_from_tcp(tcp, max_len) {
+                Ok(n) => return Ok(n),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(err) => return Err(err),
             }
@@ -374,6 +397,12 @@ impl SplicePipePool {
             max_idle,
             unsupported: AtomicBool::new(false),
         }
+    }
+
+    /// Returns `true` when splice has been permanently disabled on this pool.
+    #[inline]
+    pub(crate) fn is_unsupported(&self) -> bool {
+        self.unsupported.load(Ordering::Acquire)
     }
 
     /// Permanently disable splice pipe acquisition on this pool after a syscall
@@ -615,5 +644,23 @@ mod tests {
         let fresh = SplicePipePair::new().unwrap();
         pool.release(fresh);
         assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn try_splice_from_tcp_returns_would_block_then_splices_on_data() {
+        let (mut writer, reader) = loopback_tcp_pair().await;
+        let mut pipe = SplicePipePair::new().unwrap();
+
+        let err = pipe
+            .try_splice_from_tcp(&reader, 1024)
+            .expect_err("empty socket must return WouldBlock without blocking");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(pipe.is_empty());
+
+        writer.write_all(b"hello-splice").await.unwrap();
+        reader.readable().await.unwrap();
+        let n = pipe.try_splice_from_tcp(&reader, 1024).unwrap();
+        assert_eq!(n, b"hello-splice".len());
+        assert_eq!(pipe.buffered(), b"hello-splice".len());
     }
 }

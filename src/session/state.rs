@@ -297,13 +297,12 @@ impl SessionLoopState {
 mod tests {
     use super::*;
     use crate::session::common::AuthHandlerResult;
-    use std::borrow::Cow;
 
     fn drain_backend_bytes(state: &mut SessionLoopState, bytes: &[u8]) -> Vec<Vec<u8>> {
         state
             .client_writes_for_backend_read(bytes)
             .into_iter()
-            .map(Cow::into_owned)
+            .map(|write| write.as_bytes().to_vec())
             .collect()
     }
 
@@ -468,7 +467,7 @@ mod tests {
         let rendered: Vec<Vec<u8>> = state
             .client_writes_for_backend_read(b"111 20260505120000\r\n111 20260505120001\r\n")
             .into_iter()
-            .map(Cow::into_owned)
+            .map(|write| write.as_bytes().to_vec())
             .collect();
 
         assert_eq!(
@@ -496,7 +495,7 @@ mod tests {
                 b"100 Help follows\r\nbody\r\n.\r\n111 20260505120000\r\n",
             )
             .into_iter()
-            .map(Cow::into_owned)
+            .map(|write| write.as_bytes().to_vec())
             .collect();
 
         assert_eq!(
@@ -522,7 +521,7 @@ mod tests {
                 b"100 Help follows\r\nbody one\r\n.\r\n100 Help follows\r\nbody two\r\n.\r\n",
             )
             .into_iter()
-            .map(Cow::into_owned)
+            .map(|write| write.as_bytes().to_vec())
             .collect();
 
         assert_eq!(

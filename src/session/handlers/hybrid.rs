@@ -128,7 +128,7 @@ impl ClientSession {
     ) -> Result<TransferMetrics, crate::session::SessionError>
     where
         R: tokio::io::AsyncRead + Unpin,
-        W: tokio::io::AsyncWrite + Unpin,
+        W: super::stateful::StatefulClientWrite,
     {
         let mut backend = self
             .acquire_stateful_backend()

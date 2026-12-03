@@ -156,7 +156,11 @@ async fn spawn_splice_backend() -> Result<MockSpliceBackend> {
     })
 }
 
-async fn spawn_per_command_proxy(backend_port: u16, max_connections: usize) -> Result<u16> {
+async fn spawn_splice_proxy(
+    backend_port: u16,
+    max_connections: usize,
+    mode: RoutingMode,
+) -> Result<u16> {
     let config = Config {
         servers: vec![create_test_server_config_with_max_connections(
             "127.0.0.1",
@@ -170,16 +174,11 @@ async fn spawn_per_command_proxy(backend_port: u16, max_connections: usize) -> R
         }),
         ..Default::default()
     };
-    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let proxy = NntpProxy::new(config, mode).await?;
     spawn_test_proxy_on_random_port(proxy, true).await
 }
 
-#[tokio::test]
-async fn splice_e2e_768k_and_1m_yenc_d1_and_d32_pipelined() -> Result<()> {
-    let backend = spawn_splice_backend().await?;
-    let proxy_port = spawn_per_command_proxy(backend.port, 4).await?;
-    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
-
+async fn assert_768k_and_1m_yenc_d1_and_d32(proxy_port: u16) -> Result<()> {
     let mut client = connect_and_read_greeting(proxy_port).await?;
     let mut reader = TestResponseReader::new();
 
@@ -242,9 +241,27 @@ async fn splice_e2e_768k_and_1m_yenc_d1_and_d32_pipelined() -> Result<()> {
 }
 
 #[tokio::test]
+async fn splice_e2e_768k_and_1m_yenc_d1_and_d32_pipelined() -> Result<()> {
+    let backend = spawn_splice_backend().await?;
+    let proxy_port = spawn_splice_proxy(backend.port, 4, RoutingMode::PerCommand).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    assert_768k_and_1m_yenc_d1_and_d32(proxy_port).await
+}
+
+#[tokio::test]
+async fn splice_e2e_stateful_768k_and_1m_yenc_d1_and_d32_pipelined() -> Result<()> {
+    let backend = spawn_splice_backend().await?;
+    let proxy_port = spawn_splice_proxy(backend.port, 4, RoutingMode::Stateful).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    assert_768k_and_1m_yenc_d1_and_d32(proxy_port).await
+}
+
+#[tokio::test]
 async fn splice_e2e_d32_mid_window_430_and_recovery() -> Result<()> {
     let backend = spawn_splice_backend().await?;
-    let proxy_port = spawn_per_command_proxy(backend.port, 2).await?;
+    let proxy_port = spawn_splice_proxy(backend.port, 2, RoutingMode::PerCommand).await?;
     wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
 
     let mut client = connect_and_read_greeting(proxy_port).await?;
@@ -316,7 +333,7 @@ async fn splice_e2e_d32_mid_window_430_and_recovery() -> Result<()> {
 async fn splice_e2e_small_4k_hysteresis_and_disconnect_retires_backend() -> Result<()> {
     let backend = spawn_splice_backend().await?;
     // Single-slot backend guarantees any leaked/dirty connection breaks the next client.
-    let proxy_port = spawn_per_command_proxy(backend.port, 1).await?;
+    let proxy_port = spawn_splice_proxy(backend.port, 1, RoutingMode::PerCommand).await?;
     wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
 
     let mut client = connect_and_read_greeting(proxy_port).await?;
@@ -396,6 +413,187 @@ async fn splice_e2e_small_4k_hysteresis_and_disconnect_retires_backend() -> Resu
     assert!(
         backend.accepts.load(Ordering::SeqCst) > accepts_before_abort,
         "aborted splice must retire the backend connection and open a fresh one"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn splice_e2e_stateful_interleaved_local_authinfo_and_quit() -> Result<()> {
+    let backend = spawn_splice_backend().await?;
+    let proxy_port = spawn_splice_proxy(backend.port, 2, RoutingMode::Stateful).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    let mut client = connect_and_read_greeting(proxy_port).await?;
+    let mut reader = TestResponseReader::new();
+
+    // Activate SpliceLargeBodies in stateful mode first.
+    client
+        .write_all(b"ARTICLE <stateful-warmup@test>\r\n")
+        .await?;
+    let warmup = reader
+        .read_response(&mut client, RequestKind::Article)
+        .await?;
+    assert_eq!(parse_status_from_response(&warmup), StatusCode::new(220));
+
+    // Pipeline a 768 KiB article with a deferred local AUTHINFO USER (381).
+    client
+        .write_all(b"ARTICLE <stateful-auth-1@test>\r\nAUTHINFO USER alice\r\n")
+        .await?;
+    let first_pair = reader
+        .read_responses(&mut client, &[RequestKind::Article, RequestKind::AuthInfo])
+        .await?;
+    assert_eq!(
+        parse_status_from_response(&first_pair[0]),
+        StatusCode::new(220)
+    );
+    let seed1 = b"<stateful-auth-1@test>"
+        .iter()
+        .copied()
+        .fold(0u8, |acc, b| acc.wrapping_add(b));
+    assert_eq!(
+        first_pair[0].as_bytes(),
+        build_yenc_article("<stateful-auth-1@test>", 768 * 1024, seed1).as_slice()
+    );
+    assert_eq!(
+        parse_status_from_response(&first_pair[1]),
+        StatusCode::new(381)
+    );
+
+    // Pipeline 768 KiB article -> deferred 281 -> 1 MiB article -> deferred 205 QUIT.
+    client
+        .write_all(
+            b"ARTICLE <stateful-auth-2@test>\r\nAUTHINFO PASS secret\r\nARTICLE <stateful-quit-1m@test>\r\nQUIT\r\n",
+        )
+        .await?;
+    let mixed = reader
+        .read_responses(
+            &mut client,
+            &[
+                RequestKind::Article,
+                RequestKind::AuthInfo,
+                RequestKind::Article,
+                RequestKind::Quit,
+            ],
+        )
+        .await?;
+    assert_eq!(parse_status_from_response(&mixed[0]), StatusCode::new(220));
+    let seed2 = b"<stateful-auth-2@test>"
+        .iter()
+        .copied()
+        .fold(0u8, |acc, b| acc.wrapping_add(b));
+    assert_eq!(
+        mixed[0].as_bytes(),
+        build_yenc_article("<stateful-auth-2@test>", 768 * 1024, seed2).as_slice()
+    );
+    assert_eq!(parse_status_from_response(&mixed[1]), StatusCode::new(281));
+    assert_eq!(parse_status_from_response(&mixed[2]), StatusCode::new(220));
+    let seed3 = b"<stateful-quit-1m@test>"
+        .iter()
+        .copied()
+        .fold(0u8, |acc, b| acc.wrapping_add(b));
+    assert_eq!(
+        mixed[2].as_bytes(),
+        build_yenc_article("<stateful-quit-1m@test>", 1024 * 1024, seed3).as_slice()
+    );
+    assert_eq!(parse_status_from_response(&mixed[3]), StatusCode::new(205));
+
+    let mut eof = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut eof)).await??;
+    assert_eq!(
+        n, 0,
+        "stateful session must close cleanly after deferred 205"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn splice_e2e_stateful_4k_hysteresis_and_disconnect_retires_backend() -> Result<()> {
+    let backend = spawn_splice_backend().await?;
+    let proxy_port = spawn_splice_proxy(backend.port, 1, RoutingMode::Stateful).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    let mut client = connect_and_read_greeting(proxy_port).await?;
+    let mut reader = TestResponseReader::new();
+
+    for msg_id in [
+        "<st-first-4k@test>",
+        "<st-grow-768k@test>",
+        "<st-drop-4k@test>",
+        "<st-again-4k@test>",
+        "<st-regrow-768k@test>",
+    ] {
+        client
+            .write_all(format!("ARTICLE {msg_id}\r\n").as_bytes())
+            .await?;
+        let resp = reader
+            .read_response(&mut client, RequestKind::Article)
+            .await?;
+        assert_eq!(parse_status_from_response(&resp), StatusCode::new(220));
+        let idx = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+        let expected = if msg_id.contains("4k") {
+            build_small_article(msg_id, 4096, b'a'.wrapping_add(idx % 20))
+        } else {
+            build_yenc_article(msg_id, 768 * 1024, idx)
+        };
+        assert_eq!(
+            resp.as_bytes(),
+            expected.as_slice(),
+            "stateful mismatch for {msg_id}"
+        );
+    }
+
+    client.write_all(b"QUIT\r\n").await?;
+    let quit = reader.read_response(&mut client, RequestKind::Quit).await?;
+    assert_eq!(parse_status_from_response(&quit), StatusCode::new(205));
+    drop(client);
+
+    // Client disconnects mid-splice on a 2 MiB article in stateful mode.
+    let mut abort_client = connect_and_read_greeting(proxy_port).await?;
+    let mut abort_reader = TestResponseReader::new();
+    abort_client
+        .write_all(b"ARTICLE <st-warmup-abort@test>\r\n")
+        .await?;
+    let warmup = abort_reader
+        .read_response(&mut abort_client, RequestKind::Article)
+        .await?;
+    assert_eq!(parse_status_from_response(&warmup), StatusCode::new(220));
+
+    let accepts_before_abort = backend.accepts.load(Ordering::SeqCst);
+    abort_client
+        .write_all(b"ARTICLE <st-huge-abort@test>\r\n")
+        .await?;
+    let mut partial = [0u8; 64];
+    abort_client.read_exact(&mut partial).await?;
+    drop(abort_client);
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = backend.huge_second_chunk_gate.send(true);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // A new stateful client on the single-slot backend must receive a clean connection and exact response.
+    let mut healthy_client = connect_and_read_greeting(proxy_port).await?;
+    let mut healthy_reader = TestResponseReader::new();
+    healthy_client
+        .write_all(b"ARTICLE <st-healthy-after-abort@test>\r\n")
+        .await?;
+    let healthy = tokio::time::timeout(
+        Duration::from_secs(5),
+        healthy_reader.read_response(&mut healthy_client, RequestKind::Article),
+    )
+    .await??;
+    assert_eq!(parse_status_from_response(&healthy), StatusCode::new(220));
+    let idx = b"<st-healthy-after-abort@test>"
+        .iter()
+        .copied()
+        .fold(0u8, |acc, b| acc.wrapping_add(b));
+    assert_eq!(
+        healthy.as_bytes(),
+        build_yenc_article("<st-healthy-after-abort@test>", 768 * 1024, idx).as_slice()
+    );
+    assert!(
+        backend.accepts.load(Ordering::SeqCst) > accepts_before_abort,
+        "aborted stateful splice must retire the backend connection and open a fresh one"
     );
 
     Ok(())
