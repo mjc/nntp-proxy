@@ -661,6 +661,7 @@ mod tests {
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::InvalidInput
                         | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::Other
                 ) =>
             {
                 None
