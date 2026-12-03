@@ -991,6 +991,13 @@ impl DeadpoolConnectionProvider {
         self.pool.manager().port
     }
 
+    /// Returns `true` when backend connections use plain TCP rather than TLS.
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_plain_tcp(&self) -> bool {
+        !self.pool.manager().tls_policy.is_enabled()
+    }
+
     /// Get a reference to the health check metrics
     #[must_use]
     pub fn health_check_metrics(&self) -> &HealthCheckMetrics {
@@ -1754,6 +1761,31 @@ mod tests {
 
         let status = ConnectionProvider::status(&provider);
         assert_eq!(status.max_size.get(), 42);
+    }
+
+    #[test]
+    fn test_provider_is_plain_tcp_reflects_effective_tls_policy() {
+        let plain_default = DeadpoolConnectionProvider::builder("localhost", 119)
+            .build()
+            .unwrap();
+        assert!(plain_default.is_plain_tcp());
+
+        let tls_disabled = DeadpoolConnectionProvider::builder("localhost", 119)
+            .tls_config(TlsConfig::builder().enabled(false).build())
+            .build()
+            .unwrap();
+        assert!(tls_disabled.is_plain_tcp());
+
+        let tls_enabled = DeadpoolConnectionProvider::builder("localhost", 563)
+            .tls_config(
+                TlsConfig::builder()
+                    .enabled(true)
+                    .verify_cert(false)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        assert!(!tls_enabled.is_plain_tcp());
     }
 
     #[test]

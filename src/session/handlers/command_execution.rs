@@ -397,6 +397,7 @@ impl ClientSession {
         let attempt = if transfer_mode == super::PassthroughTransferMode::SpliceLargeBodies
             && !self.cache.stores_payload_responses()
             && matches!(request.kind(), RequestKind::Article | RequestKind::Body)
+            && provider.is_plain_tcp()
             && !Self::should_use_stat_missing_probe(provider, request, is_retry_attempt)
         {
             match Box::pin(self.try_spliced_backend_for_article(

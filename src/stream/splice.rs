@@ -19,42 +19,107 @@ const PREFERRED_PIPE_SIZES: [usize; 5] =
     [1024 * 1024, 512 * 1024, 256 * 1024, 128 * 1024, 64 * 1024];
 pub(crate) const DEFAULT_MAX_IDLE_PIPE_PAIRS: usize = 16;
 const MIN_USEFUL_PIPE_SIZE: usize = 64 * 1024;
-// 24 pairs * 2 MiB (p1 + p2) = 48 MiB, safely under Linux's default 64 MiB fs.pipe-user-pages-soft.
-const MAX_LIVE_SPLICE_PIPE_PAIRS: usize = 24;
+// 48 MiB across p1 + p2, safely under Linux's default 64 MiB fs.pipe-user-pages-soft.
+const MAX_LIVE_SPLICE_PIPE_BYTES: usize = 48 * 1024 * 1024;
 
-static LIVE_SPLICE_PIPE_PAIRS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_SPLICE_PIPE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn select_target_pipe_size(remaining: usize, max_live_bytes: usize) -> Option<usize> {
+    if remaining < 2 * MIN_USEFUL_PIPE_SIZE {
+        return None;
+    }
+
+    let two_thirds = max_live_bytes - max_live_bytes / 3;
+    let headroom_target = if remaining >= two_thirds {
+        PREFERRED_PIPE_SIZES[0]
+    } else if remaining >= max_live_bytes / 3 {
+        PREFERRED_PIPE_SIZES[1]
+    } else if remaining >= max_live_bytes / 6 {
+        PREFERRED_PIPE_SIZES[2]
+    } else if remaining >= max_live_bytes / 12 {
+        PREFERRED_PIPE_SIZES[3]
+    } else {
+        PREFERRED_PIPE_SIZES[4]
+    };
+
+    PREFERRED_PIPE_SIZES
+        .into_iter()
+        .find(|&size| size <= headroom_target && size.saturating_mul(2) <= remaining)
+}
 
 #[derive(Debug)]
 struct LivePipePairSlot {
+    bytes: usize,
     #[cfg(test)]
     counter: &'static AtomicUsize,
 }
 
 impl LivePipePairSlot {
-    fn try_acquire() -> Option<Self> {
-        Self::try_acquire_from(&LIVE_SPLICE_PIPE_PAIRS, MAX_LIVE_SPLICE_PIPE_PAIRS)
+    fn try_acquire() -> Option<(Self, usize)> {
+        Self::try_acquire_from(&LIVE_SPLICE_PIPE_BYTES, MAX_LIVE_SPLICE_PIPE_BYTES)
     }
 
-    fn try_acquire_from(counter: &'static AtomicUsize, max_live: usize) -> Option<Self> {
+    fn try_acquire_from(
+        counter: &'static AtomicUsize,
+        max_live_bytes: usize,
+    ) -> Option<(Self, usize)> {
+        let mut target_pipe_size = 0;
+        let mut reserved_bytes = 0;
         counter
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < max_live).then_some(current + 1)
+                let remaining = max_live_bytes.saturating_sub(current);
+                let size = select_target_pipe_size(remaining, max_live_bytes)?;
+                let pair_bytes = size.checked_mul(2)?;
+                let next = current.checked_add(pair_bytes)?;
+                target_pipe_size = size;
+                reserved_bytes = pair_bytes;
+                Some(next)
             })
-            .ok()
-            .map(|_| Self {
+            .ok()?;
+
+        Some((
+            Self {
+                bytes: reserved_bytes,
                 #[cfg(test)]
                 counter,
-            })
+            },
+            target_pipe_size,
+        ))
+    }
+
+    fn budget_counter(&self) -> &'static AtomicUsize {
+        #[cfg(test)]
+        {
+            self.counter
+        }
+        #[cfg(not(test))]
+        {
+            &LIVE_SPLICE_PIPE_BYTES
+        }
+    }
+
+    fn adjust_to_actual(&mut self, actual_bytes: usize) {
+        let counter = self.budget_counter();
+        match actual_bytes.cmp(&self.bytes) {
+            std::cmp::Ordering::Less => {
+                let refund = self.bytes - actual_bytes;
+                counter.fetch_sub(refund, Ordering::Release);
+                self.bytes = actual_bytes;
+            }
+            std::cmp::Ordering::Greater => {
+                let extra = actual_bytes - self.bytes;
+                counter.fetch_add(extra, Ordering::AcqRel);
+                self.bytes = actual_bytes;
+            }
+            std::cmp::Ordering::Equal => {}
+        }
     }
 }
 
 impl Drop for LivePipePairSlot {
     fn drop(&mut self) {
-        #[cfg(test)]
-        let counter = self.counter;
-        #[cfg(not(test))]
-        let counter = &LIVE_SPLICE_PIPE_PAIRS;
-        counter.fetch_sub(1, Ordering::AcqRel);
+        self.budget_counter()
+            .fetch_sub(self.bytes, Ordering::Release);
     }
 }
 
@@ -76,8 +141,11 @@ pub(crate) fn is_splice_syscall_unsupported(err: &io::Error) -> bool {
     )
 }
 
-fn configure_pipe_size(fd: &OwnedFd) -> io::Result<()> {
-    for size in PREFERRED_PIPE_SIZES {
+fn configure_pipe_size(fd: &OwnedFd, target_pipe_size: usize) -> io::Result<()> {
+    for size in PREFERRED_PIPE_SIZES
+        .into_iter()
+        .filter(|&size| size <= target_pipe_size && size >= MIN_USEFUL_PIPE_SIZE)
+    {
         match fcntl_setpipe_size(fd, size) {
             Ok(_) => return Ok(()),
             Err(Errno::PERM | Errno::INVAL | Errno::NOMEM) => continue,
@@ -103,36 +171,37 @@ pub(crate) struct SplicePipePair {
 }
 
 impl SplicePipePair {
-    /// Allocate a non-blocking `CLOEXEC` pipe pair and size both pipes up to 1 MiB.
+    /// Allocate a non-blocking `CLOEXEC` pipe pair sized from remaining process pipe budget.
     pub(crate) fn new() -> io::Result<Self> {
-        let live_slot = LivePipePairSlot::try_acquire().ok_or_else(|| {
+        let (live_slot, target_pipe_size) = LivePipePairSlot::try_acquire().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "process splice pipe pair budget exhausted",
+                "process splice pipe byte budget exhausted",
             )
         })?;
-        Self::new_with_slot(live_slot)
+        Self::new_with_slot(live_slot, target_pipe_size)
     }
 
     #[cfg(test)]
-    fn new_with_budget(counter: &'static AtomicUsize, max_live: usize) -> io::Result<Self> {
-        let live_slot = LivePipePairSlot::try_acquire_from(counter, max_live).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "process splice pipe pair budget exhausted",
-            )
-        })?;
-        Self::new_with_slot(live_slot)
+    fn new_with_budget(counter: &'static AtomicUsize, max_live_bytes: usize) -> io::Result<Self> {
+        let (live_slot, target_pipe_size) =
+            LivePipePairSlot::try_acquire_from(counter, max_live_bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "process splice pipe byte budget exhausted",
+                )
+            })?;
+        Self::new_with_slot(live_slot, target_pipe_size)
     }
 
-    fn new_with_slot(live_slot: LivePipePairSlot) -> io::Result<Self> {
+    fn new_with_slot(mut live_slot: LivePipePairSlot, target_pipe_size: usize) -> io::Result<Self> {
         let (p1_read, p1_write) =
             pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).map_err(io::Error::from)?;
         let (p2_read, p2_write) =
             pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).map_err(io::Error::from)?;
 
-        configure_pipe_size(&p1_write)?;
-        configure_pipe_size(&p2_write)?;
+        configure_pipe_size(&p1_write, target_pipe_size)?;
+        configure_pipe_size(&p2_write, target_pipe_size)?;
 
         let cap1 = fcntl_getpipe_size(&p1_read).map_err(io::Error::from)?;
         let cap2 = fcntl_getpipe_size(&p2_read).map_err(io::Error::from)?;
@@ -142,6 +211,8 @@ impl SplicePipePair {
                 "splice pipe capacity below minimum threshold",
             ));
         }
+
+        live_slot.adjust_to_actual(cap1.saturating_add(cap2));
 
         Ok(Self {
             p1_read,
@@ -157,6 +228,11 @@ impl SplicePipePair {
     #[cfg(test)]
     pub(crate) const fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    #[cfg(test)]
+    const fn live_bytes(&self) -> usize {
+        self._live_slot.bytes
     }
 
     /// Returns `true` when no unread bytes remain buffered in `p1`.
@@ -756,71 +832,187 @@ mod tests {
     }
 
     #[test]
-    fn live_splice_pipe_pair_budget_tracks_lifecycle_and_recovers_after_exhaustion() {
+    fn select_target_pipe_size_scales_with_headroom_and_clamps_to_remaining() {
+        let budget = MAX_LIVE_SPLICE_PIPE_BYTES;
+        assert_eq!(select_target_pipe_size(budget, budget), Some(1024 * 1024));
+        assert_eq!(
+            select_target_pipe_size(budget * 2 / 3, budget),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(budget * 2 / 3 - 1, budget),
+            Some(512 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(budget / 3, budget),
+            Some(512 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(budget / 3 - 1, budget),
+            Some(256 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(budget / 6, budget),
+            Some(256 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(budget / 6 - 1, budget),
+            Some(128 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(budget / 12, budget),
+            Some(128 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(budget / 12 - 1, budget),
+            Some(64 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(2 * MIN_USEFUL_PIPE_SIZE, budget),
+            Some(64 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(2 * MIN_USEFUL_PIPE_SIZE - 1, budget),
+            None
+        );
+
+        // Even when remaining >= 2/3 of a tiny budget, clamp so 2 * target <= remaining.
+        let small_budget = 512 * 1024;
+        assert_eq!(
+            select_target_pipe_size(small_budget, small_budget),
+            Some(256 * 1024)
+        );
+        assert_eq!(
+            select_target_pipe_size(384 * 1024, small_budget),
+            Some(128 * 1024)
+        );
+    }
+
+    #[test]
+    fn live_pipe_pair_slot_refunds_smaller_actual_and_adjusts_larger_actual_on_drop() {
+        static TEST_SLOT_BUDGET: AtomicUsize = AtomicUsize::new(0);
+        const MAX_BUDGET: usize = 4 * 1024 * 1024;
+
+        let (mut slot, target) =
+            LivePipePairSlot::try_acquire_from(&TEST_SLOT_BUDGET, MAX_BUDGET).unwrap();
+        assert_eq!(target, 1024 * 1024);
+        assert_eq!(TEST_SLOT_BUDGET.load(Ordering::Acquire), 2 * 1024 * 1024);
+
+        // Smaller kernel size refunds the unused difference immediately.
+        slot.adjust_to_actual(512 * 1024);
+        assert_eq!(TEST_SLOT_BUDGET.load(Ordering::Acquire), 512 * 1024);
+
+        // Larger kernel-rounded size adjusts upward accurately without underflow on Drop.
+        slot.adjust_to_actual(520 * 1024);
+        assert_eq!(TEST_SLOT_BUDGET.load(Ordering::Acquire), 520 * 1024);
+
+        drop(slot);
+        assert_eq!(TEST_SLOT_BUDGET.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn live_splice_pipe_byte_budget_adapts_refunds_and_recovers_after_exhaustion() {
         static TEST_LIVE_BUDGET: AtomicUsize = AtomicUsize::new(0);
-        const TEST_MAX_LIVE: usize = 4;
+        const TEST_MAX_LIVE_BYTES: usize = 4 * 1024 * 1024;
 
         assert_eq!(DEFAULT_MAX_IDLE_PIPE_PAIRS, 16);
         assert_eq!(MIN_USEFUL_PIPE_SIZE, 64 * 1024);
-        assert_eq!(MAX_LIVE_SPLICE_PIPE_PAIRS, 24);
+        assert_eq!(MAX_LIVE_SPLICE_PIPE_BYTES, 48 * 1024 * 1024);
         assert_eq!(
             PREFERRED_PIPE_SIZES,
             [1024 * 1024, 512 * 1024, 256 * 1024, 128 * 1024, 64 * 1024]
         );
 
-        let pool =
-            SplicePipePool::new_with_live_budget_for_test(2, &TEST_LIVE_BUDGET, TEST_MAX_LIVE);
+        let pool = SplicePipePool::new_with_live_budget_for_test(
+            2,
+            &TEST_LIVE_BUDGET,
+            TEST_MAX_LIVE_BYTES,
+        );
         assert_eq!(pool.max_idle(), 2);
 
-        // Creating pairs increments the live budget counter.
+        // First pair sees full 3 MiB headroom -> targets 1 MiB pipes (2 MiB pair) if kernel allows.
         let p1 = pool.acquire().expect("first pair acquires");
-        let p2 = pool.acquire().expect("second pair acquires");
-        let p3 = pool.acquire().expect("third pair acquires");
         assert!(p1.capacity() >= MIN_USEFUL_PIPE_SIZE);
-        assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 3);
+        let p1_bytes = p1.live_bytes();
+        assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), p1_bytes);
 
-        // Releasing into idle capacity keeps the live budget constant.
+        // Second pair sees reduced headroom and automatically shrinks target pipe size.
+        let p2 = pool.acquire().expect("second pair acquires");
+        let p2_bytes = p2.live_bytes();
+        assert!(p2_bytes <= p1_bytes);
+        assert_eq!(
+            TEST_LIVE_BUDGET.load(Ordering::Acquire),
+            p1_bytes + p2_bytes
+        );
+
+        let p3 = pool.acquire().expect("third pair acquires");
+        let p3_bytes = p3.live_bytes();
+        assert_eq!(
+            TEST_LIVE_BUDGET.load(Ordering::Acquire),
+            p1_bytes + p2_bytes + p3_bytes
+        );
+
+        // Releasing into idle capacity keeps the live byte budget constant.
         pool.release(p1);
         pool.release(p2);
         assert_eq!(pool.idle_len(), 2);
-        assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 3);
+        assert_eq!(
+            TEST_LIVE_BUDGET.load(Ordering::Acquire),
+            p1_bytes + p2_bytes + p3_bytes
+        );
 
-        // Releasing past max_idle drops the excess pair and decrements the live budget.
+        // Releasing past max_idle drops the excess pair and refunds its bytes.
         pool.release(p3);
         assert_eq!(pool.idle_len(), 2);
-        assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 2);
+        assert_eq!(
+            TEST_LIVE_BUDGET.load(Ordering::Acquire),
+            p1_bytes + p2_bytes
+        );
 
-        // Pop the 2 idle pairs back out and allocate up to TEST_MAX_LIVE.
-        let mut held = Vec::with_capacity(TEST_MAX_LIVE);
-        held.push(pool.acquire().expect("idle pair 1"));
-        held.push(pool.acquire().expect("idle pair 2"));
+        // Popping the 2 idle pairs reuses existing live bytes without double-charging.
+        let mut held = vec![
+            pool.acquire().expect("idle pair 1"),
+            pool.acquire().expect("idle pair 2"),
+        ];
         assert_eq!(pool.idle_len(), 0);
-        assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 2);
+        assert_eq!(
+            TEST_LIVE_BUDGET.load(Ordering::Acquire),
+            p1_bytes + p2_bytes
+        );
 
-        while TEST_LIVE_BUDGET.load(Ordering::Acquire) < TEST_MAX_LIVE {
-            held.push(pool.acquire().expect("remaining budget acquires"));
+        // Acquire remaining headroom until less than 2 * MIN_USEFUL_PIPE_SIZE remains.
+        while let Some(pair) = pool.acquire() {
+            held.push(pair);
         }
-        assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), TEST_MAX_LIVE);
+        let used_at_exhaustion = TEST_LIVE_BUDGET.load(Ordering::Acquire);
+        assert!(used_at_exhaustion <= TEST_MAX_LIVE_BYTES);
+        assert!(TEST_MAX_LIVE_BYTES - used_at_exhaustion < 2 * MIN_USEFUL_PIPE_SIZE);
 
         // Exhausting the budget returns WouldBlock / None without latching unsupported.
-        let err = SplicePipePair::new_with_budget(&TEST_LIVE_BUDGET, TEST_MAX_LIVE)
+        let err = SplicePipePair::new_with_budget(&TEST_LIVE_BUDGET, TEST_MAX_LIVE_BYTES)
             .expect_err("budget exhaustion must fail");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert!(pool.acquire().is_none());
         assert!(!pool.is_unsupported());
 
-        // Dropping one pair frees a slot and lets acquisition recover immediately.
-        held.pop();
-        assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), TEST_MAX_LIVE - 1);
+        // Dropping one pair refunds its bytes and lets acquisition recover immediately.
+        let dropped = held.pop().expect("at least one held pair");
+        let dropped_bytes = dropped.live_bytes();
+        drop(dropped);
+        assert_eq!(
+            TEST_LIVE_BUDGET.load(Ordering::Acquire),
+            used_at_exhaustion - dropped_bytes
+        );
+
         let recovered = pool
             .acquire()
             .expect("dropping one pair must allow immediate recovery");
-        assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), TEST_MAX_LIVE);
+        assert!(TEST_LIVE_BUDGET.load(Ordering::Acquire) <= TEST_MAX_LIVE_BYTES);
         drop(recovered);
         drop(held);
         assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 0);
 
-        // Smoke-check the default process-wide constructor too without exhausting global slots.
+        // Smoke-check the default process-wide constructor too without exhausting global budget.
         let default_pair = SplicePipePair::new().expect("default splice pipe pair allocates");
         assert!(default_pair.capacity() >= MIN_USEFUL_PIPE_SIZE);
     }
