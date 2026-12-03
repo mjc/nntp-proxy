@@ -1254,15 +1254,26 @@ impl ClientSession {
             backend_connection,
         } = params;
         let mut conn = Some(conn);
+        let mut has_unflushed_known_missing = false;
         let mut i = 0;
         while i < requests.len() {
             match &mut requests[i] {
                 ArticleWindowRequest::KnownMissing => {
+                    if in_flight == 0
+                        && let Some(finished_conn) = conn.take()
+                    {
+                        if finished_conn.has_pending_bytes() {
+                            finished_conn.fail_client();
+                        } else {
+                            finished_conn.complete_success();
+                        }
+                    }
                     self.send_430_to_client(
                         client_writer.get_mut(),
                         &mut state.backend_to_client_bytes,
                     )
                     .await?;
+                    has_unflushed_known_missing = true;
                 }
                 ArticleWindowRequest::SendUpstream {
                     backend,
@@ -1340,6 +1351,7 @@ impl ClientSession {
                     match result {
                         Ok(next_conn) => {
                             conn = Some(next_conn);
+                            has_unflushed_known_missing = false;
                             guard
                                 .take()
                                 .expect("sent request retains its command guard")
@@ -1459,16 +1471,18 @@ impl ClientSession {
             }
             i += 1;
         }
-        let conn = conn.expect("all sent responses retain the backend connection");
-
-        if conn.has_pending_bytes() {
-            conn.fail_client();
-        } else if conn.is_borrowed_stateful() {
-            conn.complete_success();
-        } else {
-            *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
+        if let Some(conn) = conn {
+            if conn.has_pending_bytes() {
+                conn.fail_client();
+            } else if conn.is_borrowed_stateful() {
+                conn.complete_success();
+            } else {
+                *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
+            }
         }
-        client_writer.get_mut().flush().await?;
+        if has_unflushed_known_missing {
+            client_writer.get_mut().flush().await?;
+        }
         Ok(())
     }
 

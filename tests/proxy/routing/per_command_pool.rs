@@ -58,6 +58,14 @@ async fn spawn_counting_stat_backend() -> Result<CountingBackend> {
                         {
                             break;
                         }
+                    } else if cmd.starts_with("BODY") {
+                        if writer
+                            .write_all(b"222 0 <body@example.com> body\r\nhello\r\n.\r\n")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     } else if cmd.starts_with("DATE") {
                         let _ = writer.write_all(b"111 20260520000000\r\n").await;
                     } else if cmd.starts_with("QUIT") {
@@ -558,6 +566,70 @@ async fn per_command_waiter_releases_retained_lease_immediately() -> Result<()> 
     );
     assert_eq!(backend.stat_requests.load(Ordering::SeqCst), 2);
     assert_eq!(backend.accepts.load(Ordering::SeqCst), accepts_before + 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_command_adaptive_precheck_releases_retained_lease_before_checkout() -> Result<()> {
+    let backend = spawn_counting_stat_backend().await?;
+    let config = Config {
+        servers: vec![create_test_server_config_with_max_connections(
+            "127.0.0.1",
+            backend.port,
+            "CountingBackend",
+            1,
+        )],
+        cache: Some(Cache {
+            adaptive_precheck: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let provider = proxy.connection_providers()[0].clone();
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    let mut client = connect_and_read_greeting(proxy_port).await?;
+    client.write_all(b"BODY <a@example.com>\r\n").await?;
+
+    let mut body_buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    while !body_buf.ends_with(b"\r\n.\r\n") {
+        let n = client.read(&mut tmp).await?;
+        assert!(n > 0, "client closed before BODY terminator");
+        body_buf.extend_from_slice(&tmp[..n]);
+    }
+    assert!(
+        body_buf.starts_with(b"222"),
+        "BODY should succeed, got {:?}",
+        String::from_utf8_lossy(&body_buf)
+    );
+    assert_eq!(provider.status_counts().size, 1);
+    assert_eq!(
+        provider.status_counts().available,
+        0,
+        "BODY should retain the clean lease idle across batches"
+    );
+
+    let start = std::time::Instant::now();
+    let stat = tokio::time::timeout(
+        Duration::from_millis(500),
+        send_command_read_line(&mut client, "STAT <b@example.com>"),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("STAT with adaptive_precheck self-deadlocked on retained backend lease")
+    })??;
+    let elapsed = start.elapsed();
+
+    assert!(stat.starts_with("223"), "STAT should succeed, got {stat:?}");
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "STAT should complete promptly without hitting pool timeout (elapsed: {elapsed:?})"
+    );
+    assert_eq!(backend.stat_requests.load(Ordering::SeqCst), 1);
 
     Ok(())
 }

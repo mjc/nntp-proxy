@@ -183,6 +183,7 @@ impl ClientSession {
             return Ok(false);
         };
 
+        release_backend_lease(io.backend_connection);
         let deps = self.precheck_deps(router);
         let Some(response) = precheck::precheck(&deps, request, &msg_id, availability).await else {
             return Ok(false);
@@ -207,7 +208,6 @@ impl ClientSession {
                 }
             }
             precheck::PrecheckResponse::Direct(response) => {
-                release_backend_lease(io.backend_connection);
                 Self::write_precheck_direct_response(&mut *client_write, response).await?
             }
         };

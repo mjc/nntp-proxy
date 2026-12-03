@@ -3,7 +3,7 @@
 //! Handles executing commands on individual backends, including connection retry,
 //! response validation, and writing backend responses to clients.
 
-use super::BackendLease;
+use super::{BackendLease, release_backend_lease};
 
 use crate::protocol::{RequestContext, RequestKind, RequestResponseMetadata, StatusCode};
 use crate::router::{ArticleBackend, BackendSelector, SuppressedBackends};
@@ -306,6 +306,7 @@ impl ClientSession {
         let backend = match router.route_article_or_delay(&route_request) {
             Ok(crate::router::ArticleRouteDecision::Selected(backend)) => backend,
             Ok(crate::router::ArticleRouteDecision::BackpressureDelay(delay)) => {
+                release_backend_lease(state.backend_connection);
                 tokio::time::sleep(delay).await;
                 match router.route(route_request) {
                     Ok(backend) => backend,
@@ -453,6 +454,7 @@ impl ClientSession {
             return Ok(());
         }
 
+        release_backend_lease(state.backend_connection);
         let mut probes = FuturesUnordered::new();
         for (backend_id, provider) in candidates {
             let router = Arc::clone(router);
