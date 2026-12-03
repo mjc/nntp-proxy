@@ -49,9 +49,8 @@ fn configure_pipe_size(fd: &OwnedFd) -> io::Result<()> {
 
 /// Paired kernel pipes (`p1` for zero-copy socket transfer, `p2` for `tee` inspection).
 ///
-/// `p2` is always drained completely before `tee_and_read_into` or
-/// `tee_and_read_into_uninit` returns, and `splice_from_tcp` is only valid
-/// when `p1_buffered == 0`.
+/// `p2` is always drained completely before `tee_and_read_into_uninit` returns,
+/// and `splice_from_tcp` is only valid when `p1_buffered == 0`.
 #[derive(Debug)]
 pub(crate) struct SplicePipePair {
     p1_read: OwnedFd,
@@ -188,33 +187,28 @@ impl SplicePipePair {
         }
     }
 
-    /// Duplicate up to `min(p1_buffered, dst.len())` bytes via `tee` into `p2`
-    /// and drain all `tee`'d bytes into `dst` without consuming `p1`.
     #[cfg(test)]
-    pub(crate) fn tee_and_read_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let t = self.tee_to_p2(dst.len())?;
-        if t == 0 {
-            return Ok(0);
+    fn read_via_uninit(
+        &mut self,
+        dst: &mut [u8],
+        read: impl FnOnce(&mut Self, &mut [MaybeUninit<u8>]) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let mut uninit = vec![MaybeUninit::uninit(); dst.len()];
+        let n = read(self, &mut uninit)?;
+        for (slot, byte) in dst[..n].iter_mut().zip(&uninit[..n]) {
+            // SAFETY: `*_uninit` guarantees the returned `..n` prefix was initialized.
+            *slot = unsafe { byte.assume_init() };
         }
-
-        let mut got = 0;
-        while got < t {
-            match rustix::io::read(&self.p2_read, &mut dst[got..t]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "pipe p2 returned unexpected EOF after tee",
-                    ));
-                }
-                Ok(n) => got += n,
-                Err(err) if err == Errno::INTR => continue,
-                Err(err) => return Err(io::Error::from(err)),
-            }
-        }
-        Ok(t)
+        Ok(n)
     }
 
-    /// Same as [`Self::tee_and_read_into`], reading into uninitialized buffer storage.
+    #[cfg(test)]
+    fn tee_and_read_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.read_via_uninit(dst, Self::tee_and_read_into_uninit)
+    }
+
+    /// Duplicate up to `min(p1_buffered, dst.len())` bytes via `tee` into `p2`
+    /// and drain all `tee`'d bytes into uninitialized buffer storage without consuming `p1`.
     pub(crate) fn tee_and_read_into_uninit(
         &mut self,
         dst: &mut [MaybeUninit<u8>],
@@ -325,26 +319,9 @@ impl SplicePipePair {
         Ok(())
     }
 
-    /// Drain up to `min(p1_buffered, dst.len())` bytes from `p1` into `dst`.
     #[cfg(test)]
-    pub(crate) fn read_from_p1_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let want = self.p1_buffered.min(dst.len());
-        if want == 0 {
-            return Ok(0);
-        }
-        let mut got = 0;
-        while got < want {
-            match rustix::io::read(&self.p1_read, &mut dst[got..want]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    self.p1_buffered -= n;
-                    got += n;
-                }
-                Err(err) if err == Errno::INTR => continue,
-                Err(err) => return Err(io::Error::from(err)),
-            }
-        }
-        Ok(got)
+    fn read_from_p1_into(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.read_via_uninit(dst, Self::read_from_p1_into_uninit)
     }
 
     /// Drain up to `min(p1_buffered, dst.len())` bytes from `p1` into uninitialized storage.

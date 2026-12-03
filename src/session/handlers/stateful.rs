@@ -82,34 +82,6 @@ impl StatefulBackendRead for TcpStream {
 
 impl<T: tokio::io::AsyncRead> StatefulBackendRead for tokio::io::ReadHalf<T> {}
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum StatefulTransferMode {
-    #[default]
-    Buffered,
-    #[cfg(target_os = "linux")]
-    SpliceLargeBodies,
-}
-
-impl StatefulTransferMode {
-    #[cfg(target_os = "linux")]
-    const SMALL_BODY_FALLBACK_THRESHOLD: usize = 32 * 1024;
-    #[cfg(target_os = "linux")]
-    const LARGE_BODY_ACTIVATION_THRESHOLD: usize = 64 * 1024;
-
-    fn observe_backend_read(&mut self, bytes_read: usize) {
-        #[cfg(target_os = "linux")]
-        {
-            if bytes_read >= Self::LARGE_BODY_ACTIVATION_THRESHOLD {
-                *self = Self::SpliceLargeBodies;
-            } else if bytes_read < Self::SMALL_BODY_FALLBACK_THRESHOLD {
-                *self = Self::Buffered;
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = bytes_read;
-    }
-}
-
 enum BackendSelectReady {
     #[cfg(target_os = "linux")]
     Spliced(std::io::Result<()>),
@@ -427,7 +399,7 @@ struct StatefulLoopContext<R, W> {
     state: crate::session::state::SessionLoopState,
     backend_id: crate::types::BackendId,
     quit_state: QuitState,
-    transfer_mode: StatefulTransferMode,
+    transfer_mode: super::PassthroughTransferMode,
 }
 
 impl<R: tokio::io::AsyncRead, W> StatefulLoopContext<R, W> {
@@ -872,14 +844,14 @@ impl ClientSession {
         read_result: Result<Option<(crate::pool::PooledBuffer, usize)>>,
         client_write: &mut W,
         state: &mut crate::session::state::SessionLoopState,
-        transfer_mode: &mut StatefulTransferMode,
+        transfer_mode: &mut super::PassthroughTransferMode,
     ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
         match read_result {
             Ok(Some((buffer, len))) => {
-                transfer_mode.observe_backend_read(len);
+                transfer_mode.observe_byte_count(len as u64);
                 // Complete output after select! returns so client readiness cannot
                 // cancel a partially completed write.
                 self.write_stateful_backend_bytes(client_write, &buffer, len, state)
@@ -892,6 +864,40 @@ impl ClientSession {
                 Ok(Some(StatefulSessionExit::BackendReadError))
             }
         }
+    }
+
+    async fn read_and_handle_buffered_stateful_backend<R, W, BR>(
+        &self,
+        backend_read: &mut BR,
+        ctx: &mut StatefulLoopContext<R, W>,
+    ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: StatefulClientWrite,
+        BR: StatefulBackendRead,
+    {
+        let read_result = self.read_stateful_backend_bytes(backend_read).await;
+        self.handle_stateful_backend_read(
+            read_result,
+            &mut ctx.client_write,
+            &mut ctx.state,
+            &mut ctx.transfer_mode,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn write_and_discard_spliced_slice<W: StatefulClientWrite>(
+        client_write: &mut W,
+        pipe: &mut crate::stream::SplicePipePair,
+        slice: &[u8],
+    ) -> std::result::Result<(), StatefulLoopError> {
+        client_write
+            .write_all(slice)
+            .await
+            .map_err(|error| StatefulLoopError::client(error.into()))?;
+        pipe.discard_from_p1(slice.len())
+            .map_err(|error| StatefulLoopError::backend(error.into()))
     }
 
     #[cfg(target_os = "linux")]
@@ -914,14 +920,8 @@ impl ClientSession {
         }
 
         let Some(mut pipe) = self.buffer_pool.acquire_splice_pipe() else {
-            let read_result = self.read_stateful_backend_bytes(backend_read).await;
             return self
-                .handle_stateful_backend_read(
-                    read_result,
-                    &mut ctx.client_write,
-                    &mut ctx.state,
-                    &mut ctx.transfer_mode,
-                )
+                .read_and_handle_buffered_stateful_backend(backend_read, ctx)
                 .await;
         };
 
@@ -938,7 +938,7 @@ impl ClientSession {
                 return Ok(Some(StatefulSessionExit::BackendDisconnected));
             }
             Ok(n) => {
-                ctx.transfer_mode.observe_backend_read(n);
+                ctx.transfer_mode.observe_byte_count(n as u64);
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 self.buffer_pool.release_splice_pipe(pipe);
@@ -947,14 +947,8 @@ impl ClientSession {
             Err(err) if crate::stream::is_splice_syscall_unsupported(&err) => {
                 self.buffer_pool.mark_splice_unsupported();
                 self.buffer_pool.release_splice_pipe(pipe);
-                let read_result = self.read_stateful_backend_bytes(backend_read).await;
                 return self
-                    .handle_stateful_backend_read(
-                        read_result,
-                        &mut ctx.client_write,
-                        &mut ctx.state,
-                        &mut ctx.transfer_mode,
-                    )
+                    .read_and_handle_buffered_stateful_backend(backend_read, ctx)
                     .await;
             }
             Err(err) => {
@@ -1022,38 +1016,35 @@ impl ClientSession {
                         ctx.state.add_backend_to_client(bytes.len() as u64);
                     }
                     OrderedClientWrite::Backend(slice) => {
-                        if client_splice_denied {
-                            wrote_userspace = true;
-                            ctx.client_write
-                                .write_all(slice)
-                                .await
-                                .map_err(|error| StatefulLoopError::client(error.into()))?;
-                            pipe.discard_from_p1(slice.len())
-                                .map_err(|error| StatefulLoopError::backend(error.into()))?;
+                        let fallback_to_userspace = if client_splice_denied {
+                            true
                         } else {
                             let before = pipe.buffered();
                             let client_tcp = ctx
                                 .client_write
                                 .as_plain_tcp()
                                 .expect("spliced stateful path requires plain TCP client stream");
-                            if let Err(err) = pipe.splice_to_tcp(client_tcp, slice.len()).await {
-                                if crate::stream::is_splice_syscall_unsupported(&err)
-                                    && pipe.buffered() == before
+                            match pipe.splice_to_tcp(client_tcp, slice.len()).await {
+                                Ok(_) => false,
+                                Err(err)
+                                    if crate::stream::is_splice_syscall_unsupported(&err)
+                                        && pipe.buffered() == before =>
                                 {
                                     self.buffer_pool.mark_splice_unsupported();
                                     client_splice_denied = true;
-                                    wrote_userspace = true;
-                                    ctx.client_write
-                                        .write_all(slice)
-                                        .await
-                                        .map_err(|error| StatefulLoopError::client(error.into()))?;
-                                    pipe.discard_from_p1(slice.len()).map_err(|error| {
-                                        StatefulLoopError::backend(error.into())
-                                    })?;
-                                } else {
-                                    return Err(StatefulLoopError::client(err.into()));
+                                    true
                                 }
+                                Err(err) => return Err(StatefulLoopError::client(err.into())),
                             }
+                        };
+                        if fallback_to_userspace {
+                            wrote_userspace = true;
+                            Self::write_and_discard_spliced_slice(
+                                &mut ctx.client_write,
+                                &mut pipe,
+                                slice,
+                            )
+                            .await?;
                         }
                         ctx.state.add_backend_to_client(slice.len() as u64);
                     }
@@ -1095,7 +1086,7 @@ impl ClientSession {
             state,
             backend_id,
             quit_state: QuitState::Active,
-            transfer_mode: StatefulTransferMode::Buffered,
+            transfer_mode: super::PassthroughTransferMode::Buffered,
         };
 
         let loop_result: std::result::Result<StatefulSessionExit, StatefulLoopError> = loop {
@@ -1226,7 +1217,7 @@ impl ClientSession {
             #[cfg(target_os = "linux")]
             let can_splice = backend_read.as_plain_tcp().is_some()
                 && ctx.client_write.as_plain_tcp().is_some()
-                && ctx.transfer_mode == StatefulTransferMode::SpliceLargeBodies
+                && ctx.transfer_mode == super::PassthroughTransferMode::SpliceLargeBodies
                 && !self.buffer_pool.is_splice_unsupported();
 
             if let StatefulReadMode::DrainBackendReplies = ctx.state.read_mode() {
@@ -1256,14 +1247,8 @@ impl ClientSession {
                     }
                     continue;
                 }
-                let read_result = self.read_stateful_backend_bytes(backend_read).await;
                 if let Some(exit) = self
-                    .handle_stateful_backend_read(
-                        read_result,
-                        &mut ctx.client_write,
-                        &mut ctx.state,
-                        &mut ctx.transfer_mode,
-                    )
+                    .read_and_handle_buffered_stateful_backend(backend_read, ctx)
                     .await?
                 {
                     return Ok(ActiveBurstExit::SessionExit(exit));
@@ -1454,7 +1439,7 @@ mod tests {
                 state,
                 backend_id,
                 quit_state: super::QuitState::Active,
-                transfer_mode: super::StatefulTransferMode::Buffered,
+                transfer_mode: super::super::PassthroughTransferMode::Buffered,
             };
 
             let exit = match self

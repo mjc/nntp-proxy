@@ -340,60 +340,56 @@ where
         }
     }
 
-    if max_count < 2 || conn.is_borrowed_stateful() {
-        return Ok(PackedWindowReadOutcome::SingleExchange(
-            BackendResponseExchange::read(conn, request_at(0), buffer, pool, backend_id).await?,
-        ));
-    }
-
-    let filled = buffer.initialized();
-    let mut offset = 0usize;
-    let mut responses: SmallVec<[PackedWindowResponseMeta; 16]> = SmallVec::new();
-    {
-        let slice = &buffer[..filled];
-        let limit = max_count.min(16);
-        for k in 0..limit {
-            if offset >= filled {
-                break;
-            }
-            let tail = &slice[offset..];
-            let Some(status_line_end) = status_line_len(tail) else {
-                break;
-            };
-            let parsed = parse_response_status(tail);
-            let Some(status_code) = parsed.status_code else {
-                break;
-            };
-            if !status_code.is_success() || !request_at(k).has_response_body(status_code) {
-                break;
-            }
-            let mut framer = MultilineFramer::default();
-            framer.update(&tail[..status_line_end]);
-            match framer.split_chunk(
-                &tail[status_line_end..],
-                PackedPendingBytesPolicy::AllowIfStatusPrefix,
-            ) {
-                Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
-                    let wire_len = status_line_end + consumed.0;
-                    responses.push(PackedWindowResponseMeta {
-                        status_code,
-                        wire_len,
-                    });
-                    offset += wire_len;
+    if max_count >= 2 && !conn.is_borrowed_stateful() {
+        let filled = buffer.initialized();
+        let mut offset = 0usize;
+        let mut responses: SmallVec<[PackedWindowResponseMeta; 16]> = SmallVec::new();
+        {
+            let slice = &buffer[..filled];
+            let limit = max_count.min(16);
+            for k in 0..limit {
+                if offset >= filled {
+                    break;
                 }
-                Ok(ChunkProgress::Incomplete) | Err(_) => break,
+                let tail = &slice[offset..];
+                let Some(status_line_end) = status_line_len(tail) else {
+                    break;
+                };
+                let parsed = parse_response_status(tail);
+                let Some(status_code) = parsed.status_code else {
+                    break;
+                };
+                if !status_code.is_success() || !request_at(k).has_response_body(status_code) {
+                    break;
+                }
+                let mut framer = MultilineFramer::default();
+                framer.update(&tail[..status_line_end]);
+                match framer.split_chunk(
+                    &tail[status_line_end..],
+                    PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                ) {
+                    Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
+                        let wire_len = status_line_end + consumed.0;
+                        responses.push(PackedWindowResponseMeta {
+                            status_code,
+                            wire_len,
+                        });
+                        offset += wire_len;
+                    }
+                    Ok(ChunkProgress::Incomplete) | Err(_) => break,
+                }
             }
         }
-    }
 
-    if responses.len() >= 2 {
-        return Ok(PackedWindowReadOutcome::PackedBatch {
-            conn,
-            buffer,
-            write_range: 0..offset,
-            leftover_range: offset..filled,
-            responses,
-        });
+        if responses.len() >= 2 {
+            return Ok(PackedWindowReadOutcome::PackedBatch {
+                conn,
+                buffer,
+                write_range: 0..offset,
+                leftover_range: offset..filled,
+                responses,
+            });
+        }
     }
 
     Ok(PackedWindowReadOutcome::SingleExchange(
@@ -4118,35 +4114,55 @@ impl SplicedBackendCursor {
         Ok(t)
     }
 
-    fn drain_into_pending_returning_initial(
-        mut self,
+    fn drain_pipe_into_pending_tail(
+        mut pipe: crate::stream::SplicePipePair,
+        mirrored: usize,
         conn: &mut crate::stream::ConnectionStream,
         pool: &crate::pool::BufferPool,
-    ) -> anyhow::Result<crate::pool::PooledBuffer> {
-        let mirrored = self.mirrored_len();
+    ) -> anyhow::Result<()> {
+        if mirrored == 0 && pipe.is_empty() {
+            pool.release_splice_pipe(pipe);
+            return Ok(());
+        }
         if mirrored > 0 {
-            self.pipe.discard_from_p1(mirrored)?;
+            pipe.discard_from_p1(mirrored)?;
         }
         let mut tail_segments: SmallVec<[(crate::pool::PooledBuffer, Range<usize>); 2]> =
             SmallVec::new();
-        while !self.pipe.is_empty() {
+        while !pipe.is_empty() {
             let mut buf = pool.acquire();
-            let n = buf.read_from_splice_pipe(&mut self.pipe)?;
+            let n = buf.read_from_splice_pipe(&mut pipe)?;
             if n == 0 {
                 anyhow::bail!("splice pipe p1 unexpectedly empty while draining");
             }
             tail_segments.push((buf, 0..n));
         }
-        pool.release_splice_pipe(self.pipe);
+        pool.release_splice_pipe(pipe);
         for (buf, range) in tail_segments.into_iter().rev() {
             conn.queue_pooled_pending_bytes_first(buf, range)?;
         }
+        Ok(())
+    }
+
+    fn drain_into_pending_returning_initial(
+        self,
+        conn: &mut crate::stream::ConnectionStream,
+        pool: &crate::pool::BufferPool,
+    ) -> anyhow::Result<crate::pool::PooledBuffer> {
+        let mirrored = self.mirrored_len();
+        let Self {
+            pipe,
+            mut scan_buf,
+            scan_pos,
+            scan_filled,
+            ..
+        } = self;
+        Self::drain_pipe_into_pending_tail(pipe, mirrored, conn, pool)?;
         if mirrored > 0 {
-            self.scan_buf
-                .expose_initialized_range_without_copying(self.scan_pos..self.scan_filled);
-            Ok(self.scan_buf)
+            scan_buf.expose_initialized_range_without_copying(scan_pos..scan_filled);
+            Ok(scan_buf)
         } else {
-            drop(self.scan_buf);
+            drop(scan_buf);
             Ok(take_queued_input_or_acquire_empty(conn, pool))
         }
     }
@@ -4154,34 +4170,21 @@ impl SplicedBackendCursor {
     /// Drain all remaining mirrored and unscanned pipe bytes into `conn`'s
     /// pending input queue in exact wire order and release the empty pipe.
     pub(crate) fn drain_into_pending(
-        mut self,
+        self,
         conn: &mut crate::stream::ConnectionStream,
         pool: &crate::pool::BufferPool,
     ) -> anyhow::Result<()> {
         let mirrored = self.mirrored_len();
-        if mirrored == 0 && self.pipe.is_empty() {
-            pool.release_splice_pipe(self.pipe);
-            return Ok(());
-        }
+        let Self {
+            pipe,
+            scan_buf,
+            scan_pos,
+            scan_filled,
+            ..
+        } = self;
+        Self::drain_pipe_into_pending_tail(pipe, mirrored, conn, pool)?;
         if mirrored > 0 {
-            self.pipe.discard_from_p1(mirrored)?;
-        }
-        let mut tail_segments: SmallVec<[(crate::pool::PooledBuffer, Range<usize>); 2]> =
-            SmallVec::new();
-        while !self.pipe.is_empty() {
-            let mut buf = pool.acquire();
-            let n = buf.read_from_splice_pipe(&mut self.pipe)?;
-            if n == 0 {
-                anyhow::bail!("splice pipe p1 unexpectedly empty while draining");
-            }
-            tail_segments.push((buf, 0..n));
-        }
-        pool.release_splice_pipe(self.pipe);
-        for (buf, range) in tail_segments.into_iter().rev() {
-            conn.queue_pooled_pending_bytes_first(buf, range)?;
-        }
-        if mirrored > 0 {
-            conn.queue_pooled_pending_bytes_first(self.scan_buf, self.scan_pos..self.scan_filled)?;
+            conn.queue_pooled_pending_bytes_first(scan_buf, scan_pos..scan_filled)?;
         }
         Ok(())
     }

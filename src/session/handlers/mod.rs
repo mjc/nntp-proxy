@@ -70,6 +70,19 @@ impl PassthroughTransferMode {
     #[cfg(target_os = "linux")]
     const LARGE_BODY_ACTIVATION_THRESHOLD: u64 = 64 * 1024;
 
+    pub(super) fn observe_byte_count(&mut self, bytes: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            if bytes >= Self::LARGE_BODY_ACTIVATION_THRESHOLD {
+                *self = Self::SpliceLargeBodies;
+            } else if bytes < Self::SMALL_BODY_FALLBACK_THRESHOLD {
+                *self = Self::Buffered;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = bytes;
+    }
+
     pub(super) fn observe_passthrough_response(
         &mut self,
         request: &crate::protocol::RequestContext,
@@ -86,16 +99,7 @@ impl PassthroughTransferMode {
         {
             return;
         }
-        #[cfg(target_os = "linux")]
-        {
-            if bytes_written >= Self::LARGE_BODY_ACTIVATION_THRESHOLD {
-                *self = Self::SpliceLargeBodies;
-            } else if bytes_written < Self::SMALL_BODY_FALLBACK_THRESHOLD {
-                *self = Self::Buffered;
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = bytes_written;
+        self.observe_byte_count(bytes_written);
     }
 }
 

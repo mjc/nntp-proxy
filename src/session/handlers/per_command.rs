@@ -331,20 +331,20 @@ where
         }
         let request = request_at(i);
         let wire_len = request.request_wire_len().get();
+        if buffered > 0 && buffered.saturating_add(wire_len) > WINDOW_COALESCE_BUF_LEN {
+            flush_coalesced_window_buffer(
+                writer,
+                &buf,
+                &spans[..buffered_count],
+                requests,
+                &mut record_command,
+                &mut in_flight,
+            )
+            .await?;
+            buffered = 0;
+            buffered_count = 0;
+        }
         if wire_len > WINDOW_COALESCE_BUF_LEN {
-            if buffered > 0 {
-                flush_coalesced_window_buffer(
-                    writer,
-                    &buf,
-                    &spans[..buffered_count],
-                    requests,
-                    &mut record_command,
-                    &mut in_flight,
-                )
-                .await?;
-                buffered = 0;
-                buffered_count = 0;
-            }
             request.write_wire_to(writer).await?;
             if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
                 *sent = true;
@@ -352,19 +352,6 @@ where
             record_command();
             in_flight += 1;
         } else {
-            if buffered + wire_len > WINDOW_COALESCE_BUF_LEN {
-                flush_coalesced_window_buffer(
-                    writer,
-                    &buf,
-                    &spans[..buffered_count],
-                    requests,
-                    &mut record_command,
-                    &mut in_flight,
-                )
-                .await?;
-                buffered = 0;
-                buffered_count = 0;
-            }
             buffered += request.write_wire_into(&mut buf[buffered..]);
             spans[buffered_count] = (i, buffered);
             buffered_count += 1;
@@ -461,6 +448,17 @@ struct PipelineCommandParams<'a> {
     state: &'a mut PerCommandLoopState,
     batch: &'a mut crate::session::handlers::pipeline::RequestBatch,
     backend_connection: &'a mut BatchBackendConnection,
+}
+
+struct WindowSequentialRetry<'a> {
+    backend_id: crate::types::BackendId,
+    start_index: usize,
+    conn: Option<crate::pool::ConnectionGuard>,
+    #[cfg(target_os = "linux")]
+    splice_cursor: Option<crate::session::multiline_framing::SplicedBackendCursor>,
+    requests: SmallVec<[ArticleWindowRequest; 32]>,
+    reason: &'static str,
+    error: &'a (dyn std::fmt::Display + Sync),
 }
 
 impl PerCommandLoopState {
@@ -1466,6 +1464,42 @@ impl ClientSession {
         })
     }
 
+    async fn retry_window_sequentially_from(
+        &self,
+        retry: WindowSequentialRetry<'_>,
+        params: PipelineCommandParams<'_>,
+    ) -> Result<(), SessionError> {
+        let WindowSequentialRetry {
+            backend_id,
+            start_index,
+            conn,
+            #[cfg(target_os = "linux")]
+            splice_cursor,
+            requests,
+            reason,
+            error,
+        } = retry;
+        debug!(
+            client = %self.client_addr,
+            backend = backend_id.as_index(),
+            error = %error,
+            "{reason}"
+        );
+        #[cfg(target_os = "linux")]
+        if let Some(cursor) = splice_cursor {
+            cursor.release_or_drop(&self.buffer_pool);
+        }
+        if let Some(conn) = conn {
+            conn.fail_backend();
+        }
+        drop(requests);
+        self.execute_pipelineable_commands_with_recorded_request_bytes_from(
+            AccountedPipelineCommandIndex(start_index),
+            params,
+        )
+        .await
+    }
+
     async fn forward_sent_article_window_responses(
         &self,
         sent: SentArticleWindow,
@@ -1477,13 +1511,6 @@ impl ClientSession {
             mut in_flight,
             conn,
         } = sent;
-        let PipelineCommandParams {
-            router,
-            client_writer,
-            state,
-            batch,
-            backend_connection,
-        } = params;
         let mut conn = Some(conn);
         #[cfg(target_os = "linux")]
         let mut splice_cursor: Option<
@@ -1518,8 +1545,8 @@ impl ClientSession {
                         }
                     }
                     self.send_430_to_client(
-                        client_writer.get_mut(),
-                        &mut state.backend_to_client_bytes,
+                        params.client_writer.get_mut(),
+                        &mut params.state.backend_to_client_bytes,
                     )
                     .await?;
                     has_unflushed_known_missing = true;
@@ -1527,7 +1554,7 @@ impl ClientSession {
                 }
                 ArticleWindowRequest::SendUpstream { sent, .. } => {
                     if !*sent {
-                        let request = batch.context(i).request();
+                        let request = params.batch.context(i).request();
                         self.metrics.record_command(backend_id);
                         self.metrics.user_command(self.username());
                         let write_result = {
@@ -1538,32 +1565,21 @@ impl ClientSession {
                             }
                         };
                         if let Err(error) = write_result {
-                            debug!(
-                                client = %self.client_addr,
-                                backend = backend_id.as_index(),
-                                error = %error,
-                                "Unsent upstream window request write failed; retrying unread requests sequentially"
-                            );
-                            #[cfg(target_os = "linux")]
-                            if let Some(cursor) = splice_cursor.take() {
-                                cursor.release_or_drop(&self.buffer_pool);
-                            }
-                            conn.take()
-                                .expect("backend connection is live")
-                                .fail_backend();
-                            drop(requests);
-                            self.execute_pipelineable_commands_with_recorded_request_bytes_from(
-                                AccountedPipelineCommandIndex(i),
-                                PipelineCommandParams {
-                                    router,
-                                    client_writer,
-                                    state,
-                                    batch,
-                                    backend_connection,
-                                },
-                            )
-                            .await?;
-                            return Ok(());
+                            return self
+                                .retry_window_sequentially_from(
+                                    WindowSequentialRetry {
+                                        backend_id,
+                                        start_index: i,
+                                        conn: Some(conn.take().expect("backend connection is live")),
+                                        #[cfg(target_os = "linux")]
+                                        splice_cursor: splice_cursor.take(),
+                                        requests,
+                                        reason: "Unsent upstream window request write failed; retrying unread requests sequentially",
+                                        error: &error,
+                                    },
+                                    params,
+                                )
+                                .await;
                         }
                         if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
                             *sent = true;
@@ -1574,11 +1590,11 @@ impl ClientSession {
                     #[cfg(target_os = "linux")]
                     let (response_conn, active_splice_cursor) = {
                         let mut response_conn = response_conn;
-                        let splice_eligible = state.transfer_mode
+                        let splice_eligible = params.state.transfer_mode
                             == super::PassthroughTransferMode::SpliceLargeBodies
                             && !self.cache.stores_payload_responses()
                             && matches!(
-                                batch.context(i).request().kind(),
+                                params.batch.context(i).request().kind(),
                                 RequestKind::Article | RequestKind::Body
                             )
                             && response_conn.get().as_tcp_stream().is_some()
@@ -1601,26 +1617,20 @@ impl ClientSession {
                                     response_conn.stream_mut(),
                                     &self.buffer_pool,
                                 ) {
-                                    debug!(
-                                        client = %self.client_addr,
-                                        backend = backend_id.as_index(),
-                                        error = %error,
-                                        "Failed to drain splice cursor before buffered response; retrying sequentially"
-                                    );
-                                    response_conn.fail_backend();
-                                    drop(requests);
-                                    self.execute_pipelineable_commands_with_recorded_request_bytes_from(
-                                        AccountedPipelineCommandIndex(i),
-                                        PipelineCommandParams {
-                                            router,
-                                            client_writer,
-                                            state,
-                                            batch,
-                                            backend_connection,
-                                        },
-                                    )
-                                    .await?;
-                                    return Ok(());
+                                    return self
+                                        .retry_window_sequentially_from(
+                                            WindowSequentialRetry {
+                                                backend_id,
+                                                start_index: i,
+                                                conn: Some(response_conn),
+                                                splice_cursor: None,
+                                                requests,
+                                                reason: "Failed to drain splice cursor before buffered response; retrying sequentially",
+                                                error: &error,
+                                            },
+                                            params,
+                                        )
+                                        .await;
                                 }
                             }
                             (response_conn, None)
@@ -1660,15 +1670,15 @@ impl ClientSession {
                         let packed_result = self
                             .forward_packed_window_responses(
                                 response_conn,
-                                client_writer.get_mut(),
+                                params.client_writer.get_mut(),
                                 crate::session::handlers::command_execution::PackedWindowForwardContext {
                                     backend: &first_backend,
-                                    batch,
+                                    batch: params.batch,
                                     start_index: i,
                                     consecutive_sent,
                                     in_flight,
                                     first_availability: &mut first_availability,
-                                    backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                                    backend_to_client_bytes: &mut params.state.backend_to_client_bytes,
                                 },
                             )
                             .await;
@@ -1683,9 +1693,9 @@ impl ClientSession {
                                 has_unflushed_known_missing = false;
                                 for offset in 0..completed_count {
                                     let idx = i + offset;
-                                    let completed_request = batch.context(idx).request();
+                                    let completed_request = params.batch.context(idx).request();
                                     if let Some(meta) = completed_request.response_metadata() {
-                                        state.transfer_mode.observe_passthrough_response(
+                                        params.state.transfer_mode.observe_passthrough_response(
                                             completed_request,
                                             meta.status(),
                                             meta.wire_len().get() as u64,
@@ -1712,25 +1722,21 @@ impl ClientSession {
                                     error,
                                 ),
                             ) => {
-                                debug!(
-                                    client = %self.client_addr,
-                                    backend = backend_id.as_index(),
-                                    error = %error,
-                                    "Upstream window response read failed; retrying unread requests sequentially"
-                                );
-                                drop(requests);
-                                self.execute_pipelineable_commands_with_recorded_request_bytes_from(
-                                    AccountedPipelineCommandIndex(i),
-                                    PipelineCommandParams {
-                                        router,
-                                        client_writer,
-                                        state,
-                                        batch,
-                                        backend_connection,
-                                    },
-                                )
-                                .await?;
-                                return Ok(());
+                                return self
+                                    .retry_window_sequentially_from(
+                                        WindowSequentialRetry {
+                                            backend_id,
+                                            start_index: i,
+                                            conn: None,
+                                            #[cfg(target_os = "linux")]
+                                            splice_cursor: None,
+                                            requests,
+                                            reason: "Upstream window response read failed; retrying unread requests sequentially",
+                                            error: &error,
+                                        },
+                                        params,
+                                    )
+                                    .await;
                             }
                             Err(
                                 crate::session::handlers::command_execution::AlreadySentResponseError::Transfer(
@@ -1758,16 +1764,16 @@ impl ClientSession {
                         let context =
                             crate::session::handlers::command_execution::AlreadySentRequestContext {
                                 backend,
-                                request: batch.request_mut(i),
+                                request: params.batch.request_mut(i),
                                 availability,
-                                backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                                backend_to_client_bytes: &mut params.state.backend_to_client_bytes,
                                 reuse_policy,
                             };
                         #[cfg(target_os = "linux")]
                         let result = if let Some(cursor) = active_splice_cursor {
                             Box::pin(self.forward_spliced_response_for_already_sent_request(
                                 response_conn,
-                                client_writer,
+                                params.client_writer,
                                 cursor,
                                 context,
                             ))
@@ -1775,7 +1781,7 @@ impl ClientSession {
                         } else {
                             self.forward_response_for_already_sent_request(
                                 response_conn,
-                                client_writer.get_mut(),
+                                params.client_writer.get_mut(),
                                 context,
                             )
                             .await
@@ -1785,19 +1791,25 @@ impl ClientSession {
                         let result = self
                             .forward_response_for_already_sent_request(
                                 response_conn,
-                                client_writer.get_mut(),
+                                params.client_writer.get_mut(),
                                 context,
                             )
                             .await;
                         match result {
-                            #[cfg(target_os = "linux")]
-                            Ok((next_conn, next_cursor)) => {
+                            Ok(ok) => {
+                                #[cfg(target_os = "linux")]
+                                let (next_conn, next_cursor) = ok;
+                                #[cfg(not(target_os = "linux"))]
+                                let next_conn = ok;
                                 conn = Some(next_conn);
-                                splice_cursor = next_cursor;
+                                #[cfg(target_os = "linux")]
+                                {
+                                    splice_cursor = next_cursor;
+                                }
                                 has_unflushed_known_missing = false;
-                                let completed_request = batch.context(i).request();
+                                let completed_request = params.batch.context(i).request();
                                 if let Some(meta) = completed_request.response_metadata() {
-                                    state.transfer_mode.observe_passthrough_response(
+                                    params.state.transfer_mode.observe_passthrough_response(
                                         completed_request,
                                         meta.status(),
                                         meta.wire_len().get() as u64,
@@ -1811,41 +1823,26 @@ impl ClientSession {
                                 in_flight -= 1;
                                 (1usize, true)
                             }
-                            #[cfg(not(target_os = "linux"))]
-                            Ok(next_conn) => {
-                                conn = Some(next_conn);
-                                has_unflushed_known_missing = false;
-                                guard
-                                    .take()
-                                    .expect("sent request retains its command guard")
-                                    .complete();
-                                in_flight -= 1;
-                                (1usize, true)
-                            }
                             Err(
                                 crate::session::handlers::command_execution::AlreadySentResponseError::Read(
                                     error,
                                 ),
                             ) => {
-                                debug!(
-                                    client = %self.client_addr,
-                                    backend = backend_id.as_index(),
-                                    error = %error,
-                                    "Upstream window response read failed; retrying unread requests sequentially"
-                                );
-                                drop(requests);
-                                self.execute_pipelineable_commands_with_recorded_request_bytes_from(
-                                    AccountedPipelineCommandIndex(i),
-                                    PipelineCommandParams {
-                                        router,
-                                        client_writer,
-                                        state,
-                                        batch,
-                                        backend_connection,
-                                    },
-                                )
-                                .await?;
-                                return Ok(());
+                                return self
+                                    .retry_window_sequentially_from(
+                                        WindowSequentialRetry {
+                                            backend_id,
+                                            start_index: i,
+                                            conn: None,
+                                            #[cfg(target_os = "linux")]
+                                            splice_cursor: None,
+                                            requests,
+                                            reason: "Upstream window response read failed; retrying unread requests sequentially",
+                                            error: &error,
+                                        },
+                                        params,
+                                    )
+                                    .await;
                             }
                             Err(
                                 crate::session::handlers::command_execution::AlreadySentResponseError::Transfer(
@@ -1872,46 +1869,31 @@ impl ClientSession {
                     &mut requests,
                     i + step,
                     in_flight,
-                    |idx| batch.context(idx).request(),
+                    |idx| params.batch.context(idx).request(),
                     || {
                         self.metrics.record_command(backend_id);
                         self.metrics.user_command(self.username());
                     },
                 )
                 .await;
-                match refill_result {
-                    Ok(new_in_flight) => {
-                        in_flight = new_in_flight;
-                    }
-                    Err(error) => {
-                        debug!(
-                            client = %self.client_addr,
-                            backend = backend_id.as_index(),
-                            error = %error,
-                            "Upstream window refill write failed; retrying unread requests sequentially"
-                        );
-                        #[cfg(target_os = "linux")]
-                        if let Some(cursor) = splice_cursor.take() {
-                            cursor.release_or_drop(&self.buffer_pool);
-                        }
-                        conn.take()
-                            .expect("backend connection is live")
-                            .fail_backend();
-                        drop(requests);
-                        self.execute_pipelineable_commands_with_recorded_request_bytes_from(
-                            AccountedPipelineCommandIndex(i + step),
-                            PipelineCommandParams {
-                                router,
-                                client_writer,
-                                state,
-                                batch,
-                                backend_connection,
+                if let Err(error) = refill_result {
+                    return self
+                        .retry_window_sequentially_from(
+                            WindowSequentialRetry {
+                                backend_id,
+                                start_index: i + step,
+                                conn: Some(conn.take().expect("backend connection is live")),
+                                #[cfg(target_os = "linux")]
+                                splice_cursor: splice_cursor.take(),
+                                requests,
+                                reason: "Upstream window refill write failed; retrying unread requests sequentially",
+                                error: &error,
                             },
+                            params,
                         )
-                        .await?;
-                        return Ok(());
-                    }
+                        .await;
                 }
+                in_flight = refill_result.expect("handled Err above");
             }
             i += step;
         }
@@ -1932,11 +1914,11 @@ impl ClientSession {
             } else if conn.is_borrowed_stateful() {
                 conn.complete_success();
             } else {
-                *backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
+                *params.backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
             }
         }
         if has_unflushed_known_missing {
-            client_writer.get_mut().flush().await?;
+            params.client_writer.get_mut().flush().await?;
         }
         Ok(())
     }

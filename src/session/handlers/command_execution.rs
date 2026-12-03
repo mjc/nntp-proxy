@@ -198,8 +198,17 @@ enum SplicedAttemptResult<'pool> {
 }
 
 #[cfg(target_os = "linux")]
-fn duration_micros_u64(duration: std::time::Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+fn compute_timings(
+    start: std::time::Instant,
+    after_send: std::time::Instant,
+    after_recv: std::time::Instant,
+) -> (u64, u64, u64) {
+    let to_us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    (
+        to_us(after_recv.saturating_duration_since(start)),
+        to_us(after_send.saturating_duration_since(start)),
+        to_us(after_recv.saturating_duration_since(after_send)),
+    )
 }
 
 enum BackendReadAttemptError {
@@ -851,15 +860,11 @@ impl ClientSession {
                 if let (Some(start), Some(after_send), Some(first_read_at)) =
                     (start, after_send, first_read_at)
                 {
-                    self.record_timing_metrics(
-                        backend_id,
-                        duration_micros_u64(first_read_at.saturating_duration_since(start)),
-                        duration_micros_u64(after_send.saturating_duration_since(start)),
-                        duration_micros_u64(first_read_at.saturating_duration_since(after_send)),
-                    );
+                    let (ttfb, send, recv) = compute_timings(start, after_send, first_read_at);
+                    self.record_timing_metrics(backend_id, ttfb, send, recv);
                 }
 
-                self.record_spliced_passthrough_outcome(
+                let metadata = self.record_passthrough_response_completion(
                     backend_id,
                     request,
                     status_code,
@@ -886,25 +891,12 @@ impl ClientSession {
                     conn.fail_client();
                 }
 
-                Ok(Ok(SplicedAttemptResult::Forwarded(
-                    RequestResponseMetadata::new(
-                        status_code,
-                        usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
-                    ),
-                )))
+                Ok(Ok(SplicedAttemptResult::Forwarded(metadata)))
             }
             Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {
-                let timings = match (start, after_send) {
-                    (Some(start), Some(after_send)) => {
-                        let after_recv = std::time::Instant::now();
-                        Some((
-                            duration_micros_u64(after_recv.saturating_duration_since(start)),
-                            duration_micros_u64(after_send.saturating_duration_since(start)),
-                            duration_micros_u64(after_recv.saturating_duration_since(after_send)),
-                        ))
-                    }
-                    _ => None,
-                };
+                let timings = start.zip(after_send).map(|(start, after_send)| {
+                    compute_timings(start, after_send, std::time::Instant::now())
+                });
                 Ok(Ok(SplicedAttemptResult::FallbackAttempt(Box::new(
                     PreparedBackendAttempt { exchange, timings },
                 ))))
@@ -928,14 +920,13 @@ impl ClientSession {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn record_spliced_passthrough_outcome(
+    fn record_passthrough_response_completion(
         &self,
         backend_id: BackendId,
         request: &RequestContext,
         status_code: StatusCode,
         bytes_written: u64,
-    ) {
+    ) -> RequestResponseMetadata {
         let article_request = crate::command::CommandHandler::article_lookup_request(request);
         let cache_action = determine_cache_action_for_request(
             article_request,
@@ -955,6 +946,28 @@ impl ClientSession {
             request.request_wire_len().as_u64(),
             bytes_written,
         );
+        RequestResponseMetadata::new(
+            status_code,
+            usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
+        )
+    }
+
+    fn record_already_sent_passthrough_completion(
+        &self,
+        backend_id: BackendId,
+        request: &mut RequestContext,
+        status_code: StatusCode,
+        bytes_written: u64,
+        backend_to_client_bytes: &mut BackendToClientBytes,
+    ) {
+        let metadata = self.record_passthrough_response_completion(
+            backend_id,
+            request,
+            status_code,
+            bytes_written,
+        );
+        request.record_backend_response(backend_id, metadata);
+        *backend_to_client_bytes = backend_to_client_bytes.add(metadata.wire_len().get());
     }
 
     pub(super) async fn prepare_backend_attempt(
@@ -1768,22 +1781,13 @@ impl ClientSession {
                 bytes_written,
                 ..
             }) => {
-                self.record_spliced_passthrough_outcome(
+                self.record_already_sent_passthrough_completion(
                     backend_id,
                     context.request,
                     status_code,
                     bytes_written,
+                    context.backend_to_client_bytes,
                 );
-                let metadata = RequestResponseMetadata::new(
-                    status_code,
-                    usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
-                );
-                context
-                    .request
-                    .record_backend_response(backend_id, metadata);
-                *context.backend_to_client_bytes = context
-                    .backend_to_client_bytes
-                    .add(metadata.wire_len().get());
                 Ok((conn, Some(cursor)))
             }
             Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => self
@@ -1945,33 +1949,13 @@ impl ClientSession {
                 }
 
                 for (offset, meta) in responses.iter().enumerate() {
-                    let request = batch.request_mut(start_index + offset);
-                    let article_request =
-                        crate::command::CommandHandler::article_lookup_request(request);
-                    let cache_action = determine_cache_action_for_request(
-                        article_request,
-                        meta.status_code,
-                        self.cache.payload_policy(),
-                    );
-                    let write_params = ResponseWriteParams {
-                        request,
-                        article_request,
-                        status_code: meta.status_code,
-                    };
-                    self.apply_cache_action(cache_action, write_params, backend_id, None);
-                    let resp_bytes = meta.wire_len as u64;
-                    self.record_response_metrics(
+                    self.record_already_sent_passthrough_completion(
                         backend_id,
-                        request,
+                        batch.request_mut(start_index + offset),
                         meta.status_code,
-                        request.request_wire_len().as_u64(),
-                        resp_bytes,
+                        meta.wire_len as u64,
+                        backend_to_client_bytes,
                     );
-                    let response_meta =
-                        RequestResponseMetadata::new(meta.status_code, meta.wire_len.into());
-                    request.record_backend_response(backend_id, response_meta);
-                    *backend_to_client_bytes =
-                        backend_to_client_bytes.add(response_meta.wire_len().get());
                 }
 
                 Ok((conn, count))
