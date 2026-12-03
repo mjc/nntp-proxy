@@ -50,6 +50,32 @@ struct CheckoutWaiters {
     notify: Notify,
 }
 
+#[derive(Debug)]
+struct PoolResizeState {
+    /// Current effective max pool size (mirrored atomically to avoid `pool.status()` locks)
+    current_max_size: AtomicUsize,
+    /// Number of active cooldown timers reducing pool size
+    active_cooldowns: AtomicUsize,
+    /// Serializes rare pool resize/close transitions with `current_max_size` updates.
+    lock: std::sync::Mutex<()>,
+}
+
+impl PoolResizeState {
+    const fn new(max_size: usize) -> Self {
+        Self {
+            current_max_size: AtomicUsize::new(max_size),
+            active_cooldowns: AtomicUsize::new(0),
+            lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Connection provider using deadpool for connection pooling
 #[derive(Debug, Clone)]
 pub struct DeadpoolConnectionProvider {
@@ -64,10 +90,8 @@ pub struct DeadpoolConnectionProvider {
     pub health_check_metrics: Arc<HealthCheckMetrics>,
     /// Original max pool size (before any cooldown reductions)
     original_max_size: usize,
-    /// Current effective max pool size (mirrored atomically to avoid `pool.status()` locks)
-    current_max_size: Arc<AtomicUsize>,
-    /// Number of active cooldown timers reducing pool size
-    active_cooldowns: Arc<AtomicUsize>,
+    /// Shared resize/cooldown state for `max_size()` and serialized pool resizing.
+    resize_state: Arc<PoolResizeState>,
     /// Connection replacement cooldown duration (None = disabled)
     replacement_cooldown: Option<std::time::Duration>,
     /// Set once process shutdown begins so teardown doesn't look like backend damage.
@@ -431,8 +455,7 @@ impl DeadpoolConnectionProvider {
             shutdown_tx: None,
             health_check_metrics: Arc::new(HealthCheckMetrics::new()),
             original_max_size: max_size,
-            current_max_size: Arc::new(AtomicUsize::new(max_size)),
-            active_cooldowns: Arc::new(AtomicUsize::new(0)),
+            resize_state: Arc::new(PoolResizeState::new(max_size)),
             replacement_cooldown: None, // Default: no cooldown
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
@@ -521,8 +544,7 @@ impl DeadpoolConnectionProvider {
             shutdown_tx,
             health_check_metrics: metrics,
             original_max_size: max_size,
-            current_max_size: Arc::new(AtomicUsize::new(max_size)),
-            active_cooldowns: Arc::new(AtomicUsize::new(0)),
+            resize_state: Arc::new(PoolResizeState::new(max_size)),
             replacement_cooldown: server.replacement_cooldown,
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
@@ -583,11 +605,21 @@ impl DeadpoolConnectionProvider {
         let pool_result = match futures::poll!(&mut get_fut) {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => {
-                self.checkout_waiters.count.fetch_add(1, Ordering::SeqCst);
-                let _checkout_wait_guard = CheckoutWaitGuard {
-                    waiters: &self.checkout_waiters,
-                };
-                self.checkout_waiters.notify.notify_waiters();
+                // Deadpool counts in-flight `try_create()` callers in `status.waiting`
+                // before `slots.size` increments, so `size + waiting > max_size`
+                // distinguishes true semaphore saturation from non-saturated setup.
+                let status = self.pool.status();
+                let _checkout_wait_guard =
+                    if status.waiting > 0 && status.size + status.waiting > status.max_size {
+                        self.checkout_waiters.count.fetch_add(1, Ordering::SeqCst);
+                        let guard = CheckoutWaitGuard {
+                            waiters: &self.checkout_waiters,
+                        };
+                        self.checkout_waiters.notify.notify_waiters();
+                        Some(guard)
+                    } else {
+                        None
+                    };
                 get_fut.await
             }
         };
@@ -739,7 +771,7 @@ impl DeadpoolConnectionProvider {
         self.stateful_loans.has_owner_waiting_to_reclaim()
     }
 
-    pub(super) fn can_borrow_parked_stateful(&self) -> bool {
+    pub(crate) fn can_borrow_parked_stateful(&self) -> bool {
         let status = self.pool.status();
         !self.pool.is_closed()
             && !self.is_shutting_down.load(Ordering::Acquire)
@@ -760,6 +792,10 @@ impl DeadpoolConnectionProvider {
     ///
     /// Use this to clear potentially stale connections after an idle period.
     pub fn clear_idle_connections(&self) {
+        let _resize_guard = self.resize_state.lock();
+        if self.pool.is_closed() {
+            return;
+        }
         let available = self.pool.status().available;
 
         if available > 0 {
@@ -770,14 +806,16 @@ impl DeadpoolConnectionProvider {
             );
 
             // Calculate target max based on original size minus active cooldowns
-            let cooldowns = self.active_cooldowns.load(Ordering::Acquire);
+            let cooldowns = self.resize_state.active_cooldowns.load(Ordering::Acquire);
             let target_max = self.original_max_size.saturating_sub(cooldowns).max(1);
 
             // Resize to 0 drops all idle connections
             self.pool.resize(0);
             // Resize back to target allows new connections
             self.pool.resize(target_max);
-            self.current_max_size.store(target_max, Ordering::Release);
+            self.resize_state
+                .current_max_size
+                .store(target_max, Ordering::Release);
         }
     }
 
@@ -826,18 +864,37 @@ impl DeadpoolConnectionProvider {
         // (restart, network partition). Continuing to reduce would starve all clients.
         // Better to keep half the pool and let failed connections return errors.
         let max_reduction = self.original_max_size / 2;
-        let current = self.active_cooldowns.load(Ordering::Acquire);
-        if current >= max_reduction {
-            // Already at max reduction — just shut down and drop without further cooldown
-            shutdown_and_drop(conn);
-            return;
-        }
+        let (new_max, cooldowns) = {
+            let _resize_guard = self.resize_state.lock();
+            if self.pool.is_closed() || self.is_shutting_down.load(Ordering::Acquire) {
+                drop(_resize_guard);
+                shutdown_and_drop(conn);
+                return;
+            }
+            let current = self.resize_state.active_cooldowns.load(Ordering::Acquire);
+            if current >= max_reduction {
+                // Already at max reduction — just shut down and drop without further cooldown
+                drop(_resize_guard);
+                shutdown_and_drop(conn);
+                return;
+            }
 
-        // Reduce pool max, THEN drop. `conn` is moved into `resize_then_drop`,
-        // making it a compile error to drop conn before resize.
-        let cooldowns = self.active_cooldowns.fetch_add(1, Ordering::AcqRel) + 1;
-        let new_max = self.original_max_size.saturating_sub(cooldowns).max(1);
-        resize_then_drop(&self.pool, &self.current_max_size, conn, new_max);
+            // Reduce pool max, THEN drop. `conn` is moved into `resize_then_drop`,
+            // making it a compile error to drop conn before resize.
+            let cooldowns = self
+                .resize_state
+                .active_cooldowns
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            let new_max = self.original_max_size.saturating_sub(cooldowns).max(1);
+            resize_then_drop(
+                &self.pool,
+                &self.resize_state.current_max_size,
+                conn,
+                new_max,
+            );
+            (new_max, cooldowns)
+        };
 
         warn!(
             pool = %self.name,
@@ -849,37 +906,43 @@ impl DeadpoolConnectionProvider {
         );
 
         // Schedule restoration with Drop guard to ensure fetch_sub runs
-        let active_cooldowns = self.active_cooldowns.clone();
-        let current_max_size = self.current_max_size.clone();
+        let resize_state = self.resize_state.clone();
         let pool = self.pool.clone();
         let original_max = self.original_max_size;
         let name = self.name.clone();
         tokio::spawn(async move {
             // Drop guard ensures fetch_sub runs even if task is cancelled
             struct CooldownGuard {
-                active_cooldowns: Arc<AtomicUsize>,
-                current_max_size: Arc<AtomicUsize>,
+                resize_state: Arc<PoolResizeState>,
                 pool: Pool,
                 original_max: usize,
                 name: Arc<str>,
             }
             impl Drop for CooldownGuard {
                 fn drop(&mut self) {
-                    let remaining = self.active_cooldowns.fetch_sub(1, Ordering::AcqRel) - 1;
-                    let restored_max = self.original_max.saturating_sub(remaining);
-                    self.pool.resize(restored_max);
-                    self.current_max_size.store(restored_max, Ordering::Release);
-                    debug!(
-                        pool = %self.name,
-                        restored_max_size = restored_max,
-                        remaining_cooldowns = remaining,
-                        "Connection cooldown expired, pool size restored"
-                    );
+                    let _resize_guard = self.resize_state.lock();
+                    let remaining = self
+                        .resize_state
+                        .active_cooldowns
+                        .fetch_sub(1, Ordering::AcqRel)
+                        - 1;
+                    if !self.pool.is_closed() {
+                        let restored_max = self.original_max.saturating_sub(remaining);
+                        self.pool.resize(restored_max);
+                        self.resize_state
+                            .current_max_size
+                            .store(restored_max, Ordering::Release);
+                        debug!(
+                            pool = %self.name,
+                            restored_max_size = restored_max,
+                            remaining_cooldowns = remaining,
+                            "Connection cooldown expired, pool size restored"
+                        );
+                    }
                 }
             }
             let _guard = CooldownGuard {
-                active_cooldowns,
-                current_max_size,
+                resize_state,
                 pool,
                 original_max,
                 name,
@@ -893,7 +956,7 @@ impl DeadpoolConnectionProvider {
     #[must_use]
     #[inline]
     pub fn max_size(&self) -> usize {
-        self.current_max_size.load(Ordering::Acquire)
+        self.resize_state.current_max_size.load(Ordering::Acquire)
     }
 
     /// Get the name/identifier of this connection pool
@@ -1075,7 +1138,13 @@ impl DeadpoolConnectionProvider {
         })
         .await;
 
-        self.pool.close();
+        {
+            let _resize_guard = self.resize_state.lock();
+            self.pool.close();
+            self.resize_state
+                .current_max_size
+                .store(0, Ordering::Release);
+        }
         self.stateful_loans.notify_waiters();
     }
 }
@@ -1781,7 +1850,7 @@ mod tests {
     /// Helper: spawn a mock NNTP server that greets each connection and keeps it alive.
     /// Returns the address to connect to.
     async fn spawn_mock_nntp_server() -> std::net::SocketAddr {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1791,7 +1860,7 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
-                    let mut reader = BufReader::new(read_half);
+                    let mut reader = tokio::io::BufReader::new(read_half);
 
                     let _ = write_half.write_all(b"200 mock\r\n").await;
 
@@ -1850,8 +1919,7 @@ mod tests {
             shutdown_tx: None,
             health_check_metrics: Arc::new(crate::pool::health_check::HealthCheckMetrics::new()),
             original_max_size: max_size,
-            current_max_size: Arc::new(AtomicUsize::new(max_size)),
-            active_cooldowns: Arc::new(AtomicUsize::new(0)),
+            resize_state: Arc::new(PoolResizeState::new(max_size)),
             replacement_cooldown: cooldown,
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
@@ -1885,7 +1953,13 @@ mod tests {
             status.max_size
         );
         assert_eq!(provider.max_size(), max_size - 1);
-        assert_eq!(provider.active_cooldowns.load(Ordering::Acquire), 1);
+        assert_eq!(
+            provider
+                .resize_state
+                .active_cooldowns
+                .load(Ordering::Acquire),
+            1
+        );
     }
 
     /// Verify the cooldown cap: never reduce below half original size
@@ -1928,7 +2002,13 @@ mod tests {
 
         // With cooldown disabled, max_size should NOT be reduced
         assert_eq!(provider.pool.status().max_size, max_size);
-        assert_eq!(provider.active_cooldowns.load(Ordering::Acquire), 0);
+        assert_eq!(
+            provider
+                .resize_state
+                .active_cooldowns
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     /// Verify explicit no-cooldown removal closes a dirty connection without
@@ -1945,7 +2025,13 @@ mod tests {
 
         assert_eq!(provider.pool.status().max_size, max_size);
         assert_eq!(provider.pool.status().size, 0);
-        assert_eq!(provider.active_cooldowns.load(Ordering::Acquire), 0);
+        assert_eq!(
+            provider
+                .resize_state
+                .active_cooldowns
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     /// Verify cooldown restoration after timer expires.
@@ -1965,7 +2051,13 @@ mod tests {
         provider.remove_with_cooldown(conn);
 
         assert_eq!(provider.pool.status().max_size, 3);
-        assert_eq!(provider.active_cooldowns.load(Ordering::Acquire), 1);
+        assert_eq!(
+            provider
+                .resize_state
+                .active_cooldowns
+                .load(Ordering::Acquire),
+            1
+        );
 
         // Wait for the cooldown timer to restore the pool
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1975,7 +2067,13 @@ mod tests {
             max_size,
             "Pool max_size should be restored after cooldown expires"
         );
-        assert_eq!(provider.active_cooldowns.load(Ordering::Acquire), 0);
+        assert_eq!(
+            provider
+                .resize_state
+                .active_cooldowns
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     #[tokio::test]
@@ -1991,7 +2089,13 @@ mod tests {
         provider.remove_with_cooldown(conn);
 
         assert_eq!(provider.pool.status().max_size, max_size);
-        assert_eq!(provider.active_cooldowns.load(Ordering::Acquire), 0);
+        assert_eq!(
+            provider
+                .resize_state
+                .active_cooldowns
+                .load(Ordering::Acquire),
+            0
+        );
         assert!(provider.is_shutting_down.load(Ordering::Acquire));
     }
 
@@ -2121,5 +2225,199 @@ mod tests {
 
         session.reclaim().await.unwrap();
         session.finish(StatefulExitDisposition::RetireClient);
+    }
+
+    #[tokio::test]
+    async fn non_saturated_creation_does_not_notify_checkout_waiters() {
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .max_connections(2)
+            .build()
+            .unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            // Connection 1: handle greeting + setup handshake so checkout #1 succeeds.
+            let (s1, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = s1.into_split();
+            let s1_task = tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(read_half);
+                write_half.write_all(b"200 Ready\r\n").await.unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let cmd = line.trim().to_ascii_uppercase();
+                    if cmd == "COMPRESS DEFLATE" {
+                        let _ = write_half.write_all(b"500 Not supported\r\n").await;
+                    } else if cmd.get(..4) == Some("MODE") {
+                        let _ = write_half.write_all(b"200 Posting allowed\r\n").await;
+                    } else {
+                        let _ = write_half.write_all(b"200 OK\r\n").await;
+                    }
+                    line.clear();
+                }
+            });
+            // Connection 2: withhold greeting so Manager::create() returns Poll::Pending.
+            let (s2, _) = listener.accept().await.unwrap();
+            (s1_task, s2)
+        });
+
+        let held1 = provider.get_pooled_connection().await.unwrap();
+
+        let lease_woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let lease_waker = Waker::from(Arc::clone(&lease_woken));
+        let mut lease_cx = Context::from_waker(&lease_waker);
+        let mut release_notified = Box::pin(provider.idle_lease_release_notified());
+        assert!(matches!(
+            release_notified.as_mut().poll(&mut lease_cx),
+            Poll::Pending
+        ));
+
+        let mut pending_create = Box::pin(provider.get_pooled_connection());
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            pending_create.as_mut().poll(&mut noop_cx),
+            Poll::Pending
+        ));
+        assert!(
+            !provider.has_checkout_waiters(),
+            "non-saturated Manager::create() must not register a checkout waiter"
+        );
+        assert!(
+            !lease_woken.0.load(Ordering::SeqCst),
+            "non-saturated Manager::create() must not evict retained idle leases"
+        );
+
+        // Now saturate the pool (users = 3 > max_size = 2); a saturated caller must notify.
+        let mut saturated_waiter = Box::pin(provider.get_pooled_connection());
+        assert!(matches!(
+            saturated_waiter.as_mut().poll(&mut noop_cx),
+            Poll::Pending
+        ));
+        assert!(
+            provider.has_checkout_waiters(),
+            "saturated checkout must register a checkout waiter"
+        );
+        assert!(
+            lease_woken.0.load(Ordering::SeqCst),
+            "saturated checkout must notify retained idle leases"
+        );
+
+        drop(saturated_waiter);
+        drop(pending_create);
+        drop(held1);
+        let (s1_task, _s2) = accept_task.await.unwrap();
+        s1_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_and_borrow_does_not_wake_uncontended_stateful_until_saturated() {
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 2, None);
+
+        // Hold slot #1 (representing an active/idle uncontended stateful session)
+        // and leave slot #2 idle in deadpool (`available == 1`, `size == 2`).
+        let _stateful_slot = provider.get_pooled_connection().await.unwrap();
+        let idle_slot = provider.pool.get().await.unwrap();
+        drop(idle_slot);
+        assert!(!provider.can_borrow_parked_stateful());
+
+        let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        let mut arrived_notified = Box::pin(provider.stateful_loans().borrower_arrived_notified());
+        assert!(matches!(
+            arrived_notified.as_mut().poll(&mut cx),
+            Poll::Pending
+        ));
+
+        let mut wait_fut = Box::pin(provider.stateful_loans().wait_and_borrow(&provider));
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            wait_fut.as_mut().poll(&mut noop_cx),
+            Poll::Pending
+        ));
+        assert!(
+            !woken.0.load(Ordering::SeqCst),
+            "wait_and_borrow must not wake uncontended stateful sessions while an idle slot exists"
+        );
+
+        // Consuming the last idle slot saturates the pool; StatefulLoanWakeGuard must wake
+        // the uncontended stateful session via borrower_arrived_notify.
+        let _held2 = provider.get_pooled_connection().await.unwrap();
+        assert!(provider.can_borrow_parked_stateful());
+        assert!(
+            woken.0.load(Ordering::SeqCst),
+            "StatefulLoanWakeGuard must wake waiting stateful sessions when pool becomes saturated"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_cooldown_and_clear_keep_current_max_size_consistent() {
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 6, Some(std::time::Duration::from_millis(25)));
+
+        let mut conns = Vec::new();
+        for _ in 0..6 {
+            conns.push(provider.get_pooled_connection().await.unwrap());
+        }
+        let idle = conns.pop().unwrap();
+        drop(idle);
+
+        let handle = tokio::runtime::Handle::current();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for conn in conns.drain(..3) {
+            let p = provider.clone();
+            let b = Arc::clone(&barrier);
+            let h = handle.clone();
+            handles.push(std::thread::spawn(move || {
+                let _enter = h.enter();
+                b.wait();
+                p.remove_with_cooldown(conn);
+            }));
+        }
+        {
+            let p = provider.clone();
+            let b = Arc::clone(&barrier);
+            let h = handle.clone();
+            handles.push(std::thread::spawn(move || {
+                let _enter = h.enter();
+                b.wait();
+                p.clear_idle_connections();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(provider.max_size(), provider.pool.status().max_size);
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(provider.max_size(), 6);
+        assert_eq!(provider.pool.status().max_size, 6);
     }
 }

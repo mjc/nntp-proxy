@@ -4,7 +4,7 @@
 //! negative availability facts: a backend that returned 430 for that article is
 //! skipped until the entry expires.
 
-use super::BackendLease;
+use super::{BackendLease, release_backend_lease};
 
 use crate::cache::ArticleAvailability;
 use crate::router::{BackendSelector, SuppressedBackends};
@@ -122,6 +122,7 @@ impl ClientSession {
                     client_write,
                     io.backend_to_client_bytes,
                     preloaded_cache,
+                    io.backend_connection,
                 )
                 .await?
             {
@@ -195,6 +196,7 @@ impl ClientSession {
                     &entry,
                     request.kind(),
                     msg_id.as_str(),
+                    io.backend_connection,
                 )
                 .await
                 .map_err(|e| SessionError::from(anyhow::Error::from(e)))?
@@ -205,6 +207,7 @@ impl ClientSession {
                 }
             }
             precheck::PrecheckResponse::Direct(response) => {
+                release_backend_lease(io.backend_connection);
                 Self::write_precheck_direct_response(&mut *client_write, response).await?
             }
         };
@@ -346,6 +349,7 @@ impl ClientSession {
                     is_retry_attempt = true;
                 }
                 Ok(BackendAttemptResult::NoRetryableBackend) => {
+                    release_backend_lease(io.backend_connection);
                     let bytes_written = {
                         let client_write = io.client_writer.get_mut();
                         Self::write_backend_error_response(client_write).await?
@@ -384,6 +388,7 @@ impl ClientSession {
             self.client_addr,
             request.message_id_value()
         );
+        release_backend_lease(io.backend_connection);
         {
             let client_write = io.client_writer.get_mut();
             self.send_430_to_client(client_write, io.backend_to_client_bytes)

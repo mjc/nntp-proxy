@@ -3,6 +3,7 @@
 //! Handles serving responses from cache, spawning cache upserts,
 //! and tier-aware cache operations.
 
+use super::{BackendLease, release_backend_lease};
 use crate::cache::ArticleAvailability;
 use crate::cache::ttl::CacheTier;
 use crate::protocol::{
@@ -53,12 +54,14 @@ impl ClientSession {
         };
 
         let cached = self.cache.get_request_message_id(msg_id_for_lookup).await;
+        let mut no_lease = None;
         self.try_serve_from_cached(
             request,
             router,
             client_write,
             backend_to_client_bytes,
             cached,
+            &mut no_lease,
         )
         .await
     }
@@ -70,6 +73,7 @@ impl ClientSession {
         client_write: &mut W,
         backend_to_client_bytes: &mut BackendToClientBytes,
         cached: Option<crate::cache::CachedArticle>,
+        backend_connection: &mut Option<BackendLease>,
     ) -> Result<CacheLookupResult>
     where
         W: AsyncWrite + Unpin,
@@ -131,9 +135,14 @@ impl ClientSession {
         let msg_id_for_write = request
             .message_id()
             .expect("cached request still has message id");
-        let Some(write) =
-            write_cached_article_response(client_write, &cached, request_kind, msg_id_for_write)
-                .await?
+        let Some(write) = write_cached_article_response(
+            client_write,
+            &cached,
+            request_kind,
+            msg_id_for_write,
+            backend_connection,
+        )
+        .await?
         else {
             let status_code = cached.status_code().as_u16();
             debug!(
@@ -275,6 +284,7 @@ pub(super) async fn write_cached_article_response<W>(
     cached: &crate::cache::CachedArticle,
     request_kind: RequestKind,
     message_id: &str,
+    backend_connection: &mut Option<BackendLease>,
 ) -> std::io::Result<Option<CachedResponseWrite>>
 where
     W: AsyncWrite + Unpin,
@@ -282,6 +292,7 @@ where
     let Some(response) = cached.cached_response_for(request_kind, message_id) else {
         return Ok(None);
     };
+    release_backend_lease(backend_connection);
     let wire_len = response.wire_len();
     response.write_to(client_write).await?;
     client_write.flush().await?;

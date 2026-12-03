@@ -1,13 +1,13 @@
 //! Regression tests for per-command backend pool ownership.
 
 use anyhow::Result;
-use nntp_proxy::config::{Cache, Config};
+use nntp_proxy::config::{Cache, Config, Memory};
 use nntp_proxy::{NntpProxy, RoutingMode};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpSocket};
 
 use crate::test_helpers::{
     connect_and_read_greeting, create_test_server_config_with_max_connections,
@@ -313,6 +313,251 @@ async fn per_command_releases_retained_connection_after_idle_timeout() -> Result
     })
     .await
     .map_err(|_| anyhow::anyhow!("retained connection was not released after idle timeout"))?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_command_releases_retained_lease_before_writing_cached_payload() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_port = listener.local_addr()?.port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let cached_backend_requests = Arc::new(AtomicUsize::new(0));
+    let accepts_task = Arc::clone(&accepts);
+    let cached_requests_task = Arc::clone(&cached_backend_requests);
+
+    // 2 MiB body (< 4 MiB capture limit) saturates small TCP socket buffers when client pauses reading.
+    let large_line = "A".repeat(1022) + "\r\n";
+    let large_body = format!(
+        "222 0 <cached@example.com>\r\n{}.\r\n",
+        large_line.repeat(2048)
+    );
+    let large_body_bytes: Arc<[u8]> = Arc::from(large_body.into_bytes());
+
+    let backend_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            accepts_task.fetch_add(1, Ordering::SeqCst);
+            let cached_reqs = Arc::clone(&cached_requests_task);
+            let large_payload = Arc::clone(&large_body_bytes);
+
+            tokio::spawn(async move {
+                if stream
+                    .write_all(b"200 CacheBodyBackend Ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let cmd = line.trim();
+                    let writer = reader.get_mut();
+                    if cmd.eq_ignore_ascii_case("BODY <cached@example.com>") {
+                        cached_reqs.fetch_add(1, Ordering::SeqCst);
+                        if writer.write_all(&large_payload).await.is_err() {
+                            break;
+                        }
+                    } else if cmd.eq_ignore_ascii_case("BODY <miss-1@example.com>") {
+                        if writer
+                            .write_all(b"222 0 <miss-1@example.com> body\r\nmiss-1\r\n.\r\n")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if cmd.eq_ignore_ascii_case("BODY <miss-2@example.com>") {
+                        if writer
+                            .write_all(b"222 0 <miss-2@example.com> body\r\nmiss-2\r\n.\r\n")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if cmd.eq_ignore_ascii_case("QUIT") {
+                        let _ = writer.write_all(b"205 Goodbye\r\n").await;
+                        break;
+                    } else {
+                        let _ = writer.write_all(b"200 OK\r\n").await;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+
+    let config = Config {
+        servers: vec![create_test_server_config_with_max_connections(
+            "127.0.0.1",
+            backend_port,
+            "CacheBodyBackend",
+            1,
+        )],
+        memory: Memory {
+            socket_recv_buffer_size: 4096,
+            socket_send_buffer_size: 4096,
+            ..Default::default()
+        },
+        cache: Some(Cache {
+            store_article_bodies: true,
+            adaptive_precheck: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let provider = proxy.connection_providers()[0].clone();
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+
+    // Warm the payload cache with the large article and wait for the slot to return to idle.
+    let mut warmup = connect_and_read_greeting(proxy_port).await?;
+    warmup.write_all(b"BODY <cached@example.com>\r\n").await?;
+    let mut warmup_buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = warmup.read(&mut tmp).await?;
+        assert!(n > 0, "warmup stream closed before terminator");
+        warmup_buf.extend_from_slice(&tmp[..n]);
+        if warmup_buf.ends_with(b"\r\n.\r\n") {
+            break;
+        }
+    }
+    drop(warmup);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while provider.status_counts().available != 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("backend slot did not return to pool after warmup"))?;
+    let accepts_after_warmup = accepts.load(Ordering::SeqCst);
+
+    // Connect client 1 with a tiny receive buffer so pausing reads stalls the proxy's TCP write.
+    let socket1 = TcpSocket::new_v4()?;
+    socket1.set_recv_buffer_size(4096)?;
+    let mut client1 = socket1
+        .connect(format!("127.0.0.1:{proxy_port}").parse()?)
+        .await?;
+    let _greeting1 =
+        crate::test_helpers::read_line_from_stream(&mut client1, "client1 greeting").await?;
+    let mut client2 = connect_and_read_greeting(proxy_port).await?;
+
+    // Client 1 executes a miss and retains the sole backend connection.
+    client1.write_all(b"BODY <miss-1@example.com>\r\n").await?;
+    let mut miss1_buf = Vec::new();
+    while !miss1_buf.ends_with(b"\r\n.\r\n") {
+        let n = client1.read(&mut tmp).await?;
+        assert!(n > 0, "client1 closed during miss-1");
+        miss1_buf.extend_from_slice(&tmp[..n]);
+    }
+    assert_eq!(provider.status_counts().available, 0);
+    assert_eq!(provider.status_counts().size, 1);
+
+    // Client 1 requests the cached large body and intentionally stops reading so the write blocks.
+    client1.write_all(b"BODY <cached@example.com>\r\n").await?;
+
+    // Retained backend lease must return to the pool immediately before writing the cached body.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while provider.status_counts().available != 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("client1 pinned backend lease across stalled cache-hit write"))?;
+
+    // Client 2 acquires the sole backend slot for a cache miss while client 1's cache write is stalled.
+    client2.write_all(b"BODY <miss-2@example.com>\r\n").await?;
+    let miss2_reply = tokio::time::timeout(Duration::from_millis(500), async {
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n.\r\n") {
+            let n = client2.read(&mut tmp).await?;
+            assert!(n > 0, "client2 closed during miss-2");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("client2 blocked waiting on client1's stalled cache-hit write")
+    })??;
+    assert_eq!(
+        miss2_reply,
+        b"222 0 <miss-2@example.com> body\r\nmiss-2\r\n.\r\n"
+    );
+
+    // Now drain client 1's large cached response and verify full payload delivery and cache hit.
+    let mut cached_buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !cached_buf.ends_with(b"\r\n.\r\n") {
+            let n = client1.read(&mut tmp).await?;
+            assert!(n > 0, "client1 closed before finishing cached response");
+            cached_buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out draining client1 cached response"))??;
+    assert_eq!(cached_buf.len(), warmup_buf.len());
+    assert_eq!(cached_backend_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(accepts.load(Ordering::SeqCst), accepts_after_warmup);
+
+    backend_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn per_command_waiter_releases_retained_lease_immediately() -> Result<()> {
+    let backend = spawn_counting_stat_backend().await?;
+    let config = Config {
+        servers: vec![create_test_server_config_with_max_connections(
+            "127.0.0.1",
+            backend.port,
+            "CountingBackend",
+            1,
+        )],
+        cache: Some(Cache {
+            adaptive_precheck: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let provider = proxy.connection_providers()[0].clone();
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    wait_for_server(&format!("127.0.0.1:{proxy_port}"), 20).await?;
+    let accepts_before = backend.accepts.load(Ordering::SeqCst);
+
+    let mut client1 = connect_and_read_greeting(proxy_port).await?;
+    let mut client2 = connect_and_read_greeting(proxy_port).await?;
+
+    let first = send_command_read_line(&mut client1, "STAT <retained@example.com>").await?;
+    assert!(first.starts_with("223"), "first STAT got {first:?}");
+    assert_eq!(provider.status_counts().size, 1);
+    assert_eq!(
+        provider.status_counts().available,
+        0,
+        "client1 should retain the clean lease idle"
+    );
+
+    let start = std::time::Instant::now();
+    let second = tokio::time::timeout(
+        Duration::from_millis(500),
+        send_command_read_line(&mut client2, "STAT <waiter@example.com>"),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("client2 timed out waiting for retained lease release"))??;
+    let elapsed = start.elapsed();
+
+    assert!(second.starts_with("223"), "second STAT got {second:?}");
+    assert!(
+        elapsed < Duration::from_millis(15),
+        "waiter should wake retained lease immediately without waiting for 20ms idle hold timeout (elapsed: {elapsed:?})"
+    );
+    assert_eq!(backend.stat_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.accepts.load(Ordering::SeqCst), accepts_before + 1);
 
     Ok(())
 }

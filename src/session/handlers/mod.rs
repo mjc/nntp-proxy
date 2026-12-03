@@ -50,6 +50,12 @@ impl BackendLease {
     }
 }
 
+pub(super) fn release_backend_lease(backend_connection: &mut Option<BackendLease>) {
+    if let Some(lease) = backend_connection.take() {
+        lease.complete_success();
+    }
+}
+
 mod article_retry;
 mod cache_operations;
 mod command_execution;

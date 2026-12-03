@@ -651,7 +651,9 @@ impl StatefulLoanRegistry {
             provider,
             notify_next_on_cancel: true,
         };
-        self.borrower_arrived_notify.notify_waiters();
+        if provider.can_borrow_parked_stateful() {
+            self.borrower_arrived_notify.notify_waiters();
+        }
 
         loop {
             let notified = self.borrower_notify.notified();
@@ -1172,6 +1174,10 @@ impl StatefulConnectionSession {
             owner_notify,
             retired_notify,
         }
+    }
+
+    pub(crate) const fn provider(&self) -> &DeadpoolConnectionProvider {
+        &self.provider
     }
 
     pub(crate) fn stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {

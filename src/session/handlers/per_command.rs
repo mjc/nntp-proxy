@@ -8,7 +8,7 @@
 //! - [`command_execution`](super::command_execution): Single-backend command execution and response writing
 //! - [`cache_operations`](super::cache_operations): Cache lookups, upserts, and tier helpers
 
-use super::BackendLease;
+use super::{BackendLease, release_backend_lease};
 
 use crate::protocol::{
     AUTH_REQUIRED_FOR_COMMAND, RequestCacheStatus, RequestContext, RequestKind,
@@ -417,6 +417,9 @@ impl ClientSession {
         } = params;
 
         // Handle QUIT locally
+        if request.kind() == RequestKind::Quit {
+            release_backend_lease(backend_connection);
+        }
         let quit_status = {
             let client_write = client_writer.get_mut();
             common::handle_quit_command(request, &mut *client_write).await?
@@ -433,6 +436,7 @@ impl ClientSession {
 
         match plan {
             ExecutableCommandPlan::InterceptAuth(auth_action) => {
+                release_backend_lease(backend_connection);
                 let result = self
                     .handle_intercept_auth(auth_action.as_borrowed(), client_writer, auth_username)
                     .await?;
@@ -462,26 +466,37 @@ impl ClientSession {
                 )
                 .await
                 .map(|CommandResult::Continue| SingleCommandResult::Continue),
-            ExecutableCommandPlan::RequireAuth => self
-                .handle_require_auth(request, client_writer, backend_to_client_bytes)
-                .await
-                .map(|CommandResult::Continue| SingleCommandResult::Continue),
+            ExecutableCommandPlan::RequireAuth => {
+                release_backend_lease(backend_connection);
+                self.handle_require_auth(request, client_writer, backend_to_client_bytes)
+                    .await
+                    .map(|CommandResult::Continue| SingleCommandResult::Continue)
+            }
             ExecutableCommandPlan::SwitchToStateful => Err(SessionError::Backend(anyhow::anyhow!(
                 "stateful command reached per-command execution after classification"
             ))),
-            ExecutableCommandPlan::Reject(response) => self
-                .handle_rejected_request(request, response, client_writer, backend_to_client_bytes)
+            ExecutableCommandPlan::Reject(response) => {
+                release_backend_lease(backend_connection);
+                self.handle_rejected_request(
+                    request,
+                    response,
+                    client_writer,
+                    backend_to_client_bytes,
+                )
                 .await
-                .map(|CommandResult::Continue| SingleCommandResult::Continue),
-            ExecutableCommandPlan::InterceptCapabilities => self
-                .handle_capabilities_request(
+                .map(|CommandResult::Continue| SingleCommandResult::Continue)
+            }
+            ExecutableCommandPlan::InterceptCapabilities => {
+                release_backend_lease(backend_connection);
+                self.handle_capabilities_request(
                     request,
                     auth_access,
                     client_writer,
                     backend_to_client_bytes,
                 )
                 .await
-                .map(|CommandResult::Continue| SingleCommandResult::Continue),
+                .map(|CommandResult::Continue| SingleCommandResult::Continue)
+            }
         }
     }
 
@@ -709,7 +724,10 @@ impl ClientSession {
         batch: &mut crate::session::handlers::pipeline::RequestBatch,
         backend_connection: &mut BatchBackendConnection,
     ) -> Result<BatchLoopAction, SessionError> {
-        if let Some(action) = self.handle_batch_rejections(batch, client_writer).await? {
+        if let Some(action) = self
+            .handle_batch_rejections(batch, client_writer, backend_connection)
+            .await?
+        {
             return Ok(action);
         }
 
@@ -726,12 +744,14 @@ impl ClientSession {
         &self,
         batch: &crate::session::handlers::pipeline::RequestBatch,
         client_writer: &mut crate::session::ClientWriter,
+        backend_connection: &mut BatchBackendConnection,
     ) -> Result<Option<BatchLoopAction>, SessionError> {
         if batch.is_first_oversized() {
             warn!(
                 "Client {} sent oversized first command, rejecting with 501",
                 self.client_addr
             );
+            backend_connection.complete_success();
             let client_write = client_writer.get_mut();
             client_write
                 .write_all(crate::protocol::COMMAND_TOO_LONG)
@@ -744,6 +764,7 @@ impl ClientSession {
                 "Client {} sent invalid first command, rejecting with 501",
                 self.client_addr
             );
+            backend_connection.complete_success();
             let client_write = client_writer.get_mut();
             client_write
                 .write_all(crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE)
@@ -1124,6 +1145,7 @@ impl ClientSession {
             .await?;
         let routed = match routing {
             ArticleWindowRouting::AllKnownMissing { request_count } => {
+                backend_connection.complete_success();
                 self.write_known_missing_responses_for_entire_window(
                     client_writer,
                     &mut state.backend_to_client_bytes,
@@ -1464,6 +1486,7 @@ impl ClientSession {
                 self.client_addr,
                 batch.trailing_wire_len()
             );
+            backend_connection.complete_success();
             let client_write = client_writer.get_mut();
             client_write
                 .write_all(crate::protocol::COMMAND_TOO_LONG)
@@ -1476,6 +1499,7 @@ impl ClientSession {
                 "Client {} sent invalid trailing command, rejecting",
                 self.client_addr
             );
+            backend_connection.complete_success();
             let client_write = client_writer.get_mut();
             client_write
                 .write_all(crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE)
@@ -1701,5 +1725,68 @@ mod tests {
             size <= 448,
             "BatchBackendConnection grew to {size} bytes; keep guarded connection compact"
         );
+    }
+
+    #[tokio::test]
+    async fn retained_lease_releases_immediately_on_checkout_waiter_with_paused_time() {
+        let (backend_port, _accept_count) = spawn_greeting_server().await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", backend_port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let _ = conn.stream_mut();
+        conn.mark_response_complete();
+        assert_eq!(provider.status_counts().available, 0);
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let (client_stream, server_stream) = tokio::join!(
+            tokio::net::TcpStream::connect(client_addr),
+            client_listener.accept(),
+        );
+        let _client_stream = client_stream.unwrap();
+        let (server_stream, _) = server_stream.unwrap();
+        let (read_half, _write_half) = server_stream.into_split();
+        let mut client_reader = BufReader::new(read_half);
+
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(client_addr),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 1),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .build();
+
+        let mut batch_conn = super::BatchBackendConnection {
+            conn: Some(super::BackendLease::new(BackendId::from_index(0), conn)),
+        };
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let metrics = crate::types::TransferMetrics::zero();
+
+        let holder_fut = session.prepare_retained_lease_for_next_batch(
+            &mut client_reader,
+            metrics,
+            &mut batch_conn,
+        );
+        let waiter_fut = async {
+            tokio::task::yield_now().await;
+            provider.checkout_connection_guard().await.unwrap()
+        };
+
+        let (continue_loop, acquired) = tokio::join!(holder_fut, waiter_fut);
+        assert!(continue_loop);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "waiter notification must release retained lease immediately without advancing 20ms idle timer"
+        );
+        acquired.release();
     }
 }
