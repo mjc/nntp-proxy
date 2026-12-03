@@ -210,11 +210,12 @@ async fn run_active_burst(
 
     while let Some(front) = state.in_flight.pop_front() {
         // Refill at most one extra request per turn when all connections are busy
-        // so pipelining depth fans out evenly across all backend connections.
-        if (state.in_flight.len() + 1) < state.effective_max_window
+        // and level-balanced depth permits stacking onto this connection.
+        let worker_in_flight = state.in_flight_counter.current();
+        if worker_in_flight < state.effective_max_window
             && !ctx.queue.is_shutdown()
-            && ctx.queue.can_busy_worker_pipeline()
-            && let Some(extra) = ctx.queue.try_pop_for_busy_worker()
+            && ctx.queue.can_busy_worker_pipeline(worker_in_flight)
+            && let Some(extra) = ctx.queue.try_pop_for_busy_worker(worker_in_flight)
             && matches_write_failed(write_queued_request(&mut state, &mut conn, extra).await)
         {
             state.in_flight_counter.resolve(1);
@@ -316,8 +317,8 @@ async fn write_initial_requests(
 
     if state.effective_max_window > 1
         && !state.ctx.queue.is_shutdown()
-        && state.ctx.queue.can_busy_worker_pipeline()
-        && let Some(extra) = state.ctx.queue.try_pop_for_busy_worker()
+        && state.ctx.queue.can_busy_worker_pipeline(1)
+        && let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(1)
         && extra.is_client_waiting()
     {
         pending_batch.push(extra);
@@ -395,7 +396,7 @@ async fn write_coalesced_requests(
         });
     }
 
-    if state.in_flight.len() > 1 {
+    if state.in_flight_counter.current() > 1 {
         state.saw_multi_in_flight = true;
     }
 
@@ -409,15 +410,17 @@ async fn read_first_bytes_or_refill(
     let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), &state.ctx.buffer_pool);
 
     while buffer.initialized() == 0 {
-        let can_refill_more = (state.in_flight.len() + 1) < state.effective_max_window
-            && !state.ctx.queue.is_shutdown();
+        let worker_in_flight = state.in_flight_counter.current();
+        let can_refill_more = worker_in_flight < state.effective_max_window
+            && !state.ctx.queue.is_shutdown()
+            && state.ctx.queue.can_accept_depth(worker_in_flight);
 
         if can_refill_more {
             let notified = state.ctx.queue.pipeline_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker() {
+            if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(worker_in_flight) {
                 if matches_write_failed(write_queued_request(state, conn, extra).await) {
                     return FirstReadOutcome::Failed("backend pipeline refill write failed");
                 }

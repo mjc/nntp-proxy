@@ -201,6 +201,12 @@ impl<'a> InFlightCounterGuard<'a> {
     }
 
     #[inline]
+    #[must_use]
+    pub(crate) const fn current(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
     pub(crate) fn add(&mut self, delta: usize) {
         if delta > 0 {
             self.queue.in_flight.fetch_add(delta, Ordering::AcqRel);
@@ -360,21 +366,40 @@ impl BackendQueue {
         Some(req)
     }
 
-    /// Whether a busy worker (`in_flight >= 1`) is allowed to pipeline an
-    /// additional queued request onto its connection.
+    /// Whether the backend's current aggregate in-flight depth allows a worker
+    /// already holding `worker_in_flight` commands to accept another level.
     ///
-    /// Requiring all `max_workers` connections to already be busy ensures work
-    /// fans out across every backend connection before stacking depth >= 2.
+    /// Enforces level-balanced depth spreading: every backend connection fills
+    /// to depth 1 before any stacks depth 2, and every connection reaches
+    /// depth `k` (`in_flight >= max_workers * k`) before any stacks depth `k + 1`.
     #[inline]
     #[must_use]
-    pub(crate) fn can_busy_worker_pipeline(&self) -> bool {
-        self.busy_workers.load(Ordering::Acquire) >= self.max_workers
-            && self.depth.load(Ordering::Acquire) > 0
+    pub(crate) fn can_accept_depth(&self, worker_in_flight: usize) -> bool {
+        if worker_in_flight <= 1 {
+            return true;
+        }
+        self.in_flight.load(Ordering::Acquire) >= self.max_workers.saturating_mul(worker_in_flight)
     }
 
-    /// Pop one additional request for a busy worker if all connections are already busy.
-    pub(crate) fn try_pop_for_busy_worker(&self) -> Option<QueuedPipelineRequest> {
-        if self.busy_workers.load(Ordering::Acquire) < self.max_workers {
+    /// Whether a busy worker holding `worker_in_flight` commands is allowed to
+    /// pipeline an additional queued request onto its connection.
+    #[inline]
+    #[must_use]
+    pub(crate) fn can_busy_worker_pipeline(&self, worker_in_flight: usize) -> bool {
+        self.busy_workers.load(Ordering::Acquire) >= self.max_workers
+            && self.depth.load(Ordering::Acquire) > 0
+            && self.can_accept_depth(worker_in_flight)
+    }
+
+    /// Pop one additional request for a busy worker if all connections are busy
+    /// and the current level-balance threshold permits `worker_in_flight + 1`.
+    pub(crate) fn try_pop_for_busy_worker(
+        &self,
+        worker_in_flight: usize,
+    ) -> Option<QueuedPipelineRequest> {
+        if self.busy_workers.load(Ordering::Acquire) < self.max_workers
+            || !self.can_accept_depth(worker_in_flight)
+        {
             return None;
         }
         let req = self.try_pop()?;
@@ -472,10 +497,49 @@ mod tests {
 
         let _busy1 = queue.enter_busy();
         assert_eq!(queue.busy_workers.load(Ordering::Relaxed), 1);
-        assert!(queue.try_pop_for_busy_worker().is_none());
+        assert!(queue.try_pop_for_busy_worker(1).is_none());
 
         let _busy2 = queue.enter_busy();
-        assert!(queue.try_pop_for_busy_worker().is_some());
+        assert!(queue.try_pop_for_busy_worker(1).is_some());
+    }
+
+    #[tokio::test]
+    async fn busy_worker_does_not_stack_depth_three_before_all_workers_reach_depth_two() {
+        let queue = BackendQueue::new(2, 4, 16);
+        let addr = ClientAddress::new("127.0.0.1:50003".parse().unwrap());
+        let mut rxs = Vec::new();
+        for id in 1..=3 {
+            let (tx, rx) = oneshot::channel();
+            rxs.push(rx);
+            let req = QueuedPipelineRequest::new(dummy_request(id), dummy_writer().await, addr, tx);
+            assert!(matches!(
+                queue.try_enqueue(req),
+                EnqueueOutcome::Enqueued { .. }
+            ));
+        }
+
+        let _busy1 = queue.enter_busy();
+        let _busy2 = queue.enter_busy();
+
+        // Worker 1 has 2 in flight, Worker 2 has 1 in flight (total = 3 < 2 * 2).
+        let mut inflight1 = InFlightCounterGuard::new(&queue);
+        let mut inflight2 = InFlightCounterGuard::new(&queue);
+        inflight1.add(2);
+        inflight2.add(1);
+
+        // Worker 1 (at depth 2) must NOT stack depth 3 while Worker 2 is still at depth 1.
+        assert!(!queue.can_busy_worker_pipeline(2));
+        assert!(queue.try_pop_for_busy_worker(2).is_none());
+
+        // Worker 2 (at depth 1) IS allowed to pop and reach depth 2.
+        assert!(queue.can_busy_worker_pipeline(1));
+        assert!(queue.try_pop_for_busy_worker(1).is_some());
+        inflight2.add(1);
+
+        // Now total in_flight == 4 == max_workers * 2, so depth 3 is unlocked.
+        assert!(queue.can_busy_worker_pipeline(2));
+        assert!(queue.try_pop_for_busy_worker(2).is_some());
+        assert_eq!(rxs.len(), 3);
     }
 
     #[tokio::test]
