@@ -1889,76 +1889,42 @@ impl ClientSession {
                     .await?;
                 Ok((next_conn, 1))
             }
-            backend::PackedWindowReadOutcome::PackedBatch {
-                mut conn,
-                buffer,
-                write_range,
-                leftover_range,
-                responses,
-            } => {
-                let count = responses.len();
-                let reuse_policy = if in_flight > count {
-                    PipelineReusePolicy::MultipleInFlight
-                } else {
-                    PipelineReusePolicy::SingleInFlight
-                };
-                let write_len = write_range.len();
-                let write_result = match client_write.write_all(&buffer[write_range]).await {
-                    Ok(()) => client_write.flush().await,
-                    Err(err) => Err(err),
-                };
-                if let Err(err) = write_result {
-                    let cleanup = if leftover_range.is_empty() {
-                        Ok(())
-                    } else {
-                        conn.stream_mut()
-                            .queue_pooled_pending_bytes_first(buffer, leftover_range)
-                            .map_err(ResponseTransferError::Io)
-                    };
-                    let transfer_err =
-                        ResponseTransferError::from_client_write_after_cleanup(err, cleanup);
-                    if !matches!(
-                        transfer_err,
-                        ResponseTransferError::ClientWriteUnpreserved(_)
-                    ) {
-                        conn.mark_response_complete();
+            backend::PackedWindowReadOutcome::PackedBatch(packed_batch) => {
+                let packed_batch: backend::PackedWindowBatch = packed_batch;
+                let count = packed_batch.len();
+                match packed_batch.write(client_write, in_flight).await {
+                    Ok((conn, responses)) => {
+                        for (offset, meta) in responses.iter().enumerate() {
+                            self.record_already_sent_passthrough_completion(
+                                backend_id,
+                                batch.request_mut(start_index + offset),
+                                meta.status_code,
+                                meta.wire_len as u64,
+                                backend_to_client_bytes,
+                            );
+                        }
+                        Ok((conn, count))
                     }
-                    return Err(self.already_sent_transfer_error(
-                        conn,
-                        backend_id,
-                        batch.context(start_index).request(),
-                        transfer_err,
-                        reuse_policy,
-                    ));
+                    Err(err) => Err(match err {
+                        backend::PackedWindowWriteError::ClientWrite { conn, error, count } => {
+                            let reuse_policy = if in_flight > count {
+                                PipelineReusePolicy::MultipleInFlight
+                            } else {
+                                PipelineReusePolicy::SingleInFlight
+                            };
+                            self.already_sent_transfer_error(
+                                *conn,
+                                backend_id,
+                                batch.context(start_index).request(),
+                                error,
+                                reuse_policy,
+                            )
+                        }
+                        backend::PackedWindowWriteError::SuffixQueueRetired(error) => {
+                            AlreadySentResponseError::Transfer(SessionError::from(error))
+                        }
+                    }),
                 }
-
-                backend::record_packed_window_write_stats(write_len);
-
-                if !leftover_range.is_empty() {
-                    if let Err(err) = conn
-                        .stream_mut()
-                        .queue_pooled_pending_bytes_first(buffer, leftover_range)
-                    {
-                        conn.fail_client();
-                        return Err(AlreadySentResponseError::Transfer(SessionError::Backend(
-                            err,
-                        )));
-                    }
-                } else if count == in_flight {
-                    conn.mark_response_complete();
-                }
-
-                for (offset, meta) in responses.iter().enumerate() {
-                    self.record_already_sent_passthrough_completion(
-                        backend_id,
-                        batch.request_mut(start_index + offset),
-                        meta.status_code,
-                        meta.wire_len as u64,
-                        backend_to_client_bytes,
-                    );
-                }
-
-                Ok((conn, count))
             }
         }
     }

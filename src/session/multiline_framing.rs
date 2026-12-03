@@ -298,25 +298,132 @@ pub(crate) struct PackedWindowResponseMeta {
     pub(crate) wire_len: usize,
 }
 
+/// Complete consecutive 2xx multiline responses framed from one pooled backend
+/// read buffer, together with any unframed trailing bytes still owned by the
+/// framer.
+pub(crate) struct PackedWindowBatch {
+    conn: crate::pool::ConnectionGuard,
+    buffer: crate::pool::PooledBuffer,
+    write_range: Range<usize>,
+    leftover_range: Range<usize>,
+    responses: SmallVec<[PackedWindowResponseMeta; 16]>,
+}
+
+/// Failure while forwarding a [`PackedWindowBatch`] to a client writer.
+pub(crate) enum PackedWindowWriteError {
+    /// Writing or flushing the batch failed; the caller decides pool fate
+    /// using the returned connection guard and packed response count.
+    ClientWrite {
+        conn: Box<crate::pool::ConnectionGuard>,
+        error: crate::session::response_transfer::ResponseTransferError,
+        count: usize,
+    },
+    /// Writing succeeded, but retaining the trailing suffix failed and the
+    /// connection guard was already retired without cooldown.
+    SuffixQueueRetired(crate::session::response_transfer::ResponseTransferError),
+}
+
+impl std::fmt::Debug for PackedWindowWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClientWrite { error, count, .. } => f
+                .debug_struct("ClientWrite")
+                .field("error", error)
+                .field("count", count)
+                .finish_non_exhaustive(),
+            Self::SuffixQueueRetired(error) => {
+                f.debug_tuple("SuffixQueueRetired").field(error).finish()
+            }
+        }
+    }
+}
+
+impl PackedWindowBatch {
+    /// Return the number of complete responses packed into this batch.
+    pub(crate) fn len(&self) -> usize {
+        self.responses.len()
+    }
+
+    /// Write the packed prefix to `writer`, flush it, record write stats, and
+    /// preserve any trailing suffix on the connection.
+    pub(crate) async fn write<W: AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+        in_flight: usize,
+    ) -> Result<
+        (
+            crate::pool::ConnectionGuard,
+            SmallVec<[PackedWindowResponseMeta; 16]>,
+        ),
+        PackedWindowWriteError,
+    > {
+        let Self {
+            mut conn,
+            buffer,
+            write_range,
+            leftover_range,
+            responses,
+        } = self;
+        let count = responses.len();
+        let write_len = write_range.len();
+        let write_result = match writer.write_all(&buffer[write_range]).await {
+            Ok(()) => writer.flush().await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = write_result {
+            let cleanup = if leftover_range.is_empty() {
+                Ok(())
+            } else {
+                conn.stream_mut()
+                    .queue_pooled_pending_bytes_first(buffer, leftover_range)
+                    .map_err(crate::session::response_transfer::ResponseTransferError::Io)
+            };
+            let transfer_err =
+                crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
+                    err, cleanup,
+                );
+            if !matches!(
+                transfer_err,
+                crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(_)
+            ) {
+                conn.mark_response_complete();
+            }
+            return Err(PackedWindowWriteError::ClientWrite {
+                conn: Box::new(conn),
+                error: transfer_err,
+                count,
+            });
+        }
+
+        let mut stats = ResponseWriteStats::default();
+        stats.add_chunk(write_len);
+        stats.record();
+
+        if !leftover_range.is_empty() {
+            if let Err(err) = conn
+                .stream_mut()
+                .queue_pooled_pending_bytes_first(buffer, leftover_range)
+            {
+                conn.fail_client();
+                return Err(PackedWindowWriteError::SuffixQueueRetired(
+                    crate::session::response_transfer::ResponseTransferError::Io(err),
+                ));
+            }
+        } else if count == in_flight {
+            conn.mark_response_complete();
+        }
+
+        Ok((conn, responses))
+    }
+}
+
 #[expect(
     clippy::large_enum_variant,
     reason = "retain inline packed response metadata without allocating"
 )]
 pub(crate) enum PackedWindowReadOutcome<'pool> {
-    PackedBatch {
-        conn: crate::pool::ConnectionGuard,
-        buffer: crate::pool::PooledBuffer,
-        write_range: Range<usize>,
-        leftover_range: Range<usize>,
-        responses: SmallVec<[PackedWindowResponseMeta; 16]>,
-    },
+    PackedBatch(PackedWindowBatch),
     SingleExchange(BackendResponseExchange<'pool>),
-}
-
-pub(crate) fn record_packed_window_write_stats(bytes_written: usize) {
-    let mut stats = ResponseWriteStats::default();
-    stats.add_chunk(bytes_written);
-    stats.record();
 }
 
 /// Read up to `max_count` (capped at 16) consecutive complete 2xx multiline
@@ -382,13 +489,13 @@ where
         }
 
         if responses.len() >= 2 {
-            return Ok(PackedWindowReadOutcome::PackedBatch {
+            return Ok(PackedWindowReadOutcome::PackedBatch(PackedWindowBatch {
                 conn,
                 buffer,
                 write_range: 0..offset,
                 leftover_range: offset..filled,
                 responses,
-            });
+            }));
         }
     }
 
@@ -8106,6 +8213,24 @@ mod tests {
             .unwrap();
     }
 
+    impl PackedWindowBatch {
+        fn write_bytes(&self) -> &[u8] {
+            &self.buffer[self.write_range.clone()]
+        }
+
+        fn leftover_bytes(&self) -> &[u8] {
+            &self.buffer[self.leftover_range.clone()]
+        }
+
+        fn responses(&self) -> &[PackedWindowResponseMeta] {
+            &self.responses
+        }
+
+        fn fail_client(self) {
+            self.conn.fail_client();
+        }
+    }
+
     #[tokio::test]
     async fn read_packed_window_responses_packs_complete_2xx_and_preserves_incomplete_tail() {
         let (port, server) = spawn_packed_test_backend().await;
@@ -8150,34 +8275,27 @@ mod tests {
         .await
         .unwrap();
 
-        let PackedWindowReadOutcome::PackedBatch {
-            conn,
-            buffer,
-            write_range,
-            leftover_range,
-            responses,
-        } = outcome
-        else {
+        let PackedWindowReadOutcome::PackedBatch(batch) = outcome else {
             panic!("expected PackedBatch");
         };
 
-        assert_eq!(responses.len(), 3);
+        assert_eq!(batch.len(), 3);
         assert_eq!(
-            responses[0],
+            batch.responses()[0],
             PackedWindowResponseMeta {
                 status_code: crate::protocol::StatusCode::new(220),
                 wire_len: resp0.len(),
             }
         );
         assert_eq!(
-            responses[1],
+            batch.responses()[1],
             PackedWindowResponseMeta {
                 status_code: crate::protocol::StatusCode::new(220),
                 wire_len: resp1.len(),
             }
         );
         assert_eq!(
-            responses[2],
+            batch.responses()[2],
             PackedWindowResponseMeta {
                 status_code: crate::protocol::StatusCode::new(220),
                 wire_len: resp2.len(),
@@ -8185,10 +8303,10 @@ mod tests {
         );
         let expected_write: Vec<u8> =
             [resp0.as_slice(), resp1.as_slice(), resp2.as_slice()].concat();
-        assert_eq!(&buffer[write_range], expected_write.as_slice());
-        assert_eq!(&buffer[leftover_range], partial3.as_slice());
+        assert_eq!(batch.write_bytes(), expected_write.as_slice());
+        assert_eq!(batch.leftover_bytes(), partial3.as_slice());
 
-        conn.fail_client();
+        batch.fail_client();
         server.abort();
     }
 
@@ -8228,13 +8346,7 @@ mod tests {
         .concat();
         seed_packed_input(&mut conn, &pool, &combined);
 
-        let PackedWindowReadOutcome::PackedBatch {
-            mut conn,
-            buffer,
-            write_range,
-            leftover_range,
-            responses,
-        } = read_packed_window_responses(
+        let PackedWindowReadOutcome::PackedBatch(batch) = read_packed_window_responses(
             conn,
             requests.len(),
             |i| &requests[i],
@@ -8242,24 +8354,27 @@ mod tests {
             crate::types::BackendId::from_index(0),
         )
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PackedBatch before 430");
         };
 
-        assert_eq!(responses.len(), 2);
+        assert_eq!(batch.len(), 2);
         assert_eq!(
-            &buffer[write_range],
+            batch.write_bytes(),
             [resp0.as_slice(), resp1.as_slice()].concat().as_slice()
         );
         assert_eq!(
-            &buffer[leftover_range.clone()],
+            batch.leftover_bytes(),
             [resp2_430.as_slice(), resp3.as_slice()].concat().as_slice()
         );
 
-        conn.stream_mut()
-            .queue_pooled_pending_bytes_first(buffer, leftover_range)
-            .unwrap();
+        let mut batch_out = Vec::new();
+        let (conn, written_meta) = batch.write(&mut batch_out, requests.len()).await.unwrap();
+        assert_eq!(written_meta.len(), 2);
+        assert_eq!(
+            batch_out,
+            [resp0.as_slice(), resp1.as_slice()].concat().as_slice()
+        );
 
         let PackedWindowReadOutcome::SingleExchange(mut exchange_430) =
             read_packed_window_responses(
@@ -8299,6 +8414,99 @@ mod tests {
             .unwrap();
         assert_eq!(out, resp3);
         exchange3.into_connection().complete_success();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn packed_window_batch_write_completes_on_exact_match_and_preserves_suffix_on_write_error()
+     {
+        let (port, server) = spawn_packed_test_backend().await;
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4);
+        let requests: Vec<_> = (0..3)
+            .map(|k| {
+                crate::protocol::RequestContext::parse(
+                    format!("ARTICLE <wr-{k}@example.com>\r\n").as_bytes(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let resp0 = b"220 0 <wr-0@example.com>\r\nBody 0\r\n.\r\n";
+        let resp1 = b"220 0 <wr-1@example.com>\r\nBody 1\r\n.\r\n";
+        let partial2 = b"220 0 <wr-2@example.com>\r\nPartial";
+
+        // Exact batch completion without leftover marks connection reusable.
+        {
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            seed_packed_input(
+                &mut conn,
+                &pool,
+                &[resp0.as_slice(), resp1.as_slice()].concat(),
+            );
+            let PackedWindowReadOutcome::PackedBatch(batch) = read_packed_window_responses(
+                conn,
+                2,
+                |i| &requests[i],
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected PackedBatch");
+            };
+            let mut out = Vec::new();
+            let (conn, responses) = batch.write(&mut out, 2).await.unwrap();
+            assert_eq!(responses.len(), 2);
+            assert_eq!(out, [resp0.as_slice(), resp1.as_slice()].concat());
+            assert!(conn.response_is_complete());
+            conn.complete_success();
+        }
+
+        // Write error preserves trailing suffix on the connection guard.
+        {
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            seed_packed_input(
+                &mut conn,
+                &pool,
+                &[resp0.as_slice(), resp1.as_slice(), partial2.as_slice()].concat(),
+            );
+            let PackedWindowReadOutcome::PackedBatch(batch) = read_packed_window_responses(
+                conn,
+                3,
+                |i| &requests[i],
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected PackedBatch");
+            };
+            let mut writer = FailingWriter;
+            let Err(err) = batch.write(&mut writer, 3).await else {
+                panic!("expected PackedWindowWriteError");
+            };
+            let PackedWindowWriteError::ClientWrite { conn, error, count } = err else {
+                panic!("expected ClientWrite");
+            };
+            assert_eq!(count, 2);
+            assert!(matches!(error, ResponseTransferError::ClientDisconnect(_)));
+            assert!(conn.response_is_complete());
+            assert_eq!(conn.pending_bytes_len(), partial2.len());
+            conn.fail_client();
+        }
+
         server.abort();
     }
 

@@ -26,8 +26,8 @@ pub(crate) use crate::session::multiline_framing::BackendResponseExchange;
 pub(crate) use crate::session::multiline_framing::ClassifiedResponse;
 pub(crate) use crate::session::multiline_framing::Receiving;
 pub(crate) use crate::session::multiline_framing::{
-    PackedWindowReadOutcome, read_exchange_for_already_sent_request, read_packed_window_responses,
-    record_packed_window_write_stats,
+    PackedWindowBatch, PackedWindowReadOutcome, PackedWindowWriteError,
+    read_exchange_for_already_sent_request, read_packed_window_responses,
 };
 
 /// Failure while reading a complete single-line backend reply into caller-owned
