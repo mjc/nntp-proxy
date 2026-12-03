@@ -3,12 +3,14 @@
 //! Bidirectional proxy: each client gets a dedicated backend connection.
 
 use crate::command::{AuthenticationAccess, CommandHandler, CommandPlan, RejectResponse};
+use crate::io_util::write_all_vectored;
 use crate::pool::StatefulExitDisposition;
 use crate::protocol::{RequestContext, RequestKind, RequestRouteClass};
 use crate::session::state::StatefulReadMode;
 use crate::session::{ClientSession, common};
 use crate::types::TransferMetrics;
 use anyhow::Result;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -396,6 +398,7 @@ struct StatefulLoopContext<R, W> {
     client_stream: BufferedClientStream<R>,
     client_write: W,
     command_reader: StatefulCommandReader,
+    backend_write_buf: Vec<u8>,
     state: crate::session::state::SessionLoopState,
     backend_id: crate::types::BackendId,
     quit_state: QuitState,
@@ -406,6 +409,7 @@ struct StatefulLoopContext<R, W> {
 impl<R: tokio::io::AsyncRead, W> StatefulLoopContext<R, W> {
     fn is_idle_for_parking(&self) -> bool {
         self.quit_state == QuitState::Active
+            && self.backend_write_buf.is_empty()
             && !self.state.has_pending_backend_replies()
             && !self.state.has_deferred_replies()
             && !self.state.has_malformed_backend_replies()
@@ -529,20 +533,39 @@ impl ClientSession {
         }
     }
 
-    async fn forward_stateful_request<BW>(
+    fn forward_stateful_request<R, W>(
         request: &RequestContext,
+        ctx: &mut StatefulLoopContext<R, W>,
+    ) {
+        let wire_len = request.request_wire_len().get();
+        let start = ctx.backend_write_buf.len();
+        ctx.backend_write_buf.resize(start + wire_len, 0);
+        let written = request.write_wire_into(&mut ctx.backend_write_buf[start..]);
+        debug_assert_eq!(written, wire_len);
+        ctx.state.mark_backend_request_sent(request.kind());
+    }
+
+    async fn flush_pending_backend_writes<R, W, BW>(
+        ctx: &mut StatefulLoopContext<R, W>,
         backend_write: &mut BW,
-        state: &mut crate::session::state::SessionLoopState,
+        pending_backend_writes: &mut usize,
     ) -> std::result::Result<(), StatefulLoopError>
     where
         BW: tokio::io::AsyncWrite + Unpin,
     {
-        request
-            .write_wire_to(backend_write)
-            .await
-            .map_err(|error| StatefulLoopError::backend(error.into()))?;
-        state.add_client_to_backend(request.request_wire_len().get());
-        state.mark_backend_request_sent(request.kind());
+        if !ctx.backend_write_buf.is_empty() {
+            backend_write
+                .write_all(&ctx.backend_write_buf)
+                .await
+                .map_err(|error| StatefulLoopError::backend(error.into()))?;
+            backend_write
+                .flush()
+                .await
+                .map_err(|error| StatefulLoopError::backend(error.into()))?;
+            ctx.state.add_client_to_backend(ctx.backend_write_buf.len());
+            ctx.backend_write_buf.clear();
+        }
+        *pending_backend_writes = 0;
         Ok(())
     }
 
@@ -683,11 +706,20 @@ impl ClientSession {
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
-        for write in ctx.state.client_writes_for_backend_read(&buffer[..len]) {
-            ctx.client_write
-                .write_all(write.as_ref())
-                .await
-                .map_err(|error| StatefulLoopError::client(error.into()))?;
+        let writes = ctx.state.client_writes_for_backend_read(&buffer[..len]);
+        let mut io_slices: SmallVec<[std::io::IoSlice<'_>; 32]> = writes
+            .iter()
+            .map(|write| std::io::IoSlice::new(write.as_ref()))
+            .collect();
+        write_all_vectored(&mut ctx.client_write, &mut io_slices)
+            .await
+            .map_err(|error| StatefulLoopError::client(error.into()))?;
+        drop(io_slices);
+        ctx.client_write
+            .flush()
+            .await
+            .map_err(|error| StatefulLoopError::client(error.into()))?;
+        for write in writes {
             ctx.state.add_backend_to_client(write.len() as u64);
             if let crate::session::multiline_framing::OrderedClientWrite::Backend {
                 bytes,
@@ -701,10 +733,6 @@ impl ClientSession {
                 );
             }
         }
-        ctx.client_write
-            .flush()
-            .await
-            .map_err(|error| StatefulLoopError::client(error.into()))?;
         self.commit_pending_auth_publication(&mut ctx.state);
         Ok(())
     }
@@ -1081,6 +1109,7 @@ impl ClientSession {
             client_stream: BufferedClientStream::new(client_reader),
             client_write,
             command_reader: StatefulCommandReader::new(),
+            backend_write_buf: Vec::with_capacity(4096),
             state,
             backend_id,
             quit_state: QuitState::Active,
@@ -1176,7 +1205,7 @@ impl ClientSession {
         // commands. Replies are still consumed and ordered by the framer below;
         // this counter only controls when buffered request bytes are flushed.
         let mut pending_backend_writes = if let Some(request) = initial_forward {
-            Self::forward_stateful_request(&request, backend_write, &mut ctx.state).await?;
+            Self::forward_stateful_request(&request, ctx);
             1usize
         } else {
             0usize
@@ -1221,11 +1250,12 @@ impl ClientSession {
 
             if let StatefulReadMode::DrainBackendReplies = ctx.state.read_mode() {
                 if pending_backend_writes != 0 {
-                    backend_write
-                        .flush()
-                        .await
-                        .map_err(|error| StatefulLoopError::backend(error.into()))?;
-                    pending_backend_writes = 0;
+                    Self::flush_pending_backend_writes(
+                        ctx,
+                        backend_write,
+                        &mut pending_backend_writes,
+                    )
+                    .await?;
                 }
                 #[cfg(target_os = "linux")]
                 if can_splice {
@@ -1258,11 +1288,8 @@ impl ClientSession {
             // Flush the buffered window before waiting for more client bytes.
             // A partial next command must not hold already complete requests.
             if pending_backend_writes != 0 && !ctx.has_buffered_newline() {
-                backend_write
-                    .flush()
-                    .await
-                    .map_err(|error| StatefulLoopError::backend(error.into()))?;
-                pending_backend_writes = 0;
+                Self::flush_pending_backend_writes(ctx, backend_write, &mut pending_backend_writes)
+                    .await?;
             }
 
             let loan_target = match parking {
@@ -1299,6 +1326,7 @@ impl ClientSession {
 
             tokio::select! {
                 () = borrower_arrived, if loan_target.is_some() => {
+                    debug_assert!(ctx.backend_write_buf.is_empty());
                     return Ok(ActiveBurstExit::Idle);
                 }
 
@@ -1314,15 +1342,17 @@ impl ClientSession {
                         .await?
                     {
                         NextStatefulCommand::Forward(request) => {
-                            Self::forward_stateful_request(&request, backend_write, &mut ctx.state)
-                                .await?;
+                            Self::forward_stateful_request(&request, ctx);
                             pending_backend_writes = pending_backend_writes.saturating_add(1);
-                            if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH {
-                                backend_write
-                                    .flush()
-                                    .await
-                                    .map_err(|error| StatefulLoopError::backend(error.into()))?;
-                                pending_backend_writes = 0;
+                            if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH
+                                || ctx.backend_write_buf.len() >= 16 * 1024
+                            {
+                                Self::flush_pending_backend_writes(
+                                    ctx,
+                                    backend_write,
+                                    &mut pending_backend_writes,
+                                )
+                                .await?;
                             }
                         }
                         NextStatefulCommand::Handled | NextStatefulCommand::Quit => {}
@@ -1429,6 +1459,7 @@ mod tests {
                 client_stream: super::BufferedClientStream::new(client_reader),
                 client_write,
                 command_reader: super::StatefulCommandReader::new(),
+                backend_write_buf: Vec::with_capacity(4096),
                 state,
                 backend_id,
                 quit_state: super::QuitState::Active,
@@ -3750,6 +3781,7 @@ mod tests {
             client_stream: super::BufferedClientStream::new(BufReader::new(proxy_client_read)),
             client_write: proxy_client_write,
             command_reader: super::StatefulCommandReader::new(),
+            backend_write_buf: Vec::with_capacity(4096),
             state,
             backend_id: BackendId::from_index(0),
             quit_state: super::QuitState::Active,
@@ -3944,5 +3976,340 @@ mod tests {
         fresh.release();
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
         backend.abort();
+    }
+
+    #[derive(Clone)]
+    struct MockVectoredWriter {
+        state: Arc<Mutex<MockVectoredWriterState>>,
+        vectored: bool,
+        max_per_call: usize,
+        return_zero: bool,
+        panic_on_vectored: bool,
+    }
+
+    struct MockVectoredWriterState {
+        written: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+        write_calls: usize,
+        vectored_calls: usize,
+    }
+
+    impl MockVectoredWriter {
+        fn new(vectored: bool, max_per_call: usize) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockVectoredWriterState {
+                    written: Vec::new(),
+                    chunks: Vec::new(),
+                    write_calls: 0,
+                    vectored_calls: 0,
+                })),
+                vectored,
+                max_per_call,
+                return_zero: false,
+                panic_on_vectored: false,
+            }
+        }
+
+        fn snapshot(&self) -> (Vec<u8>, Vec<Vec<u8>>, usize, usize) {
+            let state = self.state.lock().unwrap();
+            (
+                state.written.clone(),
+                state.chunks.clone(),
+                state.write_calls,
+                state.vectored_calls,
+            )
+        }
+    }
+
+    impl super::StatefulClientWrite for MockVectoredWriter {}
+
+    impl AsyncWrite for MockVectoredWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            let mut state = this.state.lock().unwrap();
+            state.write_calls += 1;
+            if this.return_zero {
+                return Poll::Ready(Ok(0));
+            }
+            let take = buf.len().min(this.max_per_call);
+            state.written.extend_from_slice(&buf[..take]);
+            state.chunks.push(buf[..take].to_vec());
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            assert!(
+                !this.panic_on_vectored,
+                "poll_write_vectored should not have been called"
+            );
+            let mut state = this.state.lock().unwrap();
+            state.vectored_calls += 1;
+            if this.return_zero {
+                return Poll::Ready(Ok(0));
+            }
+            let mut remaining = this.max_per_call;
+            let mut total = 0usize;
+            let mut chunk = Vec::new();
+            for slice in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let take = slice.len().min(remaining);
+                state.written.extend_from_slice(&slice[..take]);
+                chunk.extend_from_slice(&slice[..take]);
+                total += take;
+                remaining -= take;
+            }
+            state.chunks.push(chunk);
+            Poll::Ready(Ok(total))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+    }
+
+    #[tokio::test]
+    async fn write_all_vectored_handles_partial_writes_empty_slices_fallbacks_and_write_zero() {
+        use std::io::IoSlice;
+
+        // Partial 3-byte vectored writes across slices including leading/middle/trailing empty slices.
+        let mut writer = MockVectoredWriter::new(true, 3);
+        let mut slices = [
+            IoSlice::new(b""),
+            IoSlice::new(b"hello "),
+            IoSlice::new(b""),
+            IoSlice::new(b"world!"),
+            IoSlice::new(b""),
+        ];
+        super::write_all_vectored(&mut writer, &mut slices)
+            .await
+            .unwrap();
+        let (written, _chunks, write_calls, vectored_calls) = writer.snapshot();
+        assert_eq!(written, b"hello world!");
+        assert_eq!(write_calls, 0);
+        assert_eq!(vectored_calls, 4);
+
+        // WriteZero on Ok(0) from poll_write_vectored.
+        let mut zero_writer = MockVectoredWriter::new(true, 3);
+        zero_writer.return_zero = true;
+        let mut slices = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+        let err = super::write_all_vectored(&mut zero_writer, &mut slices)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+
+        // Non-vectored writer fallback skips empty slices and uses poll_write.
+        let mut non_vectored = MockVectoredWriter::new(false, 2);
+        non_vectored.panic_on_vectored = true;
+        let mut slices = [
+            IoSlice::new(b""),
+            IoSlice::new(b"abc"),
+            IoSlice::new(b""),
+            IoSlice::new(b"defg"),
+            IoSlice::new(b""),
+        ];
+        super::write_all_vectored(&mut non_vectored, &mut slices)
+            .await
+            .unwrap();
+        let (written, _chunks, write_calls, vectored_calls) = non_vectored.snapshot();
+        assert_eq!(written, b"abcdefg");
+        assert!(write_calls >= 2);
+        assert_eq!(vectored_calls, 0);
+
+        // Single-slice fast path uses write_all directly.
+        let mut single_slice = MockVectoredWriter::new(true, 1024);
+        single_slice.panic_on_vectored = true;
+        let mut slices = [IoSlice::new(b"only-one")];
+        super::write_all_vectored(&mut single_slice, &mut slices)
+            .await
+            .unwrap();
+        let (written, _chunks, write_calls, vectored_calls) = single_slice.snapshot();
+        assert_eq!(written, b"only-one");
+        assert_eq!(write_calls, 1);
+        assert_eq!(vectored_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn stateful_coalesces_upstream_writes_and_interleaves_vectored_downstream_replies() {
+        use tokio::io::AsyncReadExt;
+
+        let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let buffer_pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 4);
+        let auth_handler = Arc::new(
+            AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap(),
+        );
+        let metrics = MetricsCollector::new(1);
+        let session = Arc::new(
+            ClientSession::builder(
+                ClientAddress::from(addr),
+                buffer_pool,
+                auth_handler,
+                metrics,
+            )
+            .build(),
+        );
+        let backend_id = BackendId::from_index(0);
+
+        // Authenticate first so subsequent pipelined commands forward directly,
+        // while a pipelined AUTHINFO USER + QUIT are intercepted locally.
+        let mut state = SessionLoopState::new(true);
+        state.mark_authenticated();
+
+        let (mut client_end, proxy_client_read) = tokio::io::duplex(4096);
+        let (mut backend_write_tx, proxy_backend_read) = tokio::io::duplex(4096);
+        let (proxy_backend_read, _) = tokio::io::split(proxy_backend_read);
+
+        let client_writer = MockVectoredWriter::new(true, 4096);
+        let client_writer_probe = client_writer.clone();
+        let backend_writer = MockVectoredWriter::new(true, 4096);
+        let backend_writer_probe = backend_writer.clone();
+
+        let session_for_task = Arc::clone(&session);
+        let proxy = tokio::spawn(async move {
+            session_for_task
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    client_writer,
+                    proxy_backend_read,
+                    backend_writer,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        let batch1 = b"DATE\r\nARTICLE <coalesce@example.com>\r\nAUTHINFO USER alice\r\n";
+        client_end.write_all(batch1).await.unwrap();
+        client_end.flush().await.unwrap();
+
+        // Wait until the coalesced upstream write arrives before sending backend replies.
+        let expected_upstream_1 = b"DATE\r\nARTICLE <coalesce@example.com>\r\n";
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let (written, _, _, _) = backend_writer_probe.snapshot();
+                if written.len() >= expected_upstream_1.len() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for coalesced upstream flush");
+
+        let (upstream_written, upstream_chunks, _, _) = backend_writer_probe.snapshot();
+        assert_eq!(upstream_written, expected_upstream_1);
+        assert_eq!(
+            upstream_chunks,
+            vec![expected_upstream_1.to_vec()],
+            "pipelined forwarded commands before DrainBackendReplies must coalesce into one backend write"
+        );
+
+        // Send both backend replies in a single read so downstream vectored write
+        // interleaves them with the deferred AUTHINFO 381 local reply.
+        let backend_replies_1 =
+            b"111 20261203000000\r\n220 0 <coalesce@example.com>\r\nBody\r\n.\r\n";
+        backend_write_tx.write_all(backend_replies_1).await.unwrap();
+        backend_write_tx.flush().await.unwrap();
+
+        let expected_client_1 =
+            [backend_replies_1.as_slice(), crate::protocol::AUTH_REQUIRED].concat();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let (written, _, _, _) = client_writer_probe.snapshot();
+                if written.len() >= expected_client_1.len() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for vectored downstream write");
+
+        let (downstream_1, chunks_1, write_calls_1, vectored_calls_1) =
+            client_writer_probe.snapshot();
+        assert_eq!(downstream_1, expected_client_1);
+        assert_eq!(write_calls_1, 0);
+        assert_eq!(vectored_calls_1, 1);
+        assert_eq!(chunks_1, vec![expected_client_1.clone()]);
+
+        // Second pipelined batch ending in QUIT flushes DATE upstream before draining,
+        // then writes DATE reply + deferred 205 in one vectored client write.
+        let batch2 = b"DATE\r\nQUIT\r\n";
+        client_end.write_all(batch2).await.unwrap();
+        client_end.flush().await.unwrap();
+
+        let expected_upstream_total = [expected_upstream_1.as_slice(), b"DATE\r\n"].concat();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let (written, _, _, _) = backend_writer_probe.snapshot();
+                if written.len() >= expected_upstream_total.len() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for second upstream flush");
+
+        let backend_reply_2 = b"111 20261203000001\r\n";
+        backend_write_tx.write_all(backend_reply_2).await.unwrap();
+        backend_write_tx.flush().await.unwrap();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), proxy)
+            .await
+            .expect("stateful proxy timed out")
+            .expect("stateful proxy task panicked")
+            .expect("stateful proxy failed");
+        assert_eq!(
+            result.disposition(),
+            super::StatefulExitDisposition::RetireClient
+        );
+
+        let expected_client_2 = [
+            backend_reply_2.as_slice(),
+            crate::protocol::CONNECTION_CLOSING,
+        ]
+        .concat();
+        let expected_client_total =
+            [expected_client_1.as_slice(), expected_client_2.as_slice()].concat();
+        let (downstream_written, downstream_chunks, write_calls, vectored_calls) =
+            client_writer_probe.snapshot();
+        assert_eq!(downstream_written, expected_client_total);
+        assert_eq!(write_calls, 0);
+        assert_eq!(vectored_calls, 2);
+        assert_eq!(
+            downstream_chunks,
+            vec![expected_client_1, expected_client_2]
+        );
+        assert_eq!(
+            result.client_to_backend.as_u64(),
+            expected_upstream_total.len() as u64
+        );
+        assert_eq!(
+            result.backend_to_client.as_u64(),
+            expected_client_total.len() as u64
+        );
+
+        let mut leftover = [0u8; 8];
+        assert_eq!(backend_write_tx.read(&mut leftover).await.unwrap(), 0);
+        drop(client_end);
     }
 }

@@ -306,7 +306,7 @@ pub(crate) struct PackedWindowBatch {
     buffer: crate::pool::PooledBuffer,
     write_range: Range<usize>,
     leftover_range: Range<usize>,
-    responses: SmallVec<[PackedWindowResponseMeta; 16]>,
+    responses: SmallVec<[PackedWindowResponseMeta; 32]>,
 }
 
 /// Failure while forwarding a [`PackedWindowBatch`] to a client writer.
@@ -359,7 +359,7 @@ impl PackedWindowBatch {
     ) -> Result<
         (
             crate::pool::ConnectionGuard,
-            SmallVec<[PackedWindowResponseMeta; 16]>,
+            SmallVec<[PackedWindowResponseMeta; 32]>,
         ),
         PackedWindowWriteError,
     > {
@@ -436,9 +436,10 @@ pub(crate) enum PackedWindowReadOutcome<'pool> {
     SingleExchange(BackendResponseExchange<'pool>),
 }
 
-/// Read up to `max_count` (capped at 16) consecutive complete 2xx multiline
-/// responses already present in one pooled backend read buffer, falling back
-/// to a single-response exchange when fewer than two complete responses fit.
+/// Read up to `max_count` (capped at 32) consecutive complete 2xx multiline
+/// responses present in one pooled backend read buffer (performing at most one
+/// read when a queued leftover is incomplete), falling back to a single-response
+/// exchange when fewer than two complete responses fit.
 pub(crate) async fn read_packed_window_responses<'pool, 'req, F>(
     mut conn: crate::pool::ConnectionGuard,
     max_count: usize,
@@ -450,55 +451,85 @@ where
     F: Fn(usize) -> &'req crate::protocol::RequestContext,
 {
     let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
-    if buffer.initialized() == 0 {
+    let mut did_socket_read = if buffer.initialized() == 0 {
         let n = buffer.read_from(conn.stream_mut()).await?;
         if n == 0 {
             anyhow::bail!("Backend connection closed unexpectedly");
         }
-    }
+        true
+    } else {
+        false
+    };
 
     if max_count >= 2 && !conn.is_borrowed_stateful() {
-        let filled = buffer.initialized();
+        let limit = max_count.min(32);
         let mut offset = 0usize;
-        let mut responses: SmallVec<[PackedWindowResponseMeta; 16]> = SmallVec::new();
-        {
-            let slice = &buffer[..filled];
-            let limit = max_count.min(16);
-            for k in 0..limit {
-                if offset >= filled {
-                    break;
-                }
-                let tail = &slice[offset..];
-                let Some(status_line_end) = status_line_len(tail) else {
-                    break;
-                };
-                let parsed = parse_response_status(tail);
-                let Some(status_code) = parsed.status_code else {
-                    break;
-                };
-                if !status_code.is_success() || !request_at(k).has_response_body(status_code) {
-                    break;
-                }
-                let mut framer = MultilineFramer::default();
-                framer.update(&tail[..status_line_end]);
-                match framer.split_chunk(
-                    &tail[status_line_end..],
-                    PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                ) {
-                    Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
-                        let wire_len = status_line_end + consumed.0;
-                        responses.push(PackedWindowResponseMeta {
-                            status_code,
-                            wire_len,
-                        });
-                        offset += wire_len;
+        let mut responses: SmallVec<[PackedWindowResponseMeta; 32]> = SmallVec::new();
+
+        loop {
+            let filled = buffer.initialized();
+            let mut stopped_on_incomplete = false;
+            {
+                let slice = &buffer[..filled];
+                while responses.len() < limit {
+                    if offset >= filled {
+                        stopped_on_incomplete = true;
+                        break;
                     }
-                    Ok(ChunkProgress::Incomplete) | Err(_) => break,
+                    let tail = &slice[offset..];
+                    let Some(status_line_end) = status_line_len(tail) else {
+                        stopped_on_incomplete = true;
+                        break;
+                    };
+                    let parsed = parse_response_status(tail);
+                    let Some(status_code) = parsed.status_code else {
+                        break;
+                    };
+                    if !status_code.is_success()
+                        || !request_at(responses.len()).has_response_body(status_code)
+                    {
+                        break;
+                    }
+                    let mut framer = MultilineFramer::default();
+                    framer.update(&tail[..status_line_end]);
+                    match framer.split_chunk(
+                        &tail[status_line_end..],
+                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                    ) {
+                        Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
+                            let wire_len = status_line_end + consumed.0;
+                            responses.push(PackedWindowResponseMeta {
+                                status_code,
+                                wire_len,
+                            });
+                            offset += wire_len;
+                        }
+                        Ok(ChunkProgress::Incomplete) => {
+                            stopped_on_incomplete = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
+
+            if responses.is_empty()
+                && stopped_on_incomplete
+                && !did_socket_read
+                && buffer.initialized() < buffer.read_limit()
+            {
+                let n = buffer.read_more(conn.stream_mut()).await?;
+                did_socket_read = true;
+                if n == 0 {
+                    anyhow::bail!("Backend connection closed unexpectedly");
+                }
+                continue;
+            }
+            break;
         }
 
         if responses.len() >= 2 {
+            let filled = buffer.initialized();
             return Ok(PackedWindowReadOutcome::PackedBatch(PackedWindowBatch {
                 conn,
                 buffer,
@@ -8588,7 +8619,8 @@ mod tests {
         let resp0 = b"220 0 <fb-0@example.com>\r\nBody 0\r\n.\r\n";
         let resp1 = b"220 0 <fb-1@example.com>\r\nBody 1\r\n.\r\n";
 
-        // Case 1: Fewer than 2 complete responses fit -> SingleExchange preserves tail.
+        // Case 1: Only 1 complete response is buffered (with a partial second) ->
+        // must immediately return SingleExchange without blocking on a socket read.
         {
             let mut conn = provider
                 .checkout_connection_guard()
@@ -8602,17 +8634,19 @@ mod tests {
                 &[resp0.as_slice(), partial1.as_slice()].concat(),
             );
 
-            let PackedWindowReadOutcome::SingleExchange(mut exchange) =
+            let PackedWindowReadOutcome::SingleExchange(mut exchange) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
                 read_packed_window_responses(
                     conn,
                     2,
                     |i| &requests[i],
                     &pool,
                     crate::types::BackendId::from_index(0),
-                )
-                .await
-                .unwrap()
-            else {
+                ),
+            )
+            .await
+            .expect("single complete queued response must not stall waiting on socket read")
+            .unwrap() else {
                 panic!("single complete response must return SingleExchange");
             };
             let mut out = Vec::new();
@@ -8682,6 +8716,240 @@ mod tests {
 
             parked.reclaim().await.unwrap();
             parked.finish(crate::pool::StatefulExitDisposition::RetireClient);
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_packed_window_responses_reads_once_to_complete_queued_partial_and_pack_batch() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send_rest_tx, send_rest_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let resp0_prefix = b"220 0 <q-0@example.com>\r\nSubject: zero\r\n\r\n";
+        let resp0_suffix = b"Body 0\r\n.\r\n";
+        let resp1 = b"220 0 <q-1@example.com>\r\nBody 1\r\n.\r\n";
+        let resp2 = b"220 0 <q-2@example.com>\r\nBody 2\r\n.\r\n";
+        let socket_tail = [resp0_suffix.as_slice(), resp1.as_slice(), resp2.as_slice()].concat();
+
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            w.write_all(b"200 Ready\r\n").await.unwrap();
+            let mut reader = tokio::io::BufReader::new(r);
+            let mut line = String::new();
+            let mut send_rest_rx = std::pin::pin!(send_rest_rx);
+            loop {
+                tokio::select! {
+                    _ = &mut send_rest_rx => {
+                        w.write_all(&socket_tail).await.unwrap();
+                        w.flush().await.unwrap();
+                        break;
+                    }
+                    read_res = reader.read_line(&mut line) => {
+                        if read_res.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(req) = crate::protocol::RequestContext::parse(line.as_bytes()) {
+                            match req.kind() {
+                                crate::protocol::RequestKind::Compress => {
+                                    let _ = w.write_all(b"500 Not supported\r\n").await;
+                                }
+                                crate::protocol::RequestKind::Mode => {
+                                    let _ = w.write_all(b"200 Posting allowed\r\n").await;
+                                }
+                                crate::protocol::RequestKind::Date => {
+                                    let _ = w.write_all(b"111 20261202000000\r\n").await;
+                                }
+                                _ => {}
+                            }
+                        }
+                        line.clear();
+                    }
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4);
+        let requests: Vec<_> = (0..3)
+            .map(|k| {
+                crate::protocol::RequestContext::parse(
+                    format!("ARTICLE <q-{k}@example.com>\r\n").as_bytes(),
+                )
+                .unwrap()
+            })
+            .collect();
+
+        seed_packed_input(&mut conn, &pool, resp0_prefix);
+        send_rest_tx.send(()).unwrap();
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_packed_window_responses(
+                conn,
+                requests.len(),
+                |i| &requests[i],
+                &pool,
+                crate::types::BackendId::from_index(0),
+            ),
+        )
+        .await
+        .expect("timed out reading remainder of queued partial response")
+        .unwrap();
+
+        let PackedWindowReadOutcome::PackedBatch(batch) = outcome else {
+            panic!("expected PackedBatch after completing queued partial response");
+        };
+        assert_eq!(batch.len(), 3);
+        let expected_resp0 = [resp0_prefix.as_slice(), resp0_suffix.as_slice()].concat();
+        assert_eq!(
+            batch.responses()[0],
+            PackedWindowResponseMeta {
+                status_code: crate::protocol::StatusCode::new(220),
+                wire_len: expected_resp0.len(),
+            }
+        );
+        assert_eq!(
+            batch.responses()[1],
+            PackedWindowResponseMeta {
+                status_code: crate::protocol::StatusCode::new(220),
+                wire_len: resp1.len(),
+            }
+        );
+        assert_eq!(
+            batch.responses()[2],
+            PackedWindowResponseMeta {
+                status_code: crate::protocol::StatusCode::new(220),
+                wire_len: resp2.len(),
+            }
+        );
+        assert_eq!(
+            batch.write_bytes(),
+            [
+                expected_resp0.as_slice(),
+                resp1.as_slice(),
+                resp2.as_slice(),
+            ]
+            .concat()
+            .as_slice()
+        );
+        assert!(batch.leftover_bytes().is_empty());
+
+        batch.fail_client();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_packed_window_responses_does_not_read_socket_for_queued_430_or_single_line() {
+        let (port, server) = spawn_packed_test_backend().await;
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(2)
+            .build()
+            .unwrap();
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4);
+
+        // Case 1: Queued complete 430 response must return SingleExchange immediately
+        // without blocking on a socket read.
+        {
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let requests: Vec<_> = (0..3)
+                .map(|k| {
+                    crate::protocol::RequestContext::parse(
+                        format!("ARTICLE <nr-430-{k}@example.com>\r\n").as_bytes(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let resp_430 = b"430 No such article\r\n";
+            seed_packed_input(&mut conn, &pool, resp_430);
+
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                read_packed_window_responses(
+                    conn,
+                    requests.len(),
+                    |i| &requests[i],
+                    &pool,
+                    crate::types::BackendId::from_index(0),
+                ),
+            )
+            .await
+            .expect("queued 430 must not stall waiting on socket read")
+            .unwrap();
+
+            let PackedWindowReadOutcome::SingleExchange(mut exchange) = outcome else {
+                panic!("queued 430 must fall back to SingleExchange");
+            };
+            assert_eq!(
+                exchange.status_code(),
+                Some(crate::protocol::StatusCode::new(430))
+            );
+            exchange.receiving().unwrap().observe().await.unwrap();
+            exchange.into_connection().complete_success();
+        }
+
+        // Case 2: Queued complete single-line 2xx (STAT -> 223) must return SingleExchange
+        // immediately without blocking on a socket read.
+        {
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let requests = [
+                crate::protocol::RequestContext::parse(b"STAT <nr-stat@example.com>\r\n").unwrap(),
+                crate::protocol::RequestContext::parse(b"ARTICLE <nr-art@example.com>\r\n")
+                    .unwrap(),
+            ];
+            let resp_223 = b"223 0 <nr-stat@example.com>\r\n";
+            seed_packed_input(&mut conn, &pool, resp_223);
+
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                read_packed_window_responses(
+                    conn,
+                    requests.len(),
+                    |i| &requests[i],
+                    &pool,
+                    crate::types::BackendId::from_index(0),
+                ),
+            )
+            .await
+            .expect("queued single-line 223 must not stall waiting on socket read")
+            .unwrap();
+
+            let PackedWindowReadOutcome::SingleExchange(mut exchange) = outcome else {
+                panic!("queued single-line response must fall back to SingleExchange");
+            };
+            assert_eq!(
+                exchange.status_code(),
+                Some(crate::protocol::StatusCode::new(223))
+            );
+            let mut out = Vec::new();
+            exchange.receiving().unwrap().write(&mut out).await.unwrap();
+            assert_eq!(out, resp_223);
+            exchange.into_connection().complete_success();
         }
 
         server.abort();

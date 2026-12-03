@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
-use std::future::poll_fn;
 use std::io::{Error, ErrorKind, IoSlice};
 use std::path::Path;
-use std::pin::Pin;
+use tokio::io::AsyncWriteExt;
 
 pub async fn write_all_vectored<W>(
     writer: &mut W,
@@ -11,14 +10,41 @@ pub async fn write_all_vectored<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    if slices.is_empty() {
+        return Ok(());
+    }
+    if slices.len() == 1 {
+        return writer.write_all(&slices[0]).await;
+    }
+    if !writer.is_write_vectored() {
+        for slice in slices.iter() {
+            if !slice.is_empty() {
+                writer.write_all(slice).await?;
+            }
+        }
+        return Ok(());
+    }
+
     let mut remaining = slices;
     while !remaining.is_empty() {
-        let written =
-            poll_fn(|cx| Pin::new(&mut *writer).poll_write_vectored(cx, remaining)).await?;
-        if written == 0 {
-            return Err(Error::new(ErrorKind::WriteZero, "failed to write buffers"));
+        while let Some(first) = remaining.first() {
+            if first.is_empty() {
+                remaining = &mut remaining[1..];
+            } else {
+                break;
+            }
         }
-        IoSlice::advance_slices(&mut remaining, written);
+        if remaining.is_empty() {
+            break;
+        }
+        match writer.write_vectored(remaining).await {
+            Ok(0) => {
+                return Err(Error::new(ErrorKind::WriteZero, "failed to write buffers"));
+            }
+            Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
 
     Ok(())
