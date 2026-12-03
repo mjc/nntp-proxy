@@ -214,6 +214,26 @@ fn restore_current_thread_affinity(affinity: &rustix::thread::CpuSet) {
     }
 }
 
+/// Build the affinity mask for Tokio blocking-pool threads by excluding pinned
+/// worker cores when at least one spare CPU remains in `inherited`.
+#[cfg(target_os = "linux")]
+fn blocking_thread_affinity(
+    inherited: &rustix::thread::CpuSet,
+    pinned_worker_cores: &[usize],
+) -> rustix::thread::CpuSet {
+    let mut reduced = rustix::thread::CpuSet::new();
+    let mut has_remaining = false;
+
+    for core in 0..rustix::thread::CpuSet::MAX_CPU {
+        if inherited.is_set(core) && !pinned_worker_cores.contains(&core) {
+            reduced.set(core);
+            has_remaining = true;
+        }
+    }
+
+    if has_remaining { reduced } else { *inherited }
+}
+
 /// Select the pinned core only for async worker slots (`0..worker_threads`).
 #[cfg(target_os = "linux")]
 fn worker_cpu_core_for_index(
@@ -240,10 +260,12 @@ fn configure_worker_cpu_pinning(builder: &mut tokio::runtime::Builder, worker_th
     let next_worker = Arc::new(AtomicUsize::new(0));
 
     // Blocking-pool threads spawned by a pinned worker inherit that worker's
-    // single-CPU mask on Linux clone(); restore the runtime's inherited mask first.
-    if let Some(affinity) = inherited_affinity {
+    // single-CPU mask on Linux clone(); restore a mask that excludes pinned
+    // worker cores whenever spare CPUs exist in the inherited mask.
+    if let Some(inherited) = inherited_affinity {
+        let blocking_affinity = blocking_thread_affinity(&inherited, &cores);
         builder.on_thread_start(move || {
-            restore_current_thread_affinity(&affinity);
+            restore_current_thread_affinity(&blocking_affinity);
         });
     }
 
@@ -1375,6 +1397,34 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn test_blocking_thread_affinity_excludes_pinned_cores_when_spare_cpus_exist() {
+        let mut inherited = rustix::thread::CpuSet::new();
+        for core in 0..=3 {
+            inherited.set(core);
+        }
+
+        let blocking = blocking_thread_affinity(&inherited, &[0, 1]);
+        assert!(!blocking.is_set(0));
+        assert!(!blocking.is_set(1));
+        assert!(blocking.is_set(2));
+        assert!(blocking.is_set(3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_blocking_thread_affinity_falls_back_when_no_spare_cpus() {
+        let mut inherited = rustix::thread::CpuSet::new();
+        inherited.set(0);
+        inherited.set(1);
+
+        assert_eq!(blocking_thread_affinity(&inherited, &[0, 1]), inherited);
+
+        let empty = rustix::thread::CpuSet::new();
+        assert_eq!(blocking_thread_affinity(&empty, &[0]), empty);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_build_runtime_single_threaded_preserves_multi_cpu_affinity() {
         use rustix::thread::{gettid, sched_getaffinity};
 
@@ -1389,10 +1439,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_build_runtime_multi_threaded_blocking_thread_keeps_inherited_affinity() {
+    fn test_build_runtime_multi_threaded_blocking_thread_affinity() {
         use rustix::thread::{gettid, sched_getaffinity};
 
         let initial_affinity = sched_getaffinity(None).unwrap();
+        let pinned_cores = cpu_cores_from_affinity(&initial_affinity, 2);
+        let expected_blocking_affinity = blocking_thread_affinity(&initial_affinity, &pinned_cores);
+
         let rt = RuntimeConfig::from_args(Some(ThreadCount::new(2).unwrap()))
             .build_runtime()
             .unwrap();
@@ -1409,6 +1462,7 @@ mod tests {
                     .await
                     .unwrap();
             let blocking_from_worker = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 tokio::task::spawn_blocking(|| sched_getaffinity(Some(gettid())).unwrap())
                     .await
                     .unwrap()
@@ -1421,10 +1475,20 @@ mod tests {
 
         assert!(matches!(
             single_thread_affinity_plan(&worker_affinity),
-            SingleThreadAffinityPlan::PinToCore(_)
+            SingleThreadAffinityPlan::PinToCore(core) if pinned_cores.contains(&core)
         ));
-        assert_eq!(blocking_from_caller, initial_affinity);
-        assert_eq!(blocking_from_worker, initial_affinity);
+        assert_eq!(blocking_from_caller, expected_blocking_affinity);
+        assert_eq!(blocking_from_worker, expected_blocking_affinity);
+
+        if let SingleThreadAffinityPlan::PreserveMultiCpu { allowed_cpus } =
+            single_thread_affinity_plan(&initial_affinity)
+            && allowed_cpus > pinned_cores.len()
+        {
+            for &core in &pinned_cores {
+                assert!(!blocking_from_caller.is_set(core));
+                assert!(!blocking_from_worker.is_set(core));
+            }
+        }
     }
 
     // Edge case tests

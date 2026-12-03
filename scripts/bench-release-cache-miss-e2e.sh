@@ -307,9 +307,9 @@ expand_cpu_list() {
 
         local -a candidates=()
         if [[ "$part" =~ ^([0-9]+)-([0-9]+)(:([0-9]+))?$ ]]; then
-            local start="${BASH_REMATCH[1]}"
-            local end="${BASH_REMATCH[2]}"
-            local step="${BASH_REMATCH[4]:-1}"
+            local start=$((10#${BASH_REMATCH[1]}))
+            local end=$((10#${BASH_REMATCH[2]}))
+            local step=$((10#${BASH_REMATCH[4]:-1}))
             if [ "$step" -le 0 ]; then
                 echo "Invalid CPU range step '$step' in '$cpu_list'" >&2
                 return 1
@@ -324,7 +324,7 @@ expand_cpu_list() {
                 done
             fi
         elif [[ "$part" =~ ^[0-9]+$ ]]; then
-            candidates+=("$part")
+            candidates+=("$((10#$part))")
         else
             echo "Invalid CPU list entry '$part' in '$cpu_list'" >&2
             return 1
