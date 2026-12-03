@@ -184,6 +184,24 @@ impl PreparedBackendAttempt<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
+enum SplicedDirectOutcome<'pool> {
+    AlreadyForwarded(RequestResponseMetadata),
+    FallbackAttempt(Box<PreparedBackendAttempt<'pool>>),
+    BackendUnavailable,
+}
+
+#[cfg(target_os = "linux")]
+enum SplicedAttemptResult<'pool> {
+    Forwarded(RequestResponseMetadata),
+    FallbackAttempt(Box<PreparedBackendAttempt<'pool>>),
+}
+
+#[cfg(target_os = "linux")]
+fn duration_micros_u64(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 enum BackendReadAttemptError {
     Backend(anyhow::Error),
 }
@@ -292,6 +310,7 @@ impl ClientSession {
     ///
     /// If the pooled connection is stale (connection error), automatically retries
     /// with a fresh connection before returning an error.
+    #[cfg(test)]
     pub(super) async fn try_backend_for_article(
         &self,
         router: &Arc<BackendSelector>,
@@ -299,6 +318,26 @@ impl ClientSession {
         client_writer: &mut crate::session::ClientWriter,
         state: &mut ArticleAttemptState<'_>,
         is_retry_attempt: bool,
+    ) -> Result<BackendAttemptResult, SessionError> {
+        self.try_backend_for_article_with_transfer_mode(
+            router,
+            request,
+            client_writer,
+            state,
+            is_retry_attempt,
+            super::PassthroughTransferMode::Buffered,
+        )
+        .await
+    }
+
+    pub(super) async fn try_backend_for_article_with_transfer_mode(
+        &self,
+        router: &Arc<BackendSelector>,
+        request: &mut RequestContext,
+        client_writer: &mut crate::session::ClientWriter,
+        state: &mut ArticleAttemptState<'_>,
+        is_retry_attempt: bool,
+        transfer_mode: super::PassthroughTransferMode,
     ) -> Result<BackendAttemptResult, SessionError> {
         let route_request = crate::router::RouteRequest::new(self.client_id)
             .with_availability(state.availability)
@@ -345,11 +384,50 @@ impl ClientSession {
             return Ok(BackendAttemptResult::BackendUnavailable);
         };
 
-        let Some(attempt) = self
+        #[cfg(target_os = "linux")]
+        let attempt = if transfer_mode == super::PassthroughTransferMode::SpliceLargeBodies
+            && !self.cache.stores_payload_responses()
+            && matches!(request.kind(), RequestKind::Article | RequestKind::Body)
+            && !Self::should_use_stat_missing_probe(provider, request, is_retry_attempt)
+        {
+            match Box::pin(self.try_spliced_backend_for_article(
+                provider,
+                &backend,
+                request,
+                client_writer,
+                state,
+            ))
+            .await?
+            {
+                SplicedDirectOutcome::AlreadyForwarded(response) => {
+                    guard.complete();
+                    request.record_backend_response(backend_id, response);
+                    return Ok(BackendAttemptResult::Success);
+                }
+                SplicedDirectOutcome::FallbackAttempt(attempt) => *attempt,
+                SplicedDirectOutcome::BackendUnavailable => {
+                    return Ok(BackendAttemptResult::BackendUnavailable);
+                }
+            }
+        } else if let Some(attempt) = self
             .prepare_backend_attempt(provider, &backend, request, state, is_retry_attempt)
             .await?
-        else {
+        {
+            attempt
+        } else {
             return Ok(BackendAttemptResult::BackendUnavailable);
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let attempt = {
+            let _ = transfer_mode;
+            let Some(attempt) = self
+                .prepare_backend_attempt(provider, &backend, request, state, is_retry_attempt)
+                .await?
+            else {
+                return Ok(BackendAttemptResult::BackendUnavailable);
+            };
+            attempt
         };
 
         let status_code = attempt.status_code();
@@ -637,6 +715,230 @@ impl ClientSession {
             Some(backend_connection),
         )
         .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn try_spliced_backend_for_article(
+        &self,
+        provider: &crate::pool::DeadpoolConnectionProvider,
+        backend: &ArticleBackend,
+        request: &RequestContext,
+        client_writer: &mut crate::session::ClientWriter,
+        state: &mut ArticleAttemptState<'_>,
+    ) -> Result<SplicedDirectOutcome<'_>, SessionError> {
+        let backend_id = backend.backend_id();
+        let request_wire_len = request.request_wire_len().get();
+        let client_tcp = client_writer.as_tcp_stream();
+
+        let retry_result = retry_once!(
+            self.execute_spliced_backend_attempt(
+                provider,
+                backend,
+                request,
+                client_tcp,
+                state.backend_connection,
+            )
+            .await,
+            client = self.client_addr,
+            backend = backend_id.as_index()
+        );
+
+        let outcome = match retry_result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                state.unavailable_backends.suppress(backend_id);
+                debug!(
+                    client = %self.client_addr,
+                    backend = backend_id.as_index(),
+                    unavailable_backends = format_args!("{:08b}", state.unavailable_backends.bits()),
+                    command_verb = ?request.verb(),
+                    msg_id = ?request.message_id_value(),
+                    error = %err,
+                    "Spliced backend attempt failed before client delivery; suppressing backend"
+                );
+                return Ok(SplicedDirectOutcome::BackendUnavailable);
+            }
+        };
+
+        *state.client_to_backend_bytes = state.client_to_backend_bytes.add(request_wire_len);
+        match outcome {
+            Ok(SplicedAttemptResult::Forwarded(response)) => {
+                Ok(SplicedDirectOutcome::AlreadyForwarded(response))
+            }
+            Ok(SplicedAttemptResult::FallbackAttempt(attempt)) => {
+                Ok(SplicedDirectOutcome::FallbackAttempt(attempt))
+            }
+            Err(error) => {
+                if !matches!(error, SessionError::ClientDisconnect(_)) {
+                    state.unavailable_backends.suppress(backend_id);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn execute_spliced_backend_attempt(
+        &self,
+        provider: &crate::pool::DeadpoolConnectionProvider,
+        backend: &ArticleBackend,
+        request: &RequestContext,
+        client_tcp: &tokio::net::TcpStream,
+        backend_connection: &mut Option<BackendLease>,
+    ) -> Result<Result<SplicedAttemptResult<'_>, SessionError>> {
+        use crate::session::multiline_framing::{
+            SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome,
+            SplicedForwardRequest, forward_spliced_passthrough_response,
+        };
+
+        let backend_id = backend.backend_id();
+        let mut conn = self
+            .checkout_direct_backend_connection(provider, backend_id, request, backend_connection)
+            .await?;
+
+        let splice_pipe = if conn.get().as_tcp_stream().is_some() && !conn.has_pending_bytes() {
+            self.buffer_pool.acquire_splice_pipe()
+        } else {
+            None
+        };
+        let Some(pipe) = splice_pipe else {
+            let attempt = self
+                .execute_and_read_response(conn, backend, request)
+                .await
+                .map_err(|BackendReadAttemptError::Backend(e)| e)?;
+            return Ok(Ok(SplicedAttemptResult::FallbackAttempt(Box::new(attempt))));
+        };
+
+        let sample_timing = should_sample_backend_timing();
+        let start = sample_timing.then(std::time::Instant::now);
+        self.metrics.record_command(backend_id);
+        self.metrics.user_command(self.username());
+
+        if let Err(error) = request.send_to(conn.stream_mut()).await {
+            self.buffer_pool.release_splice_pipe(pipe);
+            conn.fail_backend();
+            return Err(error.into());
+        }
+        let after_send = start.map(|_| std::time::Instant::now());
+
+        let cursor = SplicedBackendCursor::new(pipe, self.buffer_pool.acquire());
+        match forward_spliced_passthrough_response(SplicedForwardRequest {
+            conn,
+            client_tcp,
+            request,
+            pool: &self.buffer_pool,
+            backend_id,
+            cursor,
+        })
+        .await
+        {
+            Ok(SplicedForwardOutcome::Forwarded {
+                mut conn,
+                cursor,
+                status_code,
+                bytes_written,
+                ..
+            }) => {
+                if let (Some(start), Some(after_send)) = (start, after_send) {
+                    let after_recv = std::time::Instant::now();
+                    self.record_timing_metrics(
+                        backend_id,
+                        duration_micros_u64(after_recv.saturating_duration_since(start)),
+                        duration_micros_u64(after_send.saturating_duration_since(start)),
+                        duration_micros_u64(after_recv.saturating_duration_since(after_send)),
+                    );
+                }
+
+                let drain_ok = if cursor.is_empty() {
+                    cursor.release_or_drop(&self.buffer_pool);
+                    true
+                } else {
+                    cursor
+                        .drain_into_pending(conn.stream_mut(), &self.buffer_pool)
+                        .is_ok()
+                };
+
+                self.record_spliced_passthrough_outcome(
+                    backend_id,
+                    request,
+                    status_code,
+                    bytes_written,
+                );
+                if drain_ok {
+                    self.release_or_reuse_connection(
+                        conn,
+                        backend_id,
+                        request,
+                        Some(backend_connection),
+                    );
+                } else {
+                    conn.fail_client();
+                }
+
+                Ok(Ok(SplicedAttemptResult::Forwarded(
+                    RequestResponseMetadata::new(
+                        status_code,
+                        usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
+                    ),
+                )))
+            }
+            Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {
+                let timings = match (start, after_send) {
+                    (Some(start), Some(after_send)) => {
+                        let after_recv = std::time::Instant::now();
+                        Some((
+                            duration_micros_u64(after_recv.saturating_duration_since(start)),
+                            duration_micros_u64(after_send.saturating_duration_since(start)),
+                            duration_micros_u64(after_recv.saturating_duration_since(after_send)),
+                        ))
+                    }
+                    _ => None,
+                };
+                Ok(Ok(SplicedAttemptResult::FallbackAttempt(Box::new(
+                    PreparedBackendAttempt { exchange, timings },
+                ))))
+            }
+            Err(err) => match *err {
+                SplicedForwardError::BeforeClientDelivery { conn, error } => {
+                    if let Some(conn) = conn {
+                        conn.fail_backend();
+                    }
+                    Err(error)
+                }
+                SplicedForwardError::AfterClientDelivery { conn, error } => Ok(Err(
+                    self.handle_response_transfer_error(conn, backend_id, request, error)
+                )),
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_spliced_passthrough_outcome(
+        &self,
+        backend_id: BackendId,
+        request: &RequestContext,
+        status_code: StatusCode,
+        bytes_written: u64,
+    ) {
+        let article_request = crate::command::CommandHandler::article_lookup_request(request);
+        let cache_action = determine_cache_action_for_request(
+            article_request,
+            status_code,
+            self.cache.payload_policy(),
+        );
+        let params = ResponseWriteParams {
+            request,
+            article_request,
+            status_code,
+        };
+        self.apply_cache_action(cache_action, params, backend_id, None);
+        self.record_response_metrics(
+            backend_id,
+            request,
+            status_code,
+            request.request_wire_len().as_u64(),
+            bytes_written,
+        );
     }
 
     pub(super) async fn prepare_backend_attempt(
@@ -1360,9 +1662,112 @@ impl ClientSession {
         Ok(PreparedBackendAttempt { exchange, timings })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) async fn forward_spliced_response_for_already_sent_request(
+        &self,
+        conn: crate::pool::ConnectionGuard,
+        client_writer: &mut crate::session::ClientWriter,
+        cursor: crate::session::multiline_framing::SplicedBackendCursor,
+        context: AlreadySentRequestContext<'_>,
+    ) -> Result<
+        (
+            crate::pool::ConnectionGuard,
+            Option<crate::session::multiline_framing::SplicedBackendCursor>,
+        ),
+        AlreadySentResponseError,
+    > {
+        use crate::session::multiline_framing::{
+            SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
+            forward_spliced_passthrough_response,
+        };
+
+        let backend_id = context.backend.backend_id();
+        let reuse_policy = context.reuse_policy;
+        let client_tcp = client_writer.as_tcp_stream();
+
+        match forward_spliced_passthrough_response(SplicedForwardRequest {
+            conn,
+            client_tcp,
+            request: context.request,
+            pool: &self.buffer_pool,
+            backend_id,
+            cursor,
+        })
+        .await
+        {
+            Ok(SplicedForwardOutcome::Forwarded {
+                conn,
+                cursor,
+                status_code,
+                bytes_written,
+                ..
+            }) => {
+                self.record_spliced_passthrough_outcome(
+                    backend_id,
+                    context.request,
+                    status_code,
+                    bytes_written,
+                );
+                let metadata = RequestResponseMetadata::new(
+                    status_code,
+                    usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
+                );
+                context
+                    .request
+                    .record_backend_response(backend_id, metadata);
+                *context.backend_to_client_bytes = context
+                    .backend_to_client_bytes
+                    .add(metadata.wire_len().get());
+                Ok((conn, Some(cursor)))
+            }
+            Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => self
+                .complete_already_sent_exchange(exchange, client_writer.get_mut(), context)
+                .await
+                .map(|conn| (conn, None)),
+            Err(err) => match *err {
+                SplicedForwardError::BeforeClientDelivery { conn, error } => {
+                    if let Some(conn) = conn {
+                        conn.fail_backend();
+                    }
+                    Err(AlreadySentResponseError::Read(error))
+                }
+                SplicedForwardError::AfterClientDelivery { conn, error } => Err(self
+                    .already_sent_transfer_error(
+                        conn,
+                        backend_id,
+                        context.request,
+                        error,
+                        reuse_policy,
+                    )),
+            },
+        }
+    }
+
     pub(super) async fn forward_response_for_already_sent_request<W>(
         &self,
         conn: crate::pool::ConnectionGuard,
+        client_write: &mut W,
+        context: AlreadySentRequestContext<'_>,
+    ) -> Result<crate::pool::ConnectionGuard, AlreadySentResponseError>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let backend_id = context.backend.backend_id();
+        let exchange = backend::read_exchange_for_already_sent_request(
+            conn,
+            context.request,
+            &self.buffer_pool,
+            backend_id,
+        )
+        .await
+        .map_err(AlreadySentResponseError::Read)?;
+        self.complete_already_sent_exchange(exchange, client_write, context)
+            .await
+    }
+
+    async fn complete_already_sent_exchange<W>(
+        &self,
+        mut exchange: crate::session::backend::BackendResponseExchange<'_>,
         client_write: &mut W,
         context: AlreadySentRequestContext<'_>,
     ) -> Result<crate::pool::ConnectionGuard, AlreadySentResponseError>
@@ -1377,14 +1782,6 @@ impl ClientSession {
             reuse_policy,
         } = context;
         let backend_id = backend.backend_id();
-        let mut exchange = backend::read_exchange_for_already_sent_request(
-            conn,
-            request,
-            &self.buffer_pool,
-            backend_id,
-        )
-        .await
-        .map_err(AlreadySentResponseError::Read)?;
         let Some(status_code) = exchange.status_code() else {
             exchange.log_warnings(self.client_addr);
             exchange.fail_backend();

@@ -3877,6 +3877,489 @@ fn find_spanning_terminator(
     None
 }
 
+/// Reusable splice cursor holding a pipe pair and mirrored scan buffer.
+///
+/// The slice `&scan_buf[scan_pos..scan_filled]` mirrors the front
+/// `scan_filled - scan_pos` bytes of `pipe`'s primary pipe `p1`. Any excess
+/// `pipe.buffered() - (scan_filled - scan_pos)` represents unscanned bytes
+/// already in `p1` from a partial `tee(2)` call.
+#[cfg(target_os = "linux")]
+pub(crate) struct SplicedBackendCursor {
+    pipe: crate::stream::SplicePipePair,
+    scan_buf: crate::pool::PooledBuffer,
+    scan_pos: usize,
+    scan_filled: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl SplicedBackendCursor {
+    pub(crate) const fn new(
+        pipe: crate::stream::SplicePipePair,
+        scan_buf: crate::pool::PooledBuffer,
+    ) -> Self {
+        Self {
+            pipe,
+            scan_buf,
+            scan_pos: 0,
+            scan_filled: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.pipe.is_empty() && self.scan_pos == self.scan_filled
+    }
+
+    #[inline]
+    const fn mirrored_len(&self) -> usize {
+        self.scan_filled - self.scan_pos
+    }
+
+    #[inline]
+    fn mirrored_slice(&self) -> &[u8] {
+        &self.scan_buf[self.scan_pos..self.scan_filled]
+    }
+
+    /// Return the pipe pair to `pool` only when empty; otherwise drop it.
+    pub(crate) fn release_or_drop(self, pool: &crate::pool::BufferPool) {
+        if self.pipe.is_empty() {
+            pool.release_splice_pipe(self.pipe);
+        }
+    }
+
+    async fn refill_if_empty(
+        &mut self,
+        backend_tcp: &tokio::net::TcpStream,
+    ) -> std::io::Result<usize> {
+        if self.scan_pos < self.scan_filled {
+            return Ok(self.mirrored_len());
+        }
+        self.scan_pos = 0;
+        self.scan_filled = 0;
+        if self.pipe.is_empty() {
+            let n = self
+                .pipe
+                .splice_from_tcp(backend_tcp, self.scan_buf.read_limit())
+                .await?;
+            if n == 0 {
+                return Ok(0);
+            }
+        }
+        let t = self.scan_buf.tee_from_pipe(&mut self.pipe)?;
+        if t == 0 {
+            return Err(std::io::Error::other(
+                "tee_from_pipe returned 0 bytes for non-empty splice pipe",
+            ));
+        }
+        self.scan_filled = t;
+        Ok(t)
+    }
+
+    fn drain_into_pending_returning_initial(
+        mut self,
+        conn: &mut crate::stream::ConnectionStream,
+        pool: &crate::pool::BufferPool,
+    ) -> anyhow::Result<crate::pool::PooledBuffer> {
+        let mirrored = self.mirrored_len();
+        if mirrored > 0 {
+            self.pipe.discard_from_p1(mirrored)?;
+        }
+        let mut tail_segments: SmallVec<[(crate::pool::PooledBuffer, Range<usize>); 2]> =
+            SmallVec::new();
+        while !self.pipe.is_empty() {
+            let mut buf = pool.acquire();
+            let n = buf.read_from_splice_pipe(&mut self.pipe)?;
+            if n == 0 {
+                anyhow::bail!("splice pipe p1 unexpectedly empty while draining");
+            }
+            tail_segments.push((buf, 0..n));
+        }
+        pool.release_splice_pipe(self.pipe);
+        for (buf, range) in tail_segments.into_iter().rev() {
+            conn.queue_pooled_pending_bytes_first(buf, range)?;
+        }
+        if mirrored > 0 {
+            self.scan_buf
+                .expose_initialized_range_without_copying(self.scan_pos..self.scan_filled);
+            Ok(self.scan_buf)
+        } else {
+            drop(self.scan_buf);
+            Ok(take_queued_input_or_acquire_empty(conn, pool))
+        }
+    }
+
+    /// Drain all remaining mirrored and unscanned pipe bytes into `conn`'s
+    /// pending input queue in exact wire order and release the empty pipe.
+    pub(crate) fn drain_into_pending(
+        mut self,
+        conn: &mut crate::stream::ConnectionStream,
+        pool: &crate::pool::BufferPool,
+    ) -> anyhow::Result<()> {
+        let mirrored = self.mirrored_len();
+        if mirrored == 0 && self.pipe.is_empty() {
+            pool.release_splice_pipe(self.pipe);
+            return Ok(());
+        }
+        if mirrored > 0 {
+            self.pipe.discard_from_p1(mirrored)?;
+        }
+        let mut tail_segments: SmallVec<[(crate::pool::PooledBuffer, Range<usize>); 2]> =
+            SmallVec::new();
+        while !self.pipe.is_empty() {
+            let mut buf = pool.acquire();
+            let n = buf.read_from_splice_pipe(&mut self.pipe)?;
+            if n == 0 {
+                anyhow::bail!("splice pipe p1 unexpectedly empty while draining");
+            }
+            tail_segments.push((buf, 0..n));
+        }
+        pool.release_splice_pipe(self.pipe);
+        for (buf, range) in tail_segments.into_iter().rev() {
+            conn.queue_pooled_pending_bytes_first(buf, range)?;
+        }
+        if mirrored > 0 {
+            conn.queue_pooled_pending_bytes_first(self.scan_buf, self.scan_pos..self.scan_filled)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct SplicedForwardRequest<'a, 'pool> {
+    pub(crate) conn: crate::pool::ConnectionGuard,
+    pub(crate) client_tcp: &'a tokio::net::TcpStream,
+    pub(crate) request: &'a crate::protocol::RequestContext,
+    pub(crate) pool: &'pool crate::pool::BufferPool,
+    pub(crate) backend_id: crate::types::BackendId,
+    pub(crate) cursor: SplicedBackendCursor,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum SplicedForwardOutcome<'pool> {
+    Forwarded {
+        conn: crate::pool::ConnectionGuard,
+        cursor: SplicedBackendCursor,
+        status_code: crate::protocol::StatusCode,
+        bytes_written: u64,
+        #[cfg(test)]
+        bytes_received: u64,
+    },
+    FallbackExchange(BackendResponseExchange<'pool>),
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum SplicedForwardError {
+    BeforeClientDelivery {
+        conn: Option<crate::pool::ConnectionGuard>,
+        error: anyhow::Error,
+    },
+    AfterClientDelivery {
+        conn: crate::pool::ConnectionGuard,
+        error: crate::session::response_transfer::ResponseTransferError,
+    },
+}
+
+#[cfg(target_os = "linux")]
+async fn write_all_tcp(
+    client_tcp: &tokio::net::TcpStream,
+    mut bytes: &[u8],
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        client_tcp.writable().await?;
+        match client_tcp.try_write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write rewritten status line to client tcp socket",
+                ));
+            }
+            Ok(n) => bytes = &bytes[n..],
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn write_rewritten_status_line(
+    client_tcp: &tokio::net::TcpStream,
+    status_line: &[u8],
+    span: Range<usize>,
+) -> std::io::Result<usize> {
+    let prefix = &status_line[..span.start];
+    let suffix = &status_line[span.end..];
+    let rewritten_len = prefix.len() + 1 + suffix.len();
+    if rewritten_len <= crate::constants::buffer::COMMAND {
+        let mut buf = [0u8; crate::constants::buffer::COMMAND];
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()] = b'0';
+        buf[prefix.len() + 1..rewritten_len].copy_from_slice(suffix);
+        write_all_tcp(client_tcp, &buf[..rewritten_len]).await?;
+    } else {
+        let mut buf = Vec::with_capacity(rewritten_len);
+        buf.extend_from_slice(prefix);
+        buf.push(b'0');
+        buf.extend_from_slice(suffix);
+        write_all_tcp(client_tcp, &buf).await?;
+    }
+    Ok(rewritten_len)
+}
+
+#[cfg(target_os = "linux")]
+async fn fallback_from_spliced_cursor<'pool>(
+    cursor: SplicedBackendCursor,
+    mut conn: crate::pool::ConnectionGuard,
+    request: &crate::protocol::RequestContext,
+    pool: &'pool crate::pool::BufferPool,
+    backend_id: crate::types::BackendId,
+) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
+    let initial_buf = match cursor.drain_into_pending_returning_initial(conn.stream_mut(), pool) {
+        Ok(buf) => buf,
+        Err(error) => {
+            return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+                conn: Some(conn),
+                error,
+            }));
+        }
+    };
+    match BackendResponseExchange::read(conn, request, initial_buf, pool, backend_id).await {
+        Ok(exchange) => Ok(SplicedForwardOutcome::FallbackExchange(exchange)),
+        Err(error) => Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+            conn: None,
+            error,
+        })),
+    }
+}
+
+/// Frame and zero-copy splice a pass-through multiline response from backend
+/// TCP directly to client TCP via [`SplicedBackendCursor`].
+///
+/// Falls back to [`SplicedForwardOutcome::FallbackExchange`] before writing any
+/// bytes to `client_tcp` whenever the status line is incomplete in the current
+/// buffer, invalid, non-2xx, or single-line.
+#[cfg(target_os = "linux")]
+pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
+    params: SplicedForwardRequest<'a, 'pool>,
+) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
+    let SplicedForwardRequest {
+        mut conn,
+        client_tcp,
+        request,
+        pool,
+        backend_id,
+        mut cursor,
+    } = params;
+
+    let _ = conn.stream_mut();
+
+    if cursor.mirrored_len() == 0 {
+        let read = {
+            let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
+                cursor.release_or_drop(pool);
+                return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+                    conn: Some(conn),
+                    error: anyhow::anyhow!("spliced passthrough requires plain TCP backend stream"),
+                }));
+            };
+            match cursor.refill_if_empty(backend_tcp).await {
+                Ok(n) => n,
+                Err(error) => {
+                    cursor.release_or_drop(pool);
+                    return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+                        conn: Some(conn),
+                        error: anyhow::Error::from(error)
+                            .context("failed to splice initial backend bytes"),
+                    }));
+                }
+            }
+        };
+        if read == 0 {
+            cursor.release_or_drop(pool);
+            return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+                conn: Some(conn),
+                error: anyhow::anyhow!("Backend connection closed unexpectedly"),
+            }));
+        }
+    }
+
+    let borrowed_stateful = conn.is_borrowed_stateful();
+    let (status_code, status_line_end, rewrite_span) = {
+        let initial_slice = cursor.mirrored_slice();
+        let Some(status_line_end) = status_line_len(initial_slice) else {
+            return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
+        };
+        let parsed = parse_response_status(initial_slice);
+        let Some(status_code) = parsed.status_code else {
+            return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
+        };
+        if borrowed_stateful
+            && (status_line_end > crate::constants::buffer::COMMAND
+                || !has_valid_status_line_separator(&initial_slice[..status_line_end]))
+        {
+            return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
+        }
+        if !status_code.is_success() || !request.has_response_body(status_code) {
+            return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
+        }
+        let rewrite_span = if borrowed_stateful
+            && request.route_class() == crate::protocol::RequestRouteClass::ArticleByMessageId
+            && (220..=223).contains(&status_code.as_u16())
+        {
+            borrowed_nonzero_article_number_span(&initial_slice[..status_line_end])
+        } else {
+            None
+        };
+        (status_code, status_line_end, rewrite_span)
+    };
+
+    let mut framer = MultilineFramer::default();
+    let mut write_stats = ResponseWriteStats::default();
+    let mut bytes_received: u64 = 0;
+
+    framer.update(&cursor.mirrored_slice()[..status_line_end]);
+
+    let mut body_offset_in_slice = if let Some(span) = rewrite_span {
+        let rewritten_len = match Box::pin(write_rewritten_status_line(
+            client_tcp,
+            &cursor.mirrored_slice()[..status_line_end],
+            span,
+        ))
+        .await
+        {
+            Ok(len) => len,
+            Err(err) => {
+                cursor.release_or_drop(pool);
+                return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                    conn,
+                    error:
+                        crate::session::response_transfer::ResponseTransferError::from_client_write(
+                            err,
+                        ),
+                }));
+            }
+        };
+        write_stats.add_chunk(rewritten_len);
+        if let Err(err) = cursor.pipe.discard_from_p1(status_line_end) {
+            return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                conn,
+                error: crate::session::response_transfer::ResponseTransferError::Io(
+                    anyhow::Error::from(err)
+                        .context("failed to discard rewritten status line from splice pipe"),
+                )
+                .after_client_delivery(),
+            }));
+        }
+        cursor.scan_pos += status_line_end;
+        bytes_received += status_line_end as u64;
+        0
+    } else {
+        status_line_end
+    };
+
+    loop {
+        let progress = {
+            let slice = cursor.mirrored_slice();
+            let body_chunk = &slice[body_offset_in_slice..];
+            framer
+                .split_chunk(body_chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+                .expect("pending bytes policy cannot reject trailing bytes")
+        };
+
+        match progress {
+            ChunkProgress::Complete(CompleteChunk { consumed }) => {
+                let end_in_slice = body_offset_in_slice + consumed.0;
+                if end_in_slice > 0 {
+                    if let Err(err) = cursor.pipe.splice_to_tcp(client_tcp, end_in_slice).await {
+                        return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                            conn,
+                            error: crate::session::response_transfer::ResponseTransferError::from_client_write(err),
+                        }));
+                    }
+                    write_stats.add_chunk(end_in_slice);
+                    cursor.scan_pos += end_in_slice;
+                    #[cfg(test)]
+                    {
+                        bytes_received += end_in_slice as u64;
+                    }
+                }
+                write_stats.record();
+                conn.mark_response_complete();
+                return Ok(SplicedForwardOutcome::Forwarded {
+                    conn,
+                    cursor,
+                    status_code,
+                    bytes_written: write_stats.bytes_written_u64(),
+                    #[cfg(test)]
+                    bytes_received,
+                });
+            }
+            ChunkProgress::Incomplete => {
+                let chunk_len = cursor.mirrored_len();
+                if chunk_len > 0 {
+                    if let Err(err) = cursor.pipe.splice_to_tcp(client_tcp, chunk_len).await {
+                        return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                            conn,
+                            error: crate::session::response_transfer::ResponseTransferError::from_client_write(err),
+                        }));
+                    }
+                    write_stats.add_chunk(chunk_len);
+                    bytes_received += chunk_len as u64;
+                    cursor.scan_pos = 0;
+                    cursor.scan_filled = 0;
+                }
+                body_offset_in_slice = 0;
+
+                let read = {
+                    let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
+                        return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                            conn,
+                            error: crate::session::response_transfer::ResponseTransferError::Io(
+                                anyhow::anyhow!("backend stream ceased to be plain TCP mid-splice"),
+                            )
+                            .after_client_delivery(),
+                        }));
+                    };
+                    match cursor.refill_if_empty(backend_tcp).await {
+                        Ok(n) => n,
+                        Err(err) => {
+                            let error =
+                                crate::session::response_transfer::ResponseTransferError::Io(
+                                    anyhow::Error::from(err).context(
+                                        "failed to read remaining response body via splice",
+                                    ),
+                                );
+                            return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                                conn,
+                                error: if write_stats.bytes_written > 0 {
+                                    error.after_client_delivery()
+                                } else {
+                                    error
+                                },
+                            }));
+                        }
+                    }
+                };
+                if read == 0 {
+                    let error =
+                        crate::session::response_transfer::ResponseTransferError::BackendEof {
+                            backend_id,
+                            bytes_received,
+                        };
+                    return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                        conn,
+                        error: if write_stats.bytes_written > 0 {
+                            error.after_client_delivery()
+                        } else {
+                            error
+                        },
+                    }));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod contract_fixtures {
@@ -7151,6 +7634,523 @@ mod tests {
             size <= 600,
             "BackendResponseExchange grew to {size} bytes; keep connection and response state compact"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod splice_tests {
+        use super::*;
+        use crate::pool::{BufferPool, DeadpoolConnectionProvider};
+        use crate::protocol::{RequestContext, StatusCode};
+        use crate::types::{BackendId, BufferSize};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn loopback_pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (a, b) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            (a.unwrap(), b.unwrap().0)
+        }
+
+        async fn spawn_custom_response_server(
+            chunks: Vec<Vec<u8>>,
+            delay_between: Option<std::time::Duration>,
+        ) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                w.write_all(b"200 Ready\r\n").await.unwrap();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if let Some(req) = RequestContext::parse(line.as_bytes()) {
+                        match req.kind() {
+                            crate::protocol::RequestKind::Compress => {
+                                w.write_all(b"500 Not supported\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Mode => {
+                                w.write_all(b"200 Posting allowed\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Date => {
+                                w.write_all(b"111 20260520000000\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Article
+                            | crate::protocol::RequestKind::Body => {
+                                for (idx, chunk) in chunks.iter().enumerate() {
+                                    if idx > 0
+                                        && let Some(d) = delay_between
+                                    {
+                                        tokio::time::sleep(d).await;
+                                    }
+                                    if w.write_all(chunk).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            crate::protocol::RequestKind::Quit => {
+                                let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    line.clear();
+                }
+            });
+            port
+        }
+
+        fn test_pool(size: usize) -> BufferPool {
+            BufferPool::new(BufferSize::try_new(size).unwrap(), 8)
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_handles_split_terminator_at_all_offsets() {
+            for split_at in 1..=4usize {
+                let body = vec![b'y'; 4090];
+                let mut full = b"220 0 <split@test>\r\n".to_vec();
+                full.extend_from_slice(&body);
+                full.extend_from_slice(TERMINATOR);
+
+                let cut = full.len() - TERMINATOR.len() + split_at;
+                let chunks = vec![full[..cut].to_vec(), full[cut..].to_vec()];
+                let port = spawn_custom_response_server(
+                    chunks,
+                    Some(std::time::Duration::from_millis(15)),
+                )
+                .await;
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let mut conn = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let request = RequestContext::parse(b"ARTICLE <split@test>\r\n").unwrap();
+                request.send_to(conn.stream_mut()).await.unwrap();
+
+                let (client_proxy, mut client_peer) = loopback_pair().await;
+                let pool = test_pool(64 * 1024);
+                let pipe = pool.acquire_splice_pipe().unwrap();
+                let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+
+                let full_len = full.len();
+                let read_task = tokio::spawn(async move {
+                    let mut out = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while out.len() < full_len {
+                        let n = client_peer.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        out.extend_from_slice(&buf[..n]);
+                    }
+                    out
+                });
+
+                let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client_proxy,
+                    request: &request,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor,
+                })
+                .await;
+                let SplicedForwardOutcome::Forwarded {
+                    conn,
+                    cursor,
+                    status_code,
+                    bytes_written,
+                    bytes_received,
+                } = outcome.unwrap_or_else(|_| panic!("split_at={split_at} must succeed"))
+                else {
+                    panic!("expected Forwarded outcome");
+                };
+
+                assert_eq!(status_code, StatusCode::new(220));
+                assert_eq!(bytes_written, full.len() as u64);
+                assert_eq!(bytes_received, full.len() as u64);
+                assert!(cursor.is_empty());
+                cursor.release_or_drop(&pool);
+                conn.complete_success();
+
+                let received = read_task.await.unwrap();
+                assert_eq!(received, full, "mismatch for split_at={split_at}");
+            }
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_empty_multiline_body() {
+            let full = b"220 0 <empty@test>\r\n.\r\n".to_vec();
+            for chunks in [
+                vec![full.clone()],
+                vec![b"220 0 <empty@test>\r\n".to_vec(), b".\r\n".to_vec()],
+            ] {
+                let port = spawn_custom_response_server(
+                    chunks,
+                    Some(std::time::Duration::from_millis(10)),
+                )
+                .await;
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let mut conn = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let request = RequestContext::parse(b"ARTICLE <empty@test>\r\n").unwrap();
+                request.send_to(conn.stream_mut()).await.unwrap();
+
+                let (client_proxy, mut client_peer) = loopback_pair().await;
+                let pool = test_pool(64 * 1024);
+                let cursor =
+                    SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+
+                let expected_len = full.len();
+                let read_task = tokio::spawn(async move {
+                    let mut out = vec![0u8; expected_len];
+                    client_peer.read_exact(&mut out).await.unwrap();
+                    out
+                });
+
+                let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client_proxy,
+                    request: &request,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor,
+                })
+                .await
+                .unwrap_or_else(|_| panic!("empty body must forward"));
+
+                let SplicedForwardOutcome::Forwarded {
+                    conn,
+                    cursor,
+                    status_code,
+                    bytes_written,
+                    ..
+                } = outcome
+                else {
+                    panic!("expected Forwarded");
+                };
+                assert_eq!(status_code, StatusCode::new(220));
+                assert_eq!(bytes_written, full.len() as u64);
+                assert!(cursor.is_empty());
+                cursor.release_or_drop(&pool);
+                conn.complete_success();
+                assert_eq!(read_task.await.unwrap(), full);
+            }
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_rewrites_nonzero_article_number_on_borrowed_stateful() {
+            let body = vec![b'Z'; 768 * 1024];
+            let mut raw = b"220 12345 <id@test>\r\n".to_vec();
+            raw.extend_from_slice(&body);
+            raw.extend_from_slice(TERMINATOR);
+
+            let mut expected = b"220 0 <id@test>\r\n".to_vec();
+            expected.extend_from_slice(&body);
+            expected.extend_from_slice(TERMINATOR);
+
+            let port = spawn_custom_response_server(vec![raw.clone()], None).await;
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+
+            // Park a stateful connection on the provider so checkout yields BorrowedStateful.
+            let owner_guard = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let mut parked = crate::pool::StatefulConnectionSession::new(owner_guard);
+            parked.park();
+
+            let request = RequestContext::parse(b"ARTICLE <id@test>\r\n").unwrap();
+            let mut conn = provider
+                .checkout_connection_guard_for_request(&request)
+                .await
+                .unwrap()
+                .activate();
+            assert!(conn.is_borrowed_stateful());
+            request.send_to(conn.stream_mut()).await.unwrap();
+
+            let (client_proxy, mut client_peer) = loopback_pair().await;
+            let pool = test_pool(1024 * 1024);
+            let cursor =
+                SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+
+            let expected_len = expected.len();
+            let read_task = tokio::spawn(async move {
+                let mut out = vec![0u8; expected_len];
+                client_peer.read_exact(&mut out).await.unwrap();
+                out
+            });
+
+            let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+                conn,
+                client_tcp: &client_proxy,
+                request: &request,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                cursor,
+            })
+            .await
+            .unwrap_or_else(|_| panic!("borrowed stateful splice must succeed"));
+
+            let SplicedForwardOutcome::Forwarded {
+                conn,
+                cursor,
+                status_code,
+                bytes_written,
+                bytes_received,
+            } = outcome
+            else {
+                panic!("expected Forwarded");
+            };
+            assert_eq!(status_code, StatusCode::new(220));
+            assert_eq!(bytes_written, expected.len() as u64);
+            assert_eq!(bytes_received, raw.len() as u64);
+            assert!(cursor.is_empty());
+            cursor.release_or_drop(&pool);
+            conn.complete_success();
+
+            parked.reclaim().await.unwrap();
+            parked.finish(crate::pool::StatefulExitDisposition::RetireClient);
+
+            let received = read_task.await.unwrap();
+            assert_eq!(received, expected);
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_preserves_pipelined_1m_responses_and_430_fallback() {
+            let mut art1 = b"220 0 <p1@test>\r\n".to_vec();
+            art1.extend(std::iter::repeat_n(b'A', 1_050_000));
+            art1.extend_from_slice(TERMINATOR);
+
+            let miss = b"430 No such article\r\n".to_vec();
+
+            let mut art2 = b"220 0 <p2@test>\r\n".to_vec();
+            art2.extend(std::iter::repeat_n(b'B', 786_432));
+            art2.extend_from_slice(TERMINATOR);
+
+            // Send all three pipelined responses back-to-back from backend.
+            let mut combined = Vec::with_capacity(art1.len() + miss.len() + art2.len());
+            combined.extend_from_slice(&art1);
+            combined.extend_from_slice(&miss);
+            combined.extend_from_slice(&art2);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                w.write_all(b"200 Ready\r\n").await.unwrap();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if let Some(req) = RequestContext::parse(line.as_bytes()) {
+                        match req.kind() {
+                            crate::protocol::RequestKind::Compress => {
+                                w.write_all(b"500 Not supported\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Mode => {
+                                w.write_all(b"200 Posting allowed\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Date => {
+                                w.write_all(b"111 20260520000000\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Article
+                                if req.message_id() == Some("<p1@test>") =>
+                            {
+                                w.write_all(&combined).await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Quit => {
+                                let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    line.clear();
+                }
+            });
+
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let req1 = RequestContext::parse(b"ARTICLE <p1@test>\r\n").unwrap();
+            let req2 = RequestContext::parse(b"ARTICLE <miss@test>\r\n").unwrap();
+            let req3 = RequestContext::parse(b"ARTICLE <p2@test>\r\n").unwrap();
+            req1.send_to(conn.stream_mut()).await.unwrap();
+            req2.send_to(conn.stream_mut()).await.unwrap();
+            req3.send_to(conn.stream_mut()).await.unwrap();
+
+            let (client_proxy, mut client_peer) = loopback_pair().await;
+            let pool = test_pool(1024 * 1024);
+            let cursor =
+                SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+
+            let total_art1 = art1.len();
+            let total_art2 = art2.len();
+            let reader_task = tokio::spawn(async move {
+                let mut got1 = vec![0u8; total_art1];
+                client_peer.read_exact(&mut got1).await.unwrap();
+                let mut got2 = vec![0u8; total_art2];
+                client_peer.read_exact(&mut got2).await.unwrap();
+                (got1, got2)
+            });
+
+            // 1. Forward art1 via splice; cursor retains prefix of `430`.
+            let outcome1 = forward_spliced_passthrough_response(SplicedForwardRequest {
+                conn,
+                client_tcp: &client_proxy,
+                request: &req1,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                cursor,
+            })
+            .await
+            .unwrap_or_else(|_| panic!("art1 must forward"));
+            let SplicedForwardOutcome::Forwarded {
+                conn,
+                cursor,
+                status_code,
+                bytes_written,
+                ..
+            } = outcome1
+            else {
+                panic!("expected Forwarded for art1");
+            };
+            assert_eq!(status_code, StatusCode::new(220));
+            assert_eq!(bytes_written, art1.len() as u64);
+
+            // 2. Next response is 430: falls back via FallbackExchange while preserving art2!
+            let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
+                conn,
+                client_tcp: &client_proxy,
+                request: &req2,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                cursor,
+            })
+            .await
+            .unwrap_or_else(|_| panic!("430 must fallback cleanly"));
+            let SplicedForwardOutcome::FallbackExchange(mut exchange2) = outcome2 else {
+                panic!("expected FallbackExchange for 430");
+            };
+            assert_eq!(exchange2.status_code(), Some(StatusCode::new(430)));
+            exchange2.receiving().unwrap().observe().await.unwrap();
+            let conn = exchange2.into_connection();
+
+            // 3. art2 arrives cleanly via read_exchange_for_already_sent_request from pending_input/socket.
+            let mut exchange3 = read_exchange_for_already_sent_request(
+                conn,
+                &req3,
+                &pool,
+                BackendId::from_index(0),
+            )
+            .await
+            .unwrap();
+            assert_eq!(exchange3.status_code(), Some(StatusCode::new(220)));
+            let mut client_writer_mut = &client_proxy;
+            let mut w_buf = Vec::new();
+            let written = exchange3
+                .receiving()
+                .unwrap()
+                .write(&mut w_buf)
+                .await
+                .unwrap();
+            assert_eq!(written, art2.len() as u64);
+            write_all_tcp(client_writer_mut, &w_buf).await.unwrap();
+            let _ = &mut client_writer_mut;
+            let conn = exchange3.into_connection();
+            assert!(!conn.has_pending_bytes());
+            conn.complete_success();
+
+            let (got1, got2) = reader_task.await.unwrap();
+            assert_eq!(got1, art1);
+            assert_eq!(got2, art2);
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_client_disconnect_mid_transfer_leaves_conn_incomplete() {
+            let mut art_head = b"220 0 <abort@test>\r\n".to_vec();
+            art_head.extend(std::iter::repeat_n(b'Q', 64 * 1024));
+            let chunk = vec![b'Q'; 256 * 1024];
+            let mut tail = vec![b'Q'; 256 * 1024];
+            tail.extend_from_slice(TERMINATOR);
+
+            let port = spawn_custom_response_server(
+                vec![art_head, chunk.clone(), chunk.clone(), chunk, tail],
+                Some(std::time::Duration::from_millis(25)),
+            )
+            .await;
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let request = RequestContext::parse(b"ARTICLE <abort@test>\r\n").unwrap();
+            request.send_to(conn.stream_mut()).await.unwrap();
+
+            let (client_proxy, mut client_peer) = loopback_pair().await;
+            let pool = test_pool(256 * 1024);
+            let cursor =
+                SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+
+            // Read only a small prefix and immediately close client socket before chunk 2 arrives.
+            let killer = tokio::spawn(async move {
+                let mut prefix = [0u8; 64];
+                client_peer.read_exact(&mut prefix).await.unwrap();
+                drop(client_peer);
+            });
+
+            let res = forward_spliced_passthrough_response(SplicedForwardRequest {
+                conn,
+                client_tcp: &client_proxy,
+                request: &request,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                cursor,
+            })
+            .await;
+            killer.await.unwrap();
+
+            let Err(err) = res else {
+                panic!("expected AfterClientDelivery disconnect error");
+            };
+            let SplicedForwardError::AfterClientDelivery { conn, error } = *err else {
+                panic!("expected AfterClientDelivery");
+            };
+            assert!(
+                matches!(
+                    error,
+                    crate::session::response_transfer::ResponseTransferError::ClientDisconnect(_)
+                ),
+                "expected ClientDisconnect, got {error}"
+            );
+            assert!(!conn.response_is_complete());
+            conn.fail_client();
+        }
     }
 }
 

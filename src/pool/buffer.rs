@@ -381,6 +381,32 @@ impl BufferStorage {
         }
         Ok(read)
     }
+
+    #[cfg(target_os = "linux")]
+    fn fill_from_pipe(
+        &mut self,
+        read_len: usize,
+        read_fn: impl FnOnce(&mut [std::mem::MaybeUninit<u8>]) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        self.clear();
+        if read_len == 0 {
+            return Ok(0);
+        }
+
+        let spare = self.bytes.spare_capacity_mut();
+        let read_len = read_len.min(spare.len());
+        if read_len == 0 {
+            return Ok(0);
+        }
+
+        let read = read_fn(&mut spare[..read_len])?;
+        assert!(read <= read_len, "pipe read exceeded spare slice length");
+        // SAFETY: `SplicePipePair` initialized exactly `read` bytes in `spare`.
+        unsafe {
+            self.bytes.advance_mut(read);
+        }
+        Ok(read)
+    }
 }
 
 impl PooledBufferSource {
@@ -428,12 +454,32 @@ impl PooledBuffer {
     }
 
     #[inline]
-    fn read_limit(&self) -> usize {
+    pub(crate) fn read_limit(&self) -> usize {
         if self.storage.writable_len == 0 {
             self.buffer.capacity()
         } else {
             self.storage.writable_len
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tee_from_pipe(
+        &mut self,
+        pipe: &mut crate::stream::SplicePipePair,
+    ) -> std::io::Result<usize> {
+        let limit = self.read_limit();
+        self.buffer
+            .fill_from_pipe(limit, |spare| pipe.tee_and_read_into_uninit(spare))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_from_splice_pipe(
+        &mut self,
+        pipe: &mut crate::stream::SplicePipePair,
+    ) -> std::io::Result<usize> {
+        let limit = self.read_limit();
+        self.buffer
+            .fill_from_pipe(limit, |spare| pipe.read_from_p1_into_uninit(spare))
     }
 
     /// Read from an `AsyncRead` source, automatically tracking initialized bytes
@@ -1330,6 +1376,8 @@ pub struct BufferPool {
     // Capture buffer pool (for accumulating streaming data)
     capture: Arc<PoolStorage>,
     capture_capacity: usize,
+    #[cfg(target_os = "linux")]
+    splice_pipes: Arc<crate::stream::SplicePipePool>,
 }
 
 impl BufferPool {
@@ -1391,6 +1439,8 @@ impl BufferPool {
             // Initialize capture pool as empty (will be configured via with_capture_pool)
             capture: Arc::new(PoolStorage::new(0, 0)),
             capture_capacity: 0,
+            #[cfg(target_os = "linux")]
+            splice_pipes: Arc::new(crate::stream::SplicePipePool::default()),
         }
     }
 
@@ -1594,6 +1644,16 @@ impl BufferPool {
 
     pub fn acquire_capture(&self) -> PooledBuffer {
         self.acquire_capture_now()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn acquire_splice_pipe(&self) -> Option<crate::stream::SplicePipePair> {
+        self.splice_pipes.acquire()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn release_splice_pipe(&self, pair: crate::stream::SplicePipePair) {
+        self.splice_pipes.release(pair);
     }
 }
 

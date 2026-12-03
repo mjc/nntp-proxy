@@ -56,6 +56,49 @@ pub(super) fn release_backend_lease(backend_connection: &mut Option<BackendLease
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PassthroughTransferMode {
+    #[default]
+    Buffered,
+    #[cfg(target_os = "linux")]
+    SpliceLargeBodies,
+}
+
+impl PassthroughTransferMode {
+    #[cfg(target_os = "linux")]
+    const SMALL_BODY_FALLBACK_THRESHOLD: u64 = 32 * 1024;
+    #[cfg(target_os = "linux")]
+    const LARGE_BODY_ACTIVATION_THRESHOLD: u64 = 64 * 1024;
+
+    pub(super) fn observe_passthrough_response(
+        &mut self,
+        request: &crate::protocol::RequestContext,
+        status: crate::protocol::StatusCode,
+        bytes_written: u64,
+        stores_payload_responses: bool,
+    ) {
+        if stores_payload_responses
+            || !matches!(
+                request.kind(),
+                crate::protocol::RequestKind::Article | crate::protocol::RequestKind::Body
+            )
+            || !request.has_response_body(status)
+        {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if bytes_written >= Self::LARGE_BODY_ACTIVATION_THRESHOLD {
+                *self = Self::SpliceLargeBodies;
+            } else if bytes_written < Self::SMALL_BODY_FALLBACK_THRESHOLD {
+                *self = Self::Buffered;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = bytes_written;
+    }
+}
+
 mod article_retry;
 mod cache_operations;
 mod command_execution;
@@ -64,3 +107,58 @@ mod hybrid;
 mod per_command;
 mod pipeline;
 mod stateful;
+
+#[cfg(test)]
+mod tests {
+    use super::PassthroughTransferMode;
+    use crate::protocol::{RequestContext, StatusCode};
+
+    #[test]
+    fn passthrough_transfer_mode_hysteresis_and_eligibility() {
+        let article = RequestContext::parse(b"ARTICLE <m@example.com>\r\n").unwrap();
+        let body = RequestContext::parse(b"BODY <m@example.com>\r\n").unwrap();
+        let head = RequestContext::parse(b"HEAD <m@example.com>\r\n").unwrap();
+        let ok_article = StatusCode::new(220);
+        let ok_body = StatusCode::new(222);
+        let ok_head = StatusCode::new(221);
+        let missing = StatusCode::new(430);
+
+        let mut mode = PassthroughTransferMode::default();
+        assert_eq!(mode, PassthroughTransferMode::Buffered);
+
+        // 4 KiB stays Buffered.
+        mode.observe_passthrough_response(&article, ok_article, 4096, false);
+        assert_eq!(mode, PassthroughTransferMode::Buffered);
+
+        // 48 KiB hysteresis band keeps Buffered.
+        mode.observe_passthrough_response(&article, ok_article, 48 * 1024, false);
+        assert_eq!(mode, PassthroughTransferMode::Buffered);
+
+        // Payload caching never activates splice.
+        mode.observe_passthrough_response(&article, ok_article, 768 * 1024, true);
+        assert_eq!(mode, PassthroughTransferMode::Buffered);
+
+        // HEAD never activates splice.
+        mode.observe_passthrough_response(&head, ok_head, 128 * 1024, false);
+        assert_eq!(mode, PassthroughTransferMode::Buffered);
+
+        // >= 64 KiB activates SpliceLargeBodies on Linux.
+        mode.observe_passthrough_response(&body, ok_body, 64 * 1024, false);
+        #[cfg(target_os = "linux")]
+        assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+
+        // 430 missing does not turn off splice.
+        mode.observe_passthrough_response(&article, missing, 23, false);
+        #[cfg(target_os = "linux")]
+        assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+
+        // 48 KiB hysteresis band keeps SpliceLargeBodies.
+        mode.observe_passthrough_response(&article, ok_article, 48 * 1024, false);
+        #[cfg(target_os = "linux")]
+        assert_eq!(mode, PassthroughTransferMode::SpliceLargeBodies);
+
+        // < 32 KiB switches back to Buffered.
+        mode.observe_passthrough_response(&article, ok_article, 4096, false);
+        assert_eq!(mode, PassthroughTransferMode::Buffered);
+    }
+}

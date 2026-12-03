@@ -192,6 +192,11 @@ impl RequestResponseMetadata {
     }
 
     #[must_use]
+    pub(crate) const fn status(self) -> StatusCode {
+        self.status
+    }
+
+    #[must_use]
     pub(crate) const fn wire_len(self) -> ResponseWireLen {
         self.wire_len
     }

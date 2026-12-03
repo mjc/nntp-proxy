@@ -17,6 +17,8 @@ pub mod modes;
 pub mod per_command_pool;
 pub mod retry_430;
 pub mod round_robin;
+#[cfg(target_os = "linux")]
+pub mod splice_passthrough;
 pub mod stale_connection;
 pub mod stateful;
 pub mod tiered;

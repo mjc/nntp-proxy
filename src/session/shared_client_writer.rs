@@ -14,6 +14,11 @@ impl ClientWriter {
         &mut self.inner
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn as_tcp_stream(&self) -> &tokio::net::TcpStream {
+        self.inner.as_ref()
+    }
+
     pub(crate) fn into_inner(self) -> tokio::net::tcp::OwnedWriteHalf {
         self.inner
     }

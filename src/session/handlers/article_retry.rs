@@ -31,6 +31,7 @@ pub(super) struct RequestExecutionIo<'a> {
     pub(super) backend_connection: &'a mut Option<BackendLease>,
     pub(super) client_to_backend_bytes: &'a mut ClientToBackendBytes,
     pub(super) backend_to_client_bytes: &'a mut BackendToClientBytes,
+    pub(super) transfer_mode: &'a mut super::PassthroughTransferMode,
 }
 
 /// Result of preparing a request before pipeline/direct backend execution.
@@ -52,19 +53,10 @@ impl ClientSession {
         &self,
         router: Arc<BackendSelector>,
         request: &mut RequestContext,
-        client_writer: &mut crate::session::ClientWriter,
-        backend_connection: &mut Option<BackendLease>,
-        client_to_backend_bytes: &mut ClientToBackendBytes,
-        backend_to_client_bytes: &mut BackendToClientBytes,
+        mut io: RequestExecutionIo<'_>,
     ) -> Result<(), SessionError> {
         self.log_route_request(request);
 
-        let mut io = RequestExecutionIo {
-            client_writer,
-            backend_connection,
-            client_to_backend_bytes,
-            backend_to_client_bytes,
-        };
         let preloaded_cache = match request.message_id() {
             Some(message_id) => self.cache.get_request_message_id(message_id).await,
             None => None,
@@ -315,7 +307,7 @@ impl ClientSession {
             }
 
             let attempt = self
-                .try_backend_for_article(
+                .try_backend_for_article_with_transfer_mode(
                     router,
                     request,
                     io.client_writer,
@@ -326,6 +318,7 @@ impl ClientSession {
                         unavailable_backends: &mut unavailable_backends,
                     },
                     is_retry_attempt,
+                    *io.transfer_mode,
                 )
                 .await;
             match attempt {
@@ -333,6 +326,12 @@ impl ClientSession {
                     let response = request
                         .response_metadata()
                         .expect("successful direct attempt records response metadata");
+                    io.transfer_mode.observe_passthrough_response(
+                        request,
+                        response.status(),
+                        response.wire_len().get() as u64,
+                        self.cache.stores_payload_responses(),
+                    );
                     *io.backend_to_client_bytes =
                         io.backend_to_client_bytes.add(response.wire_len().get());
                     return Ok(());

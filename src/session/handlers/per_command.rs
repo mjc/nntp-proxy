@@ -120,6 +120,7 @@ struct CommandExecutionParams<'a> {
     auth_username: &'a mut ClientAuthState,
     client_to_backend_bytes: ClientToBackendBytes,
     backend_to_client_bytes: &'a mut BackendToClientBytes,
+    transfer_mode: &'a mut super::PassthroughTransferMode,
 }
 
 const IDLE_BATCH_LEASE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
@@ -236,6 +237,7 @@ struct PerCommandLoopState {
     backend_to_client_bytes: BackendToClientBytes,
     auth_username: ClientAuthState,
     auth_access: AuthenticationAccess,
+    transfer_mode: super::PassthroughTransferMode,
 }
 
 const MAX_UPSTREAM_ARTICLE_WINDOW: usize = 16;
@@ -379,6 +381,7 @@ impl PerCommandLoopState {
             backend_to_client_bytes: BackendToClientBytes::zero(),
             auth_username: ClientAuthState::anonymous(),
             auth_access,
+            transfer_mode: super::PassthroughTransferMode::Buffered,
         }
     }
 
@@ -419,27 +422,34 @@ impl ClientSession {
 
     async fn handle_forward_decision(
         &self,
-        request: &mut RequestContext,
-        router: &Arc<BackendSelector>,
-        client_writer: &mut crate::session::ClientWriter,
-        backend_connection: &mut Option<BackendLease>,
-        client_to_backend_bytes: ClientToBackendBytes,
-        backend_to_client_bytes: &mut BackendToClientBytes,
+        params: CommandExecutionParams<'_>,
     ) -> std::result::Result<CommandResult, SessionError> {
+        let CommandExecutionParams {
+            request,
+            router,
+            client_writer,
+            backend_connection,
+            mut client_to_backend_bytes,
+            backend_to_client_bytes,
+            transfer_mode,
+            ..
+        } = params;
         debug!(
             "Client {} decision: Forward kind={:?}, verb={:?}",
             self.client_addr,
             request.kind(),
             request.verb()
         );
-        let mut client_to_backend_bytes = client_to_backend_bytes;
         self.route_and_execute_request(
             router.clone(),
             request,
-            client_writer,
-            backend_connection,
-            &mut client_to_backend_bytes,
-            backend_to_client_bytes,
+            crate::session::handlers::article_retry::RequestExecutionIo {
+                client_writer,
+                backend_connection,
+                client_to_backend_bytes: &mut client_to_backend_bytes,
+                backend_to_client_bytes,
+                transfer_mode,
+            },
         )
         .await?;
         Ok(CommandResult::Continue)
@@ -510,6 +520,7 @@ impl ClientSession {
             auth_username,
             client_to_backend_bytes,
             backend_to_client_bytes,
+            transfer_mode,
         } = params;
         let plan = ExecutableCommandPlan::from(CommandHandler::classify_request(
             request,
@@ -526,6 +537,7 @@ impl ClientSession {
                 auth_username,
                 client_to_backend_bytes,
                 backend_to_client_bytes,
+                transfer_mode,
             },
             plan,
         )
@@ -546,6 +558,7 @@ impl ClientSession {
             auth_username,
             client_to_backend_bytes,
             backend_to_client_bytes,
+            transfer_mode,
         } = params;
 
         // Handle QUIT locally
@@ -588,14 +601,17 @@ impl ClientSession {
                 Ok(SingleCommandResult::Continue)
             }
             ExecutableCommandPlan::Forward => self
-                .handle_forward_decision(
+                .handle_forward_decision(CommandExecutionParams {
                     request,
+                    auth_access,
                     router,
                     client_writer,
                     backend_connection,
+                    auth_username,
                     client_to_backend_bytes,
                     backend_to_client_bytes,
-                )
+                    transfer_mode,
+                })
                 .await
                 .map(|CommandResult::Continue| SingleCommandResult::Continue),
             ExecutableCommandPlan::RequireAuth => {
@@ -935,7 +951,7 @@ impl ClientSession {
         &self,
         router: &Arc<BackendSelector>,
         client_writer: &mut crate::session::ClientWriter,
-        _state: &mut PerCommandLoopState,
+        state: &mut PerCommandLoopState,
         batch: &mut crate::session::handlers::pipeline::RequestBatch,
         backend_connection: &mut BatchBackendConnection,
     ) -> Result<(), SessionError> {
@@ -950,7 +966,7 @@ impl ClientSession {
             );
         }
 
-        self.execute_pipelineable_batch(router, client_writer, _state, batch, backend_connection)
+        self.execute_pipelineable_batch(router, client_writer, state, batch, backend_connection)
             .await?;
         if batch_size > 1 {
             self.metrics.record_pipeline_batch(batch_size as u64);
@@ -1060,6 +1076,7 @@ impl ClientSession {
                         auth_username: &mut state.auth_username,
                         client_to_backend_bytes: state.client_to_backend_bytes,
                         backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                        transfer_mode: &mut state.transfer_mode,
                     })
                     .await;
                 (request, result)
@@ -1399,6 +1416,10 @@ impl ClientSession {
             backend_connection,
         } = params;
         let mut conn = Some(conn);
+        #[cfg(target_os = "linux")]
+        let mut splice_cursor: Option<
+            crate::session::multiline_framing::SplicedBackendCursor,
+        > = None;
         let mut has_unflushed_known_missing = false;
         let mut i = 0;
         while i < requests.len() {
@@ -1407,7 +1428,27 @@ impl ClientSession {
                     if in_flight == 0
                         && let Some(finished_conn) = conn.take()
                     {
-                        if finished_conn.has_pending_bytes() {
+                        #[cfg(target_os = "linux")]
+                        let (finished_conn, drain_ok) = if let Some(cursor) = splice_cursor.take() {
+                            if cursor.is_empty() {
+                                cursor.release_or_drop(&self.buffer_pool);
+                                (finished_conn, true)
+                            } else {
+                                let mut finished_conn = finished_conn;
+                                let ok = cursor
+                                    .drain_into_pending(
+                                        finished_conn.stream_mut(),
+                                        &self.buffer_pool,
+                                    )
+                                    .is_ok();
+                                (finished_conn, ok)
+                            }
+                        } else {
+                            (finished_conn, true)
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let drain_ok = true;
+                        if !drain_ok || finished_conn.has_pending_bytes() {
                             finished_conn.fail_client();
                         } else {
                             finished_conn.complete_success();
@@ -1444,6 +1485,8 @@ impl ClientSession {
                                 error = %error,
                                 "Unsent upstream window request write failed; retrying unread requests sequentially"
                             );
+                            #[cfg(target_os = "linux")]
+                            drop(splice_cursor.take());
                             conn.take()
                                 .expect("backend connection is live")
                                 .fail_backend();
@@ -1470,8 +1513,94 @@ impl ClientSession {
                     } else {
                         crate::session::handlers::command_execution::PipelineReusePolicy::SingleInFlight
                     };
+                    #[cfg(target_os = "linux")]
+                    let (response_conn, active_splice_cursor) = {
+                        let mut response_conn = response_conn;
+                        let splice_eligible = state.transfer_mode
+                            == super::PassthroughTransferMode::SpliceLargeBodies
+                            && !self.cache.stores_payload_responses()
+                            && matches!(
+                                batch.context(i).request().kind(),
+                                RequestKind::Article | RequestKind::Body
+                            )
+                            && response_conn.get().as_tcp_stream().is_some()
+                            && !response_conn.has_pending_bytes();
+                        if splice_eligible {
+                            let cursor = splice_cursor.take().or_else(|| {
+                                self.buffer_pool.acquire_splice_pipe().map(|pipe| {
+                                    crate::session::multiline_framing::SplicedBackendCursor::new(
+                                        pipe,
+                                        self.buffer_pool.acquire(),
+                                    )
+                                })
+                            });
+                            (response_conn, cursor)
+                        } else {
+                            if let Some(cursor) = splice_cursor.take() {
+                                if cursor.is_empty() {
+                                    cursor.release_or_drop(&self.buffer_pool);
+                                } else if let Err(error) = cursor.drain_into_pending(
+                                    response_conn.stream_mut(),
+                                    &self.buffer_pool,
+                                ) {
+                                    debug!(
+                                        client = %self.client_addr,
+                                        backend = backend_id.as_index(),
+                                        error = %error,
+                                        "Failed to drain splice cursor before buffered response; retrying sequentially"
+                                    );
+                                    response_conn.fail_backend();
+                                    drop(requests);
+                                    self.execute_pipelineable_commands_with_recorded_request_bytes_from(
+                                        AccountedPipelineCommandIndex(i),
+                                        PipelineCommandParams {
+                                            router,
+                                            client_writer,
+                                            state,
+                                            batch,
+                                            backend_connection,
+                                        },
+                                    )
+                                    .await?;
+                                    return Ok(());
+                                }
+                            }
+                            (response_conn, None)
+                        }
+                    };
                     let result = batch
                         .with_context_mut(i, |mut request| async {
+                            #[cfg(target_os = "linux")]
+                            let result = if let Some(cursor) = active_splice_cursor {
+                                Box::pin(self.forward_spliced_response_for_already_sent_request(
+                                    response_conn,
+                                    client_writer,
+                                    cursor,
+                                    crate::session::handlers::command_execution::AlreadySentRequestContext {
+                                        backend,
+                                        request: &mut request,
+                                        availability,
+                                        backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                                        reuse_policy,
+                                    },
+                                ))
+                                .await
+                            } else {
+                                self.forward_response_for_already_sent_request(
+                                    response_conn,
+                                    client_writer.get_mut(),
+                                    crate::session::handlers::command_execution::AlreadySentRequestContext {
+                                        backend,
+                                        request: &mut request,
+                                        availability,
+                                        backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                                        reuse_policy,
+                                    },
+                                )
+                                .await
+                                .map(|next_conn| (next_conn, None))
+                            };
+                            #[cfg(not(target_os = "linux"))]
                             let result = self
                                 .forward_response_for_already_sent_request(
                                     response_conn,
@@ -1494,6 +1623,27 @@ impl ClientSession {
                             ))
                         })?;
                     match result {
+                        #[cfg(target_os = "linux")]
+                        Ok((next_conn, next_cursor)) => {
+                            conn = Some(next_conn);
+                            splice_cursor = next_cursor;
+                            has_unflushed_known_missing = false;
+                            let completed_request = batch.context(i).request();
+                            if let Some(meta) = completed_request.response_metadata() {
+                                state.transfer_mode.observe_passthrough_response(
+                                    completed_request,
+                                    meta.status(),
+                                    meta.wire_len().get() as u64,
+                                    self.cache.stores_payload_responses(),
+                                );
+                            }
+                            guard
+                                .take()
+                                .expect("sent request retains its command guard")
+                                .complete();
+                            in_flight -= 1;
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         Ok(next_conn) => {
                             conn = Some(next_conn);
                             has_unflushed_known_missing = false;
@@ -1596,6 +1746,8 @@ impl ClientSession {
                         error = %error,
                         "Upstream window refill write failed; retrying unread requests sequentially"
                     );
+                    #[cfg(target_os = "linux")]
+                    drop(splice_cursor.take());
                     conn.take()
                         .expect("backend connection is live")
                         .fail_backend();
@@ -1615,6 +1767,15 @@ impl ClientSession {
                 }
             }
             i += 1;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(cursor) = splice_cursor.take() {
+            if cursor.is_empty() {
+                cursor.release_or_drop(&self.buffer_pool);
+            } else if let Some(mut live_conn) = conn.take() {
+                let _ = cursor.drain_into_pending(live_conn.stream_mut(), &self.buffer_pool);
+                live_conn.fail_client();
+            }
         }
         if let Some(conn) = conn {
             if conn.has_pending_bytes() {
@@ -1704,6 +1865,7 @@ impl ClientSession {
                     auth_username: &mut state.auth_username,
                     client_to_backend_bytes: state.client_to_backend_bytes,
                     backend_to_client_bytes: &mut state.backend_to_client_bytes,
+                    transfer_mode: &mut state.transfer_mode,
                 },
                 trailing_plan,
             )
