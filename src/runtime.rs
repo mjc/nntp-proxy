@@ -430,17 +430,6 @@ fn cpu_cores_from_affinity(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn build_single_thread_runtime(
-    builder: &mut tokio::runtime::Builder,
-    cpu_pinning: CpuPinning,
-) -> Result<tokio::runtime::Runtime> {
-    if cpu_pinning.is_enabled() {
-        tracing::info!("CPU pinning not available on this platform");
-    }
-    Ok(builder.build()?)
-}
-
-#[cfg(not(target_os = "linux"))]
 fn configure_worker_cpu_pinning(_builder: &mut tokio::runtime::Builder, _worker_threads: usize) {
     tracing::info!("CPU pinning not available on this platform");
 }
