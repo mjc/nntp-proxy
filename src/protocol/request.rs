@@ -870,6 +870,31 @@ impl RequestContext {
         (self.verb.len() + usize::from(!self.args.is_empty()) + self.args.len() + 2).into()
     }
 
+    /// Serialize the request's NNTP wire bytes into `dst` and return the bytes written.
+    ///
+    /// # Panics
+    /// Panics if `dst` is smaller than `self.request_wire_len().get()`.
+    pub(crate) fn write_wire_into(&self, dst: &mut [u8]) -> usize {
+        let wire_len = self.request_wire_len().get();
+        assert!(
+            dst.len() >= wire_len,
+            "destination slice too small for serialized request: {} < {wire_len}",
+            dst.len()
+        );
+        let verb = self.verb();
+        dst[..verb.len()].copy_from_slice(verb);
+        let mut offset = verb.len();
+        let args = self.args();
+        if !args.is_empty() {
+            dst[offset] = b' ';
+            offset += 1;
+            dst[offset..offset + args.len()].copy_from_slice(args);
+            offset += args.len();
+        }
+        dst[offset..offset + 2].copy_from_slice(b"\r\n");
+        wire_len
+    }
+
     /// Write the typed request as NNTP wire bytes, coalescing typical commands
     /// onto a stack buffer so the backend write stays a single `write_all`.
     ///
@@ -884,18 +909,8 @@ impl RequestContext {
         let wire_len = self.request_wire_len().get();
         if wire_len <= STACK_WIRE_BUF_LEN {
             let mut buf = [0u8; STACK_WIRE_BUF_LEN];
-            let verb = self.verb();
-            buf[..verb.len()].copy_from_slice(verb);
-            let mut offset = verb.len();
-            let args = self.args();
-            if !args.is_empty() {
-                buf[offset] = b' ';
-                offset += 1;
-                buf[offset..offset + args.len()].copy_from_slice(args);
-                offset += args.len();
-            }
-            buf[offset..offset + 2].copy_from_slice(b"\r\n");
-            return tokio::io::AsyncWriteExt::write_all(writer, &buf[..wire_len]).await;
+            let written = self.write_wire_into(&mut buf);
+            return tokio::io::AsyncWriteExt::write_all(writer, &buf[..written]).await;
         }
 
         use std::io::IoSlice;
@@ -1566,6 +1581,24 @@ mod tests {
         ctx.write_wire_to(&mut out).await.unwrap();
 
         assert_eq!(out, b"BODY <a@b>\r\n");
+    }
+
+    #[test]
+    fn write_wire_into_serializes_with_and_without_args() {
+        let with_args = request_context(b"ARTICLE <msg@example.com>\r\n");
+        let no_args = request_context(b"DATE\r\n");
+        let mut buf = [0u8; 64];
+
+        let len_with_args = with_args.write_wire_into(&mut buf);
+        assert_eq!(len_with_args, b"ARTICLE <msg@example.com>\r\n".len());
+        assert_eq!(&buf[..len_with_args], b"ARTICLE <msg@example.com>\r\n");
+
+        let len_no_args = no_args.write_wire_into(&mut buf[len_with_args..]);
+        assert_eq!(len_no_args, b"DATE\r\n".len());
+        assert_eq!(
+            &buf[..len_with_args + len_no_args],
+            b"ARTICLE <msg@example.com>\r\nDATE\r\n"
+        );
     }
 
     #[test]

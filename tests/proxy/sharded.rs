@@ -225,7 +225,7 @@ async fn sharded_workers_balance_exactly_and_rebalance_on_close() {
     let (backend_port, _backend_hits, backend_handle) =
         spawn_counting_mock_backend("127.0.0.1", "backend-0", None).await;
     let workers = 4usize;
-    let config = sharded_config(&[("127.0.0.1", backend_port, "backend-0", 8)], false);
+    let config = sharded_config(&[("127.0.0.1", backend_port, "backend-0", 16)], false);
     let harness = TestShardedHarness::start(config, workers, RoutingMode::PerCommand).await;
 
     // Open 8 connections sequentially so round-robin maps i -> worker (i % 4):
@@ -324,7 +324,7 @@ async fn sharded_workers_accept_concurrent_burst_and_shut_down_cleanly() {
     let (backend_port, backend_hits, backend_handle) =
         spawn_counting_mock_backend("127.0.0.1", "backend-0", None).await;
     let workers = 4usize;
-    let config = sharded_config(&[("127.0.0.1", backend_port, "backend-0", 8)], false);
+    let config = sharded_config(&[("127.0.0.1", backend_port, "backend-0", 16)], false);
     let harness = TestShardedHarness::start(config, workers, RoutingMode::PerCommand).await;
 
     let client_count = 24usize;
@@ -411,8 +411,8 @@ async fn sharded_workers_share_negative_availability_and_payload_cache() {
     let workers = 4usize;
     let config = sharded_config(
         &[
-            ("127.0.0.1", port0, "tier0", 8),
-            ("127.0.0.2", port1, "tier1", 8),
+            ("127.0.0.1", port0, "tier0", 16),
+            ("127.0.0.2", port1, "tier1", 16),
         ],
         true,
     );
@@ -491,7 +491,10 @@ async fn sharded_workers_route_stateful_connections_across_workers() {
     let (backend_port, backend_hits, backend_handle) =
         spawn_counting_mock_backend("127.0.0.1", "stateful-backend", None).await;
     let workers = 3usize;
-    let config = sharded_config(&[("127.0.0.1", backend_port, "stateful-backend", 9)], false);
+    let config = sharded_config(
+        &[("127.0.0.1", backend_port, "stateful-backend", 12)],
+        false,
+    );
     let harness = TestShardedHarness::start(config, workers, RoutingMode::Stateful).await;
 
     let listen_addr = harness.listen_addr;
@@ -548,8 +551,8 @@ async fn sharded_workers_share_negative_availability_in_availability_only_mode()
     let workers = 4usize;
     let config = sharded_config(
         &[
-            ("127.0.0.1", port0, "tier0", 8),
-            ("127.0.0.2", port1, "tier1", 8),
+            ("127.0.0.1", port0, "tier0", 16),
+            ("127.0.0.2", port1, "tier1", 16),
         ],
         false,
     );

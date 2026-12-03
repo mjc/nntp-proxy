@@ -8,11 +8,12 @@
 mod sharded;
 
 pub use sharded::{
-    MIN_WORKER_BUFFER_POOL_COUNT, MIN_WORKER_CAPTURE_POOL_COUNT, ShardedAcceptConfig,
-    ShardedDispatcher, ShardedWorkerSet, ShardedWorkersConfig, WorkerHandles, WorkerThreadGroup,
-    build_sharded_control_runtime, is_sharded_worker_eligible, partition_budget,
-    partition_budget_for_worker, partition_config_for_worker, run_sharded_accept_loop,
-    sharded_worker_ineligibility_reason, spawn_sharded_workers,
+    MIN_CONNECTIONS_PER_SHARDED_WORKER, MIN_WORKER_BUFFER_POOL_COUNT,
+    MIN_WORKER_CAPTURE_POOL_COUNT, ShardedAcceptConfig, ShardedDispatcher, ShardedWorkerSet,
+    ShardedWorkersConfig, WorkerHandles, WorkerThreadGroup, build_sharded_control_runtime,
+    is_sharded_worker_eligible, partition_budget, partition_budget_for_worker,
+    partition_config_for_worker, run_sharded_accept_loop, sharded_worker_ineligibility_reason,
+    spawn_sharded_workers,
 };
 
 use crate::types::ThreadCount;

@@ -489,17 +489,9 @@ impl PooledBuffer {
         self.buffer.replace_leading_span_with_zero(span);
     }
 
-    /// Maximum retained-prefix length worth compacting via `memmove` when the
-    /// physical tail is full. Larger retained prefixes (such as packed pipeline
-    /// prefixes) are streamed directly before reading at offset 0.
-    const RETAINED_APPEND_COMPACT_LIMIT: usize = 4096;
-
     pub(crate) fn retained_append_permit(&mut self) -> Option<RetainedAppendPermit<'_>> {
-        let initialized_len = self.buffer.initialized_len();
-        if !self.buffer.has_retained_prefix() || initialized_len >= self.read_limit() {
-            return None;
-        }
-        if self.buffer.tail_is_full() && initialized_len > Self::RETAINED_APPEND_COMPACT_LIMIT {
+        if !self.buffer.has_retained_prefix() || self.buffer.initialized_len() >= self.read_limit()
+        {
             return None;
         }
         Some(RetainedAppendPermit { buffer: self })
@@ -2017,21 +2009,21 @@ mod tests {
     }
 
     #[test]
-    fn retained_append_permit_skips_large_full_tail_compaction() {
+    fn retained_append_permit_allows_large_full_tail_compaction() {
         let pool = BufferPool::new(BufferSize::try_new(16384).unwrap(), 1);
         let mut buffer = pool.acquire();
         buffer.copy_from_slice(&vec![b'x'; 16384]);
-        // 8192-byte retained prefix with 0 physical tail: compacting would memmove 8 KiB.
+        // 8192-byte retained prefix with 0 physical tail must still compact so large
+        // pipelined reads refill inside the pooled buffer instead of splitting writes.
         buffer.expose_initialized_range_without_copying(8192..16384);
         assert!(buffer.buffer.tail_is_full());
-        assert!(buffer.retained_append_permit().is_none());
+        assert!(buffer.retained_append_permit().is_some());
 
-        // When physical tail has room, large retained prefixes can still append without memmove.
-        let mut roomy = pool.acquire();
-        roomy.copy_from_slice(&vec![b'x'; 16383]);
-        roomy.expose_initialized_range_without_copying(8191..16383);
-        assert!(!roomy.buffer.tail_is_full());
-        assert!(roomy.retained_append_permit().is_some());
+        // When the visible slice already fills the read limit, no room remains to append.
+        let mut full = pool.acquire();
+        full.copy_from_slice(&vec![b'x'; 16384]);
+        full.expose_initialized_range_without_copying(0..16384);
+        assert!(full.retained_append_permit().is_none());
     }
 
     #[test]

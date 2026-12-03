@@ -24,6 +24,13 @@ pub const MIN_WORKER_BUFFER_POOL_COUNT: usize = 4;
 /// Minimum per-worker capture buffer count when partitioning a non-zero pool.
 pub const MIN_WORKER_CAPTURE_POOL_COUNT: usize = 2;
 
+/// Minimum backend connections required per pinned sharded worker.
+///
+/// Below 4 connections per pinned `current_thread` worker, both backend pool
+/// fragmentation and `epoll_wait` wake latency degrade low-depth workloads, so
+/// falling back to `multi_thread` is faster and avoids per-shard starvation.
+pub const MIN_CONNECTIONS_PER_SHARDED_WORKER: usize = 4;
+
 /// Partition `total` evenly across `workers` using `base + 1` for the first `total % workers` workers.
 ///
 /// # Panics
@@ -65,12 +72,18 @@ pub fn sharded_worker_ineligibility_reason(
     if config.servers.is_empty() {
         return Some("no backend servers configured".to_string());
     }
+    // Below 4 connections per pinned `current_thread` worker, both backend pool
+    // fragmentation and `epoll_wait` wake latency degrade low-depth workloads
+    // (e.g. 16 depth-1 clients across 8 workers = 2 sockets/worker), so falling
+    // back to `multi_thread` is faster and avoids per-shard starvation.
+    let min_connections = worker_threads.saturating_mul(MIN_CONNECTIONS_PER_SHARDED_WORKER);
     for server in &config.servers {
-        if server.max_connections.get() < worker_threads {
+        if server.max_connections.get() < min_connections {
             return Some(format!(
-                "backend '{}' has max_connections={} < worker_threads={worker_threads}",
+                "backend '{}' has max_connections={} < worker_threads*{}={min_connections}",
                 server.name,
-                server.max_connections.get()
+                server.max_connections.get(),
+                MIN_CONNECTIONS_PER_SHARDED_WORKER,
             ));
         }
     }
@@ -774,7 +787,7 @@ mod tests {
 
     #[test]
     fn eligibility_requires_multiple_workers_and_sufficient_backend_connections() {
-        let cfg = test_config_with_max_conns(&[8, 3]);
+        let cfg = test_config_with_max_conns(&[16, 12]);
 
         assert!(!is_sharded_worker_eligible(&cfg, 1));
         assert!(is_sharded_worker_eligible(&cfg, 2));
@@ -783,10 +796,29 @@ mod tests {
 
         let reason = sharded_worker_ineligibility_reason(&cfg, 4).unwrap();
         assert!(reason.contains("server-1"));
-        assert!(reason.contains("max_connections=3"));
+        assert!(reason.contains("max_connections=12"));
 
         let empty = Config::default();
         assert!(!is_sharded_worker_eligible(&empty, 4));
+    }
+
+    #[test]
+    fn eligibility_enforces_four_connections_per_worker_floor() {
+        for workers in [2usize, 4, 8] {
+            let below_floor = test_config_with_max_conns(&[3 * workers]);
+            assert!(
+                !is_sharded_worker_eligible(&below_floor, workers),
+                "3 * {workers} connections must be ineligible for sharded mode"
+            );
+            let reason = sharded_worker_ineligibility_reason(&below_floor, workers).unwrap();
+            assert!(reason.contains(&format!("max_connections={}", 3 * workers)));
+
+            let at_floor = test_config_with_max_conns(&[4 * workers]);
+            assert!(
+                is_sharded_worker_eligible(&at_floor, workers),
+                "4 * {workers} connections must be eligible for sharded mode"
+            );
+        }
     }
 
     #[test]
@@ -889,7 +921,7 @@ mod tests {
         let expected_blocking =
             crate::runtime::blocking_thread_affinity(&initial_affinity, &allowed_cores);
 
-        let cfg = test_config_with_max_conns(&[4]);
+        let cfg = test_config_with_max_conns(&[8]);
         let shared_state = crate::SharedProxyState::build(&cfg, None).await.unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 

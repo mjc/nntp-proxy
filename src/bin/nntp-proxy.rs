@@ -836,7 +836,7 @@ mod tests {
             servers: vec![
                 Server::builder("127.0.0.1", Port::try_new(119).unwrap())
                     .name("backend-0")
-                    .max_connections(MaxConnections::try_new(4).unwrap())
+                    .max_connections(MaxConnections::try_new(8).unwrap())
                     .build()
                     .unwrap(),
             ],

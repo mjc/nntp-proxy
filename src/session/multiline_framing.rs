@@ -4854,7 +4854,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn packed_large_retained_prefix_streams_without_full_tail_compaction() {
+        async fn packed_large_retained_prefix_compacts_and_completes_cleanly() {
             let pool = pool(16 * 1024);
             let (_, first_wire) = framing_pipeline_fixture(1, 8000);
             let (second_cmd, second_wire) = framing_pipeline_fixture(2, 12000);
@@ -4863,7 +4863,7 @@ mod tests {
             let packed_second_prefix_len = 16 * 1024 - first_wire.len();
             assert!(
                 packed_second_prefix_len > 4096,
-                "packed second response prefix ({packed_second_prefix_len}) should exceed 4 KiB compact limit"
+                "packed second response prefix ({packed_second_prefix_len}) should exceed 4 KiB"
             );
 
             let mut full_stream = Vec::new();
@@ -4901,8 +4901,8 @@ mod tests {
                     .await
                     .unwrap();
             assert!(
-                second_classified.buffer.retained_append_permit().is_none(),
-                "large full-tail retained prefix must stream directly instead of compacting"
+                second_classified.buffer.retained_append_permit().is_some(),
+                "large full-tail retained prefix must still permit compaction to coalesce reads"
             );
             let mut second_writer = Vec::new();
             second_classified

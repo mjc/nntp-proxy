@@ -239,6 +239,68 @@ struct PerCommandLoopState {
 }
 
 const MAX_UPSTREAM_ARTICLE_WINDOW: usize = 16;
+const WINDOW_COALESCE_BUF_LEN: usize = 4096;
+
+async fn write_coalesced_window_requests<'a, W, F, M>(
+    writer: &mut W,
+    requests: &mut [ArticleWindowRequest],
+    request_at: F,
+    mut record_command: M,
+) -> std::io::Result<usize>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    F: Fn(usize) -> &'a crate::protocol::RequestContext,
+    M: FnMut(),
+{
+    let mut buf = [0u8; WINDOW_COALESCE_BUF_LEN];
+    let mut buffered = 0usize;
+    let mut buffered_count = 0usize;
+    let mut in_flight = 0usize;
+
+    for (i, request_route) in requests.iter_mut().enumerate() {
+        if in_flight == MAX_UPSTREAM_ARTICLE_WINDOW {
+            break;
+        }
+        if let ArticleWindowRequest::SendUpstream { sent, .. } = request_route {
+            let request = request_at(i);
+            let wire_len = request.request_wire_len().get();
+            if wire_len > WINDOW_COALESCE_BUF_LEN {
+                if buffered > 0 {
+                    writer.write_all(&buf[..buffered]).await?;
+                    for _ in 0..buffered_count {
+                        record_command();
+                    }
+                    buffered = 0;
+                    buffered_count = 0;
+                }
+                request.write_wire_to(writer).await?;
+                record_command();
+            } else {
+                if buffered + wire_len > WINDOW_COALESCE_BUF_LEN {
+                    writer.write_all(&buf[..buffered]).await?;
+                    for _ in 0..buffered_count {
+                        record_command();
+                    }
+                    buffered = 0;
+                    buffered_count = 0;
+                }
+                buffered += request.write_wire_into(&mut buf[buffered..]);
+                buffered_count += 1;
+            }
+            *sent = true;
+            in_flight += 1;
+        }
+    }
+
+    if buffered > 0 {
+        writer.write_all(&buf[..buffered]).await?;
+        for _ in 0..buffered_count {
+            record_command();
+        }
+    }
+    writer.flush().await?;
+    Ok(in_flight)
+}
 
 enum ArticleWindowRequest {
     SendUpstream {
@@ -1146,22 +1208,16 @@ impl ClientSession {
         batch: &crate::session::handlers::pipeline::RequestBatch,
         conn: &mut crate::pool::ConnectionGuard,
     ) -> std::io::Result<usize> {
-        let mut in_flight = 0;
-        for (i, request_route) in requests.iter_mut().enumerate() {
-            if in_flight == MAX_UPSTREAM_ARTICLE_WINDOW {
-                break;
-            }
-            if let ArticleWindowRequest::SendUpstream { sent, .. } = request_route {
-                let request = batch.context(i).request();
+        write_coalesced_window_requests(
+            conn.stream_mut(),
+            requests,
+            |i| batch.context(i).request(),
+            || {
                 self.metrics.record_command(backend_id);
                 self.metrics.user_command(self.username());
-                request.write_wire_to(conn.stream_mut()).await?;
-                *sent = true;
-                in_flight += 1;
-            }
-        }
-        conn.stream_mut().flush().await?;
-        Ok(in_flight)
+            },
+        )
+        .await
     }
 
     fn record_article_window_request_bytes(
@@ -1922,5 +1978,211 @@ mod tests {
             timer.on_elapsed(),
             "subsequent idle 20ms window with no activity must release the lease"
         );
+    }
+
+    #[derive(Default)]
+    struct ChunkRecordingWriter {
+        chunks: Vec<Vec<u8>>,
+        flushes: usize,
+        fail_after_writes: Option<usize>,
+    }
+
+    impl tokio::io::AsyncWrite for ChunkRecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if let Some(limit) = self.fail_after_writes
+                && self.chunks.len() >= limit
+            {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated write failure",
+                )));
+            }
+            self.chunks.push(buf.to_vec());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn send_upstream_route() -> super::ArticleWindowRequest {
+        let availability = crate::cache::ArticleAvailability::new();
+        super::ArticleWindowRequest::SendUpstream {
+            backend: crate::router::ArticleBackend::from_availability(
+                BackendId::from_index(0),
+                &availability,
+            )
+            .expect("empty availability allows backend 0"),
+            availability,
+            guard: None,
+            sent: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn window_burst_coalesces_up_to_limit_into_single_write_and_flush() {
+        let requests: Vec<RequestContext> = (0..20)
+            .map(|i| {
+                RequestContext::parse(format!("ARTICLE <msg-{i}@example.com>\r\n").as_bytes())
+                    .unwrap()
+            })
+            .collect();
+        let mut routes = vec![
+            send_upstream_route(),
+            super::ArticleWindowRequest::KnownMissing,
+        ];
+        routes.extend((1..20).map(|_| send_upstream_route()));
+
+        let mut writer = ChunkRecordingWriter::default();
+        let mut recorded_commands = 0usize;
+        let in_flight = super::write_coalesced_window_requests(
+            &mut writer,
+            &mut routes,
+            |idx| &requests[if idx == 0 { 0 } else { idx - 1 }],
+            || recorded_commands += 1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(in_flight, super::MAX_UPSTREAM_ARTICLE_WINDOW);
+        assert_eq!(recorded_commands, super::MAX_UPSTREAM_ARTICLE_WINDOW);
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(
+            writer.chunks.len(),
+            1,
+            "16 small commands must coalesce into one write_all"
+        );
+
+        let expected: Vec<u8> = (0..super::MAX_UPSTREAM_ARTICLE_WINDOW)
+            .flat_map(|i| format!("ARTICLE <msg-{i}@example.com>\r\n").into_bytes())
+            .collect();
+        assert_eq!(writer.chunks[0], expected);
+
+        let sent_count = routes
+            .iter()
+            .filter(|route| {
+                matches!(
+                    route,
+                    super::ArticleWindowRequest::SendUpstream { sent: true, .. }
+                )
+            })
+            .count();
+        assert_eq!(sent_count, super::MAX_UPSTREAM_ARTICLE_WINDOW);
+    }
+
+    #[tokio::test]
+    async fn window_burst_flushes_at_coalesce_boundary_and_handles_oversized_command() {
+        let mid_arg = format!("<{}@example.com>", "a".repeat(380));
+        let oversize_arg = format!("<{}@example.com>", "b".repeat(4200));
+
+        // 10 * ~403 bytes = 4030 bytes (< 4096), 11th crosses 4096, 12th exceeds 4096 alone,
+        // 13th coalesces cleanly afterwards.
+        let mut requests = Vec::new();
+        for _ in 0..11 {
+            requests.push(RequestContext::from_verb_args(
+                b"ARTICLE",
+                mid_arg.as_bytes(),
+            ));
+        }
+        requests.push(RequestContext::from_verb_args(
+            b"ARTICLE",
+            oversize_arg.as_bytes(),
+        ));
+        requests.push(RequestContext::parse(b"ARTICLE <tail@example.com>\r\n").unwrap());
+
+        let mut routes: Vec<_> = (0..requests.len()).map(|_| send_upstream_route()).collect();
+        let mut writer = ChunkRecordingWriter::default();
+        let mut recorded_commands = 0usize;
+
+        let in_flight = super::write_coalesced_window_requests(
+            &mut writer,
+            &mut routes,
+            |i| &requests[i],
+            || recorded_commands += 1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(in_flight, requests.len());
+        assert_eq!(recorded_commands, requests.len());
+        assert_eq!(writer.flushes, 1);
+        assert!(
+            writer.chunks.len() >= 4,
+            "expected chunk flush on boundary, oversized write, and trailing flush; got {}",
+            writer.chunks.len()
+        );
+
+        let combined: Vec<u8> = writer.chunks.into_iter().flatten().collect();
+        let mut expected = Vec::new();
+        for req in &requests {
+            req.write_wire_to(&mut expected).await.unwrap();
+        }
+        assert_eq!(combined, expected);
+    }
+
+    #[tokio::test]
+    async fn window_burst_propagates_write_errors() {
+        let requests = [
+            RequestContext::parse(b"ARTICLE <err0@example.com>\r\n").unwrap(),
+            RequestContext::parse(b"ARTICLE <err1@example.com>\r\n").unwrap(),
+        ];
+        let mut routes = vec![send_upstream_route(), send_upstream_route()];
+        let mut writer = ChunkRecordingWriter {
+            fail_after_writes: Some(0),
+            ..Default::default()
+        };
+        let mut recorded_commands = 0usize;
+
+        let err = super::write_coalesced_window_requests(
+            &mut writer,
+            &mut routes,
+            |i| &requests[i],
+            || recorded_commands += 1,
+        )
+        .await
+        .expect_err("write failure must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(recorded_commands, 0);
+
+        let mid_arg = format!("<{}@example.com>", "a".repeat(380));
+        let boundary_requests: Vec<_> = (0..11)
+            .map(|_| RequestContext::from_verb_args(b"ARTICLE", mid_arg.as_bytes()))
+            .collect();
+        let mut boundary_routes: Vec<_> = (0..boundary_requests.len())
+            .map(|_| send_upstream_route())
+            .collect();
+        let mut boundary_writer = ChunkRecordingWriter {
+            fail_after_writes: Some(1),
+            ..Default::default()
+        };
+        let mut boundary_recorded = 0usize;
+
+        let err = super::write_coalesced_window_requests(
+            &mut boundary_writer,
+            &mut boundary_routes,
+            |i| &boundary_requests[i],
+            || boundary_recorded += 1,
+        )
+        .await
+        .expect_err("second chunk write failure must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(boundary_writer.chunks.len(), 1);
+        assert_eq!(boundary_recorded, 10);
     }
 }
