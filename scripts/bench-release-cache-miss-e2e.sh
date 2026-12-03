@@ -1043,7 +1043,8 @@ def parse_lscpu(text: str):
 
     domains = []
     for key, entry in sorted(domain_groups.items(), key=lambda kv: min(kv[1]["logical"])):
-        physical_cores = sorted(min(cpus) for cpus in entry["cores"].values())
+        core_groups = sorted(sorted(cpus) for cpus in entry["cores"].values())
+        physical_cores = [group[0] for group in core_groups]
         logical_cpus = sorted(entry["logical"])
         nodes = sorted(entry["nodes"], key=lambda v: (0, int(v)) if v.isdigit() else (1, v))
         domains.append(
@@ -1053,6 +1054,7 @@ def parse_lscpu(text: str):
                 "l3": entry["l3"],
                 "node": ",".join(nodes) if nodes else "-",
                 "physical_cores": physical_cores,
+                "core_groups": core_groups,
                 "logical_cpus": logical_cpus,
             }
         )
@@ -1170,7 +1172,8 @@ def parse_sysfs(cpu_root: pathlib.Path):
         domain_core_groups: set[frozenset[int]] = {
             frozenset(siblings_by_cpu[cpu] & domain_set) or frozenset({cpu}) for cpu in logical_cpus
         }
-        physical_cores = sorted(min(group) for group in domain_core_groups)
+        core_groups_list = sorted(sorted(group) for group in domain_core_groups)
+        physical_cores = [group[0] for group in core_groups_list]
         socket = socket_by_cpu.get(logical_cpus[0], "0")
         l3_num = socket_l3_counters.get(socket, 0)
         socket_l3_counters[socket] = l3_num + 1
@@ -1185,6 +1188,7 @@ def parse_sysfs(cpu_root: pathlib.Path):
                 "l3": str(l3_num),
                 "node": ",".join(nodes) if nodes else "-",
                 "physical_cores": physical_cores,
+                "core_groups": core_groups_list,
                 "logical_cpus": logical_cpus,
             }
         )
@@ -1314,18 +1318,15 @@ def format_cpu_list(cpus: list[int]) -> str:
 domain_core_siblings: list[dict[int, set[int]]] = []
 for dom in domains:
     phys = sorted(dom["physical_cores"])
-    logical = sorted(dom["logical_cpus"])
-    stride = len(phys)
     sib_map: dict[int, set[int]] = {c: {c} for c in phys}
-    if stride > 0 and len(logical) % stride == 0:
-        # Fallback if logical order matches phys modulo stride, though exact
-        # sibling membership is refined below by lscpu/sysfs core order.
-        for idx, cpu in enumerate(logical):
-            sib_map[phys[idx % stride]].add(cpu)
-    else:
-        for cpu in logical:
-            owner = max((p for p in phys if p <= cpu), default=phys[0])
-            sib_map[owner].add(cpu)
+    core_groups = dom.get("core_groups")
+    if isinstance(core_groups, list):
+        for group in core_groups:
+            group_cpus = sorted(int(cpu) for cpu in group)
+            if not group_cpus:
+                continue
+            rep = next((c for c in group_cpus if c in sib_map), group_cpus[0])
+            sib_map.setdefault(rep, set()).update(group_cpus)
     domain_core_siblings.append(sib_map)
 
 
@@ -1448,8 +1449,9 @@ if placement == "same-ccd":
             assigned["client"] = format_cpu_list([target_cores[1]])
             assigned["measured"] = format_cpu_list(target_cores)
         elif len(target_cores) >= len(unset_roles):
+            prioritized_cores = free_cores + [c for c in target_cores if c not in free_cores]
             for idx, role in enumerate(unset_roles):
-                assigned[role] = format_cpu_list([target_cores[idx % len(target_cores)]])
+                assigned[role] = format_cpu_list([prioritized_cores[idx % len(prioritized_cores)]])
         else:
             for role in unset_roles:
                 assigned[role] = format_cpu_list(target_cores)
@@ -1507,16 +1509,20 @@ elif placement == "cross-ccd":
                 "BENCH_CCD_PLACEMENT=cross-ccd will not override explicit tasksets.\n"
             )
         traffic_idx = explicit_traffic_doms[0] if explicit_traffic_doms else 0
-        measured_candidates = [i for i in range(len(domains)) if i != traffic_idx]
-        if not measured_candidates:
-            sys.stderr.write("Error: could not find a second L3 domain for MEASURED_TASKSET.\n")
-            raise SystemExit(1)
-        measured_idx = max(measured_candidates, key=lambda i: (len(domains[i]["physical_cores"]), -i))
-        measured_cores = list(domains[measured_idx]["physical_cores"])
-        if not measured_cores:
-            sys.stderr.write(f"Error: L3 domain {domains[measured_idx]['id']} has no online physical cores.\n")
-            raise SystemExit(1)
         if not direct_upstream:
+            excluded_traffic_doms = set(explicit_traffic_doms) if explicit_traffic_doms else {traffic_idx}
+            measured_candidates = [i for i in range(len(domains)) if i not in excluded_traffic_doms]
+            if not measured_candidates:
+                sys.stderr.write(
+                    "Error: explicit UPSTREAM_TASKSET/CLIENT_TASKSET span all available L3 domains; "
+                    "cannot isolate MEASURED_TASKSET on a separate L3/CCD domain for cross-ccd.\n"
+                )
+                raise SystemExit(1)
+            measured_idx = max(measured_candidates, key=lambda i: (len(domains[i]["physical_cores"]), -i))
+            measured_cores = list(domains[measured_idx]["physical_cores"])
+            if not measured_cores:
+                sys.stderr.write(f"Error: L3 domain {domains[measured_idx]['id']} has no online physical cores.\n")
+                raise SystemExit(1)
             assigned["measured"] = format_cpu_list(measured_cores)
 
     traffic_dom = domains[traffic_idx]
@@ -1606,12 +1612,10 @@ except OSError:
 cmdline_init_on_alloc = None
 for token in cmdline.split():
     if token.startswith("init_on_alloc="):
-        val = token.split("=", 1)[1]
-        if val in ("0", "1"):
-            cmdline_init_on_alloc = val
-        elif val in ("on", "true", "yes"):
+        val = token.split("=", 1)[1].lower()
+        if val in ("1", "on", "true", "yes", "y", "t"):
             cmdline_init_on_alloc = "1"
-        elif val in ("off", "false", "no"):
+        elif val in ("0", "off", "false", "no", "n", "f"):
             cmdline_init_on_alloc = "0"
         else:
             cmdline_init_on_alloc = val
@@ -1741,6 +1745,7 @@ for role, ts in tasksets.items():
 
 active_roles = ["upstream", "client"] if direct_upstream else ["upstream", "measured", "client"]
 all_pinned = all(role_pinned[r] for r in active_roles)
+has_unknown_pinned_role = any(role_pinned[r] and not role_domains[r] for r in active_roles)
 all_single = all(len(role_domains[r]) == 1 for r in active_roles)
 common = [
     dom_id
@@ -1757,7 +1762,9 @@ else:
     upstream_proxy_share = bool(set(role_domains["upstream"]) & set(role_domains["measured"]))
     proxy_client_share = bool(set(role_domains["measured"]) & set(role_domains["client"]))
 
-if all_roles_single_shared_l3:
+if has_unknown_pinned_role:
+    status = "unknown"
+elif all_roles_single_shared_l3:
     status = "same-domain" if all_pinned else "same-domain-unpinned"
 elif not all_pinned:
     status = "unpinned"
