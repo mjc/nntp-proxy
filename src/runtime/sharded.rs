@@ -274,22 +274,48 @@ pub struct ShardedWorkersConfig {
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
+/// Build the `current_thread` control runtime for `worker_threads` sharded workers.
+///
+/// The control runtime handles the single listener, dashboard/TUI, and lifecycle tasks without
+/// pinning itself to a worker core.
+///
+/// # Errors
+/// Returns an error if building the Tokio `current_thread` runtime fails.
+pub fn build_sharded_control_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime> {
+    info!("Starting NNTP proxy control runtime for {worker_threads} sharded workers");
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    builder
+        .thread_stack_size(crate::runtime::TOKIO_WORKER_THREAD_STACK_SIZE)
+        .enable_all();
+    builder
+        .build()
+        .context("Failed to build sharded control Tokio runtime")
+}
+
 /// Join handles for spawned sharded worker OS threads.
 pub struct WorkerThreadGroup(Vec<std::thread::JoinHandle<()>>);
 
 impl WorkerThreadGroup {
     /// Wait for all worker OS threads to exit, propagating any thread panic.
     ///
+    /// Joins every worker thread even after an earlier thread panics so no worker outlives
+    /// shared cache shutdown.
+    ///
     /// # Errors
     /// Returns an error if joining the blocking task or any worker thread fails.
     pub async fn join_all(self) -> Result<()> {
         tokio::task::spawn_blocking(move || {
+            let mut first_panic = None;
             for (worker_index, handle) in self.0.into_iter().enumerate() {
                 if handle.join().is_err() {
-                    anyhow::bail!("worker thread {worker_index} panicked");
+                    error!(worker_index, "Sharded worker thread panicked");
+                    if first_panic.is_none() {
+                        first_panic =
+                            Some(anyhow::anyhow!("worker thread {worker_index} panicked"));
+                    }
                 }
             }
-            Ok(())
+            first_panic.map_or(Ok(()), Err)
         })
         .await
         .context("Failed to join worker thread cleanup task")?
@@ -390,7 +416,9 @@ fn run_worker_thread(params: WorkerLaunchParams) {
     }
 
     let mut builder = tokio::runtime::Builder::new_current_thread();
-    builder.enable_all();
+    builder
+        .thread_stack_size(crate::runtime::TOKIO_WORKER_THREAD_STACK_SIZE)
+        .enable_all();
     #[cfg(target_os = "linux")]
     if let Some(affinity) = blocking_affinity {
         builder.on_thread_start(move || {
@@ -415,7 +443,8 @@ fn run_worker_thread(params: WorkerLaunchParams) {
 
 async fn run_worker_async(ctx: WorkerAsyncContext) -> Result<()> {
     let WorkerAsyncContext {
-        worker_index: _,
+        #[cfg_attr(not(tokio_unstable), expect(unused_variables))]
+        worker_index,
         worker_config,
         routing_mode,
         shared_state,
@@ -467,6 +496,8 @@ async fn run_worker_async(ctx: WorkerAsyncContext) -> Result<()> {
     }
 
     crate::runtime::spawn_idle_connection_clearer(&proxy);
+    #[cfg(tokio_unstable)]
+    crate::runtime::spawn_worker_tokio_runtime_metrics_logger(worker_index);
 
     crate::runtime::run_ingress_loop_with_shutdown(
         proxy,
@@ -482,11 +513,13 @@ async fn run_worker_async(ctx: WorkerAsyncContext) -> Result<()> {
 /// for each worker to finish building its proxy and pools.
 ///
 /// # Errors
-/// Returns an error if `worker_count == 0`, any worker thread fails to spawn, or any worker fails
-/// to build its proxy.
+/// Returns an error if the configuration is ineligible for sharded workers,
+/// any worker thread fails to spawn, or any worker fails to build its proxy.
 pub async fn spawn_sharded_workers(cfg: ShardedWorkersConfig) -> Result<ShardedWorkerSet> {
     let worker_count = cfg.worker_count;
-    anyhow::ensure!(worker_count > 0, "worker count must be greater than zero");
+    if let Some(reason) = sharded_worker_ineligibility_reason(&cfg.config, worker_count) {
+        anyhow::bail!("Sharded workers ineligible: {reason}");
+    }
 
     #[cfg(target_os = "linux")]
     let (cores, blocking_affinity) = if cfg.cpu_pinning {
@@ -540,6 +573,7 @@ pub async fn spawn_sharded_workers(cfg: ShardedWorkersConfig) -> Result<ShardedW
 
         match std::thread::Builder::new()
             .name(format!("nntp-worker-{worker_index}"))
+            .stack_size(crate::runtime::TOKIO_WORKER_THREAD_STACK_SIZE)
             .spawn(move || run_worker_thread(params))
         {
             Ok(handle) => {
@@ -898,5 +932,128 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         worker_set.threads.join_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_thread_group_join_all_joins_all_threads_after_earlier_panic() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Condvar, Mutex};
+
+        struct NotifyOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+        }
+
+        let panicked_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let t1_finished = Arc::new(AtomicBool::new(false));
+        let t2_finished = Arc::new(AtomicBool::new(false));
+
+        let sig0 = Arc::clone(&panicked_signal);
+        let t0 = std::thread::spawn(move || {
+            let _guard = NotifyOnDrop(sig0);
+            panic!("intentional worker 0 panic");
+        });
+
+        let sig1 = Arc::clone(&panicked_signal);
+        let t1_done = Arc::clone(&t1_finished);
+        let t1 = std::thread::spawn(move || {
+            let (lock, cvar) = &*sig1;
+            let mut panicked = lock.lock().unwrap();
+            while !*panicked {
+                panicked = cvar.wait(panicked).unwrap();
+            }
+            drop(panicked);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t1_done.store(true, Ordering::Release);
+        });
+
+        let sig2 = Arc::clone(&panicked_signal);
+        let t2_done = Arc::clone(&t2_finished);
+        let t2 = std::thread::spawn(move || {
+            let (lock, cvar) = &*sig2;
+            let mut panicked = lock.lock().unwrap();
+            while !*panicked {
+                panicked = cvar.wait(panicked).unwrap();
+            }
+            drop(panicked);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t2_done.store(true, Ordering::Release);
+        });
+
+        let err = WorkerThreadGroup(vec![t0, t1, t2])
+            .join_all()
+            .await
+            .expect_err("panicking worker should return an error");
+        assert!(err.to_string().contains("worker thread 0 panicked"));
+        assert!(t1_finished.load(Ordering::Acquire));
+        assert!(t2_finished.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_named_thread(name: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|comm| comm.trim() == name)
+        })
+    }
+
+    #[tokio::test]
+    async fn spawn_sharded_workers_rejects_ineligible_configs_without_spawning_threads() {
+        let valid_cfg = test_config_with_max_conns(&[4]);
+        let shared_state = crate::SharedProxyState::build(&valid_cfg, None)
+            .await
+            .unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let empty_err = match spawn_sharded_workers(ShardedWorkersConfig {
+            worker_count: 4,
+            config: Config::default(),
+            routing_mode: crate::RoutingMode::PerCommand,
+            shared_state: shared_state.clone(),
+            cpu_pinning: false,
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_rx: shutdown_rx.clone(),
+        })
+        .await
+        {
+            Ok(_) => panic!("empty servers must be rejected"),
+            Err(err) => err,
+        };
+        assert!(empty_err.to_string().contains("no backend servers"));
+
+        let small_pool_err = match spawn_sharded_workers(ShardedWorkersConfig {
+            worker_count: 4,
+            config: test_config_with_max_conns(&[2]),
+            routing_mode: crate::RoutingMode::PerCommand,
+            shared_state,
+            cpu_pinning: false,
+            shutdown_tx,
+            shutdown_rx,
+        })
+        .await
+        {
+            Ok(_) => panic!("insufficient max_connections must be rejected"),
+            Err(err) => err,
+        };
+        assert!(small_pool_err.to_string().contains("max_connections=2"));
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!has_named_thread("nntp-worker-2"));
+            assert!(!has_named_thread("nntp-worker-3"));
+        }
+    }
+
+    #[test]
+    fn build_sharded_control_runtime_executes_tasks() {
+        let rt = build_sharded_control_runtime(4).unwrap();
+        let value = rt.block_on(async { 42usize });
+        assert_eq!(value, 42);
     }
 }

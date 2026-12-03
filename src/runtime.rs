@@ -10,16 +10,16 @@ mod sharded;
 pub use sharded::{
     MIN_WORKER_BUFFER_POOL_COUNT, MIN_WORKER_CAPTURE_POOL_COUNT, ShardedAcceptConfig,
     ShardedDispatcher, ShardedWorkerSet, ShardedWorkersConfig, WorkerHandles, WorkerThreadGroup,
-    is_sharded_worker_eligible, partition_budget, partition_budget_for_worker,
-    partition_config_for_worker, run_sharded_accept_loop, sharded_worker_ineligibility_reason,
-    spawn_sharded_workers,
+    build_sharded_control_runtime, is_sharded_worker_eligible, partition_budget,
+    partition_budget_for_worker, partition_config_for_worker, run_sharded_accept_loop,
+    sharded_worker_ineligibility_reason, spawn_sharded_workers,
 };
 
 use crate::types::ThreadCount;
 use anyhow::{Context, Result};
 use std::time::Duration;
 
-const TOKIO_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+pub(super) const TOKIO_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Runtime configuration
 #[derive(Debug, Clone)]
@@ -714,6 +714,16 @@ fn tokio_runtime_metrics_interval() -> Option<std::time::Duration> {
 /// `NNTP_PROXY_TOKIO_RUNTIME_METRICS_SECS=<seconds>`.
 #[cfg(tokio_unstable)]
 pub fn spawn_tokio_runtime_metrics_logger() {
+    spawn_tokio_runtime_metrics_logger_named("main".to_string());
+}
+
+#[cfg(tokio_unstable)]
+pub(super) fn spawn_worker_tokio_runtime_metrics_logger(worker_index: usize) {
+    spawn_tokio_runtime_metrics_logger_named(format!("worker-{worker_index}"));
+}
+
+#[cfg(tokio_unstable)]
+fn spawn_tokio_runtime_metrics_logger_named(runtime_name: String) {
     use tracing::info;
 
     let Some(period) = tokio_runtime_metrics_interval() else {
@@ -742,6 +752,7 @@ pub fn spawn_tokio_runtime_metrics_logger() {
                 .saturating_sub(previous.worker_busy_max_ns);
 
             info!(
+                runtime = %runtime_name,
                 workers = current.workers,
                 alive_tasks = current.alive_tasks,
                 global_queue_depth = current.global_queue_depth,

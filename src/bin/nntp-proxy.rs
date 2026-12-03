@@ -75,10 +75,8 @@ fn main() -> Result<()> {
         match runtime::sharded_worker_ineligibility_reason(&config, workers) {
             None => {
                 let cpu_pinning = runtime_config.cpu_pinning_enabled();
-                return RuntimeConfig::from_args(None)
-                    .without_cpu_pinning()
-                    .build_runtime()?
-                    .block_on(run_proxy_sharded(ShardedProxyRunContext {
+                return runtime::build_sharded_control_runtime(workers)?.block_on(
+                    run_proxy_sharded(ShardedProxyRunContext {
                         args,
                         config,
                         launch,
@@ -87,7 +85,8 @@ fn main() -> Result<()> {
                         ui_mode,
                         log_buffer,
                         startup_tui,
-                    }));
+                    }),
+                );
             }
             Some(reason) => {
                 info!(
@@ -183,13 +182,16 @@ async fn run_proxy(
     };
 
     if let Err(e) = prewarm_result {
-        shutdown_background_tasks(
+        if let Err(ui_err) = shutdown_background_tasks(
             error_tui_shutdown_tx,
             error_dashboard_shutdown_tx,
             tui_handle,
             dashboard_handle,
         )
-        .await?;
+        .await
+        {
+            warn!(error = %ui_err, "Background UI task failed during prewarm cleanup");
+        }
         return Err(e);
     }
     info!("Connection pools ready, accepting clients");
@@ -197,13 +199,13 @@ async fn run_proxy(
     let accept_result =
         runtime::run_accept_loop(proxy.clone(), listener, shutdown_rx, launch.routing_mode).await;
 
-    shutdown_background_tasks(
+    let ui_shutdown_result = shutdown_background_tasks(
         error_tui_shutdown_tx,
         error_dashboard_shutdown_tx,
         tui_handle,
         dashboard_handle,
     )
-    .await?;
+    .await;
 
     if let Err(e) = runtime::persist_runtime_state(
         &proxy,
@@ -216,7 +218,7 @@ async fn run_proxy(
         warn!("Failed to persist runtime state after shutdown: {}", e);
     }
 
-    accept_result
+    accept_result.and(ui_shutdown_result)
 }
 
 struct ShardedProxyRunContext {
@@ -244,14 +246,52 @@ async fn wait_for_shutdown_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {
 async fn await_all_prewarms(
     prewarm_rxs: Vec<tokio::sync::oneshot::Receiver<Result<()>>>,
 ) -> Result<()> {
-    for (worker_index, rx) in prewarm_rxs.into_iter().enumerate() {
-        match rx.await {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut pending: FuturesUnordered<_> = prewarm_rxs
+        .into_iter()
+        .enumerate()
+        .map(|(worker_index, rx)| async move { (worker_index, rx.await) })
+        .collect();
+
+    while let Some((worker_index, result)) = pending.next().await {
+        match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) => return Err(err),
             Err(_) => anyhow::bail!("Worker {worker_index} exited during connection prewarming"),
         }
     }
     Ok(())
+}
+
+struct ShardedStartupCleanup<'a> {
+    listener: tokio::net::TcpListener,
+    dispatcher: runtime::ShardedDispatcher,
+    worker_shutdown_tx: &'a tokio::sync::watch::Sender<bool>,
+    threads: runtime::WorkerThreadGroup,
+    cache: &'a Arc<nntp_proxy::cache::UnifiedCache>,
+    tui_shutdown_tx: Option<mpsc::Sender<()>>,
+    dashboard_shutdown_tx: Option<mpsc::Sender<()>>,
+    tui_handle: Option<TuiHandle>,
+    dashboard_handle: Option<TuiHandle>,
+}
+
+async fn cleanup_sharded_startup(ctx: ShardedStartupCleanup<'_>) -> Result<()> {
+    drop(ctx.listener);
+    drop(ctx.dispatcher);
+    let _ = ctx.worker_shutdown_tx.send(true);
+    if let Err(err) = ctx.threads.join_all().await {
+        warn!(error = %err, "Sharded worker panicked during cleanup");
+    }
+    let ui_result = shutdown_background_tasks(
+        ctx.tui_shutdown_tx,
+        ctx.dashboard_shutdown_tx,
+        ctx.tui_handle,
+        ctx.dashboard_handle,
+    )
+    .await;
+    NntpProxy::close_cache_with_timeout(ctx.cache).await;
+    ui_result
 }
 
 async fn run_proxy_sharded(ctx: ShardedProxyRunContext) -> Result<()> {
@@ -328,6 +368,7 @@ async fn run_proxy_sharded(ctx: ShardedProxyRunContext) -> Result<()> {
         launch.availability_path.clone(),
     );
     runtime::spawn_response_write_metrics_logger(response_write_metrics_period);
+    runtime::spawn_tokio_runtime_metrics_logger();
 
     let dashboard_app = args.common.tui_listen.map(|_| {
         build_sharded_dashboard_app(
@@ -339,7 +380,24 @@ async fn run_proxy_sharded(ctx: ShardedProxyRunContext) -> Result<()> {
         )
     });
     let (dashboard_handle, dashboard_shutdown_tx) =
-        launch_dashboard_publisher(args.common.tui_listen, dashboard_app).await?;
+        match launch_dashboard_publisher(args.common.tui_listen, dashboard_app).await {
+            Ok(handles) => handles,
+            Err(err) => {
+                let _ = cleanup_sharded_startup(ShardedStartupCleanup {
+                    listener,
+                    dispatcher,
+                    worker_shutdown_tx: &worker_shutdown_tx,
+                    threads,
+                    cache: shared_state.cache(),
+                    tui_shutdown_tx: None,
+                    dashboard_shutdown_tx: None,
+                    tui_handle: None,
+                    dashboard_handle: None,
+                })
+                .await;
+                return Err(err);
+            }
+        };
 
     let tui_app = ui_mode.uses_tui().then(|| {
         build_sharded_dashboard_app(&shared_state, &routers, &buffer_pools, &servers, log_buffer)
@@ -371,35 +429,38 @@ async fn run_proxy_sharded(ctx: ShardedProxyRunContext) -> Result<()> {
         biased;
         () = wait_for_shutdown_watch(&mut prewarm_shutdown_rx) => {
             info!("Shutdown requested before connection pools finished prewarming");
-            drop(listener);
-            drop(dispatcher);
-            let _ = worker_shutdown_tx.send(true);
-            let _ = threads.join_all().await;
-            shutdown_background_tasks(
-                error_tui_shutdown_tx,
-                error_dashboard_shutdown_tx,
+            return cleanup_sharded_startup(ShardedStartupCleanup {
+                listener,
+                dispatcher,
+                worker_shutdown_tx: &worker_shutdown_tx,
+                threads,
+                cache: shared_state.cache(),
+                tui_shutdown_tx: error_tui_shutdown_tx,
+                dashboard_shutdown_tx: error_dashboard_shutdown_tx,
                 tui_handle,
                 dashboard_handle,
-            ).await?;
-            NntpProxy::close_cache_with_timeout(shared_state.cache()).await;
-            return Ok(());
+            })
+            .await;
         }
         res = await_all_prewarms(prewarm_rxs) => res,
     };
 
     if let Err(err) = prewarm_result {
-        drop(listener);
-        drop(dispatcher);
-        let _ = worker_shutdown_tx.send(true);
-        let _ = threads.join_all().await;
-        shutdown_background_tasks(
-            error_tui_shutdown_tx,
-            error_dashboard_shutdown_tx,
+        if let Err(cleanup_err) = cleanup_sharded_startup(ShardedStartupCleanup {
+            listener,
+            dispatcher,
+            worker_shutdown_tx: &worker_shutdown_tx,
+            threads,
+            cache: shared_state.cache(),
+            tui_shutdown_tx: error_tui_shutdown_tx,
+            dashboard_shutdown_tx: error_dashboard_shutdown_tx,
             tui_handle,
             dashboard_handle,
-        )
-        .await?;
-        NntpProxy::close_cache_with_timeout(shared_state.cache()).await;
+        })
+        .await
+        {
+            warn!(error = %cleanup_err, "Background UI task failed during prewarm cleanup");
+        }
         return Err(err);
     }
 
@@ -424,13 +485,13 @@ async fn run_proxy_sharded(ctx: ShardedProxyRunContext) -> Result<()> {
         accept_result = Err(err);
     }
 
-    shutdown_background_tasks(
+    let ui_shutdown_result = shutdown_background_tasks(
         error_tui_shutdown_tx,
         error_dashboard_shutdown_tx,
         tui_handle,
         dashboard_handle,
     )
-    .await?;
+    .await;
 
     NntpProxy::close_cache_with_timeout(shared_state.cache()).await;
 
@@ -446,7 +507,7 @@ async fn run_proxy_sharded(ctx: ShardedProxyRunContext) -> Result<()> {
         warn!("Failed to persist runtime state after shutdown: {}", e);
     }
 
-    accept_result
+    accept_result.and(ui_shutdown_result)
 }
 
 async fn shutdown_background_tasks(
@@ -462,15 +523,16 @@ async fn shutdown_background_tasks(
         send_shutdown_signal(&tx);
     }
 
-    if let Some(handle) = tui_handle {
-        await_ui_task_with_timeout(handle, "TUI").await?;
-    }
+    let tui_result = match tui_handle {
+        Some(handle) => await_ui_task_with_timeout(handle, "TUI").await,
+        None => Ok(()),
+    };
+    let dashboard_result = match dashboard_handle {
+        Some(handle) => await_ui_task_with_timeout(handle, "dashboard").await,
+        None => Ok(()),
+    };
 
-    if let Some(handle) = dashboard_handle {
-        await_ui_task_with_timeout(handle, "dashboard").await?;
-    }
-
-    Ok(())
+    tui_result.and(dashboard_result)
 }
 
 async fn build_proxy(
@@ -746,5 +808,114 @@ mod tests {
         send_shutdown_signal(&tx);
 
         assert!(rx.recv().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn await_all_prewarms_fails_fast_when_later_worker_errors() {
+        let (_tx0, rx0) = tokio::sync::oneshot::channel::<Result<()>>();
+        let (tx1, rx1) = tokio::sync::oneshot::channel::<Result<()>>();
+        tx1.send(Err(anyhow::anyhow!("worker 1 prewarm boom")))
+            .unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            await_all_prewarms(vec![rx0, rx1]),
+        )
+        .await
+        .expect("prewarm failure on worker 1 should not wait for worker 0");
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("worker 1 prewarm boom"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_sharded_startup_joins_workers_and_closes_cache() {
+        use nntp_proxy::config::Server;
+        use nntp_proxy::types::MaxConnections;
+
+        let cfg = Config {
+            servers: vec![
+                Server::builder("127.0.0.1", Port::try_new(119).unwrap())
+                    .name("backend-0")
+                    .max_connections(MaxConnections::try_new(4).unwrap())
+                    .build()
+                    .unwrap(),
+            ],
+            ..Default::default()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shared_state = nntp_proxy::SharedProxyState::build(&cfg, None)
+            .await
+            .unwrap();
+        let (worker_shutdown_tx, worker_shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let worker_set = runtime::spawn_sharded_workers(runtime::ShardedWorkersConfig {
+            worker_count: 2,
+            config: cfg,
+            routing_mode: nntp_proxy::RoutingMode::PerCommand,
+            shared_state: shared_state.clone(),
+            cpu_pinning: false,
+            shutdown_tx: worker_shutdown_tx.clone(),
+            shutdown_rx: worker_shutdown_rx,
+        })
+        .await
+        .unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            cleanup_sharded_startup(ShardedStartupCleanup {
+                listener,
+                dispatcher: worker_set.dispatcher,
+                worker_shutdown_tx: &worker_shutdown_tx,
+                threads: worker_set.threads,
+                cache: shared_state.cache(),
+                tui_shutdown_tx: None,
+                dashboard_shutdown_tx: None,
+                tui_handle: None,
+                dashboard_handle: None,
+            }),
+        )
+        .await
+        .expect("sharded startup cleanup should finish promptly");
+
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn shutdown_background_tasks_awaits_second_handle_when_first_panics() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (tui_tx, mut tui_rx) = mpsc::channel::<()>(1);
+        let (dashboard_tx, mut dashboard_rx) = mpsc::channel::<()>(1);
+        let dashboard_completed = Arc::new(AtomicBool::new(false));
+        let dashboard_completed_flag = Arc::clone(&dashboard_completed);
+
+        let tui_handle = tokio::spawn(async move {
+            let _ = tui_rx.recv().await;
+            panic!("tui task boom");
+        });
+        let dashboard_handle = tokio::spawn(async move {
+            let _ = dashboard_rx.recv().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            dashboard_completed_flag.store(true, Ordering::Release);
+        });
+
+        let result = shutdown_background_tasks(
+            Some(tui_tx),
+            Some(dashboard_tx),
+            Some(tui_handle),
+            Some(dashboard_handle),
+        )
+        .await;
+
+        let err = result.expect_err("panicking TUI task should return an error");
+        let join_err = err
+            .downcast_ref::<tokio::task::JoinError>()
+            .expect("error should be JoinError from panicked TUI task");
+        assert!(join_err.is_panic());
+        assert!(
+            dashboard_completed.load(Ordering::Acquire),
+            "dashboard task should still be awaited after TUI task panics"
+        );
     }
 }
