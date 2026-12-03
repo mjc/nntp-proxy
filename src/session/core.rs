@@ -3,7 +3,7 @@
 //! This module provides the core data structure for representing an active NNTP client session,
 //! along with a builder pattern for flexible session construction.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::auth::AuthHandler;
 use crate::command::AuthenticationAccess;
@@ -31,12 +31,6 @@ pub struct ClientSession {
     pub(super) auth_state: AuthState,
     /// Metrics collector for session statistics (always enabled)
     pub(super) metrics: crate::metrics::MetricsCollector,
-
-    /// Current owner of this session's live user-connection gauge.
-    ///
-    /// `None` means the session is visible as the anonymous/unauthenticated
-    /// user until authentication moves it to a concrete username.
-    user_connection_username: Mutex<Option<String>>,
 
     /// Cached handle for unauthenticated user metrics, opened with this session.
     user_metrics_anon: Arc<UserMetrics>,
@@ -191,7 +185,6 @@ impl ClientSessionBuilder {
             mode_state: ModeState::new(routing_mode),
             auth_handler: self.auth_handler,
             auth_state: AuthState::new(),
-            user_connection_username: Mutex::new(None),
             user_metrics_anon,
             user_metrics_auth: OnceLock::new(),
             metrics,
@@ -227,7 +220,6 @@ impl ClientSession {
             mode_state: ModeState::new(RoutingMode::Stateful),
             auth_handler,
             auth_state: AuthState::new(),
-            user_connection_username: Mutex::new(None),
             user_metrics_anon,
             user_metrics_auth: OnceLock::new(),
             metrics,
@@ -259,7 +251,6 @@ impl ClientSession {
             mode_state: ModeState::new(routing_mode),
             auth_handler,
             auth_state: AuthState::new(),
-            user_connection_username: Mutex::new(None),
             user_metrics_anon,
             user_metrics_auth: OnceLock::new(),
             metrics,
@@ -357,12 +348,9 @@ impl ClientSession {
     pub(crate) fn set_username(&self, name: String) -> crate::session::AuthenticationTransition {
         let transition = self.auth_state.mark_authenticated(name.clone());
         if transition.is_new() {
-            self.user_metrics_anon.record_connection_closed();
             let handle = self.metrics.open_user_connection_handle(Some(&name));
             let _ = self.user_metrics_auth.set(handle);
-            if let Ok(mut current) = self.user_connection_username.lock() {
-                *current = Some(name);
-            }
+            self.user_metrics_anon.record_connection_closed();
         }
         transition
     }
@@ -426,16 +414,10 @@ impl Drop for ClientSession {
                 self.mode_state.routing_mode().short_name(),
             );
         }
-        if let Ok(current) = self.user_connection_username.lock() {
-            if current.is_some() {
-                if let Some(handle) = self.user_metrics_auth.get() {
-                    handle.record_connection_closed();
-                } else {
-                    self.metrics.user_connection_closed(current.as_deref());
-                }
-            } else {
-                self.user_metrics_anon.record_connection_closed();
-            }
+        if let Some(handle) = self.user_metrics_auth.get() {
+            handle.record_connection_closed();
+        } else {
+            self.user_metrics_anon.record_connection_closed();
         }
     }
 }

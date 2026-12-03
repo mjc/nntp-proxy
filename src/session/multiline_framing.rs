@@ -298,6 +298,8 @@ pub(crate) struct PackedWindowResponseMeta {
     pub(crate) wire_len: usize,
 }
 
+const MAX_PACKED_WINDOW_RESPONSES: usize = 16;
+
 /// Complete consecutive 2xx multiline responses framed from one pooled backend
 /// read buffer, together with any unframed trailing bytes still owned by the
 /// framer.
@@ -306,7 +308,7 @@ pub(crate) struct PackedWindowBatch {
     buffer: crate::pool::PooledBuffer,
     write_range: Range<usize>,
     leftover_range: Range<usize>,
-    responses: SmallVec<[PackedWindowResponseMeta; 32]>,
+    responses: SmallVec<[PackedWindowResponseMeta; MAX_PACKED_WINDOW_RESPONSES]>,
 }
 
 /// Failure while forwarding a [`PackedWindowBatch`] to a client writer.
@@ -359,7 +361,7 @@ impl PackedWindowBatch {
     ) -> Result<
         (
             crate::pool::ConnectionGuard,
-            SmallVec<[PackedWindowResponseMeta; 32]>,
+            SmallVec<[PackedWindowResponseMeta; MAX_PACKED_WINDOW_RESPONSES]>,
         ),
         PackedWindowWriteError,
     > {
@@ -436,7 +438,7 @@ pub(crate) enum PackedWindowReadOutcome<'pool> {
     SingleExchange(BackendResponseExchange<'pool>),
 }
 
-/// Read up to `max_count` (capped at 32) consecutive complete 2xx multiline
+/// Read up to `max_count` (capped at 16) consecutive complete 2xx multiline
 /// responses present in one pooled backend read buffer (performing at most one
 /// read when a queued leftover is incomplete), falling back to a single-response
 /// exchange when fewer than two complete responses fit.
@@ -462,81 +464,166 @@ where
     };
 
     if max_count >= 2 && !conn.is_borrowed_stateful() {
-        let limit = max_count.min(32);
-        let mut offset = 0usize;
-        let mut responses: SmallVec<[PackedWindowResponseMeta; 32]> = SmallVec::new();
-
-        loop {
-            let filled = buffer.initialized();
-            let mut stopped_on_incomplete = false;
-            {
-                let slice = &buffer[..filled];
-                while responses.len() < limit {
-                    if offset >= filled {
-                        stopped_on_incomplete = true;
-                        break;
-                    }
-                    let tail = &slice[offset..];
-                    let Some(status_line_end) = status_line_len(tail) else {
-                        stopped_on_incomplete = true;
-                        break;
-                    };
-                    let parsed = parse_response_status(tail);
-                    let Some(status_code) = parsed.status_code else {
-                        break;
-                    };
-                    if !status_code.is_success()
-                        || !request_at(responses.len()).has_response_body(status_code)
-                    {
-                        break;
-                    }
-                    let mut framer = MultilineFramer::default();
-                    framer.update(&tail[..status_line_end]);
-                    match framer.split_chunk(
-                        &tail[status_line_end..],
-                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                    ) {
-                        Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
-                            let wire_len = status_line_end + consumed.0;
-                            responses.push(PackedWindowResponseMeta {
-                                status_code,
-                                wire_len,
-                            });
-                            offset += wire_len;
-                        }
-                        Ok(ChunkProgress::Incomplete) => {
-                            stopped_on_incomplete = true;
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
+        if status_line_len(&buffer[..buffer.initialized()]).is_none()
+            && !did_socket_read
+            && buffer.initialized() < buffer.read_limit()
+        {
+            let n = buffer.read_more(conn.stream_mut()).await?;
+            did_socket_read = true;
+            if n == 0 {
+                anyhow::bail!("Backend connection closed unexpectedly");
             }
-
-            if responses.is_empty()
-                && stopped_on_incomplete
-                && !did_socket_read
-                && buffer.initialized() < buffer.read_limit()
-            {
-                let n = buffer.read_more(conn.stream_mut()).await?;
-                did_socket_read = true;
-                if n == 0 {
-                    anyhow::bail!("Backend connection closed unexpectedly");
-                }
-                continue;
-            }
-            break;
         }
 
-        if responses.len() >= 2 {
-            let filled = buffer.initialized();
-            return Ok(PackedWindowReadOutcome::PackedBatch(PackedWindowBatch {
-                conn,
-                buffer,
-                write_range: 0..offset,
-                leftover_range: offset..filled,
-                responses,
-            }));
+        if let Some(status_line_end) = status_line_len(&buffer[..buffer.initialized()]) {
+            let parsed = parse_response_status(&buffer[..buffer.initialized()]);
+            if let Some(status_code) = parsed.status_code
+                && status_code.is_success()
+                && request_at(0).has_response_body(status_code)
+            {
+                let mut framer = MultilineFramer::default();
+                let filled = buffer.initialized();
+                framer.update(&buffer[..status_line_end]);
+                let initial_progress = framer
+                    .split_chunk(
+                        &buffer[status_line_end..filled],
+                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                    )
+                    .expect("pending bytes policy cannot reject trailing bytes");
+
+                let mut retained_append_attempted = did_socket_read;
+                let window0 = match initial_progress {
+                    ChunkProgress::Complete(_) => {
+                        initial_progress.in_window(WindowOffset::new(status_line_end), filled)
+                    }
+                    ChunkProgress::Incomplete => {
+                        if !did_socket_read && let Some(permit) = buffer.retained_append_permit() {
+                            retained_append_attempted = true;
+                            let appended = match permit.read(conn.stream_mut()).await? {
+                                crate::pool::AppendOutcome::Data(appended) => appended,
+                                crate::pool::AppendOutcome::Eof(_) => {
+                                    anyhow::bail!("Backend connection closed unexpectedly");
+                                }
+                            };
+                            framer
+                                .split_appended(
+                                    appended,
+                                    PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                                )
+                                .expect("pending bytes policy cannot reject trailing bytes")
+                        } else {
+                            ResponseWindow::Incomplete(IncompleteResponseWindow {
+                                response: 0..filled,
+                            })
+                        }
+                    }
+                };
+
+                let complete0 = match window0 {
+                    ResponseWindow::Incomplete(incomplete) => {
+                        return Ok(PackedWindowReadOutcome::SingleExchange(
+                            BackendResponseExchange::new(
+                                conn,
+                                ClassifiedResponse {
+                                    buffer,
+                                    frame: Ok(ResponseFrame::PreframedMultiline {
+                                        status: status_code,
+                                        status_line_end: crate::protocol::StatusLineEnd::new(
+                                            status_line_end,
+                                        ),
+                                        framer,
+                                        window: ResponseWindow::Incomplete(incomplete),
+                                        retained_append_attempted,
+                                    }),
+                                    kind: request_at(0).kind(),
+                                },
+                                pool,
+                                backend_id,
+                            ),
+                        ));
+                    }
+                    ResponseWindow::Complete(complete) => complete,
+                };
+
+                let limit = max_count.min(MAX_PACKED_WINDOW_RESPONSES);
+                let mut responses: SmallVec<
+                    [PackedWindowResponseMeta; MAX_PACKED_WINDOW_RESPONSES],
+                > = SmallVec::new();
+                responses.push(PackedWindowResponseMeta {
+                    status_code,
+                    wire_len: complete0.response.end,
+                });
+                let mut offset = complete0.response.end;
+                let filled = buffer.initialized();
+                {
+                    let slice = &buffer[..filled];
+                    while responses.len() < limit {
+                        if offset >= filled {
+                            break;
+                        }
+                        let tail = &slice[offset..];
+                        let Some(next_status_line_end) = status_line_len(tail) else {
+                            break;
+                        };
+                        let parsed = parse_response_status(tail);
+                        let Some(next_status_code) = parsed.status_code else {
+                            break;
+                        };
+                        if !next_status_code.is_success()
+                            || !request_at(responses.len()).has_response_body(next_status_code)
+                        {
+                            break;
+                        }
+                        let mut next_framer = MultilineFramer::default();
+                        next_framer.update(&tail[..next_status_line_end]);
+                        match next_framer.split_chunk(
+                            &tail[next_status_line_end..],
+                            PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        ) {
+                            Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
+                                let wire_len = next_status_line_end + consumed.0;
+                                responses.push(PackedWindowResponseMeta {
+                                    status_code: next_status_code,
+                                    wire_len,
+                                });
+                                offset += wire_len;
+                            }
+                            Ok(ChunkProgress::Incomplete) | Err(_) => break,
+                        }
+                    }
+                }
+
+                if responses.len() >= 2 {
+                    return Ok(PackedWindowReadOutcome::PackedBatch(PackedWindowBatch {
+                        conn,
+                        buffer,
+                        write_range: 0..offset,
+                        leftover_range: offset..filled,
+                        responses,
+                    }));
+                }
+
+                return Ok(PackedWindowReadOutcome::SingleExchange(
+                    BackendResponseExchange::new(
+                        conn,
+                        ClassifiedResponse {
+                            buffer,
+                            frame: Ok(ResponseFrame::PreframedMultiline {
+                                status: status_code,
+                                status_line_end: crate::protocol::StatusLineEnd::new(
+                                    status_line_end,
+                                ),
+                                framer,
+                                window: ResponseWindow::Complete(complete0),
+                                retained_append_attempted,
+                            }),
+                            kind: request_at(0).kind(),
+                        },
+                        pool,
+                        backend_id,
+                    ),
+                ));
+            }
         }
     }
 
@@ -1175,7 +1262,7 @@ fn parse_response_status(chunk: &[u8]) -> ResponseStatusParse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum ResponseFrame {
     SingleLine {
         status: crate::protocol::StatusCode,
@@ -1185,6 +1272,13 @@ enum ResponseFrame {
     Multiline {
         status: crate::protocol::StatusCode,
         status_line_end: crate::protocol::StatusLineEnd,
+    },
+    PreframedMultiline {
+        status: crate::protocol::StatusCode,
+        status_line_end: crate::protocol::StatusLineEnd,
+        framer: MultilineFramer,
+        window: ResponseWindow,
+        retained_append_attempted: bool,
     },
 }
 
@@ -1498,7 +1592,9 @@ impl ClassifiedResponse {
     pub(crate) fn status_code(&self) -> Option<crate::protocol::StatusCode> {
         match &self.frame {
             Ok(
-                ResponseFrame::SingleLine { status, .. } | ResponseFrame::Multiline { status, .. },
+                ResponseFrame::SingleLine { status, .. }
+                | ResponseFrame::Multiline { status, .. }
+                | ResponseFrame::PreframedMultiline { status, .. },
             ) => Some(*status),
             Err(_) => None,
         }
@@ -1509,7 +1605,8 @@ impl ClassifiedResponse {
             Ok(ResponseFrame::SingleLine { framed, .. }) => {
                 Some(&self.buffer[framed.response.clone()])
             }
-            Ok(ResponseFrame::Multiline { .. }) | Err(_) => None,
+            Ok(ResponseFrame::Multiline { .. } | ResponseFrame::PreframedMultiline { .. })
+            | Err(_) => None,
         }
     }
 
@@ -1546,10 +1643,17 @@ impl ClassifiedResponse {
                     ),
                 ))
             }
-            Ok(ResponseFrame::Multiline {
-                status,
-                status_line_end,
-            }) => {
+            Ok(
+                ResponseFrame::Multiline {
+                    status,
+                    status_line_end,
+                }
+                | ResponseFrame::PreframedMultiline {
+                    status,
+                    status_line_end,
+                    ..
+                },
+            ) => {
                 let mut buffer = buffer;
                 let mut capture = pool.acquire_capture();
                 IsolatedMultilineResponse::begin(conn.stream_mut(), &mut buffer)
@@ -1579,10 +1683,17 @@ impl ClassifiedResponse {
         captured: &mut crate::pool::ChunkedResponse,
     ) -> anyhow::Result<Option<CapturedChunkedResponse>> {
         let (kind, status, status_line_end) = match self.frame {
-            Ok(ResponseFrame::Multiline {
-                status,
-                status_line_end,
-            }) => (self.kind, status, status_line_end),
+            Ok(
+                ResponseFrame::Multiline {
+                    status,
+                    status_line_end,
+                }
+                | ResponseFrame::PreframedMultiline {
+                    status,
+                    status_line_end,
+                    ..
+                },
+            ) => (self.kind, status, status_line_end),
             _ => anyhow::bail!("isolated multiline capture requires a multiline response"),
         };
         let retained = capture_isolated_multiline_response_chunked_optional(
@@ -1611,7 +1722,7 @@ impl ClassifiedResponse {
     ) -> anyhow::Result<()> {
         match self.frame {
             Ok(ResponseFrame::SingleLine { framed, .. }) => framed.require_isolated()?,
-            Ok(ResponseFrame::Multiline { .. }) => {
+            Ok(ResponseFrame::Multiline { .. } | ResponseFrame::PreframedMultiline { .. }) => {
                 observe_isolated_multiline_response(conn.stream_mut(), &mut self.buffer)
                     .await
                     .map_err(|error| {
@@ -1648,7 +1759,7 @@ impl ClassifiedResponse {
                 status,
                 status_line_end,
             }) => (*status, *status_line_end),
-            Err(_) => return,
+            Ok(ResponseFrame::PreframedMultiline { .. }) | Err(_) => return,
         };
         if status_line_end.get() > crate::constants::buffer::COMMAND
             || !has_valid_status_line_separator(&self.buffer[..status_line_end.get()])
@@ -1682,9 +1793,14 @@ impl ClassifiedResponse {
                 framed.next_response_input = (framed.next_response_input.start - removed)
                     ..(framed.next_response_input.end - removed);
             }
-            Ok(ResponseFrame::Multiline {
-                status_line_end, ..
-            }) => {
+            Ok(
+                ResponseFrame::Multiline {
+                    status_line_end, ..
+                }
+                | ResponseFrame::PreframedMultiline {
+                    status_line_end, ..
+                },
+            ) => {
                 *status_line_end =
                     crate::protocol::StatusLineEnd::new(status_line_end.get() - removed);
             }
@@ -1708,7 +1824,7 @@ impl ClassifiedResponse {
                 framed.require_isolated()?;
                 Ok(())
             }
-            Ok(ResponseFrame::Multiline { .. }) => {
+            Ok(ResponseFrame::Multiline { .. } | ResponseFrame::PreframedMultiline { .. }) => {
                 anyhow::bail!("multiline response requires framer-owned completion")
             }
             Err(_) => anyhow::bail!("cannot complete an invalid backend response"),
@@ -1920,7 +2036,9 @@ pub(crate) fn unpacked_single_line_response<'a>(
         ResponseFrame::SingleLine { framed, .. } if framed.next_response_input.is_empty() => {
             Ok(&bytes[framed.response])
         }
-        ResponseFrame::SingleLine { .. } | ResponseFrame::Multiline { .. } => {
+        ResponseFrame::SingleLine { .. }
+        | ResponseFrame::Multiline { .. }
+        | ResponseFrame::PreframedMultiline { .. } => {
             Err(ResponseReadError::Invalid(SmallVec::new()))
         }
     })
@@ -2166,6 +2284,7 @@ struct StreamingResponse<'a> {
     metadata: ResponseMetadata,
     shape: ResponseShape,
     bytes_received: u64,
+    retained_append_attempted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2193,56 +2312,81 @@ impl<'a> StreamingResponse<'a> {
         pool: &'a crate::pool::BufferPool,
         backend_id: crate::types::BackendId,
     ) -> Result<Self, crate::session::response_transfer::ResponseTransferError> {
-        let (shape, metadata, cursor) = match classification.map_err(|err| {
-            crate::session::response_transfer::ResponseTransferError::Io(anyhow::anyhow!(
-                "Failed to frame response: {err:?}"
-            ))
-        })? {
-            ResponseFrame::SingleLine {
-                status,
-                status_line_end,
-                framed,
-            } => (
-                ResponseShape::SingleLine,
-                ResponseMetadata {
-                    kind,
+        let (shape, metadata, cursor, retained_append_attempted) =
+            match classification.map_err(|err| {
+                crate::session::response_transfer::ResponseTransferError::Io(anyhow::anyhow!(
+                    "Failed to frame response: {err:?}"
+                ))
+            })? {
+                ResponseFrame::SingleLine {
                     status,
                     status_line_end,
-                },
-                ResponseCursor {
-                    conn,
-                    io_buffer,
-                    framer: MultilineFramer::default(),
-                    frame: ResponseWindow::Complete(CompleteResponseWindow {
-                        response: framed.response,
-                        next_response_input: framed.next_response_input,
-                    }),
-                    packed_policy: PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                },
-            ),
-            ResponseFrame::Multiline {
-                status,
-                status_line_end,
-            } => (
-                ResponseShape::Multiline,
-                ResponseMetadata {
-                    kind,
+                    framed,
+                } => (
+                    ResponseShape::SingleLine,
+                    ResponseMetadata {
+                        kind,
+                        status,
+                        status_line_end,
+                    },
+                    ResponseCursor {
+                        conn,
+                        io_buffer,
+                        framer: MultilineFramer::default(),
+                        frame: ResponseWindow::Complete(CompleteResponseWindow {
+                            response: framed.response,
+                            next_response_input: framed.next_response_input,
+                        }),
+                        packed_policy: PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                    },
+                    false,
+                ),
+                ResponseFrame::Multiline {
                     status,
                     status_line_end,
-                },
-                ResponseCursor::begin_after_status_line(
-                    conn,
-                    io_buffer,
-                    status_line_end,
-                    PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                )
-                .map_err(|error| {
-                    crate::session::response_transfer::ResponseTransferError::Io(
-                        isolated_multiline_error(error),
+                } => (
+                    ResponseShape::Multiline,
+                    ResponseMetadata {
+                        kind,
+                        status,
+                        status_line_end,
+                    },
+                    ResponseCursor::begin_after_status_line(
+                        conn,
+                        io_buffer,
+                        status_line_end,
+                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
                     )
-                })?,
-            ),
-        };
+                    .map_err(|error| {
+                        crate::session::response_transfer::ResponseTransferError::Io(
+                            isolated_multiline_error(error),
+                        )
+                    })?,
+                    false,
+                ),
+                ResponseFrame::PreframedMultiline {
+                    status,
+                    status_line_end,
+                    framer,
+                    window,
+                    retained_append_attempted,
+                } => (
+                    ResponseShape::Multiline,
+                    ResponseMetadata {
+                        kind,
+                        status,
+                        status_line_end,
+                    },
+                    ResponseCursor {
+                        conn,
+                        io_buffer,
+                        framer,
+                        frame: window,
+                        packed_policy: PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                    },
+                    retained_append_attempted,
+                ),
+            };
         let bytes_received = cursor.io_buffer.initialized() as u64;
         Ok(Self {
             cursor,
@@ -2251,6 +2395,7 @@ impl<'a> StreamingResponse<'a> {
             metadata,
             shape,
             bytes_received,
+            retained_append_attempted,
         })
     }
 
@@ -2259,6 +2404,9 @@ impl<'a> StreamingResponse<'a> {
     async fn append_to_retained_prefix_if_writable(
         &mut self,
     ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+        if self.retained_append_attempted {
+            return Ok(());
+        }
         match &self.cursor.frame {
             ResponseWindow::Complete(_) => return Ok(()),
             ResponseWindow::Incomplete(_) => {}
@@ -2266,6 +2414,7 @@ impl<'a> StreamingResponse<'a> {
         let Some(permit) = self.cursor.io_buffer.retained_append_permit() else {
             return Ok(());
         };
+        self.retained_append_attempted = true;
         let appended = match permit.read(self.cursor.conn).await.map_err(|error| {
             crate::session::response_transfer::ResponseTransferError::Io(
                 anyhow::Error::from(error).context("Failed to read remaining response body"),
@@ -8822,6 +8971,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (send_rest_tx, send_rest_rx) = tokio::sync::oneshot::channel::<()>();
+        let (wrote_rest_tx, wrote_rest_rx) = tokio::sync::oneshot::channel::<()>();
 
         let resp0_prefix = b"220 0 <q-0@example.com>\r\nSubject: zero\r\n\r\n";
         let resp0_suffix = b"Body 0\r\n.\r\n";
@@ -8842,6 +8992,7 @@ mod tests {
                     _ = &mut send_rest_rx => {
                         w.write_all(&socket_tail).await.unwrap();
                         w.flush().await.unwrap();
+                        let _ = wrote_rest_tx.send(());
                         break;
                     }
                     read_res = reader.read_line(&mut line) => {
@@ -8891,6 +9042,10 @@ mod tests {
 
         seed_packed_input(&mut conn, &pool, resp0_prefix);
         send_rest_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), wrote_rest_rx)
+            .await
+            .expect("timed out waiting for backend to write response tail")
+            .unwrap();
 
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -8945,6 +9100,158 @@ mod tests {
         assert!(batch.leftover_bytes().is_empty());
 
         batch.fail_client();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_packed_window_responses_streams_incomplete_preframed_prefix_without_second_read()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send_mid_tx, send_mid_rx) = tokio::sync::oneshot::channel::<()>();
+        let (mid_sent_tx, mid_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (send_tail_tx, send_tail_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let resp0_prefix = b"220 0 <partial-0@example.com>\r\nSubject: zero\r\n\r\n";
+        let resp0_mid = b"Body part 1\r\n.";
+        let resp0_tail = b"\r\n";
+
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            w.write_all(b"200 Ready\r\n").await.unwrap();
+            let mut reader = tokio::io::BufReader::new(r);
+            let mut line = String::new();
+            let mut send_mid_rx = std::pin::pin!(send_mid_rx);
+            loop {
+                tokio::select! {
+                    _ = &mut send_mid_rx => {
+                        w.write_all(resp0_mid).await.unwrap();
+                        w.flush().await.unwrap();
+                        let _ = mid_sent_tx.send(());
+                        break;
+                    }
+                    read_res = reader.read_line(&mut line) => {
+                        if read_res.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(req) = crate::protocol::RequestContext::parse(line.as_bytes()) {
+                            match req.kind() {
+                                crate::protocol::RequestKind::Compress => {
+                                    let _ = w.write_all(b"500 Not supported\r\n").await;
+                                }
+                                crate::protocol::RequestKind::Mode => {
+                                    let _ = w.write_all(b"200 Posting allowed\r\n").await;
+                                }
+                                crate::protocol::RequestKind::Date => {
+                                    let _ = w.write_all(b"111 20261202000000\r\n").await;
+                                }
+                                _ => {}
+                            }
+                        }
+                        line.clear();
+                    }
+                }
+            }
+            if send_tail_rx.await.is_ok() {
+                w.write_all(resp0_tail).await.unwrap();
+                w.flush().await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4);
+        let requests = [
+            crate::protocol::RequestContext::parse(b"ARTICLE <partial-0@example.com>\r\n").unwrap(),
+            crate::protocol::RequestContext::parse(b"ARTICLE <partial-1@example.com>\r\n").unwrap(),
+        ];
+
+        seed_packed_input(&mut conn, &pool, resp0_prefix);
+        send_mid_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), mid_sent_rx)
+            .await
+            .expect("timed out waiting for backend partial body")
+            .unwrap();
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            read_packed_window_responses(
+                conn,
+                requests.len(),
+                |i| &requests[i],
+                &pool,
+                crate::types::BackendId::from_index(0),
+            ),
+        )
+        .await
+        .expect("read_packed_window_responses must perform at most one read")
+        .unwrap();
+
+        let PackedWindowReadOutcome::SingleExchange(mut exchange) = outcome else {
+            panic!("expected SingleExchange when appended response #0 remains incomplete");
+        };
+        assert_eq!(
+            exchange.status_code(),
+            Some(crate::protocol::StatusCode::new(220))
+        );
+
+        let (mut client_rx, mut client_tx) = tokio::io::duplex(4096);
+        let written = {
+            let write_fut = exchange.receiving().unwrap().write(&mut client_tx);
+            tokio::pin!(write_fut);
+
+            let mut buffered_prefix = vec![0u8; resp0_prefix.len() + resp0_mid.len()];
+            let read_fut = client_rx.read_exact(&mut buffered_prefix);
+            tokio::pin!(read_fut);
+
+            tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                tokio::select! {
+                    res = &mut write_fut => {
+                        panic!("write finished before backend sent terminator: {res:?}");
+                    }
+                    res = &mut read_fut => {
+                        res.unwrap();
+                    }
+                }
+            })
+            .await
+            .expect(
+                "client must receive buffered prefix immediately without a second backend read",
+            );
+
+            assert_eq!(
+                buffered_prefix,
+                [resp0_prefix.as_slice(), resp0_mid.as_slice()].concat()
+            );
+
+            send_tail_tx.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), write_fut)
+                .await
+                .expect("timed out waiting for write to finish after backend sent terminator")
+                .unwrap()
+        };
+        let mut tail_received = vec![0u8; resp0_tail.len()];
+        client_rx.read_exact(&mut tail_received).await.unwrap();
+        assert_eq!(tail_received, resp0_tail);
+        assert_eq!(
+            written,
+            (resp0_prefix.len() + resp0_mid.len() + resp0_tail.len()) as u64
+        );
+        exchange.into_connection().complete_success();
         server.abort();
     }
 

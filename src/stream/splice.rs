@@ -16,7 +16,7 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 
 const PREFERRED_PIPE_SIZES: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
-const DEFAULT_MAX_IDLE_PIPE_PAIRS: usize = 32;
+const DEFAULT_MAX_IDLE_PIPE_PAIRS: usize = 16;
 
 /// Returns `true` when Linux denied `splice(2)` or `tee(2)` due to kernel,
 /// sandbox, or unsupported socket-transport policy (`ENOSYS`, `EPERM`,
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn splice_syscall_unsupported_classification_and_pool_latch() {
-        assert_eq!(DEFAULT_MAX_IDLE_PIPE_PAIRS, 32);
+        assert_eq!(DEFAULT_MAX_IDLE_PIPE_PAIRS, 16);
 
         for errno in [Errno::NOSYS, Errno::PERM, Errno::ACCESS, Errno::INVAL] {
             let err = io::Error::from(errno);

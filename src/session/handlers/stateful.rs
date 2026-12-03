@@ -3991,6 +3991,7 @@ mod tests {
         chunks: Vec<Vec<u8>>,
         write_calls: usize,
         vectored_calls: usize,
+        interrupted_remaining: usize,
     }
 
     impl MockVectoredWriter {
@@ -4001,12 +4002,18 @@ mod tests {
                     chunks: Vec::new(),
                     write_calls: 0,
                     vectored_calls: 0,
+                    interrupted_remaining: 0,
                 })),
                 vectored,
                 max_per_call,
                 return_zero: false,
                 panic_on_vectored: false,
             }
+        }
+
+        fn with_interrupted(self, interrupted_remaining: usize) -> Self {
+            self.state.lock().unwrap().interrupted_remaining = interrupted_remaining;
+            self
         }
 
         fn snapshot(&self) -> (Vec<u8>, Vec<Vec<u8>>, usize, usize) {
@@ -4031,6 +4038,10 @@ mod tests {
             let this = self.get_mut();
             let mut state = this.state.lock().unwrap();
             state.write_calls += 1;
+            if state.interrupted_remaining > 0 {
+                state.interrupted_remaining -= 1;
+                return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+            }
             if this.return_zero {
                 return Poll::Ready(Ok(0));
             }
@@ -4060,6 +4071,10 @@ mod tests {
             );
             let mut state = this.state.lock().unwrap();
             state.vectored_calls += 1;
+            if state.interrupted_remaining > 0 {
+                state.interrupted_remaining -= 1;
+                return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+            }
             if this.return_zero {
                 return Poll::Ready(Ok(0));
             }
@@ -4143,6 +4158,39 @@ mod tests {
         let (written, _chunks, write_calls, vectored_calls) = single_slice.snapshot();
         assert_eq!(written, b"only-one");
         assert_eq!(write_calls, 1);
+        assert_eq!(vectored_calls, 0);
+
+        // ErrorKind::Interrupted retries cleanly on vectored, non-vectored, and single-slice paths.
+        let mut interrupted_vectored = MockVectoredWriter::new(true, 3).with_interrupted(2);
+        let mut slices = [IoSlice::new(b"hello "), IoSlice::new(b"world!")];
+        super::write_all_vectored(&mut interrupted_vectored, &mut slices)
+            .await
+            .unwrap();
+        let (written, _chunks, write_calls, vectored_calls) = interrupted_vectored.snapshot();
+        assert_eq!(written, b"hello world!");
+        assert_eq!(write_calls, 0);
+        assert_eq!(vectored_calls, 6);
+
+        let mut interrupted_non_vectored = MockVectoredWriter::new(false, 2).with_interrupted(2);
+        interrupted_non_vectored.panic_on_vectored = true;
+        let mut slices = [IoSlice::new(b"abc"), IoSlice::new(b"defg")];
+        super::write_all_vectored(&mut interrupted_non_vectored, &mut slices)
+            .await
+            .unwrap();
+        let (written, _chunks, write_calls, vectored_calls) = interrupted_non_vectored.snapshot();
+        assert_eq!(written, b"abcdefg");
+        assert_eq!(write_calls, 6);
+        assert_eq!(vectored_calls, 0);
+
+        let mut interrupted_single = MockVectoredWriter::new(true, 1024).with_interrupted(2);
+        interrupted_single.panic_on_vectored = true;
+        let mut slices = [IoSlice::new(b"only-one")];
+        super::write_all_vectored(&mut interrupted_single, &mut slices)
+            .await
+            .unwrap();
+        let (written, _chunks, write_calls, vectored_calls) = interrupted_single.snapshot();
+        assert_eq!(written, b"only-one");
+        assert_eq!(write_calls, 3);
         assert_eq!(vectored_calls, 0);
     }
 
