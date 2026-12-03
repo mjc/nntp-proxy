@@ -5,6 +5,16 @@
 //! - Shared utilities used across multiple binary targets to reduce duplication
 //! - Shutdown signal handling
 
+mod sharded;
+
+pub use sharded::{
+    MIN_WORKER_BUFFER_POOL_COUNT, MIN_WORKER_CAPTURE_POOL_COUNT, ShardedAcceptConfig,
+    ShardedDispatcher, ShardedWorkerSet, ShardedWorkersConfig, WorkerHandles, WorkerThreadGroup,
+    is_sharded_worker_eligible, partition_budget, partition_budget_for_worker,
+    partition_config_for_worker, run_sharded_accept_loop, sharded_worker_ineligibility_reason,
+    spawn_sharded_workers,
+};
+
 use crate::types::ThreadCount;
 use anyhow::{Context, Result};
 use std::time::Duration;
@@ -53,6 +63,12 @@ impl RuntimeConfig {
     pub const fn without_cpu_pinning(mut self) -> Self {
         self.cpu_pinning = CpuPinning::Disabled;
         self
+    }
+
+    /// Check if CPU pinning is enabled.
+    #[must_use]
+    pub const fn cpu_pinning_enabled(&self) -> bool {
+        self.cpu_pinning.is_enabled()
     }
 
     /// Get number of worker threads
@@ -122,7 +138,7 @@ impl Default for RuntimeConfig {
 /// # Arguments
 /// * `core` - CPU core ID to pin the current thread to
 #[cfg(target_os = "linux")]
-fn pin_current_thread_to_cpu(core: usize) {
+pub(super) fn pin_current_thread_to_cpu(core: usize) {
     use rustix::thread::{gettid, sched_setaffinity};
 
     let cpu_set = build_single_cpu_affinity_set(core);
@@ -206,7 +222,7 @@ fn pin_single_thread_if_restricted() {
 }
 
 #[cfg(target_os = "linux")]
-fn restore_current_thread_affinity(affinity: &rustix::thread::CpuSet) {
+pub(super) fn restore_current_thread_affinity(affinity: &rustix::thread::CpuSet) {
     use rustix::thread::{gettid, sched_setaffinity};
 
     if let Err(error) = sched_setaffinity(Some(gettid()), affinity) {
@@ -217,7 +233,7 @@ fn restore_current_thread_affinity(affinity: &rustix::thread::CpuSet) {
 /// Build the affinity mask for Tokio blocking-pool threads by excluding pinned
 /// worker cores when at least one spare CPU remains in `inherited`.
 #[cfg(target_os = "linux")]
-fn blocking_thread_affinity(
+pub(super) fn blocking_thread_affinity(
     inherited: &rustix::thread::CpuSet,
     pinned_worker_cores: &[usize],
 ) -> rustix::thread::CpuSet {
@@ -291,7 +307,7 @@ fn configure_worker_cpu_pinning(builder: &mut tokio::runtime::Builder, worker_th
 }
 
 #[cfg(target_os = "linux")]
-fn available_cpu_cores(requested_cores: usize) -> Vec<usize> {
+pub(super) fn available_cpu_cores(requested_cores: usize) -> Vec<usize> {
     use rustix::thread::{CpuSet, sched_getaffinity};
 
     let requested_cores = requested_cores.max(1);
@@ -473,6 +489,11 @@ pub fn spawn_stats_flusher(stats: &crate::metrics::ConnectionStatsAggregator) {
 /// Only spawns if cache is enabled AND debug logging is enabled.
 /// Logs every 60 seconds.
 pub fn spawn_cache_stats_logger(proxy: &std::sync::Arc<crate::NntpProxy>) {
+    spawn_cache_stats_logger_for_cache(proxy.cache());
+}
+
+/// Spawn background task to periodically log statistics for a shared cache.
+pub fn spawn_cache_stats_logger_for_cache(cache: &std::sync::Arc<crate::cache::UnifiedCache>) {
     use std::sync::Arc;
     use tracing::debug;
 
@@ -482,7 +503,7 @@ pub fn spawn_cache_stats_logger(proxy: &std::sync::Arc<crate::NntpProxy>) {
     }
 
     // Cache is always present now
-    let cache = Arc::clone(proxy.cache());
+    let cache = Arc::clone(cache);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -784,9 +805,31 @@ pub async fn persist_runtime_state(
     availability_path: Option<std::path::PathBuf>,
     server_names: Vec<String>,
 ) -> Result<()> {
+    persist_runtime_state_parts(
+        proxy.metrics(),
+        proxy.cache(),
+        stats_path,
+        availability_path,
+        server_names,
+    )
+    .await
+}
+
+/// Persist metrics and availability state from shared components.
+///
+/// # Errors
+/// Returns an error if metrics or availability persistence fails, but still
+/// attempts both writes so one failure does not suppress the other.
+pub async fn persist_runtime_state_parts(
+    metrics: &crate::metrics::MetricsCollector,
+    cache: &std::sync::Arc<crate::cache::UnifiedCache>,
+    stats_path: std::path::PathBuf,
+    availability_path: Option<std::path::PathBuf>,
+    server_names: Vec<String>,
+) -> Result<()> {
     let mut first_error = None;
 
-    let metrics = proxy.metrics().clone();
+    let metrics = metrics.clone();
     let metrics_path = stats_path.clone();
     handle_shutdown_metrics_save_result(
         &mut first_error,
@@ -796,7 +839,7 @@ pub async fn persist_runtime_state(
     );
 
     if let Some(path) = availability_path {
-        let cache = proxy.cache().clone();
+        let cache = cache.clone();
         let save_path = path.clone();
         handle_shutdown_availability_save_result(
             &mut first_error,
@@ -941,6 +984,80 @@ pub fn spawn_shutdown_handler(
     shutdown_rx
 }
 
+pub(crate) enum AcceptShutdown {
+    Mpsc(tokio::sync::mpsc::Receiver<()>),
+    Watch(tokio::sync::watch::Receiver<bool>),
+}
+
+impl AcceptShutdown {
+    async fn wait(&mut self) {
+        match self {
+            Self::Mpsc(rx) => {
+                let _ = rx.recv().await;
+            }
+            Self::Watch(rx) => {
+                let _ = wait_for_watch_true(rx).await;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptPoolShutdown {
+    FullProxy,
+    PoolsOnly,
+}
+
+pub(crate) async fn wait_for_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+    loop {
+        if *rx.borrow_and_update() {
+            return true;
+        }
+        if rx.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
+pub(crate) enum ConnectionIngress {
+    Listener(tokio::net::TcpListener),
+    Dispatched(tokio::sync::mpsc::UnboundedReceiver<sharded::DispatchedConnection>),
+}
+
+type IngressConnection = (
+    tokio::net::TcpStream,
+    std::net::SocketAddr,
+    Option<sharded::WorkerConnectionGuard>,
+);
+
+impl ConnectionIngress {
+    async fn next(&mut self) -> Result<Option<IngressConnection>> {
+        match self {
+            Self::Listener(listener) => {
+                let (stream, addr) = listener.accept().await?;
+                Ok(Some((stream, addr, None)))
+            }
+            Self::Dispatched(rx) => {
+                while let Some(dispatched) = rx.recv().await {
+                    match tokio::net::TcpStream::from_std(dispatched.stream) {
+                        Ok(stream) => {
+                            return Ok(Some((stream, dispatched.addr, Some(dispatched._guard))));
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                "Failed to register dispatched stream for {}: {:?}",
+                                dispatched.addr,
+                                err
+                            );
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Run the main accept loop for client connections
 ///
 /// Accepts connections and spawns a task for each based on routing mode.
@@ -951,8 +1068,25 @@ pub fn spawn_shutdown_handler(
 pub async fn run_accept_loop(
     proxy: std::sync::Arc<crate::NntpProxy>,
     listener: tokio::net::TcpListener,
-    mut shutdown_rx: tokio::sync::mpsc::Receiver<()>,
+    shutdown_rx: tokio::sync::mpsc::Receiver<()>,
     routing_mode: crate::RoutingMode,
+) -> Result<()> {
+    run_ingress_loop_with_shutdown(
+        proxy,
+        ConnectionIngress::Listener(listener),
+        AcceptShutdown::Mpsc(shutdown_rx),
+        routing_mode,
+        AcceptPoolShutdown::FullProxy,
+    )
+    .await
+}
+
+pub(crate) async fn run_ingress_loop_with_shutdown(
+    proxy: std::sync::Arc<crate::NntpProxy>,
+    mut ingress: ConnectionIngress,
+    mut shutdown_rx: AcceptShutdown,
+    routing_mode: crate::RoutingMode,
+    pool_shutdown: AcceptPoolShutdown,
 ) -> Result<()> {
     use tracing::{error, info};
 
@@ -963,7 +1097,7 @@ pub async fn run_accept_loop(
         tokio::select! {
             biased;
 
-            _ = shutdown_rx.recv() => {
+            () = shutdown_rx.wait() => {
                 info!("Shutdown initiated, stopping accept loop");
                 break;
             }
@@ -976,11 +1110,15 @@ pub async fn run_accept_loop(
                 }
             }
 
-            accept_result = listener.accept() => {
-                let (stream, addr) = accept_result?;
+            accept_result = ingress.next() => {
+                let Some((stream, addr, guard)) = accept_result? else {
+                    info!("Connection dispatch channel closed, stopping worker loop");
+                    break;
+                };
                 let proxy = proxy.clone();
 
                 let client_task = async move {
+                    let _guard = guard;
                     let result = if uses_per_command {
                         proxy.handle_client_per_command_routing(stream, addr.into()).await
                     } else {
@@ -1034,7 +1172,10 @@ pub async fn run_accept_loop(
         }
     }
 
-    proxy.graceful_shutdown().await;
+    match pool_shutdown {
+        AcceptPoolShutdown::FullProxy => proxy.graceful_shutdown().await,
+        AcceptPoolShutdown::PoolsOnly => proxy.graceful_shutdown_pools().await,
+    }
     info!("Proxy shutdown complete");
 
     Ok(())
@@ -1179,9 +1320,16 @@ pub fn spawn_metrics_saver(
     stats_path: std::path::PathBuf,
     server_names: Vec<String>,
 ) {
-    use std::sync::Arc;
+    spawn_metrics_saver_parts(proxy.metrics(), stats_path, server_names);
+}
 
-    let proxy = Arc::clone(proxy);
+/// Spawn background task to periodically save metrics from a shared collector.
+pub fn spawn_metrics_saver_parts(
+    metrics: &crate::metrics::MetricsCollector,
+    stats_path: std::path::PathBuf,
+    server_names: Vec<String>,
+) {
+    let metrics = metrics.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1189,7 +1337,7 @@ pub fn spawn_metrics_saver(
             interval.tick().await;
             let path = stats_path.clone();
             let names = server_names.clone();
-            let metrics = proxy.metrics().clone();
+            let metrics = metrics.clone();
             let save_path = path.clone();
             handle_periodic_metrics_save_result(
                 &stats_path,
@@ -1206,19 +1354,27 @@ pub fn spawn_availability_saver(
     proxy: &std::sync::Arc<crate::NntpProxy>,
     availability_path: Option<std::path::PathBuf>,
 ) {
+    spawn_availability_saver_for_cache(proxy.cache(), availability_path);
+}
+
+/// Spawn background task to periodically save availability state for a shared cache.
+pub fn spawn_availability_saver_for_cache(
+    cache: &std::sync::Arc<crate::cache::UnifiedCache>,
+    availability_path: Option<std::path::PathBuf>,
+) {
     use std::sync::Arc;
 
     let Some(availability_path) = availability_path else {
         return;
     };
 
-    let proxy = Arc::clone(proxy);
+    let cache = Arc::clone(cache);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let cache = proxy.cache().clone();
+            let cache = Arc::clone(&cache);
             let path = availability_path.clone();
             let save_path = path.clone();
             handle_periodic_availability_save_result(

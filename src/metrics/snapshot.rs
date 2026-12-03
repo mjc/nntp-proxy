@@ -92,22 +92,40 @@ impl MetricsSnapshot {
     ///
     /// This is a fluent method for functional composition: `snapshot.with_pool_status(router)`
     #[must_use]
-    pub fn with_pool_status(mut self, router: &crate::router::BackendSelector) -> Self {
+    pub fn with_pool_status(self, router: &crate::router::BackendSelector) -> Self {
+        self.with_pool_statuses([router])
+    }
+
+    /// Update backend active connections by summing pool status across all worker routers.
+    #[must_use]
+    pub fn with_pool_statuses<'a>(
+        mut self,
+        routers: impl IntoIterator<Item = &'a crate::router::BackendSelector>,
+    ) -> Self {
         use crate::pool::ConnectionProvider;
+
+        let routers: Vec<&crate::router::BackendSelector> = routers.into_iter().collect();
 
         // Get mutable access - clones only if Arc has other refs
         let backend_stats = Arc::make_mut(&mut self.backend_stats);
 
         for stats in backend_stats {
-            if let Some(provider) = router.backend_provider(stats.backend_id) {
-                let pool_status = provider.status();
-                // Active = checked out connections. Deadpool grows lazily, so
-                // unopened capacity must not be counted as active work.
-                let active = pool_status
-                    .created
-                    .get()
-                    .saturating_sub(pool_status.available.get());
-                stats.active_connections = ActiveConnections::new(active);
+            let mut active_sum = 0usize;
+            let mut found = false;
+            for router in &routers {
+                if let Some(provider) = router.backend_provider(stats.backend_id) {
+                    found = true;
+                    let pool_status = provider.status();
+                    // Active = checked out connections. Deadpool grows lazily, so
+                    // unopened capacity must not be counted as active work.
+                    active_sum += pool_status
+                        .created
+                        .get()
+                        .saturating_sub(pool_status.available.get());
+                }
+            }
+            if found {
+                stats.active_connections = ActiveConnections::new(active_sum);
             }
         }
         self

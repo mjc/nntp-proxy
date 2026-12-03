@@ -260,10 +260,10 @@ struct UserRateEstimators {
 /// ```
 pub struct TuiAppBuilder {
     metrics: MetricsCollector,
-    router: Arc<BackendSelector>,
+    routers: Vec<Arc<BackendSelector>>,
     servers: Arc<[Server]>,
     cache: Option<Arc<crate::cache::UnifiedCache>>,
-    buffer_pool: Option<crate::pool::BufferPool>,
+    buffer_pools: Vec<crate::pool::BufferPool>,
     log_buffer: Option<LogBuffer>,
     history_size: HistorySize,
 }
@@ -271,20 +271,29 @@ pub struct TuiAppBuilder {
 impl TuiAppBuilder {
     /// Create a new TUI app builder
     #[must_use]
-    pub const fn new(
+    pub fn new(
         metrics: MetricsCollector,
         router: Arc<BackendSelector>,
         servers: Arc<[Server]>,
     ) -> Self {
         Self {
             metrics,
-            router,
+            routers: vec![router],
             servers,
             cache: None,
-            buffer_pool: None,
+            buffer_pools: Vec::new(),
             log_buffer: None,
             history_size: HistorySize::DEFAULT,
         }
+    }
+
+    /// Replace the monitored routers with a full set of sharded worker routers.
+    #[must_use]
+    pub fn with_routers(mut self, routers: Vec<Arc<BackendSelector>>) -> Self {
+        if !routers.is_empty() {
+            self.routers = routers;
+        }
+        self
     }
 
     /// Set the article cache for monitoring cache statistics
@@ -297,7 +306,14 @@ impl TuiAppBuilder {
     /// Set the buffer pool for monitoring I/O buffer statistics
     #[must_use]
     pub fn with_buffer_pool(mut self, buffer_pool: crate::pool::BufferPool) -> Self {
-        self.buffer_pool = Some(buffer_pool);
+        self.buffer_pools = vec![buffer_pool];
+        self
+    }
+
+    /// Set multiple worker buffer pools for aggregated I/O buffer statistics.
+    #[must_use]
+    pub fn with_buffer_pools(mut self, buffer_pools: Vec<crate::pool::BufferPool>) -> Self {
+        self.buffer_pools = buffer_pools;
         self
     }
 
@@ -333,10 +349,10 @@ impl TuiAppBuilder {
 
         TuiApp {
             metrics: self.metrics,
-            router: self.router,
+            routers: self.routers,
             servers: self.servers,
             cache: self.cache,
-            buffer_pool: self.buffer_pool,
+            buffer_pools: self.buffer_pools,
             snapshot,
             backend_history,
             backend_rate_estimators,
@@ -359,8 +375,8 @@ impl TuiAppBuilder {
 pub struct TuiApp {
     /// Metrics collector (shared with proxy)
     metrics: MetricsCollector,
-    /// Router for getting pending command counts
-    router: Arc<BackendSelector>,
+    /// Routers for getting pending command counts across single or sharded workers
+    routers: Vec<Arc<BackendSelector>>,
     /// Server configurations for display names
     servers: Arc<[Server]>,
     /// Current metrics snapshot (Arc for zero-cost sharing)
@@ -393,8 +409,8 @@ pub struct TuiApp {
     system_stats: crate::tui::SystemStats,
     /// Article cache (optional - only present in caching mode)
     cache: Option<Arc<crate::cache::UnifiedCache>>,
-    /// Buffer pool for I/O operations (optional - for monitoring buffer stats)
-    buffer_pool: Option<crate::pool::BufferPool>,
+    /// Worker buffer pools for I/O operations (optional - for monitoring buffer stats)
+    buffer_pools: Vec<crate::pool::BufferPool>,
 }
 
 impl TuiApp {
@@ -563,7 +579,7 @@ impl TuiApp {
         let new_snapshot = Arc::new(
             self.metrics
                 .snapshot(self.cache.as_deref())
-                .with_pool_status(&self.router),
+                .with_pool_statuses(self.routers.iter().map(Arc::as_ref)),
         );
         let now = Timestamp::now();
 
@@ -657,40 +673,50 @@ impl TuiApp {
     #[must_use]
     pub fn backend_pending_count(&self, backend_idx: usize) -> PendingRequests {
         use crate::types::BackendId;
-        self.router
-            .backend_load(BackendId::from_index(backend_idx))
-            .map_or(PendingRequests::ZERO, |pending| {
-                PendingRequests::new(pending.get())
-            })
+        let backend_id = BackendId::from_index(backend_idx);
+        let total = self
+            .routers
+            .iter()
+            .filter_map(|router| router.backend_load(backend_id))
+            .map(|pending| pending.get())
+            .sum();
+        PendingRequests::new(total)
     }
 
     /// Get load ratio for a backend (pending / `max_connections`)
     #[must_use]
     pub fn backend_load_ratio(&self, backend_idx: usize) -> Option<f64> {
         use crate::types::BackendId;
-        self.router
-            .backend_load_ratio(BackendId::from_index(backend_idx))
-            .map(|ratio| ratio.get())
+        BackendSelector::aggregate_backend_load_ratio(
+            &self.routers,
+            BackendId::from_index(backend_idx),
+        )
+        .map(|ratio| ratio.get())
     }
 
     /// Get stateful connection count for a backend
     #[must_use]
     pub fn backend_stateful_count(&self, backend_idx: usize) -> StatefulSessions {
         use crate::types::BackendId;
-        self.router
-            .stateful_count(BackendId::from_index(backend_idx))
-            .map_or(StatefulSessions::ZERO, |count| {
-                StatefulSessions::new(count.get())
-            })
+        let backend_id = BackendId::from_index(backend_idx);
+        let total = self
+            .routers
+            .iter()
+            .filter_map(|router| router.stateful_count(backend_id))
+            .map(|count| count.get())
+            .sum();
+        StatefulSessions::new(total)
     }
 
     /// Get traffic share percentage for a backend
     #[must_use]
     pub fn backend_traffic_share(&self, backend_idx: usize) -> Option<f64> {
         use crate::types::BackendId;
-        self.router
-            .backend_traffic_share(BackendId::from_index(backend_idx))
-            .map(|share| share.get())
+        BackendSelector::aggregate_backend_traffic_share(
+            &self.routers,
+            BackendId::from_index(backend_idx),
+        )
+        .map(|share| share.get())
     }
 
     /// Get throughput history for a backend
@@ -755,8 +781,8 @@ impl TuiApp {
 
     /// Get buffer pool (optional - for monitoring buffer stats)
     #[must_use]
-    pub const fn buffer_pool(&self) -> Option<&crate::pool::BufferPool> {
-        self.buffer_pool.as_ref()
+    pub fn buffer_pool(&self) -> Option<&crate::pool::BufferPool> {
+        self.buffer_pools.first()
     }
 
     /// Build a serializable snapshot of the current dashboard state.
@@ -778,7 +804,8 @@ impl TuiApp {
         log_limit: Option<usize>,
         history_limit: Option<usize>,
     ) -> DashboardState {
-        let buffer_pool = self.buffer_pool.as_ref().map(Self::snapshot_buffer_pool);
+        let buffer_pool = (!self.buffer_pools.is_empty())
+            .then(|| Self::snapshot_buffer_pools(&self.buffer_pools));
         DashboardState::new(
             self.snapshot_metrics(),
             self.snapshot_backend_views(history_limit),
@@ -914,8 +941,14 @@ impl TuiApp {
         points.iter().skip(start).cloned().collect()
     }
 
-    fn snapshot_buffer_pool(pool: &crate::pool::BufferPool) -> BufferPoolStats {
-        let (available, in_use, total) = pool.stats();
+    fn snapshot_buffer_pools(pools: &[crate::pool::BufferPool]) -> BufferPoolStats {
+        let (mut available, mut in_use, mut total) = (0usize, 0usize, 0usize);
+        for pool in pools {
+            let (a, u, t) = pool.stats();
+            available += a;
+            in_use += u;
+            total += t;
+        }
         BufferPoolStats {
             available: AvailableBuffers::new(available),
             in_use: InUseBuffers::new(in_use),
@@ -2111,5 +2144,76 @@ mod tests {
             (user.bytes_received_per_sec.get() as f64) < backend.raw_received_per_sec().get(),
             "user display rate should use smoothed value"
         );
+    }
+
+    #[test]
+    fn test_sharded_routers_and_buffer_pools_aggregate_in_tui_app() {
+        use crate::pool::{BufferPool, DeadpoolConnectionProvider};
+        use crate::types::{BackendId, BufferSize, ServerName};
+
+        let mut router0 = BackendSelector::new();
+        let mut router1 = BackendSelector::new();
+        for router in [&mut router0, &mut router1] {
+            router.add_backend(
+                ServerName::try_new("primary".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", 9)
+                    .name("primary")
+                    .max_connections(4)
+                    .build()
+                    .unwrap(),
+                0,
+            );
+            router.add_backend(
+                ServerName::try_new("secondary".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", 9)
+                    .name("secondary")
+                    .max_connections(6)
+                    .build()
+                    .unwrap(),
+                1,
+            );
+        }
+
+        let b0 = BackendId::from_index(0);
+        let b1 = BackendId::from_index(1);
+        router0.mark_backend_pending(b0);
+        router1.mark_backend_pending(b0);
+        router1.mark_backend_pending(b0);
+        assert!(router0.try_acquire_stateful(b0));
+        assert!(router1.try_acquire_stateful(b0));
+
+        let pool0 = BufferPool::new(BufferSize::try_new(4096).unwrap(), 4);
+        let pool1 = BufferPool::new(BufferSize::try_new(4096).unwrap(), 6);
+        let held = pool0.acquire();
+
+        let routers = vec![Arc::new(router0), Arc::new(router1)];
+        let metrics = MetricsCollector::new(2);
+        let servers = create_test_servers(2);
+        let mut app = TuiAppBuilder::new(metrics, Arc::clone(&routers[0]), servers)
+            .with_routers(routers)
+            .with_buffer_pools(vec![pool0, pool1])
+            .build();
+        app.update();
+
+        assert_eq!(app.backend_pending_count(0), PendingRequests::new(3));
+        assert_eq!(app.backend_pending_count(1), PendingRequests::ZERO);
+        assert_eq!(app.backend_stateful_count(0), StatefulSessions::new(2));
+        // Total active=3, total max_connections=8 => 0.375
+        assert!((app.backend_load_ratio(0).unwrap() - 0.375).abs() < 1e-6);
+        // Primary has 8/20 => 40% share
+        assert!((app.backend_traffic_share(0).unwrap() - 40.0).abs() < 1e-6);
+        assert!((app.backend_traffic_share(1).unwrap() - 60.0).abs() < 1e-6);
+        assert_f64_eq(
+            app.backend_traffic_share(0).unwrap() + app.backend_traffic_share(1).unwrap(),
+            100.0,
+        );
+
+        let state = app.snapshot_state();
+        assert_eq!(state.metrics.in_flight_requests, PendingRequests::new(3));
+        let pool_stats = state.buffer_pool.expect("aggregated buffer pool stats");
+        assert_eq!(pool_stats.total.get(), 10);
+        assert_eq!(pool_stats.in_use.get(), 1);
+        drop(held);
+        let _ = b1;
     }
 }

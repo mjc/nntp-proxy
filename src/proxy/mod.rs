@@ -13,7 +13,7 @@
 mod builder;
 mod lifecycle;
 
-pub use builder::NntpProxyBuilder;
+pub use builder::{NntpProxyBuilder, SharedProxyState};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -139,20 +139,10 @@ impl NntpProxy {
         NntpProxyBuilder::new(config)
     }
 
-    /// Gracefully shutdown all connection pools
-    pub async fn graceful_shutdown(&self) {
-        info!("Initiating graceful shutdown...");
-
-        for provider in &self.connection_providers {
-            provider.shutdown();
-        }
-
-        // Flush cache writes to disk before shutting down
-        // With WriteOnInsertion, writes are enqueued async - close() waits for completion
-        // Use a timeout: foyer's close() can hang if the runtime is winding down
+    /// Flush and close the cache with the configured shutdown timeout.
+    pub async fn close_cache_with_timeout(cache: &Arc<UnifiedCache>) {
         info!("Flushing disk cache writes...");
-        match tokio::time::timeout(crate::constants::timeout::CACHE_CLOSE, self.cache.close()).await
-        {
+        match tokio::time::timeout(crate::constants::timeout::CACHE_CLOSE, cache.close()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!("Error closing cache: {}", e),
             Err(_) => tracing::warn!(
@@ -160,6 +150,33 @@ impl NntpProxy {
                 crate::constants::timeout::CACHE_CLOSE.as_secs()
             ),
         }
+    }
+
+    /// Gracefully shutdown this proxy's connection pools without closing a shared cache.
+    pub async fn graceful_shutdown_pools(&self) {
+        info!("Initiating graceful shutdown of worker pools...");
+
+        for provider in &self.connection_providers {
+            provider.shutdown();
+        }
+
+        info!("Shutting down connection pools...");
+        for provider in &self.connection_providers {
+            provider.graceful_shutdown().await;
+        }
+
+        info!("All worker connection pools have been shut down gracefully");
+    }
+
+    /// Gracefully shutdown all connection pools and close the cache.
+    pub async fn graceful_shutdown(&self) {
+        info!("Initiating graceful shutdown...");
+
+        for provider in &self.connection_providers {
+            provider.shutdown();
+        }
+
+        Self::close_cache_with_timeout(&self.cache).await;
 
         info!("Shutting down connection pools...");
         for provider in &self.connection_providers {

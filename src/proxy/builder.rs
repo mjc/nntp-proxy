@@ -12,12 +12,169 @@ use tracing::{debug, info, warn};
 use crate::auth::AuthHandler;
 use crate::cache::{HybridCacheConfig, UnifiedCache};
 use crate::config::{Config, Memory, RoutingMode, Server};
-use crate::metrics::{ConnectionStatsAggregator, MetricsCollector};
+use crate::metrics::{ConnectionStatsAggregator, MetricsCollector, MetricsStore};
 use crate::pool::{BufferPool, DeadpoolConnectionProvider};
 use crate::router;
 use crate::types::BufferSize;
 
 use super::NntpProxy;
+
+/// Shared state coordinated across sharded worker proxies.
+#[derive(Debug, Clone)]
+pub struct SharedProxyState {
+    cache: Arc<UnifiedCache>,
+    availability_layout: crate::cache::AvailabilityLayout,
+    metrics: MetricsCollector,
+    connection_stats: ConnectionStatsAggregator,
+    auth_handler: Arc<AuthHandler>,
+    last_activity_nanos: Arc<AtomicU64>,
+    active_clients: Arc<AtomicUsize>,
+    start_instant: Instant,
+}
+
+impl SharedProxyState {
+    /// Initialize shared cache, availability layout, metrics, connection stats, and auth state.
+    ///
+    /// # Errors
+    /// Returns an error if config validation, availability layout construction,
+    /// auth initialization, or disk cache initialization fails.
+    pub async fn build(config: &Config, metrics_store: Option<MetricsStore>) -> Result<Self> {
+        if config.servers.is_empty() {
+            anyhow::bail!("No servers configured in configuration");
+        }
+        config.validate()?;
+
+        let availability_layout =
+            build_availability_layout(&config.servers, config.cache.as_ref())?;
+        let cache = build_cache(config.cache.as_ref(), availability_layout.clone()).await?;
+        let metrics = match metrics_store {
+            Some(store) => MetricsCollector::with_store(store),
+            None => MetricsCollector::new(config.servers.len()),
+        };
+        let auth_handler = build_auth_handler(config)?;
+
+        Ok(Self {
+            cache,
+            availability_layout,
+            metrics,
+            connection_stats: ConnectionStatsAggregator::new(),
+            auth_handler,
+            last_activity_nanos: Arc::new(AtomicU64::new(0)),
+            active_clients: Arc::new(AtomicUsize::new(0)),
+            start_instant: Instant::now(),
+        })
+    }
+
+    /// Access the shared article/availability cache.
+    #[must_use]
+    pub const fn cache(&self) -> &Arc<UnifiedCache> {
+        &self.cache
+    }
+
+    /// Access the shared metrics collector.
+    #[must_use]
+    pub const fn metrics(&self) -> &MetricsCollector {
+        &self.metrics
+    }
+
+    /// Access the shared connection statistics aggregator.
+    #[must_use]
+    pub const fn connection_stats(&self) -> &ConnectionStatsAggregator {
+        &self.connection_stats
+    }
+}
+
+fn build_availability_layout(
+    servers: &[Server],
+    cache_config: Option<&crate::config::Cache>,
+) -> Result<crate::cache::AvailabilityLayout> {
+    if let Some(cache) = cache_config
+        && cache.store_article_bodies
+        && let Some(disk) = &cache.disk
+    {
+        crate::cache::AvailabilityLayout::from_hybrid_registry(servers, &disk.path)
+            .context("Failed to construct hybrid availability registry")
+    } else {
+        crate::cache::AvailabilityLayout::from_servers(servers)
+            .context("Failed to construct backend availability layout")
+    }
+}
+
+fn build_auth_handler(config: &Config) -> Result<Arc<AuthHandler>> {
+    let all_users: Vec<(String, String)> = config
+        .client_auth
+        .all_users()
+        .into_iter()
+        .map(|(u, p)| (u.to_string(), p.to_string()))
+        .collect();
+
+    if all_users.is_empty() {
+        Ok(Arc::new(AuthHandler::default()))
+    } else {
+        Ok(Arc::new(AuthHandler::with_users(all_users).with_context(
+            || {
+                "Invalid authentication configuration. \
+                 If you set username/password in config, they cannot be empty. \
+                 Remove them entirely to disable authentication."
+            },
+        )?))
+    }
+}
+
+async fn build_cache(
+    cache_config: Option<&crate::config::Cache>,
+    availability_layout: crate::cache::AvailabilityLayout,
+) -> Result<Arc<UnifiedCache>> {
+    if let Some(cache_config) = cache_config {
+        let capacity = cache_config.article_cache_capacity.as_u64();
+        let store_article_bodies = cache_config.store_article_bodies;
+
+        let cache = if !store_article_bodies {
+            Arc::new(UnifiedCache::availability_with_layout(
+                cache_config.article_cache_ttl_secs,
+                availability_layout,
+            ))
+        } else if let Some(disk_config) = &cache_config.disk {
+            let hybrid_config = HybridCacheConfig {
+                memory_capacity: capacity,
+                disk_path: disk_config.path.clone(),
+                disk_capacity: disk_config.capacity.as_u64(),
+                shards: disk_config.shards,
+                compression: disk_config.compression,
+                ttl: cache_config.article_cache_ttl_secs,
+            };
+
+            info!(
+                "Initializing hybrid cache: memory={}MB, disk={}GB at {:?}",
+                capacity / (1024 * 1024),
+                disk_config.capacity.as_u64() / (1024 * 1024 * 1024),
+                disk_config.path
+            );
+
+            Arc::new(
+                UnifiedCache::hybrid_with_layout(hybrid_config, availability_layout)
+                    .await
+                    .context("Failed to initialize hybrid disk cache")?,
+            )
+        } else {
+            Arc::new(UnifiedCache::memory_with_layout(
+                capacity,
+                cache_config.article_cache_ttl_secs,
+                availability_layout,
+            ))
+        };
+
+        NntpProxyBuilder::warn_if_disk_cache_inactive(cache_config, &cache);
+        NntpProxyBuilder::log_cache_config(cache_config, &cache);
+        Ok(cache)
+    } else {
+        debug!("Cache not configured, using in-memory availability tracking only");
+        Ok(Arc::new(UnifiedCache::availability_with_layout(
+            Duration::MAX,
+            availability_layout,
+        )))
+    }
+}
 
 /// Builder for constructing an `NntpProxy` with optional configuration overrides
 ///
@@ -63,6 +220,7 @@ pub struct NntpProxyBuilder {
     buffer_size: Option<usize>,
     buffer_count: Option<usize>,
     metrics_store: Option<crate::metrics::MetricsStore>,
+    shared_state: Option<SharedProxyState>,
 }
 
 impl NntpProxyBuilder {
@@ -78,6 +236,7 @@ impl NntpProxyBuilder {
             buffer_size: None,
             buffer_count: None,
             metrics_store: None,
+            shared_state: None,
         }
     }
 
@@ -123,16 +282,25 @@ impl NntpProxyBuilder {
         self
     }
 
+    /// Share pre-initialized cache, metrics, connection stats, auth, and idle
+    /// tracking across multiple sharded worker proxies.
+    #[must_use]
+    pub fn with_shared_state(mut self, shared_state: SharedProxyState) -> Self {
+        self.shared_state = Some(shared_state);
+        self
+    }
+
     /// Shared initialization logic for both `build()` and `build_sync()`.
     ///
     /// Creates connection providers, buffer pool, metrics, router, and auth handler.
     /// Returns the intermediate `BuildContext` and the cache config (for cache init).
-    fn build_infrastructure(self) -> Result<(BuildContext, Option<crate::config::Cache>)> {
+    fn build_infrastructure(mut self) -> Result<(BuildContext, Option<crate::config::Cache>)> {
         if self.config.servers.is_empty() {
             anyhow::bail!("No servers configured in configuration");
         }
         self.config.validate()?;
 
+        let shared_state = self.shared_state.take();
         let memory = self.config.memory.clone();
         let buffer_count = self.buffer_count.unwrap_or(memory.buffer_pool_count);
         let backend_connection_capacity = self
@@ -176,28 +344,55 @@ impl NntpProxyBuilder {
         )
         .with_capture_pool(memory.capture_pool_size, memory.capture_pool_count);
 
-        let metrics = match self.metrics_store {
-            Some(store) => MetricsCollector::with_store(store),
-            None => MetricsCollector::new(self.config.servers.len()),
-        };
-
         let adaptive_precheck = self.config.routing.adaptive_precheck;
         let queue_backpressure = self.config.routing.queue.backpressure.clone();
 
         let backend_strategy = self.config.routing.backend_selection;
-        let cache_config = self.config.cache;
+        let cache_config = self.config.cache.clone();
         let backend_count = router::BackendCount::try_new(self.config.servers.len())
             .expect("config validation bounds backend count");
         let servers: Arc<[Server]> = self.config.servers.into();
-        let availability_layout = if let Some(cache) = &cache_config
-            && cache.store_article_bodies
-            && let Some(disk) = &cache.disk
-        {
-            crate::cache::AvailabilityLayout::from_hybrid_registry(&servers, &disk.path)
-                .context("Failed to construct hybrid availability registry")?
+
+        let (
+            metrics,
+            connection_stats,
+            auth_handler,
+            availability_layout,
+            shared_cache,
+            last_activity_nanos,
+            active_clients,
+            start_instant,
+        ) = if let Some(shared) = shared_state {
+            (
+                shared.metrics,
+                shared.connection_stats,
+                shared.auth_handler,
+                shared.availability_layout,
+                Some(shared.cache),
+                shared.last_activity_nanos,
+                shared.active_clients,
+                shared.start_instant,
+            )
         } else {
-            crate::cache::AvailabilityLayout::from_servers(&servers)
-                .context("Failed to construct backend availability layout")?
+            let metrics = match self.metrics_store {
+                Some(store) => MetricsCollector::with_store(store),
+                None => MetricsCollector::new(servers.len()),
+            };
+            let availability_layout = build_availability_layout(&servers, cache_config.as_ref())?;
+            let auth_handler = build_auth_handler(&Config {
+                client_auth: self.config.client_auth,
+                ..Config::default()
+            })?;
+            (
+                metrics,
+                ConnectionStatsAggregator::new(),
+                auth_handler,
+                availability_layout,
+                None,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                Instant::now(),
+            )
         };
 
         let router = Arc::new({
@@ -222,30 +417,11 @@ impl NntpProxyBuilder {
             r
         });
 
-        let auth_handler = {
-            let all_users: Vec<(String, String)> = self
-                .config
-                .client_auth
-                .all_users()
-                .into_iter()
-                .map(|(u, p)| (u.to_string(), p.to_string()))
-                .collect();
-
-            if all_users.is_empty() {
-                Arc::new(AuthHandler::default())
-            } else {
-                Arc::new(AuthHandler::with_users(all_users).with_context(|| {
-                    "Invalid authentication configuration. \
-                             If you set username/password in config, they cannot be empty. \
-                             Remove them entirely to disable authentication."
-                })?)
-            }
-        };
-
         let ctx = BuildContext {
             connection_providers,
             buffer_pool,
             metrics,
+            connection_stats,
             servers,
             router,
             auth_handler,
@@ -253,6 +429,10 @@ impl NntpProxyBuilder {
             routing_mode: self.routing_mode,
             memory,
             availability_layout,
+            shared_cache,
+            last_activity_nanos,
+            active_clients,
+            start_instant,
         };
 
         Ok((ctx, cache_config))
@@ -293,58 +473,10 @@ impl NntpProxyBuilder {
     /// - Buffer size is zero
     /// - Hybrid cache initialization fails (if disk cache configured)
     pub async fn build(self) -> Result<NntpProxy> {
-        let (ctx, cache_config) = self.build_infrastructure()?;
-        let availability_layout = ctx.availability_layout.clone();
-
-        // Create article cache (always enabled for availability tracking)
-        let cache = if let Some(cache_config) = &cache_config {
-            let capacity = cache_config.article_cache_capacity.as_u64();
-            let store_article_bodies = cache_config.store_article_bodies;
-
-            let cache = if !store_article_bodies {
-                Arc::new(UnifiedCache::availability_with_layout(
-                    cache_config.article_cache_ttl_secs,
-                    availability_layout.clone(),
-                ))
-            } else if let Some(disk_config) = &cache_config.disk {
-                let hybrid_config = HybridCacheConfig {
-                    memory_capacity: capacity,
-                    disk_path: disk_config.path.clone(),
-                    disk_capacity: disk_config.capacity.as_u64(),
-                    shards: disk_config.shards,
-                    compression: disk_config.compression,
-                    ttl: cache_config.article_cache_ttl_secs,
-                };
-
-                info!(
-                    "Initializing hybrid cache: memory={}MB, disk={}GB at {:?}",
-                    capacity / (1024 * 1024),
-                    disk_config.capacity.as_u64() / (1024 * 1024 * 1024),
-                    disk_config.path
-                );
-
-                Arc::new(
-                    UnifiedCache::hybrid_with_layout(hybrid_config, availability_layout.clone())
-                        .await
-                        .context("Failed to initialize hybrid disk cache")?,
-                )
-            } else {
-                Arc::new(UnifiedCache::memory_with_layout(
-                    capacity,
-                    cache_config.article_cache_ttl_secs,
-                    availability_layout.clone(),
-                ))
-            };
-
-            Self::warn_if_disk_cache_inactive(cache_config, &cache);
-            Self::log_cache_config(cache_config, &cache);
-            cache
-        } else {
-            debug!("Cache not configured, using in-memory availability tracking only");
-            Arc::new(UnifiedCache::availability_with_layout(
-                Duration::MAX,
-                availability_layout.clone(),
-            ))
+        let (mut ctx, cache_config) = self.build_infrastructure()?;
+        let cache = match ctx.shared_cache.take() {
+            Some(shared_cache) => shared_cache,
+            None => build_cache(cache_config.as_ref(), ctx.availability_layout.clone()).await?,
         };
 
         Ok(ctx.into_proxy(cache))
@@ -363,7 +495,10 @@ impl NntpProxyBuilder {
     /// - Connection providers cannot be created
     /// - Buffer size is zero
     pub fn build_sync(self) -> Result<NntpProxy> {
-        let (ctx, cache_config) = self.build_infrastructure()?;
+        let (mut ctx, cache_config) = self.build_infrastructure()?;
+        if let Some(shared_cache) = ctx.shared_cache.take() {
+            return Ok(ctx.into_proxy(shared_cache));
+        }
         let availability_layout = ctx.availability_layout.clone();
 
         // Create article cache (memory-only in sync version)
@@ -413,6 +548,7 @@ pub(super) struct BuildContext {
     connection_providers: Vec<DeadpoolConnectionProvider>,
     buffer_pool: BufferPool,
     metrics: MetricsCollector,
+    connection_stats: ConnectionStatsAggregator,
     servers: Arc<[Server]>,
     router: Arc<router::BackendSelector>,
     auth_handler: Arc<AuthHandler>,
@@ -420,6 +556,10 @@ pub(super) struct BuildContext {
     routing_mode: RoutingMode,
     memory: Memory,
     availability_layout: crate::cache::AvailabilityLayout,
+    shared_cache: Option<Arc<UnifiedCache>>,
+    last_activity_nanos: Arc<AtomicU64>,
+    active_clients: Arc<AtomicUsize>,
+    start_instant: Instant,
 }
 
 impl BuildContext {
@@ -433,13 +573,13 @@ impl BuildContext {
             routing_mode: self.routing_mode,
             auth_handler: self.auth_handler,
             metrics: self.metrics,
-            connection_stats: ConnectionStatsAggregator::new(),
+            connection_stats: self.connection_stats,
             cache,
             memory: self.memory,
             adaptive_precheck: self.adaptive_precheck,
-            last_activity_nanos: Arc::new(AtomicU64::new(0)),
-            active_clients: Arc::new(AtomicUsize::new(0)),
-            start_instant: Instant::now(),
+            last_activity_nanos: self.last_activity_nanos,
+            active_clients: self.active_clients,
+            start_instant: self.start_instant,
         }
     }
 }

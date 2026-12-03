@@ -1506,6 +1506,37 @@ impl BackendSelector {
             .map(backend_info::BackendInfo::load_ratio)
     }
 
+    /// Aggregate `(active, max_size)` load ratio for a backend across multiple worker routers.
+    #[must_use]
+    pub fn aggregate_backend_load_ratio(
+        routers: &[Arc<Self>],
+        backend_id: BackendId,
+    ) -> Option<LoadRatio> {
+        let mut total_active = 0usize;
+        let mut total_max_size = 0usize;
+        let mut found = false;
+
+        for router in routers {
+            if let Some(backend) = router.find_backend(backend_id) {
+                found = true;
+                let (active, max_size) = backend.load_counts();
+                total_active += active;
+                total_max_size += max_size;
+            }
+        }
+
+        if !found {
+            return None;
+        }
+
+        if total_max_size > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            Some(LoadRatio::new(total_active as f64 / total_max_size as f64))
+        } else {
+            Some(LoadRatio::MAX)
+        }
+    }
+
     /// Get the traffic share percentage for a backend
     ///
     /// Only applicable for weighted round-robin strategy. Returns the percentage
@@ -1516,6 +1547,27 @@ impl BackendSelector {
             let total = self.total_weight();
             TrafficShare::from_weight(b.provider.max_size(), total)
         })
+    }
+
+    /// Aggregate traffic share percentage for a backend across multiple worker routers.
+    #[must_use]
+    pub fn aggregate_backend_traffic_share(
+        routers: &[Arc<Self>],
+        backend_id: BackendId,
+    ) -> Option<TrafficShare> {
+        let mut backend_weight = 0usize;
+        let mut total_weight = 0usize;
+        let mut found = false;
+
+        for router in routers {
+            total_weight += router.total_weight().get();
+            if let Some(backend) = router.find_backend(backend_id) {
+                found = true;
+                backend_weight += backend.provider.max_size();
+            }
+        }
+
+        found.then(|| TrafficShare::from_weight(backend_weight, TotalWeight::new(total_weight)))
     }
 }
 

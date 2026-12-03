@@ -211,6 +211,18 @@ pub struct BackendInfo {
 }
 
 impl BackendInfo {
+    /// Return `(active_load, max_connections)` counts used for load ratio scoring.
+    #[must_use]
+    pub(super) fn load_counts(&self) -> (usize, usize) {
+        let status = self.provider.status_counts();
+        let checked_out = status.size.saturating_sub(status.available);
+        let active = self
+            .pending_count
+            .get()
+            .max(checked_out.saturating_add(status.waiting));
+        (active, status.max_size)
+    }
+
     /// Calculate load ratio (pending requests / max connections)
     ///
     /// Lower ratios indicate less loaded backends.
@@ -221,18 +233,9 @@ impl BackendInfo {
         #[allow(clippy::cast_precision_loss)]
         // This relative load score is display/ranking data, not exact accounting.
         // Ratio comparisons do not require exact integer preservation.
-        let status = self.provider.status_counts();
-        let max_conns = status.max_size as f64;
-        if max_conns > 0.0 {
-            let checked_out = status.size.saturating_sub(status.available);
-            let waiting = status.waiting;
-            #[allow(clippy::cast_precision_loss)]
-            // Pending counts only feed the relative load score.
-            let active = self
-                .pending_count
-                .get()
-                .max(checked_out.saturating_add(waiting)) as f64;
-            LoadRatio::new(active / max_conns)
+        let (active, max_size) = self.load_counts();
+        if max_size > 0 {
+            LoadRatio::new(active as f64 / max_size as f64)
         } else {
             LoadRatio::MAX
         }

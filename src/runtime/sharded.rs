@@ -1,0 +1,902 @@
+//! In-process sharded thread-per-core `current_thread` worker runtime.
+//!
+//! Eliminates cross-core Tokio work-stealing, shared `epoll` contention, and
+//! `BufferPool` mutex contention by giving each pinned OS thread its own
+//! `current_thread` Tokio runtime, backend pools, and local `BufferPool`,
+//! while sharing cache, availability, metrics, and auth state across workers.
+//!
+//! A single `TcpListener` on the control runtime accepts client sockets and
+//! dispatches detached `std::net::TcpStream` handles using least-active-connections
+//! with round-robin tie-breaking so connections stay evenly balanced across workers.
+
+use crate::config::Config;
+use crate::types::{MaxConnections, ThreadCount};
+use anyhow::{Context, Result};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{error, info, warn};
+
+/// Minimum per-worker regular buffer count when partitioning a non-zero pool.
+pub const MIN_WORKER_BUFFER_POOL_COUNT: usize = 4;
+
+/// Minimum per-worker capture buffer count when partitioning a non-zero pool.
+pub const MIN_WORKER_CAPTURE_POOL_COUNT: usize = 2;
+
+/// Partition `total` evenly across `workers` using `base + 1` for the first `total % workers` workers.
+///
+/// # Panics
+/// Panics if `workers == 0`.
+#[must_use]
+pub fn partition_budget(total: usize, workers: usize) -> Vec<usize> {
+    assert!(workers > 0, "worker count must be greater than zero");
+    (0..workers)
+        .map(|worker_index| partition_budget_for_worker(total, workers, worker_index))
+        .collect()
+}
+
+/// Compute the budget slice assigned to `worker_index` out of `workers`.
+///
+/// # Panics
+/// Panics if `workers == 0` or `worker_index >= workers`.
+#[must_use]
+pub const fn partition_budget_for_worker(
+    total: usize,
+    workers: usize,
+    worker_index: usize,
+) -> usize {
+    assert!(workers > 0, "worker count must be greater than zero");
+    assert!(worker_index < workers, "worker index out of bounds");
+    let base = total / workers;
+    let rem = total % workers;
+    base + if worker_index < rem { 1 } else { 0 }
+}
+
+/// Explain why sharded thread-per-core worker mode is ineligible, if so.
+#[must_use]
+pub fn sharded_worker_ineligibility_reason(
+    config: &Config,
+    worker_threads: usize,
+) -> Option<String> {
+    if worker_threads <= 1 {
+        return Some(format!("worker_threads={worker_threads} <= 1"));
+    }
+    if config.servers.is_empty() {
+        return Some("no backend servers configured".to_string());
+    }
+    for server in &config.servers {
+        if server.max_connections.get() < worker_threads {
+            return Some(format!(
+                "backend '{}' has max_connections={} < worker_threads={worker_threads}",
+                server.name,
+                server.max_connections.get()
+            ));
+        }
+    }
+    None
+}
+
+/// Check whether `config` and `worker_threads` qualify for sharded thread-per-core worker mode.
+#[must_use]
+pub fn is_sharded_worker_eligible(config: &Config, worker_threads: usize) -> bool {
+    sharded_worker_ineligibility_reason(config, worker_threads).is_none()
+}
+
+fn partition_pool_count(total: usize, workers: usize, worker_index: usize, floor: usize) -> usize {
+    if total == 0 {
+        0
+    } else {
+        partition_budget_for_worker(total, workers, worker_index).max(floor)
+    }
+}
+
+/// Build the per-worker configuration with partitioned backend and buffer budgets.
+///
+/// # Panics
+/// Panics if `workers == 0`, `worker_index >= workers`, or a backend has `max_connections < workers`.
+#[must_use]
+pub fn partition_config_for_worker(config: &Config, workers: usize, worker_index: usize) -> Config {
+    let mut worker_config = config.clone();
+    worker_config.proxy.threads = ThreadCount::DEFAULT;
+
+    for server in &mut worker_config.servers {
+        let budget =
+            partition_budget_for_worker(server.max_connections.get(), workers, worker_index);
+        server.max_connections =
+            MaxConnections::try_new(budget).expect("eligible backend max_connections >= workers");
+    }
+
+    worker_config.memory.buffer_pool_count = partition_pool_count(
+        config.memory.buffer_pool_count,
+        workers,
+        worker_index,
+        MIN_WORKER_BUFFER_POOL_COUNT,
+    );
+    worker_config.memory.capture_pool_count = partition_pool_count(
+        config.memory.capture_pool_count,
+        workers,
+        worker_index,
+        MIN_WORKER_CAPTURE_POOL_COUNT,
+    );
+
+    worker_config
+}
+
+/// RAII guard tracking an active client connection assigned to a sharded worker.
+#[derive(Debug)]
+pub(crate) struct WorkerConnectionGuard {
+    active_connections: Arc<AtomicUsize>,
+}
+
+impl WorkerConnectionGuard {
+    fn acquire(active_connections: &Arc<AtomicUsize>) -> Self {
+        active_connections.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_connections: Arc::clone(active_connections),
+        }
+    }
+}
+
+impl Drop for WorkerConnectionGuard {
+    fn drop(&mut self) {
+        self.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Detached client TCP stream handed off from the control acceptor to a worker runtime.
+pub(crate) struct DispatchedConnection {
+    pub(crate) stream: std::net::TcpStream,
+    pub(crate) addr: SocketAddr,
+    pub(crate) _guard: WorkerConnectionGuard,
+}
+
+#[derive(Debug, Clone)]
+struct WorkerDispatchSlot {
+    active_connections: Arc<AtomicUsize>,
+    conn_tx: mpsc::UnboundedSender<DispatchedConnection>,
+}
+
+/// Least-active-connections (round-robin tie-break) connection dispatcher across workers.
+#[derive(Debug)]
+pub struct ShardedDispatcher {
+    slots: Vec<WorkerDispatchSlot>,
+    next_worker: usize,
+}
+
+impl ShardedDispatcher {
+    fn new(slots: Vec<WorkerDispatchSlot>) -> Self {
+        Self {
+            slots,
+            next_worker: 0,
+        }
+    }
+
+    /// Pick the worker with the fewest active connections, breaking ties round-robin.
+    fn select_worker(&mut self) -> usize {
+        let worker_count = self.slots.len();
+        let mut best_worker = self.next_worker % worker_count;
+        let mut best_active = self.slots[best_worker]
+            .active_connections
+            .load(Ordering::Acquire);
+
+        for offset in 1..worker_count {
+            let candidate = (self.next_worker + offset) % worker_count;
+            let active = self.slots[candidate]
+                .active_connections
+                .load(Ordering::Acquire);
+            if active < best_active {
+                best_active = active;
+                best_worker = candidate;
+            }
+        }
+
+        self.next_worker = (best_worker + 1) % worker_count;
+        best_worker
+    }
+
+    /// Detach an accepted Tokio stream from the control reactor and dispatch it to a worker.
+    ///
+    /// # Errors
+    /// Returns an error if converting the stream to `std::net::TcpStream` fails or if the
+    /// target worker dispatch channel is closed.
+    pub fn dispatch_tokio(
+        &mut self,
+        stream: tokio::net::TcpStream,
+        addr: SocketAddr,
+    ) -> Result<()> {
+        let std_stream = stream
+            .into_std()
+            .context("Failed to detach accepted TcpStream from control reactor")?;
+        self.dispatch_std_nonblocking(std_stream, addr)
+    }
+
+    /// Dispatch a `std::net::TcpStream` to the least-loaded worker after ensuring non-blocking mode.
+    ///
+    /// # Errors
+    /// Returns an error if setting non-blocking mode fails or the target worker channel is closed.
+    pub fn dispatch_std(
+        &mut self,
+        std_stream: std::net::TcpStream,
+        addr: SocketAddr,
+    ) -> Result<()> {
+        std_stream
+            .set_nonblocking(true)
+            .context("Failed to mark dispatched TcpStream non-blocking")?;
+        self.dispatch_std_nonblocking(std_stream, addr)
+    }
+
+    fn dispatch_std_nonblocking(
+        &mut self,
+        std_stream: std::net::TcpStream,
+        addr: SocketAddr,
+    ) -> Result<()> {
+        let worker_index = self.select_worker();
+        let slot = &self.slots[worker_index];
+        // Increment before sending so simultaneous bursts see the new in-flight connection immediately.
+        let guard = WorkerConnectionGuard::acquire(&slot.active_connections);
+        slot.conn_tx
+            .send(DispatchedConnection {
+                stream: std_stream,
+                addr,
+                _guard: guard,
+            })
+            .map_err(|_| anyhow::anyhow!("Worker {worker_index} dispatch channel closed"))?;
+        Ok(())
+    }
+
+    /// Snapshot active connection counts per worker in worker-index order.
+    #[must_use]
+    pub fn active_connections(&self) -> Vec<usize> {
+        self.slots
+            .iter()
+            .map(|slot| slot.active_connections.load(Ordering::Acquire))
+            .collect()
+    }
+}
+
+/// Per-worker monitoring handles exposed to the control runtime's TUI and dashboard.
+#[derive(Debug, Clone)]
+pub struct WorkerHandles {
+    pub router: Arc<crate::router::BackendSelector>,
+    pub buffer_pool: crate::pool::BufferPool,
+    pub active_connections: Arc<AtomicUsize>,
+}
+
+/// Input bundle for spawning a set of sharded `current_thread` workers.
+pub struct ShardedWorkersConfig {
+    pub worker_count: usize,
+    pub config: Config,
+    pub routing_mode: crate::RoutingMode,
+    pub shared_state: crate::SharedProxyState,
+    pub cpu_pinning: bool,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_rx: watch::Receiver<bool>,
+}
+
+/// Join handles for spawned sharded worker OS threads.
+pub struct WorkerThreadGroup(Vec<std::thread::JoinHandle<()>>);
+
+impl WorkerThreadGroup {
+    /// Wait for all worker OS threads to exit, propagating any thread panic.
+    ///
+    /// # Errors
+    /// Returns an error if joining the blocking task or any worker thread fails.
+    pub async fn join_all(self) -> Result<()> {
+        tokio::task::spawn_blocking(move || {
+            for (worker_index, handle) in self.0.into_iter().enumerate() {
+                if handle.join().is_err() {
+                    anyhow::bail!("worker thread {worker_index} panicked");
+                }
+            }
+            Ok(())
+        })
+        .await
+        .context("Failed to join worker thread cleanup task")?
+    }
+}
+
+/// Active sharded worker pool handles, connection dispatcher, and completion channels.
+pub struct ShardedWorkerSet {
+    pub handles: Vec<WorkerHandles>,
+    pub dispatcher: ShardedDispatcher,
+    pub prewarm_rxs: Vec<oneshot::Receiver<Result<()>>>,
+    pub worker_done_rx: mpsc::Receiver<(usize, Result<()>)>,
+    pub threads: WorkerThreadGroup,
+}
+
+/// Inputs for the control runtime's single-listener sharded accept and dispatch loop.
+pub struct ShardedAcceptConfig {
+    pub listener: tokio::net::TcpListener,
+    pub dispatcher: ShardedDispatcher,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_rx: watch::Receiver<bool>,
+    pub worker_done_rx: mpsc::Receiver<(usize, Result<()>)>,
+    pub worker_count: usize,
+}
+
+struct WorkerDoneGuard {
+    worker_index: usize,
+    done_tx: mpsc::Sender<(usize, Result<()>)>,
+    completed: bool,
+}
+
+impl WorkerDoneGuard {
+    const fn new(worker_index: usize, done_tx: mpsc::Sender<(usize, Result<()>)>) -> Self {
+        Self {
+            worker_index,
+            done_tx,
+            completed: false,
+        }
+    }
+
+    fn finish(mut self, result: Result<()>) {
+        self.completed = true;
+        let _ = self.done_tx.try_send((self.worker_index, result));
+    }
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.done_tx.try_send((
+                self.worker_index,
+                Err(anyhow::anyhow!(
+                    "worker {} terminated unexpectedly",
+                    self.worker_index
+                )),
+            ));
+        }
+    }
+}
+
+struct WorkerAsyncContext {
+    worker_index: usize,
+    worker_config: Config,
+    routing_mode: crate::RoutingMode,
+    shared_state: crate::SharedProxyState,
+    active_connections: Arc<AtomicUsize>,
+    conn_rx: mpsc::UnboundedReceiver<DispatchedConnection>,
+    shutdown_rx: watch::Receiver<bool>,
+    init_tx: oneshot::Sender<Result<WorkerHandles>>,
+    prewarm_tx: oneshot::Sender<Result<()>>,
+}
+
+struct WorkerLaunchParams {
+    #[cfg(target_os = "linux")]
+    worker_core: Option<usize>,
+    #[cfg(target_os = "linux")]
+    blocking_affinity: Option<rustix::thread::CpuSet>,
+    async_ctx: WorkerAsyncContext,
+    worker_done_tx: mpsc::Sender<(usize, Result<()>)>,
+}
+
+fn run_worker_thread(params: WorkerLaunchParams) {
+    let WorkerLaunchParams {
+        #[cfg(target_os = "linux")]
+        worker_core,
+        #[cfg(target_os = "linux")]
+        blocking_affinity,
+        async_ctx,
+        worker_done_tx,
+    } = params;
+    let worker_index = async_ctx.worker_index;
+
+    let done_guard = WorkerDoneGuard::new(worker_index, worker_done_tx);
+
+    #[cfg(target_os = "linux")]
+    if let Some(core) = worker_core {
+        crate::runtime::pin_current_thread_to_cpu(core);
+    }
+
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    builder.enable_all();
+    #[cfg(target_os = "linux")]
+    if let Some(affinity) = blocking_affinity {
+        builder.on_thread_start(move || {
+            crate::runtime::restore_current_thread_affinity(&affinity);
+        });
+    }
+
+    let rt = match builder.build() {
+        Ok(rt) => rt,
+        Err(err) => {
+            let msg = format!("Failed to build worker {worker_index} runtime: {err}");
+            let _ = async_ctx.init_tx.send(Err(anyhow::anyhow!(msg.clone())));
+            let _ = async_ctx.prewarm_tx.send(Ok(()));
+            done_guard.finish(Err(anyhow::anyhow!(msg)));
+            return;
+        }
+    };
+
+    let result = rt.block_on(run_worker_async(async_ctx));
+    done_guard.finish(result);
+}
+
+async fn run_worker_async(ctx: WorkerAsyncContext) -> Result<()> {
+    let WorkerAsyncContext {
+        worker_index: _,
+        worker_config,
+        routing_mode,
+        shared_state,
+        active_connections,
+        conn_rx,
+        mut shutdown_rx,
+        init_tx,
+        prewarm_tx,
+    } = ctx;
+    let proxy = match crate::NntpProxy::builder(worker_config)
+        .with_routing_mode(routing_mode)
+        .with_shared_state(shared_state)
+        .build()
+        .await
+    {
+        Ok(proxy) => Arc::new(proxy),
+        Err(err) => {
+            let _ = init_tx.send(Err(anyhow::anyhow!("{err:#}")));
+            let _ = prewarm_tx.send(Ok(()));
+            return Err(err);
+        }
+    };
+
+    let _ = init_tx.send(Ok(WorkerHandles {
+        router: Arc::clone(proxy.router()),
+        buffer_pool: proxy.buffer_pool().clone(),
+        active_connections,
+    }));
+
+    let prewarm_outcome = tokio::select! {
+        biased;
+        _ = crate::runtime::wait_for_watch_true(&mut shutdown_rx) => None,
+        res = proxy.prewarm_connections() => Some(res),
+    };
+    match prewarm_outcome {
+        None => {
+            let _ = prewarm_tx.send(Ok(()));
+            proxy.graceful_shutdown_pools().await;
+            return Ok(());
+        }
+        Some(Err(err)) => {
+            let _ = prewarm_tx.send(Err(anyhow::anyhow!("{err:#}")));
+            proxy.graceful_shutdown_pools().await;
+            return Err(err);
+        }
+        Some(Ok(())) => {
+            let _ = prewarm_tx.send(Ok(()));
+        }
+    }
+
+    crate::runtime::spawn_idle_connection_clearer(&proxy);
+
+    crate::runtime::run_ingress_loop_with_shutdown(
+        proxy,
+        crate::runtime::ConnectionIngress::Dispatched(conn_rx),
+        crate::runtime::AcceptShutdown::Watch(shutdown_rx),
+        routing_mode,
+        crate::runtime::AcceptPoolShutdown::PoolsOnly,
+    )
+    .await
+}
+
+/// Spawn `cfg.worker_count` pinned `current_thread` worker runtimes and wait
+/// for each worker to finish building its proxy and pools.
+///
+/// # Errors
+/// Returns an error if `worker_count == 0`, any worker thread fails to spawn, or any worker fails
+/// to build its proxy.
+pub async fn spawn_sharded_workers(cfg: ShardedWorkersConfig) -> Result<ShardedWorkerSet> {
+    let worker_count = cfg.worker_count;
+    anyhow::ensure!(worker_count > 0, "worker count must be greater than zero");
+
+    #[cfg(target_os = "linux")]
+    let (cores, blocking_affinity) = if cfg.cpu_pinning {
+        let cores = crate::runtime::available_cpu_cores(worker_count);
+        let blocking = rustix::thread::sched_getaffinity(None)
+            .ok()
+            .map(|inherited| crate::runtime::blocking_thread_affinity(&inherited, &cores));
+        (cores, blocking)
+    } else {
+        (Vec::new(), None)
+    };
+
+    let (worker_done_tx, worker_done_rx) = mpsc::channel(worker_count);
+    let mut init_rxs = Vec::with_capacity(worker_count);
+    let mut prewarm_rxs = Vec::with_capacity(worker_count);
+    let mut threads = Vec::with_capacity(worker_count);
+    let mut dispatch_slots = Vec::with_capacity(worker_count);
+
+    for worker_index in 0..worker_count {
+        let (init_tx, init_rx) = oneshot::channel();
+        let (prewarm_tx, prewarm_rx) = oneshot::channel();
+        let (conn_tx, conn_rx) = mpsc::unbounded_channel();
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let worker_config = partition_config_for_worker(&cfg.config, worker_count, worker_index);
+
+        #[cfg(target_os = "linux")]
+        let worker_core = if cores.is_empty() {
+            None
+        } else {
+            Some(cores[worker_index % cores.len()])
+        };
+
+        let params = WorkerLaunchParams {
+            #[cfg(target_os = "linux")]
+            worker_core,
+            #[cfg(target_os = "linux")]
+            blocking_affinity,
+            async_ctx: WorkerAsyncContext {
+                worker_index,
+                worker_config,
+                routing_mode: cfg.routing_mode,
+                shared_state: cfg.shared_state.clone(),
+                active_connections: Arc::clone(&active_connections),
+                conn_rx,
+                shutdown_rx: cfg.shutdown_rx.clone(),
+                init_tx,
+                prewarm_tx,
+            },
+            worker_done_tx: worker_done_tx.clone(),
+        };
+
+        match std::thread::Builder::new()
+            .name(format!("nntp-worker-{worker_index}"))
+            .spawn(move || run_worker_thread(params))
+        {
+            Ok(handle) => {
+                threads.push(handle);
+                init_rxs.push(init_rx);
+                prewarm_rxs.push(prewarm_rx);
+                dispatch_slots.push(WorkerDispatchSlot {
+                    active_connections,
+                    conn_tx,
+                });
+            }
+            Err(err) => {
+                let _ = cfg.shutdown_tx.send(true);
+                join_threads_blocking(threads).await;
+                return Err(err).with_context(|| {
+                    format!("Failed to spawn worker thread {worker_index}/{worker_count}")
+                });
+            }
+        }
+    }
+
+    let mut handles = Vec::with_capacity(worker_count);
+    for (worker_index, init_rx) in init_rxs.into_iter().enumerate() {
+        match init_rx.await {
+            Ok(Ok(handle)) => handles.push(handle),
+            Ok(Err(err)) => {
+                let _ = cfg.shutdown_tx.send(true);
+                join_threads_blocking(threads).await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = cfg.shutdown_tx.send(true);
+                join_threads_blocking(threads).await;
+                anyhow::bail!("Worker {worker_index} exited before initialization completed");
+            }
+        }
+    }
+
+    Ok(ShardedWorkerSet {
+        handles,
+        dispatcher: ShardedDispatcher::new(dispatch_slots),
+        prewarm_rxs,
+        worker_done_rx,
+        threads: WorkerThreadGroup(threads),
+    })
+}
+
+/// Accept client connections on a single listener and dispatch them across sharded workers.
+///
+/// Stops when shutdown is signaled or any worker exits unexpectedly, drops the listener and
+/// worker dispatch channels immediately, and waits for all workers to finish reporting.
+///
+/// # Errors
+/// Returns the first listener accept error, dispatch failure, or worker failure encountered.
+pub async fn run_sharded_accept_loop(cfg: ShardedAcceptConfig) -> Result<()> {
+    let ShardedAcceptConfig {
+        listener,
+        mut dispatcher,
+        shutdown_tx,
+        mut shutdown_rx,
+        mut worker_done_rx,
+        worker_count,
+    } = cfg;
+
+    let mut first_error: Option<anyhow::Error> = None;
+    let mut completed_workers = 0usize;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            _ = crate::runtime::wait_for_watch_true(&mut shutdown_rx) => {
+                info!("Shutdown initiated, stopping sharded accept loop");
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+
+            done = worker_done_rx.recv() => {
+                match done {
+                    Some((worker_index, Ok(()))) => {
+                        completed_workers += 1;
+                        warn!(worker_index, "Worker exited before shutdown; stopping remaining workers");
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                    Some((worker_index, Err(err))) => {
+                        completed_workers += 1;
+                        error!(worker_index, error = %err, "Sharded worker failed");
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                    None => {
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                }
+            }
+
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, addr)) => {
+                        if let Err(err) = dispatcher.dispatch_tokio(stream, addr) {
+                            warn!(error = %err, "Failed to dispatch accepted connection; stopping sharded accept loop");
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "Listener accept failed in sharded accept loop");
+                        first_error = Some(err.into());
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    drop(listener);
+    drop(dispatcher);
+
+    while completed_workers < worker_count {
+        match worker_done_rx.recv().await {
+            Some((_worker_index, Ok(()))) => {
+                completed_workers += 1;
+            }
+            Some((worker_index, Err(err))) => {
+                completed_workers += 1;
+                error!(worker_index, error = %err, "Sharded worker failed");
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            None => break,
+        }
+    }
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+async fn join_threads_blocking(threads: Vec<std::thread::JoinHandle<()>>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        for handle in threads {
+            let _ = handle.join();
+        }
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Server;
+    use crate::types::Port;
+
+    fn test_config_with_max_conns(conns: &[usize]) -> Config {
+        Config {
+            servers: conns
+                .iter()
+                .enumerate()
+                .map(|(i, &max_conn)| {
+                    Server::builder("127.0.0.1", Port::try_new(119 + i as u16).unwrap())
+                        .name(format!("server-{i}"))
+                        .max_connections(MaxConnections::try_new(max_conn).unwrap())
+                        .build()
+                        .unwrap()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn partition_budget_sums_exactly_and_distributes_remainder() {
+        for total in [0, 1, 3, 4, 7, 16, 17, 100, 128] {
+            for workers in [1, 2, 3, 4, 8] {
+                let parts = partition_budget(total, workers);
+                assert_eq!(parts.len(), workers);
+                assert_eq!(parts.iter().sum::<usize>(), total);
+                let min = *parts.iter().min().unwrap();
+                let max = *parts.iter().max().unwrap();
+                assert!(max - min <= 1);
+            }
+        }
+        assert_eq!(partition_budget(10, 4), vec![3, 3, 2, 2]);
+        assert_eq!(partition_budget(16, 4), vec![4, 4, 4, 4]);
+    }
+
+    #[test]
+    fn eligibility_requires_multiple_workers_and_sufficient_backend_connections() {
+        let cfg = test_config_with_max_conns(&[8, 3]);
+
+        assert!(!is_sharded_worker_eligible(&cfg, 1));
+        assert!(is_sharded_worker_eligible(&cfg, 2));
+        assert!(is_sharded_worker_eligible(&cfg, 3));
+        assert!(!is_sharded_worker_eligible(&cfg, 4));
+
+        let reason = sharded_worker_ineligibility_reason(&cfg, 4).unwrap();
+        assert!(reason.contains("server-1"));
+        assert!(reason.contains("max_connections=3"));
+
+        let empty = Config::default();
+        assert!(!is_sharded_worker_eligible(&empty, 4));
+    }
+
+    #[test]
+    fn partition_config_for_worker_preserves_totals_and_applies_buffer_floor() {
+        let mut cfg = test_config_with_max_conns(&[10, 16]);
+        cfg.memory.buffer_pool_count = 100;
+        cfg.memory.capture_pool_count = 16;
+
+        let workers = 4;
+        let partitioned: Vec<Config> = (0..workers)
+            .map(|i| partition_config_for_worker(&cfg, workers, i))
+            .collect();
+
+        let sum_srv0: usize = partitioned
+            .iter()
+            .map(|c| c.servers[0].max_connections.get())
+            .sum();
+        let sum_srv1: usize = partitioned
+            .iter()
+            .map(|c| c.servers[1].max_connections.get())
+            .sum();
+        let sum_buf: usize = partitioned.iter().map(|c| c.memory.buffer_pool_count).sum();
+        let sum_cap: usize = partitioned
+            .iter()
+            .map(|c| c.memory.capture_pool_count)
+            .sum();
+
+        assert_eq!(sum_srv0, 10);
+        assert_eq!(sum_srv1, 16);
+        assert_eq!(sum_buf, 100);
+        assert_eq!(sum_cap, 16);
+        assert!(partitioned.iter().all(|c| c.proxy.threads.get() == 1));
+
+        // Small pool counts use floor so every worker keeps a local LIFO cache.
+        cfg.memory.buffer_pool_count = 6;
+        cfg.memory.capture_pool_count = 3;
+        let small = partition_config_for_worker(&cfg, 4, 3);
+        assert_eq!(small.memory.buffer_pool_count, MIN_WORKER_BUFFER_POOL_COUNT);
+        assert_eq!(
+            small.memory.capture_pool_count,
+            MIN_WORKER_CAPTURE_POOL_COUNT
+        );
+    }
+
+    #[test]
+    fn dispatcher_balances_least_connections_with_round_robin_ties_and_rebalances() {
+        let mut rxs = Vec::new();
+        let mut slots = Vec::new();
+        for _ in 0..4 {
+            let (conn_tx, conn_rx) = mpsc::unbounded_channel();
+            slots.push(WorkerDispatchSlot {
+                active_connections: Arc::new(AtomicUsize::new(0)),
+                conn_tx,
+            });
+            rxs.push(conn_rx);
+        }
+        let mut dispatcher = ShardedDispatcher::new(slots);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Dispatch 8 connections: must distribute exactly 2 per worker in round-robin order.
+        let mut client_conns = Vec::new();
+        for _ in 0..8 {
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            let (server, peer) = listener.accept().unwrap();
+            dispatcher.dispatch_std(server, peer).unwrap();
+            client_conns.push(client);
+        }
+        assert_eq!(dispatcher.active_connections(), vec![2, 2, 2, 2]);
+
+        // Drain 2 connections from worker 1 (dropping their RAII guards).
+        let c1a = rxs[1].try_recv().unwrap();
+        let c1b = rxs[1].try_recv().unwrap();
+        drop(c1a);
+        drop(c1b);
+        assert_eq!(dispatcher.active_connections(), vec![2, 0, 2, 2]);
+
+        // Next 2 connections must both land on worker 1 regardless of round-robin cursor.
+        for _ in 0..2 {
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            let (server, peer) = listener.accept().unwrap();
+            dispatcher.dispatch_std(server, peer).unwrap();
+            client_conns.push(client);
+        }
+        assert_eq!(dispatcher.active_connections(), vec![2, 2, 2, 2]);
+
+        drop(rxs);
+        drop(client_conns);
+        assert_eq!(dispatcher.active_connections(), vec![0, 0, 0, 0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sharded_workers_pin_worker_threads_and_restore_blocking_affinity() {
+        use rustix::thread::{gettid, sched_getaffinity};
+
+        let initial_affinity = sched_getaffinity(None).unwrap();
+        let allowed_cores = crate::runtime::available_cpu_cores(2);
+        let expected_blocking =
+            crate::runtime::blocking_thread_affinity(&initial_affinity, &allowed_cores);
+
+        let cfg = test_config_with_max_conns(&[4]);
+        let shared_state = crate::SharedProxyState::build(&cfg, None).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let worker_set = spawn_sharded_workers(ShardedWorkersConfig {
+            worker_count: 2,
+            config: cfg,
+            routing_mode: crate::RoutingMode::PerCommand,
+            shared_state,
+            cpu_pinning: true,
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_rx,
+        })
+        .await
+        .unwrap();
+
+        // Also check directly on a current_thread runtime with on_thread_start that blocking
+        // threads restore `expected_blocking` while the main worker thread keeps its pin.
+        let core0 = allowed_cores[0];
+        let (worker_aff, blocking_aff) = std::thread::spawn(move || {
+            crate::runtime::pin_current_thread_to_cpu(core0);
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            builder.enable_all();
+            builder.on_thread_start(move || {
+                crate::runtime::restore_current_thread_affinity(&expected_blocking);
+            });
+            let rt = builder.build().unwrap();
+            rt.block_on(async {
+                let w = sched_getaffinity(Some(gettid())).unwrap();
+                let b = tokio::task::spawn_blocking(|| sched_getaffinity(Some(gettid())).unwrap())
+                    .await
+                    .unwrap();
+                (w, b)
+            })
+        })
+        .join()
+        .unwrap();
+
+        assert!(worker_aff.is_set(core0));
+        assert_eq!(blocking_aff, expected_blocking);
+
+        shutdown_tx.send(true).unwrap();
+        worker_set.threads.join_all().await.unwrap();
+    }
+}

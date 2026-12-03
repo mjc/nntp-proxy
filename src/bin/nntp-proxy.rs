@@ -65,28 +65,65 @@ fn main() -> Result<()> {
     );
 
     let threads = args.common.threads.or(Some(config.proxy.threads));
-    RuntimeConfig::from_args(threads)
-        .build_runtime()?
-        .block_on(run_proxy(args, config, ui_mode, log_buffer, startup_tui))
+    let runtime_config = RuntimeConfig::from_args(threads);
+    let mut launch = prepare_proxy_launch(&args, &config);
+    args.common
+        .validate_dashboard_listen(&launch.host, launch.port)?;
+
+    if runtime_config.worker_threads() > 1 {
+        let workers = runtime_config.worker_threads();
+        match runtime::sharded_worker_ineligibility_reason(&config, workers) {
+            None => {
+                let cpu_pinning = runtime_config.cpu_pinning_enabled();
+                return RuntimeConfig::from_args(None)
+                    .without_cpu_pinning()
+                    .build_runtime()?
+                    .block_on(run_proxy_sharded(ShardedProxyRunContext {
+                        args,
+                        config,
+                        launch,
+                        workers,
+                        cpu_pinning,
+                        ui_mode,
+                        log_buffer,
+                        startup_tui,
+                    }));
+            }
+            Some(reason) => {
+                info!(
+                    workers,
+                    reason = %reason,
+                    "Thread-per-core sharded workers ineligible; using multi-thread Tokio runtime"
+                );
+            }
+        }
+    }
+
+    runtime_config.build_runtime()?.block_on(run_proxy(
+        args,
+        config,
+        &mut launch,
+        ui_mode,
+        log_buffer,
+        startup_tui,
+    ))
 }
 
 async fn run_proxy(
     args: Args,
     config: nntp_proxy::config::Config,
+    launch: &mut ProxyLaunch,
     ui_mode: UiMode,
     log_buffer: Option<tui::LogBuffer>,
     startup_tui: Option<tui::StartupTuiSession>,
 ) -> Result<()> {
-    let launch = prepare_proxy_launch(&args, &config);
     let response_write_metrics_period = config
         .proxy
         .response_write_metrics_secs
         .filter(|secs| *secs > 0)
         .map(Duration::from_secs);
-    args.common
-        .validate_dashboard_listen(&launch.host, launch.port)?;
 
-    let proxy = build_proxy(config, launch.routing_mode, launch.metrics_store).await?;
+    let proxy = build_proxy(config, launch.routing_mode, launch.metrics_store.take()).await?;
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
 
@@ -108,12 +145,19 @@ async fn run_proxy(
     runtime::spawn_response_write_metrics_logger(response_write_metrics_period);
     runtime::spawn_tokio_runtime_metrics_logger();
 
+    let dashboard_app = args
+        .common
+        .tui_listen
+        .map(|_| build_dashboard_app(&proxy, log_buffer.clone()));
     let (dashboard_handle, dashboard_shutdown_tx) =
-        launch_dashboard_publisher(args.common.tui_listen, &proxy, log_buffer.clone()).await?;
+        launch_dashboard_publisher(args.common.tui_listen, dashboard_app).await?;
+    let tui_app = ui_mode
+        .uses_tui()
+        .then(|| build_dashboard_app(&proxy, log_buffer));
     let (tui_handle, tui_shutdown_tx) = launch_tui(
         ui_mode,
-        &proxy,
-        log_buffer,
+        proxy.cache(),
+        tui_app,
         shutdown_tx.clone(),
         startup_tui,
     );
@@ -139,18 +183,13 @@ async fn run_proxy(
     };
 
     if let Err(e) = prewarm_result {
-        if let Some(tx) = error_tui_shutdown_tx {
-            send_shutdown_signal(&tx);
-        }
-        if let Some(tx) = error_dashboard_shutdown_tx {
-            send_shutdown_signal(&tx);
-        }
-        if let Some(handle) = tui_handle {
-            handle.await?;
-        }
-        if let Some(handle) = dashboard_handle {
-            handle.await?;
-        }
+        shutdown_background_tasks(
+            error_tui_shutdown_tx,
+            error_dashboard_shutdown_tx,
+            tui_handle,
+            dashboard_handle,
+        )
+        .await?;
         return Err(e);
     }
     info!("Connection pools ready, accepting clients");
@@ -168,6 +207,236 @@ async fn run_proxy(
 
     if let Err(e) = runtime::persist_runtime_state(
         &proxy,
+        launch.stats_path.clone(),
+        launch.availability_path.clone(),
+        launch.server_names.clone(),
+    )
+    .await
+    {
+        warn!("Failed to persist runtime state after shutdown: {}", e);
+    }
+
+    accept_result
+}
+
+struct ShardedProxyRunContext {
+    args: Args,
+    config: nntp_proxy::config::Config,
+    launch: ProxyLaunch,
+    workers: usize,
+    cpu_pinning: bool,
+    ui_mode: UiMode,
+    log_buffer: Option<tui::LogBuffer>,
+    startup_tui: Option<tui::StartupTuiSession>,
+}
+
+async fn wait_for_shutdown_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn await_all_prewarms(
+    prewarm_rxs: Vec<tokio::sync::oneshot::Receiver<Result<()>>>,
+) -> Result<()> {
+    for (worker_index, rx) in prewarm_rxs.into_iter().enumerate() {
+        match rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => anyhow::bail!("Worker {worker_index} exited during connection prewarming"),
+        }
+    }
+    Ok(())
+}
+
+async fn run_proxy_sharded(ctx: ShardedProxyRunContext) -> Result<()> {
+    let ShardedProxyRunContext {
+        args,
+        config,
+        mut launch,
+        workers: worker_count,
+        cpu_pinning,
+        ui_mode,
+        log_buffer,
+        startup_tui,
+    } = ctx;
+
+    let response_write_metrics_period = config
+        .proxy
+        .response_write_metrics_secs
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs);
+
+    let listener = runtime::bind_listener(&launch.host, launch.port, launch.routing_mode).await?;
+
+    let shared_state =
+        nntp_proxy::SharedProxyState::build(&config, launch.metrics_store.take()).await?;
+    if let Some(path) = launch.availability_path.as_ref() {
+        let _ = runtime::load_availability_from_disk(shared_state.cache(), path);
+    }
+
+    let (worker_shutdown_tx, worker_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (ui_shutdown_tx, mut ui_shutdown_rx) = mpsc::channel::<()>(1);
+
+    let servers: Arc<[nntp_proxy::config::Server]> = Arc::from(config.servers.clone());
+    let worker_set = match runtime::spawn_sharded_workers(runtime::ShardedWorkersConfig {
+        worker_count,
+        config,
+        routing_mode: launch.routing_mode,
+        shared_state: shared_state.clone(),
+        cpu_pinning,
+        shutdown_tx: worker_shutdown_tx.clone(),
+        shutdown_rx: worker_shutdown_rx.clone(),
+    })
+    .await
+    {
+        Ok(set) => set,
+        Err(err) => {
+            drop(listener);
+            NntpProxy::close_cache_with_timeout(shared_state.cache()).await;
+            return Err(err);
+        }
+    };
+
+    let runtime::ShardedWorkerSet {
+        handles,
+        dispatcher,
+        prewarm_rxs,
+        worker_done_rx,
+        threads,
+    } = worker_set;
+
+    let routers: Vec<Arc<nntp_proxy::router::BackendSelector>> =
+        handles.iter().map(|h| Arc::clone(&h.router)).collect();
+    let buffer_pools: Vec<nntp_proxy::pool::BufferPool> =
+        handles.iter().map(|h| h.buffer_pool.clone()).collect();
+
+    runtime::spawn_stats_flusher(shared_state.connection_stats());
+    runtime::spawn_cache_stats_logger_for_cache(shared_state.cache());
+    runtime::spawn_metrics_saver_parts(
+        shared_state.metrics(),
+        launch.stats_path.clone(),
+        launch.server_names.clone(),
+    );
+    runtime::spawn_availability_saver_for_cache(
+        shared_state.cache(),
+        launch.availability_path.clone(),
+    );
+    runtime::spawn_response_write_metrics_logger(response_write_metrics_period);
+
+    let dashboard_app = args.common.tui_listen.map(|_| {
+        build_sharded_dashboard_app(
+            &shared_state,
+            &routers,
+            &buffer_pools,
+            &servers,
+            log_buffer.clone(),
+        )
+    });
+    let (dashboard_handle, dashboard_shutdown_tx) =
+        launch_dashboard_publisher(args.common.tui_listen, dashboard_app).await?;
+
+    let tui_app = ui_mode.uses_tui().then(|| {
+        build_sharded_dashboard_app(&shared_state, &routers, &buffer_pools, &servers, log_buffer)
+    });
+    let (tui_handle, tui_shutdown_tx) = launch_tui(
+        ui_mode,
+        shared_state.cache(),
+        tui_app,
+        ui_shutdown_tx.clone(),
+        startup_tui,
+    );
+    let error_tui_shutdown_tx = tui_shutdown_tx.clone();
+    let error_dashboard_shutdown_tx = dashboard_shutdown_tx.clone();
+    spawn_signal_forwarder(ui_shutdown_tx, tui_shutdown_tx, dashboard_shutdown_tx);
+
+    let shutdown_bridge_tx = worker_shutdown_tx.clone();
+    tokio::spawn(async move {
+        if ui_shutdown_rx.recv().await.is_some() {
+            let _ = shutdown_bridge_tx.send(true);
+        }
+    });
+
+    info!(
+        "Prewarming connection pools across {} sharded workers...",
+        worker_count
+    );
+    let mut prewarm_shutdown_rx = worker_shutdown_rx.clone();
+    let prewarm_result = tokio::select! {
+        biased;
+        () = wait_for_shutdown_watch(&mut prewarm_shutdown_rx) => {
+            info!("Shutdown requested before connection pools finished prewarming");
+            drop(listener);
+            drop(dispatcher);
+            let _ = worker_shutdown_tx.send(true);
+            let _ = threads.join_all().await;
+            shutdown_background_tasks(
+                error_tui_shutdown_tx,
+                error_dashboard_shutdown_tx,
+                tui_handle,
+                dashboard_handle,
+            ).await?;
+            NntpProxy::close_cache_with_timeout(shared_state.cache()).await;
+            return Ok(());
+        }
+        res = await_all_prewarms(prewarm_rxs) => res,
+    };
+
+    if let Err(err) = prewarm_result {
+        drop(listener);
+        drop(dispatcher);
+        let _ = worker_shutdown_tx.send(true);
+        let _ = threads.join_all().await;
+        shutdown_background_tasks(
+            error_tui_shutdown_tx,
+            error_dashboard_shutdown_tx,
+            tui_handle,
+            dashboard_handle,
+        )
+        .await?;
+        NntpProxy::close_cache_with_timeout(shared_state.cache()).await;
+        return Err(err);
+    }
+
+    info!(
+        "Connection pools ready, accepting clients ({} sharded workers)",
+        worker_count
+    );
+
+    let mut accept_result = runtime::run_sharded_accept_loop(runtime::ShardedAcceptConfig {
+        listener,
+        dispatcher,
+        shutdown_tx: worker_shutdown_tx,
+        shutdown_rx: worker_shutdown_rx,
+        worker_done_rx,
+        worker_count,
+    })
+    .await;
+
+    if let Err(err) = threads.join_all().await
+        && accept_result.is_ok()
+    {
+        accept_result = Err(err);
+    }
+
+    shutdown_background_tasks(
+        error_tui_shutdown_tx,
+        error_dashboard_shutdown_tx,
+        tui_handle,
+        dashboard_handle,
+    )
+    .await?;
+
+    NntpProxy::close_cache_with_timeout(shared_state.cache()).await;
+
+    if let Err(e) = runtime::persist_runtime_state_parts(
+        shared_state.metrics(),
+        shared_state.cache(),
         launch.stats_path,
         launch.availability_path,
         launch.server_names,
@@ -263,25 +532,26 @@ fn prepare_proxy_launch(args: &Args, config: &nntp_proxy::config::Config) -> Pro
 /// Launch the local in-process TUI when `--ui tui` is selected.
 fn launch_tui(
     ui_mode: UiMode,
-    proxy: &Arc<NntpProxy>,
-    log_buffer: Option<tui::LogBuffer>,
+    cache: &Arc<nntp_proxy::cache::UnifiedCache>,
+    tui_app: Option<tui::TuiApp>,
     shutdown_tx: mpsc::Sender<()>,
     startup_tui: Option<tui::StartupTuiSession>,
 ) -> (Option<TuiHandle>, Option<mpsc::Sender<()>>) {
     if !ui_mode.uses_tui() {
         return (None, None);
     }
+    let Some(tui_app) = tui_app else {
+        return (None, None);
+    };
 
     let (tui_shutdown_tx, tui_shutdown_rx) = mpsc::channel::<()>(1);
 
     info!("Building TUI dashboard...");
-    let cache = proxy.cache();
     info!(
         "Adding cache to TUI: entries={}, size={}",
         cache.entry_count(),
         cache.weighted_size()
     );
-    let tui_app = build_dashboard_app(proxy, log_buffer);
     let handle = tokio::spawn(async move {
         info!("Initializing TUI dashboard...");
         let result = if let Some(session) = startup_tui {
@@ -305,17 +575,15 @@ fn launch_tui(
 /// be prepared.
 async fn launch_dashboard_publisher(
     listen_addr: Option<SocketAddr>,
-    proxy: &Arc<NntpProxy>,
-    log_buffer: Option<tui::LogBuffer>,
+    tui_app: Option<tui::TuiApp>,
 ) -> Result<(Option<TuiHandle>, Option<mpsc::Sender<()>>)> {
-    let Some(listen_addr) = listen_addr else {
+    let (Some(listen_addr), Some(tui_app)) = (listen_addr, tui_app) else {
         return Ok((None, None));
     };
 
     let (dashboard_shutdown_tx, dashboard_shutdown_rx) = mpsc::channel::<()>(1);
 
     info!("Building websocket dashboard publisher...");
-    let tui_app = build_dashboard_app(proxy, log_buffer);
     let listener = tui::bind_dashboard_listener(listen_addr).await?;
     let handle = tokio::spawn(async move {
         info!("Initializing websocket dashboard on {}", listen_addr);
@@ -345,6 +613,29 @@ fn build_dashboard_app(proxy: &Arc<NntpProxy>, log_buffer: Option<tui::LogBuffer
         .with_cache(proxy.cache().clone())
         .with_buffer_pool(proxy.buffer_pool().clone())
         .build()
+}
+
+fn build_sharded_dashboard_app(
+    shared: &nntp_proxy::SharedProxyState,
+    routers: &[Arc<nntp_proxy::router::BackendSelector>],
+    buffer_pools: &[nntp_proxy::pool::BufferPool],
+    servers: &Arc<[nntp_proxy::config::Server]>,
+    log_buffer: Option<tui::LogBuffer>,
+) -> tui::TuiApp {
+    let mut builder = tui::TuiAppBuilder::new(
+        shared.metrics().clone(),
+        Arc::clone(&routers[0]),
+        Arc::clone(servers),
+    )
+    .with_routers(routers.to_vec())
+    .with_buffer_pools(buffer_pools.to_vec())
+    .with_cache(Arc::clone(shared.cache()));
+
+    if let Some(buffer) = log_buffer {
+        builder = builder.with_log_buffer(buffer);
+    }
+
+    builder.build()
 }
 
 fn spawn_signal_forwarder(
