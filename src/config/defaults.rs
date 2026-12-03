@@ -220,6 +220,27 @@ pub const fn backend_idle_timeout() -> Duration {
     Duration::from_secs(600)
 }
 
+/// Default for backend pipelining (enabled)
+#[inline]
+#[must_use]
+pub const fn enable_pipelining() -> bool {
+    true
+}
+
+/// Default pipeline queue depth per backend connection
+#[inline]
+#[must_use]
+pub const fn pipeline_queue_depth() -> usize {
+    1000
+}
+
+/// Default maximum in-flight pipelined commands per backend connection
+#[inline]
+#[must_use]
+pub const fn pipeline_batch_size() -> usize {
+    4
+}
+
 /// Default connection replacement cooldown.
 #[inline]
 pub const fn replacement_cooldown() -> Duration {

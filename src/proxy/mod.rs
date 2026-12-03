@@ -55,8 +55,10 @@ pub struct NntpProxy {
     /// Timestamp (as epoch nanos) when last client disconnected (for idle detection)
     /// Uses epoch nanos since Instant isn't shareable across threads easily
     pub(super) last_activity_nanos: Arc<AtomicU64>,
-    /// Number of currently active client connections
+    /// Number of currently active client connections (shared across shards in sharded mode)
     pub(super) active_clients: Arc<AtomicUsize>,
+    /// Active client connections owned by this proxy instance / shard
+    pub(super) local_active_clients: Arc<AtomicUsize>,
     /// Reference instant for converting nanos to duration
     pub(super) start_instant: Instant,
 }
@@ -155,6 +157,7 @@ impl NntpProxy {
     /// Gracefully shutdown this proxy's connection pools without closing a shared cache.
     pub async fn graceful_shutdown_pools(&self) {
         info!("Initiating graceful shutdown of worker pools...");
+        self.router.shutdown_pipeline_queues();
 
         for provider in &self.connection_providers {
             provider.shutdown();
@@ -171,6 +174,7 @@ impl NntpProxy {
     /// Gracefully shutdown all connection pools and close the cache.
     pub async fn graceful_shutdown(&self) {
         info!("Initiating graceful shutdown...");
+        self.router.shutdown_pipeline_queues();
 
         for provider in &self.connection_providers {
             provider.shutdown();

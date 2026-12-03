@@ -670,6 +670,29 @@ pub struct Server {
         default = "super::defaults::backend_idle_timeout"
     )]
     pub backend_idle_timeout: Duration,
+
+    /// Enable cross-client backend pipelining (request multiplexing) for this server.
+    ///
+    /// When enabled and concurrent client demand exceeds backend connection capacity,
+    /// non-pipelining client requests are multiplexed onto shared backend connections
+    /// using a sliding upstream pipeline window.
+    #[serde(
+        default = "super::defaults::enable_pipelining",
+        rename = "backend_pipelining",
+        alias = "enable_pipelining"
+    )]
+    pub backend_pipelining: bool,
+
+    /// Maximum queued pipelined requests per backend connection.
+    ///
+    /// The effective per-backend backpressure threshold is this value multiplied
+    /// by `max_connections`.
+    #[serde(default = "super::defaults::pipeline_queue_depth")]
+    pub pipeline_queue_depth: usize,
+
+    /// Maximum number of commands kept in flight concurrently per backend connection.
+    #[serde(default = "super::defaults::pipeline_batch_size")]
+    pub pipeline_batch_size: usize,
 }
 
 /// Builder for constructing `Server` instances
@@ -717,6 +740,9 @@ pub struct ServerBuilder {
     compress: Option<bool>,
     compress_level: Option<u32>,
     backend_idle_timeout: Option<Duration>,
+    backend_pipelining: bool,
+    pipeline_queue_depth: Option<usize>,
+    pipeline_batch_size: Option<usize>,
 }
 
 impl ServerBuilder {
@@ -746,6 +772,9 @@ impl ServerBuilder {
             compress: None,
             compress_level: None,
             backend_idle_timeout: None,
+            backend_pipelining: super::defaults::enable_pipelining(),
+            pipeline_queue_depth: None,
+            pipeline_batch_size: None,
         }
     }
 
@@ -871,6 +900,34 @@ impl ServerBuilder {
         self
     }
 
+    /// Enable or disable cross-client backend pipelining.
+    #[must_use]
+    pub const fn backend_pipelining(mut self, enabled: bool) -> Self {
+        self.backend_pipelining = enabled;
+        self
+    }
+
+    /// Backward-compatible alias for [`Self::backend_pipelining`].
+    #[must_use]
+    pub const fn enable_pipelining(mut self, enabled: bool) -> Self {
+        self.backend_pipelining = enabled;
+        self
+    }
+
+    /// Set the maximum queued pipelined requests per backend connection.
+    #[must_use]
+    pub const fn pipeline_queue_depth(mut self, depth: usize) -> Self {
+        self.pipeline_queue_depth = Some(depth);
+        self
+    }
+
+    /// Set the maximum in-flight pipelined commands per backend connection.
+    #[must_use]
+    pub const fn pipeline_batch_size(mut self, size: usize) -> Self {
+        self.pipeline_batch_size = Some(size);
+        self
+    }
+
     /// Build the Server
     ///
     /// # Errors
@@ -930,6 +987,13 @@ impl ServerBuilder {
             backend_idle_timeout: self
                 .backend_idle_timeout
                 .unwrap_or_else(super::defaults::backend_idle_timeout),
+            backend_pipelining: self.backend_pipelining,
+            pipeline_queue_depth: self
+                .pipeline_queue_depth
+                .unwrap_or_else(super::defaults::pipeline_queue_depth),
+            pipeline_batch_size: self
+                .pipeline_batch_size
+                .unwrap_or_else(super::defaults::pipeline_batch_size),
         })
     }
 }

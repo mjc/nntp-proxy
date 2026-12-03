@@ -7,7 +7,9 @@
 use super::{BackendLease, release_backend_lease};
 
 use crate::cache::ArticleAvailability;
-use crate::router::{BackendSelector, SuppressedBackends};
+use crate::command::CommandHandler;
+use crate::router::backend_queue::{EnqueueOutcome, PipelineRequestOutcome, QueuedPipelineRequest};
+use crate::router::{ArticleRouteDecision, BackendSelector, RouteRequest, SuppressedBackends};
 use crate::session::ClientSession;
 use crate::session::SessionError;
 use crate::session::handlers::cache_operations::{
@@ -16,10 +18,15 @@ use crate::session::handlers::cache_operations::{
 use crate::session::handlers::command_execution::{
     ArticleAttemptState, AuthoritativeArticleMissing, BackendAttemptResult,
 };
+use crate::session::handlers::pipeline_worker::{
+    PipelineWorkerContext, spawn_backend_pipeline_worker,
+};
 use crate::types::{BackendToClientBytes, ClientToBackendBytes};
 use anyhow::Result;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
 use tracing::{debug, trace, warn};
 
 use crate::protocol::RequestContext;
@@ -32,6 +39,14 @@ pub(super) struct RequestExecutionIo<'a> {
     pub(super) client_to_backend_bytes: &'a mut ClientToBackendBytes,
     pub(super) backend_to_client_bytes: &'a mut BackendToClientBytes,
     pub(super) transfer_mode: &'a mut super::PassthroughTransferMode,
+}
+
+/// Outcome of attempting one request through cross-client backend pipelining.
+enum PipelineAttemptDecision {
+    Completed,
+    RetryNext,
+    NoRetryableBackend,
+    FallbackDirect,
 }
 
 /// Result of preparing a request before pipeline/direct backend execution.
@@ -306,6 +321,40 @@ impl ClientSession {
                 retry_stat_sweep_done = true;
             }
 
+            if self.should_use_backend_pipeline(
+                router,
+                request,
+                &availability,
+                unavailable_backends,
+            ) {
+                match self
+                    .try_backend_pipeline_attempt(
+                        router,
+                        request,
+                        io,
+                        &mut availability,
+                        &mut unavailable_backends,
+                    )
+                    .await?
+                {
+                    PipelineAttemptDecision::Completed => return Ok(()),
+                    PipelineAttemptDecision::RetryNext => {
+                        is_retry_attempt = true;
+                        continue;
+                    }
+                    PipelineAttemptDecision::NoRetryableBackend => {
+                        release_backend_lease(io.backend_connection);
+                        let bytes_written = {
+                            let client_write = io.client_writer.get_mut();
+                            Self::write_backend_error_response(client_write).await?
+                        };
+                        *io.backend_to_client_bytes = io.backend_to_client_bytes.add(bytes_written);
+                        return Ok(());
+                    }
+                    PipelineAttemptDecision::FallbackDirect => {}
+                }
+            }
+
             let attempt = self
                 .try_backend_for_article_with_transfer_mode(
                     router,
@@ -395,6 +444,209 @@ impl ClientSession {
         }
 
         Ok(())
+    }
+
+    fn should_use_backend_pipeline(
+        &self,
+        router: &BackendSelector,
+        request: &RequestContext,
+        availability: &ArticleAvailability,
+        suppressed_backends: SuppressedBackends,
+    ) -> bool {
+        if CommandHandler::article_lookup_request(request).is_none() {
+            return false;
+        }
+        let Some(active_clients) = self.active_clients.as_ref() else {
+            return false;
+        };
+        let concurrent_clients = active_clients.load(Ordering::Relaxed);
+        let Some(tier_capacity) =
+            router.active_pipelined_tier_capacity(availability, suppressed_backends)
+        else {
+            return false;
+        };
+        concurrent_clients > tier_capacity
+    }
+
+    async fn try_backend_pipeline_attempt(
+        &self,
+        router: &Arc<BackendSelector>,
+        request: &mut RequestContext,
+        io: &mut RequestExecutionIo<'_>,
+        availability: &mut ArticleAvailability,
+        unavailable_backends: &mut SuppressedBackends,
+    ) -> Result<PipelineAttemptDecision, SessionError> {
+        // Release any direct-path retained lease so pipeline workers can use the full pool.
+        release_backend_lease(io.backend_connection);
+
+        let route_request = RouteRequest::new(self.client_id)
+            .with_availability(availability)
+            .suppressing_backends(*unavailable_backends);
+
+        let article_backend = match router.route_article_or_delay(&route_request) {
+            Ok(ArticleRouteDecision::Selected(backend)) => backend,
+            Ok(ArticleRouteDecision::BackpressureDelay(delay)) => {
+                tokio::time::sleep(delay).await;
+                return Ok(PipelineAttemptDecision::RetryNext);
+            }
+            Err(_) => return Ok(PipelineAttemptDecision::NoRetryableBackend),
+        };
+
+        let backend_id = article_backend.backend_id();
+        let guard = BackendSelector::guard_for_routed_backend(Arc::clone(router), backend_id);
+
+        let (Some(queue), Some(provider)) = (
+            router.get_backend_queue(backend_id).cloned(),
+            router.backend_provider(backend_id).cloned(),
+        ) else {
+            drop(guard);
+            return Ok(PipelineAttemptDecision::FallbackDirect);
+        };
+
+        let Some(detached_writer) = io.client_writer.take_detached() else {
+            drop(guard);
+            return Ok(PipelineAttemptDecision::FallbackDirect);
+        };
+
+        let owned_request = std::mem::replace(request, RequestContext::from_verb_args(b"", b""));
+        let (tx, rx) = oneshot::channel();
+        let queued =
+            QueuedPipelineRequest::new(owned_request, detached_writer, self.client_addr, tx);
+
+        let needs_worker_spawn = match queue.try_enqueue(queued) {
+            EnqueueOutcome::Enqueued { needs_worker_spawn } => needs_worker_spawn,
+            EnqueueOutcome::Rejected(returned) => {
+                *request = returned.request;
+                io.client_writer.restore_detached(returned.client_writer);
+                drop(guard);
+                return Ok(PipelineAttemptDecision::FallbackDirect);
+            }
+        };
+
+        self.metrics.record_pipeline_enqueue();
+
+        if needs_worker_spawn {
+            spawn_backend_pipeline_worker(PipelineWorkerContext {
+                backend_id,
+                tier: self.tier_for_backend(backend_id),
+                queue,
+                provider,
+                metrics: self.metrics.clone(),
+                buffer_pool: self.buffer_pool.clone(),
+                cache: Arc::clone(&self.cache),
+            });
+        }
+
+        let outcome = rx.await;
+        guard.complete();
+
+        match outcome {
+            Ok(PipelineRequestOutcome::Completed {
+                request: returned_req,
+                client_writer,
+                status_code,
+                wire_len,
+                sent_wire_len,
+            }) => {
+                *request = returned_req;
+                io.client_writer.restore_detached(client_writer);
+                self.record_user_command();
+                self.record_user_bytes_transferred(sent_wire_len, wire_len as u64);
+                *io.client_to_backend_bytes = io
+                    .client_to_backend_bytes
+                    .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
+                *io.backend_to_client_bytes = io.backend_to_client_bytes.add(wire_len);
+                io.transfer_mode.observe_passthrough_response(
+                    request,
+                    status_code,
+                    wire_len as u64,
+                    self.cache.stores_payload_responses(),
+                );
+                Ok(PipelineAttemptDecision::Completed)
+            }
+            Ok(PipelineRequestOutcome::ArticleNotFound {
+                request: returned_req,
+                client_writer,
+                status_code,
+                sent_wire_len,
+            }) => {
+                *request = returned_req;
+                io.client_writer.restore_detached(client_writer);
+                self.record_user_command();
+                self.record_user_bytes_transferred(sent_wire_len, 0);
+                *io.client_to_backend_bytes = io
+                    .client_to_backend_bytes
+                    .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
+                if let Ok(missing) =
+                    AuthoritativeArticleMissing::from_status_code(article_backend, status_code)
+                {
+                    self.record_authoritative_article_missing(&missing, availability);
+                    if let Some(article_request) = CommandHandler::article_lookup_request(request) {
+                        self.cache
+                            .record_availability_missing(
+                                article_request.message_id(),
+                                missing.availability_slot(),
+                            )
+                            .await;
+                    }
+                }
+                Ok(PipelineAttemptDecision::RetryNext)
+            }
+            Ok(PipelineRequestOutcome::BackendRetryable {
+                request: returned_req,
+                client_writer,
+                sent_wire_len,
+                reason,
+            }) => {
+                *request = returned_req;
+                io.client_writer.restore_detached(client_writer);
+                if sent_wire_len > 0 {
+                    *io.client_to_backend_bytes = io
+                        .client_to_backend_bytes
+                        .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
+                }
+                debug!(
+                    client = %self.client_addr,
+                    backend = backend_id.as_index(),
+                    reason,
+                    "Backend pipeline attempt failed before client delivery; retrying next backend"
+                );
+                unavailable_backends.suppress(backend_id);
+                Ok(PipelineAttemptDecision::RetryNext)
+            }
+            Ok(PipelineRequestOutcome::TransferError {
+                request: returned_req,
+                client_writer,
+                error,
+                sent_wire_len,
+            }) => {
+                *request = returned_req;
+                io.client_writer.restore_detached(client_writer);
+                if sent_wire_len > 0 {
+                    *io.client_to_backend_bytes = io
+                        .client_to_backend_bytes
+                        .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
+                }
+                let session_error = SessionError::from(error);
+                match session_error {
+                    SessionError::ClientDisconnect(_) => Err(session_error),
+                    err if err.blocks_another_response() => Err(err),
+                    SessionError::Backend(err) => {
+                        warn!(
+                            client = %self.client_addr,
+                            backend = backend_id.as_index(),
+                            error = %err,
+                            "Backend pipeline transfer error before delivery; retrying next backend"
+                        );
+                        unavailable_backends.suppress(backend_id);
+                        Ok(PipelineAttemptDecision::RetryNext)
+                    }
+                }
+            }
+            Err(_) => Err(SessionError::Backend(anyhow::anyhow!(
+                "backend pipeline worker exited before completing request"
+            ))),
+        }
     }
 
     /// Record 430 response in availability tracker.

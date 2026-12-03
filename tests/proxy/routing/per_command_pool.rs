@@ -425,13 +425,16 @@ async fn per_command_releases_retained_lease_before_writing_cached_payload() -> 
         }
     });
 
+    let mut server = create_test_server_config_with_max_connections(
+        "127.0.0.1",
+        backend_port,
+        "CacheBodyBackend",
+        1,
+    );
+    // Exercise direct retained-lease behavior without cross-client backend pipelining.
+    server.backend_pipelining = false;
     let config = Config {
-        servers: vec![create_test_server_config_with_max_connections(
-            "127.0.0.1",
-            backend_port,
-            "CacheBodyBackend",
-            1,
-        )],
+        servers: vec![server],
         memory: Memory {
             socket_recv_buffer_size: 4096,
             socket_send_buffer_size: 4096,
@@ -546,13 +549,16 @@ async fn per_command_releases_retained_lease_before_writing_cached_payload() -> 
 #[tokio::test]
 async fn per_command_waiter_releases_retained_lease_immediately() -> Result<()> {
     let backend = spawn_counting_stat_backend().await?;
+    let mut server = create_test_server_config_with_max_connections(
+        "127.0.0.1",
+        backend.port,
+        "CountingBackend",
+        1,
+    );
+    // Exercise direct retained-lease wakeup without cross-client backend pipelining.
+    server.backend_pipelining = false;
     let config = Config {
-        servers: vec![create_test_server_config_with_max_connections(
-            "127.0.0.1",
-            backend.port,
-            "CountingBackend",
-            1,
-        )],
+        servers: vec![server],
         cache: Some(Cache {
             adaptive_precheck: false,
             ..Default::default()

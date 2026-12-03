@@ -65,6 +65,7 @@ impl NntpProxy {
     #[inline]
     pub fn increment_active_clients(&self) {
         self.active_clients.fetch_add(1, Ordering::Relaxed);
+        self.local_active_clients.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Decrement active client count and update last activity timestamp
@@ -72,6 +73,7 @@ impl NntpProxy {
     /// Call this when a client connection closes.
     #[inline]
     pub fn decrement_active_clients(&self) {
+        self.local_active_clients.fetch_sub(1, Ordering::Relaxed);
         let prev = self.active_clients.fetch_sub(1, Ordering::Relaxed);
 
         // When last client disconnects, record the timestamp
@@ -147,7 +149,8 @@ impl NntpProxy {
         .with_routing_mode(routing_mode)
         .with_connection_stats(self.connection_stats.clone())
         .with_cache(cache)
-        .with_adaptive_precheck(self.adaptive_precheck);
+        .with_adaptive_precheck(self.adaptive_precheck)
+        .with_active_clients(Arc::clone(&self.local_active_clients));
 
         // Apply optional router
         let builder = match router {

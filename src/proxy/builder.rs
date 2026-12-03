@@ -423,11 +423,30 @@ impl NntpProxyBuilder {
                     queue_backpressure.all_busy_sleep_ms,
                 );
             for (idx, provider) in connection_providers.iter().enumerate() {
-                let backend_id = r.add_backend_with_slot(
-                    servers[idx].name.clone(),
+                let server = &servers[idx];
+                let pipeline_queue = if server.backend_pipelining
+                    && server.pipeline_batch_size > 1
+                    && self.routing_mode != RoutingMode::Stateful
+                {
+                    let max_workers = provider.max_size();
+                    let max_depth = server
+                        .pipeline_queue_depth
+                        .saturating_mul(max_workers)
+                        .max(1);
+                    Some(Arc::new(router::backend_queue::BackendQueue::new(
+                        max_workers,
+                        server.pipeline_batch_size,
+                        max_depth,
+                    )))
+                } else {
+                    None
+                };
+                let backend_id = r.add_backend_with_slot_and_queue(
+                    server.name.clone(),
                     provider.clone(),
-                    servers[idx].tier,
+                    server.tier,
                     availability_layout.slot_for_backend(crate::types::BackendId::from_index(idx)),
+                    pipeline_queue,
                 );
                 debug_assert_eq!(backend_id.as_index(), idx);
             }
@@ -597,6 +616,7 @@ impl BuildContext {
             adaptive_precheck: self.adaptive_precheck,
             last_activity_nanos: self.last_activity_nanos,
             active_clients: self.active_clients,
+            local_active_clients: Arc::new(AtomicUsize::new(0)),
             start_instant: self.start_instant,
         }
     }

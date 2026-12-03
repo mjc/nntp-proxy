@@ -8,6 +8,7 @@ use nntp_proxy::router::BackendSelector;
 use nntp_proxy::types::{BackendId, ClientId, ServerName};
 
 pub mod backend_availability;
+pub mod backend_pipelining;
 pub mod basic;
 pub mod duplicate_greeting;
 pub mod edge_cases;

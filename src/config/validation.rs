@@ -79,6 +79,20 @@ fn validate_server(server: &Server) -> Result<()> {
         ));
     }
 
+    if server.backend_pipelining && server.pipeline_batch_size == 0 {
+        return Err(anyhow::anyhow!(
+            "backend '{}' pipeline_batch_size must be >= 1 when backend_pipelining is enabled",
+            server.name.as_str()
+        ));
+    }
+
+    if server.backend_pipelining && server.pipeline_queue_depth == 0 {
+        return Err(anyhow::anyhow!(
+            "backend '{}' pipeline_queue_depth must be >= 1 when backend_pipelining is enabled",
+            server.name.as_str()
+        ));
+    }
+
     // Name, host, port, max_connections validations now enforced by types:
     // - HostName/ServerName cannot be empty (validated at construction)
     // - Port cannot be 0 (NonZeroU16)

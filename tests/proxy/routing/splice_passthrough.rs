@@ -368,6 +368,10 @@ async fn splice_e2e_small_4k_hysteresis_and_disconnect_retires_backend() -> Resu
         );
     }
 
+    // Close the first client so the single-slot backend stays on the direct splice path.
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
     // 2. Client disconnects mid-splice on a 2 MiB article (slow/aborted read).
     let mut abort_client = connect_and_read_greeting(proxy_port).await?;
     let mut abort_reader = TestResponseReader::new();
@@ -386,7 +390,6 @@ async fn splice_e2e_small_4k_hysteresis_and_disconnect_retires_backend() -> Resu
     let mut partial = [0u8; 64];
     abort_client.read_exact(&mut partial).await?;
     drop(abort_client);
-    drop(client);
 
     tokio::time::sleep(Duration::from_millis(25)).await;
     let _ = backend.huge_second_chunk_gate.send(true);

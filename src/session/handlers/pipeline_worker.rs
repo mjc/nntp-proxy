@@ -1,0 +1,711 @@
+//! Sliding-window cross-client backend pipeline worker.
+//!
+//! Multiplexes non-pipelining client article lookups onto shared pooled backend
+//! connections while keeping responses strictly zero-copy on the pass-through
+//! hot path: borrowed slices from the backend's pooled read buffer are streamed
+//! directly into each client's [`crate::session::ClientWriter`] via
+//! [`crate::session::multiline_framing::BackendResponseExchange`].
+
+use smallvec::SmallVec;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use tracing::{debug, warn};
+
+use crate::cache::UnifiedCache;
+use crate::cache::ttl::CacheTier;
+use crate::command::CommandHandler;
+use crate::metrics::MetricsCollector;
+use crate::pool::{BufferPool, ConnectionGuard, DeadpoolConnectionProvider};
+use crate::protocol::{RequestContext, StatusCode};
+use crate::router::backend_queue::{BackendQueue, InFlightCounterGuard, QueuedPipelineRequest};
+use crate::session::backend::BackendResponseExchange;
+use crate::session::multiline_framing::take_queued_input_or_acquire_empty;
+use crate::session::response_transfer::ResponseTransferError;
+use crate::session::routing::{
+    CacheAction, MetricsAction, determine_cache_action_for_request,
+    determine_metrics_action_for_request,
+};
+use crate::types::BackendId;
+
+/// Shared dependencies for one backend's cross-client pipeline workers.
+#[derive(Clone)]
+pub(crate) struct PipelineWorkerContext {
+    pub(crate) backend_id: BackendId,
+    pub(crate) tier: CacheTier,
+    pub(crate) queue: Arc<BackendQueue>,
+    pub(crate) provider: DeadpoolConnectionProvider,
+    pub(crate) metrics: MetricsCollector,
+    pub(crate) buffer_pool: BufferPool,
+    pub(crate) cache: Arc<UnifiedCache>,
+}
+
+struct WorkerSlotGuard {
+    queue: Arc<BackendQueue>,
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.queue.release_worker_slot();
+    }
+}
+
+struct InFlightPipelineRequest {
+    queued: QueuedPipelineRequest,
+    sent_wire_len: u64,
+}
+
+enum FirstReadOutcome {
+    Ready(crate::pool::PooledBuffer),
+    Failed(&'static str),
+}
+
+enum WriteRequestsOutcome {
+    Sent,
+    Failed,
+}
+
+/// Spawn one lazy backend pipeline worker on the current Tokio runtime.
+///
+/// The caller must already have reserved a worker slot via
+/// [`BackendQueue::try_enqueue`]. If no Tokio runtime is active, the reserved
+/// slot is released immediately.
+pub(crate) fn spawn_backend_pipeline_worker(ctx: PipelineWorkerContext) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        ctx.queue.release_worker_slot();
+        return;
+    };
+
+    handle.spawn(backend_pipeline_worker(ctx));
+}
+
+async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
+    let _slot_guard = WorkerSlotGuard {
+        queue: Arc::clone(&ctx.queue),
+    };
+    let max_batch_size = ctx.queue.max_batch_size();
+    let mut in_flight: VecDeque<InFlightPipelineRequest> = VecDeque::with_capacity(max_batch_size);
+    let mut write_buf: SmallVec<[u8; 512]> = SmallVec::new();
+
+    debug!(
+        backend = ctx.backend_id.as_index(),
+        max_batch_size, "Started cross-client backend pipeline worker"
+    );
+
+    loop {
+        let Some(first_req) = ctx.queue.pop_for_idle_worker().await else {
+            break;
+        };
+        if !first_req.is_client_waiting() {
+            continue;
+        }
+
+        let _busy_guard = ctx.queue.enter_busy();
+
+        let conn = match ctx
+            .provider
+            .checkout_connection_guard_for_request(&first_req.request)
+            .await
+        {
+            Ok(idle_conn) => idle_conn.activate(),
+            Err(error) => {
+                warn!(
+                    backend = ctx.backend_id.as_index(),
+                    error = %error,
+                    "Backend pipeline worker failed to acquire pooled connection"
+                );
+                ctx.metrics.record_connection_failure(ctx.backend_id);
+                first_req.fail_backend_retryable(0, "backend connection acquisition failed");
+                continue;
+            }
+        };
+
+        let effective_max_window = if conn.is_borrowed_stateful() {
+            1
+        } else {
+            max_batch_size
+        };
+
+        if let Some(clean_conn) = run_active_burst(
+            &ctx,
+            conn,
+            first_req,
+            effective_max_window,
+            &mut in_flight,
+            &mut write_buf,
+        )
+        .await
+        {
+            if clean_conn.pending_bytes_len() > 0 {
+                warn!(
+                    backend = ctx.backend_id.as_index(),
+                    "Backend pipeline burst ended with trailing buffered bytes; retiring connection"
+                );
+                clean_conn.fail_backend();
+            } else {
+                clean_conn.complete_success();
+            }
+        }
+    }
+
+    debug!(
+        backend = ctx.backend_id.as_index(),
+        "Stopped cross-client backend pipeline worker"
+    );
+}
+
+struct ActiveBurstState<'a> {
+    ctx: &'a PipelineWorkerContext,
+    effective_max_window: usize,
+    in_flight: &'a mut VecDeque<InFlightPipelineRequest>,
+    write_buf: &'a mut SmallVec<[u8; 512]>,
+    in_flight_counter: InFlightCounterGuard<'a>,
+    burst_pipelined_responses: u64,
+    saw_multi_in_flight: bool,
+}
+
+impl ActiveBurstState<'_> {
+    fn record_batch_if_pipelined(&mut self) {
+        if self.saw_multi_in_flight && self.burst_pipelined_responses > 1 {
+            self.ctx
+                .metrics
+                .record_pipeline_batch(self.burst_pipelined_responses);
+        }
+        self.burst_pipelined_responses = 0;
+        self.saw_multi_in_flight = false;
+    }
+
+    fn fail_all_in_flight(&mut self, reason: &'static str) {
+        while let Some(item) = self.in_flight.pop_front() {
+            self.in_flight_counter.resolve(1);
+            item.queued
+                .fail_backend_retryable(item.sent_wire_len, reason);
+        }
+    }
+}
+
+async fn run_active_burst(
+    ctx: &PipelineWorkerContext,
+    mut conn: ConnectionGuard,
+    first_req: QueuedPipelineRequest,
+    effective_max_window: usize,
+    in_flight: &mut VecDeque<InFlightPipelineRequest>,
+    write_buf: &mut SmallVec<[u8; 512]>,
+) -> Option<ConnectionGuard> {
+    in_flight.clear();
+    let mut state = ActiveBurstState {
+        ctx,
+        effective_max_window,
+        in_flight,
+        write_buf,
+        in_flight_counter: InFlightCounterGuard::new(&ctx.queue),
+        burst_pipelined_responses: 0,
+        saw_multi_in_flight: false,
+    };
+
+    if matches_write_failed(write_initial_requests(&mut state, &mut conn, first_req).await) {
+        state.fail_all_in_flight("backend pipeline initial write failed");
+        return None;
+    }
+
+    while let Some(front) = state.in_flight.pop_front() {
+        // Refill at most one extra request per turn when all connections are busy
+        // so pipelining depth fans out evenly across all backend connections.
+        if (state.in_flight.len() + 1) < state.effective_max_window
+            && !ctx.queue.is_shutdown()
+            && ctx.queue.can_busy_worker_pipeline()
+            && let Some(extra) = ctx.queue.try_pop_for_busy_worker()
+            && matches_write_failed(write_queued_request(&mut state, &mut conn, extra).await)
+        {
+            state.in_flight_counter.resolve(1);
+            front.queued.fail_backend_retryable(
+                front.sent_wire_len,
+                "backend pipeline refill write failed",
+            );
+            state.fail_all_in_flight("backend pipeline refill write failed");
+            return None;
+        }
+
+        let buffer = match read_first_bytes_or_refill(&mut state, &mut conn).await {
+            FirstReadOutcome::Ready(buffer) => buffer,
+            FirstReadOutcome::Failed(reason) => {
+                state.in_flight_counter.resolve(1);
+                front
+                    .queued
+                    .fail_backend_retryable(front.sent_wire_len, reason);
+                state.fail_all_in_flight(reason);
+                return None;
+            }
+        };
+
+        let exchange = match BackendResponseExchange::read(
+            conn,
+            &front.queued.request,
+            buffer,
+            &ctx.buffer_pool,
+            ctx.backend_id,
+        )
+        .await
+        {
+            Ok(exchange) => exchange,
+            Err(error) => {
+                debug!(
+                    backend = ctx.backend_id.as_index(),
+                    error = %error,
+                    "Backend pipeline response framing failed"
+                );
+                state.in_flight_counter.resolve(1);
+                front
+                    .queued
+                    .fail_backend_retryable(front.sent_wire_len, "backend pipeline read failed");
+                state.fail_all_in_flight("backend pipeline read failed");
+                return None;
+            }
+        };
+
+        conn = match complete_in_flight_response(&mut state, front, exchange).await {
+            Some(next_conn) => next_conn,
+            None => {
+                state.fail_all_in_flight("backend connection lost mid-pipeline");
+                return None;
+            }
+        };
+
+        // If this burst drained its in-flight window and more work is already queued,
+        // keep using this warm connection without a deadpool round-trip.
+        if state.in_flight.is_empty()
+            && !conn.is_borrowed_stateful()
+            && !ctx.queue.is_shutdown()
+            && let Some(next_req) = pop_next_live_request(&ctx.queue)
+        {
+            state.record_batch_if_pipelined();
+            if matches_write_failed(write_initial_requests(&mut state, &mut conn, next_req).await) {
+                state.fail_all_in_flight("backend pipeline continuation write failed");
+                return None;
+            }
+        }
+    }
+
+    state.record_batch_if_pipelined();
+    Some(conn)
+}
+
+fn matches_write_failed(outcome: WriteRequestsOutcome) -> bool {
+    match outcome {
+        WriteRequestsOutcome::Sent => false,
+        WriteRequestsOutcome::Failed => true,
+    }
+}
+
+fn pop_next_live_request(queue: &BackendQueue) -> Option<QueuedPipelineRequest> {
+    while let Some(req) = queue.try_pop() {
+        if req.is_client_waiting() {
+            return Some(req);
+        }
+    }
+    None
+}
+
+async fn write_initial_requests(
+    state: &mut ActiveBurstState<'_>,
+    conn: &mut ConnectionGuard,
+    first_req: QueuedPipelineRequest,
+) -> WriteRequestsOutcome {
+    let mut pending_batch: SmallVec<[QueuedPipelineRequest; 2]> = SmallVec::new();
+    pending_batch.push(first_req);
+
+    if state.effective_max_window > 1
+        && !state.ctx.queue.is_shutdown()
+        && state.ctx.queue.can_busy_worker_pipeline()
+        && let Some(extra) = state.ctx.queue.try_pop_for_busy_worker()
+        && extra.is_client_waiting()
+    {
+        pending_batch.push(extra);
+    }
+
+    write_coalesced_requests(state, conn, &mut pending_batch).await
+}
+
+async fn write_queued_request(
+    state: &mut ActiveBurstState<'_>,
+    conn: &mut ConnectionGuard,
+    req: QueuedPipelineRequest,
+) -> WriteRequestsOutcome {
+    if !req.is_client_waiting() {
+        return WriteRequestsOutcome::Sent;
+    }
+    let mut single: SmallVec<[QueuedPipelineRequest; 2]> = SmallVec::new();
+    single.push(req);
+    write_coalesced_requests(state, conn, &mut single).await
+}
+
+async fn write_coalesced_requests(
+    state: &mut ActiveBurstState<'_>,
+    conn: &mut ConnectionGuard,
+    requests: &mut SmallVec<[QueuedPipelineRequest; 2]>,
+) -> WriteRequestsOutcome {
+    if requests.is_empty() {
+        return WriteRequestsOutcome::Sent;
+    }
+
+    state.write_buf.clear();
+    let mut sent_count = 0usize;
+    for req in requests.iter() {
+        let wire_len = req.request.request_wire_len().get();
+        let start = state.write_buf.len();
+        state.write_buf.resize(start + wire_len, 0);
+        let written = req.request.write_wire_into(&mut state.write_buf[start..]);
+        state.write_buf.truncate(start + written);
+        sent_count += 1;
+    }
+
+    let write_result = match conn
+        .stream_mut()
+        .write_all(state.write_buf.as_slice())
+        .await
+    {
+        Ok(()) => conn.stream_mut().flush().await,
+        Err(error) => Err(error),
+    };
+
+    if let Err(error) = write_result {
+        debug!(
+            backend = state.ctx.backend_id.as_index(),
+            count = sent_count,
+            error = %error,
+            "Backend pipeline upstream write failed"
+        );
+        for req in requests.drain(..) {
+            req.fail_backend_retryable(0, "backend pipeline write failed");
+        }
+        return WriteRequestsOutcome::Failed;
+    }
+
+    state
+        .ctx
+        .metrics
+        .record_commands(state.ctx.backend_id, sent_count as u64);
+    state.in_flight_counter.add(sent_count);
+
+    for req in requests.drain(..) {
+        let sent_wire_len = req.request.request_wire_len().as_u64();
+        state.in_flight.push_back(InFlightPipelineRequest {
+            queued: req,
+            sent_wire_len,
+        });
+    }
+
+    if state.in_flight.len() > 1 {
+        state.saw_multi_in_flight = true;
+    }
+
+    WriteRequestsOutcome::Sent
+}
+
+async fn read_first_bytes_or_refill(
+    state: &mut ActiveBurstState<'_>,
+    conn: &mut ConnectionGuard,
+) -> FirstReadOutcome {
+    let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), &state.ctx.buffer_pool);
+
+    while buffer.initialized() == 0 {
+        let can_refill_more = (state.in_flight.len() + 1) < state.effective_max_window
+            && !state.ctx.queue.is_shutdown();
+
+        if can_refill_more {
+            let notified = state.ctx.queue.pipeline_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker() {
+                if matches_write_failed(write_queued_request(state, conn, extra).await) {
+                    return FirstReadOutcome::Failed("backend pipeline refill write failed");
+                }
+                continue;
+            }
+
+            tokio::select! {
+                biased;
+                read_result = buffer.read_from(conn.stream_mut()) => {
+                    match read_result {
+                        Ok(0) => return FirstReadOutcome::Failed("backend closed connection unexpectedly"),
+                        Ok(_) => return FirstReadOutcome::Ready(buffer),
+                        Err(_) => return FirstReadOutcome::Failed("backend read error"),
+                    }
+                }
+                () = notified => {
+                    // Loop back to try popping a queued request if all workers are busy.
+                }
+            }
+        } else {
+            match buffer.read_from(conn.stream_mut()).await {
+                Ok(0) => {
+                    return FirstReadOutcome::Failed("backend closed connection unexpectedly");
+                }
+                Ok(_) => return FirstReadOutcome::Ready(buffer),
+                Err(_) => return FirstReadOutcome::Failed("backend read error"),
+            }
+        }
+    }
+
+    FirstReadOutcome::Ready(buffer)
+}
+
+async fn complete_in_flight_response(
+    state: &mut ActiveBurstState<'_>,
+    mut front: InFlightPipelineRequest,
+    mut exchange: BackendResponseExchange<'_>,
+) -> Option<ConnectionGuard> {
+    let backend_id = state.ctx.backend_id;
+    let Some(status_code) = exchange.status_code() else {
+        exchange.log_warnings(front.queued.client_addr);
+        exchange.fail_backend();
+        state.in_flight_counter.resolve(1);
+        front
+            .queued
+            .fail_backend_retryable(front.sent_wire_len, "backend returned invalid response");
+        return None;
+    };
+
+    // If the client disconnected while its command was already in flight, drain
+    // the response off the backend stream so subsequent pipelined requests stay aligned.
+    if !front.queued.is_client_waiting() {
+        let Ok(receiving) = exchange.receiving() else {
+            state.in_flight_counter.resolve(1);
+            return None;
+        };
+        if receiving.observe().await.is_err() {
+            state.in_flight_counter.resolve(1);
+            return None;
+        }
+        let next_conn = exchange.into_connection();
+        state.in_flight_counter.resolve(1);
+        state.ctx.metrics.record_pipeline_complete();
+        state.burst_pipelined_responses += 1;
+        return Some(next_conn);
+    }
+
+    // Authoritative 430: consume from backend without writing to client_writer so
+    // the client session's retry loop can try the next backend or lower tier.
+    if status_code.as_u16() == crate::protocol::codes::NO_SUCH_ARTICLE_ID {
+        let Ok(receiving) = exchange.receiving() else {
+            state.in_flight_counter.resolve(1);
+            front
+                .queued
+                .fail_backend_retryable(front.sent_wire_len, "backend 430 receive failed");
+            return None;
+        };
+        if receiving.observe().await.is_err() {
+            state.in_flight_counter.resolve(1);
+            front
+                .queued
+                .fail_backend_retryable(front.sent_wire_len, "backend 430 observe failed");
+            return None;
+        }
+        let next_conn = exchange.into_connection();
+        state.in_flight_counter.resolve(1);
+        state.ctx.metrics.record_pipeline_complete();
+        state.burst_pipelined_responses += 1;
+        front
+            .queued
+            .complete_article_not_found(status_code, front.sent_wire_len);
+        return Some(next_conn);
+    }
+
+    let article_request = CommandHandler::article_lookup_request(&front.queued.request);
+    let cache_action = determine_cache_action_for_request(
+        article_request,
+        status_code,
+        state.ctx.cache.payload_policy(),
+    );
+    let retain_for_cache = cache_action == CacheAction::CaptureArticle;
+
+    let Ok(receiving) = exchange.receiving() else {
+        state.in_flight_counter.resolve(1);
+        front
+            .queued
+            .fail_backend_retryable(front.sent_wire_len, "backend receive state error");
+        return None;
+    };
+
+    let write_outcome = if retain_for_cache {
+        let mut captured = crate::pool::ChunkedResponse::default();
+        receiving
+            .capture_and_write(front.queued.client_writer.get_mut(), &mut captured)
+            .await
+    } else {
+        receiving
+            .write(front.queued.client_writer.get_mut())
+            .await
+            .map(|bytes| (bytes, None))
+    };
+
+    let (bytes_written, captured) = match write_outcome {
+        Ok(result) => result,
+        Err(transfer_err) => {
+            let conn_after = exchange.into_connection_after_failure();
+            let (keep_conn, is_client_error) = match &transfer_err {
+                ResponseTransferError::ClientDisconnect(_)
+                | ResponseTransferError::ClientWrite(_) => {
+                    (conn_after.response_is_complete(), true)
+                }
+                _ => (false, false),
+            };
+            state.in_flight_counter.resolve(1);
+            front
+                .queued
+                .complete_transfer_error(transfer_err, front.sent_wire_len);
+            if keep_conn {
+                state.ctx.metrics.record_pipeline_complete();
+                state.burst_pipelined_responses += 1;
+                return Some(conn_after);
+            }
+            if is_client_error {
+                conn_after.fail_client();
+            } else {
+                conn_after.fail_backend();
+            }
+            return None;
+        }
+    };
+
+    // Backend response is completely framed and consumed; the backend connection
+    // remains clean even if flushing the client socket fails below.
+    let next_conn = exchange.into_connection();
+
+    apply_pipeline_cache_action(
+        state.ctx,
+        &front.queued.request,
+        article_request,
+        cache_action,
+        status_code,
+        captured,
+    );
+
+    if let Err(io_err) = front.queued.client_writer.get_mut().flush().await {
+        state.in_flight_counter.resolve(1);
+        state.ctx.metrics.record_pipeline_complete();
+        state.burst_pipelined_responses += 1;
+        front.queued.complete_transfer_error(
+            ResponseTransferError::from_client_write(io_err),
+            front.sent_wire_len,
+        );
+        return Some(next_conn);
+    }
+
+    record_pipeline_backend_metrics(
+        &state.ctx.metrics,
+        backend_id,
+        &front.queued.request,
+        status_code,
+        front.sent_wire_len,
+        bytes_written,
+    );
+    state.in_flight_counter.resolve(1);
+    state.ctx.metrics.record_pipeline_complete();
+    state.burst_pipelined_responses += 1;
+
+    front.queued.complete_success(
+        status_code,
+        usize::try_from(bytes_written).unwrap_or(usize::MAX),
+        front.sent_wire_len,
+    );
+
+    Some(next_conn)
+}
+
+fn apply_pipeline_cache_action(
+    ctx: &PipelineWorkerContext,
+    request: &RequestContext,
+    article_request: Option<crate::command::ArticleLookupRequest<'_>>,
+    cache_action: CacheAction,
+    status_code: StatusCode,
+    captured: Option<crate::session::multiline_framing::CapturedChunkedResponse>,
+) {
+    let msg_id = article_request.map(|lookup| lookup.message_id());
+    match (cache_action, msg_id, captured) {
+        (CacheAction::CaptureArticle, Some(msg_id), Some(response)) => {
+            if let Some(permit) = ctx.cache.try_acquire_update() {
+                let cache = Arc::clone(&ctx.cache);
+                let msg_id_owned = msg_id.to_owned();
+                let backend = ctx.backend_id;
+                let tier = ctx.tier;
+                let framed = response.into_cache_ingest();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    cache
+                        .upsert_framed_ingest(msg_id_owned, framed, backend, tier)
+                        .await;
+                });
+            }
+        }
+        (CacheAction::TrackAvailability, Some(msg_id), _)
+        | (CacheAction::CaptureArticle, Some(msg_id), None)
+            if ctx.cache.records_backend_has_status() =>
+        {
+            if let Some(permit) = ctx.cache.try_acquire_update() {
+                let cache = Arc::clone(&ctx.cache);
+                let msg_id_owned = msg_id.to_owned();
+                let backend = ctx.backend_id;
+                let tier = ctx.tier;
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    cache
+                        .record_backend_has_status(msg_id_owned, status_code, backend, tier)
+                        .await;
+                });
+            }
+        }
+        (CacheAction::TrackStat, Some(msg_id), _) if ctx.cache.stores_payload_responses() => {
+            if let Some(permit) = ctx.cache.try_acquire_update() {
+                let cache = Arc::clone(&ctx.cache);
+                let msg_id_owned = msg_id.to_owned();
+                let backend = ctx.backend_id;
+                let tier = ctx.tier;
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    cache.record_backend_stat(msg_id_owned, backend, tier).await;
+                });
+            }
+        }
+        (CacheAction::TrackStat, Some(msg_id), _)
+            if ctx.cache.records_backend_has_status()
+                && !request.cache_records_backend_has_article(ctx.backend_id) =>
+        {
+            if let Some(permit) = ctx.cache.try_acquire_update() {
+                let cache = Arc::clone(&ctx.cache);
+                let msg_id_owned = msg_id.to_owned();
+                let backend = ctx.backend_id;
+                let tier = ctx.tier;
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    cache
+                        .record_backend_has_status(msg_id_owned, status_code, backend, tier)
+                        .await;
+                });
+            }
+        }
+        (CacheAction::None, _, _)
+        | (CacheAction::TrackAvailability, _, _)
+        | (CacheAction::TrackStat, _, _)
+        | (CacheAction::CaptureArticle, _, _) => {}
+    }
+}
+
+fn record_pipeline_backend_metrics(
+    metrics: &MetricsCollector,
+    backend_id: BackendId,
+    request: &RequestContext,
+    status_code: StatusCode,
+    cmd_bytes: u64,
+    resp_bytes: u64,
+) {
+    match determine_metrics_action_for_request(request, status_code) {
+        MetricsAction::Error4xx => metrics.record_error_4xx(backend_id),
+        MetricsAction::Error5xx => metrics.record_error_5xx(backend_id),
+        MetricsAction::Article => metrics.record_article(backend_id, resp_bytes),
+        MetricsAction::None => {}
+    }
+
+    metrics.record_backend_transfer_bytes(backend_id, cmd_bytes, resp_bytes);
+}

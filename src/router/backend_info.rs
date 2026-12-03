@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache::AvailabilitySlot;
 use crate::pool::DeadpoolConnectionProvider;
+use crate::router::backend_queue::BackendQueue;
 use crate::types::{BackendId, ServerName};
 
 /// Load ratio (pending requests / max connections)
@@ -208,6 +209,8 @@ pub struct BackendInfo {
     pub(super) stateful_count: StatefulCount,
     /// Server tier for prioritization (lower = higher priority)
     pub(super) tier: u8,
+    /// Optional lock-free request queue for cross-client backend pipelining.
+    pub(super) pipeline_queue: Option<Arc<BackendQueue>>,
 }
 
 impl BackendInfo {

@@ -3,6 +3,7 @@
 //! This module provides the core data structure for representing an active NNTP client session,
 //! along with a builder pattern for flexible session construction.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 
 use crate::auth::AuthHandler;
@@ -46,6 +47,10 @@ pub struct ClientSession {
 
     /// Whether to use adaptive availability prechecking for STAT/HEAD
     pub(super) adaptive_precheck: bool,
+
+    /// Active client count for this proxy instance / shard (used to activate
+    /// cross-client backend pipelining when concurrent clients exceed tier capacity).
+    pub(super) active_clients: Option<Arc<AtomicUsize>>,
 }
 
 /// Builder for constructing `ClientSession` instances
@@ -91,6 +96,7 @@ pub struct ClientSessionBuilder {
     connection_stats: Option<crate::metrics::ConnectionStatsAggregator>,
     cache: BuilderCache,
     adaptive_precheck: bool,
+    active_clients: Option<Arc<AtomicUsize>>,
 }
 
 enum BuilderCache {
@@ -161,6 +167,13 @@ impl ClientSessionBuilder {
         self
     }
 
+    /// Attach the proxy's local active-client counter for backend pipeline activation.
+    #[must_use]
+    pub fn with_active_clients(mut self, active_clients: Arc<AtomicUsize>) -> Self {
+        self.active_clients = Some(active_clients);
+        self
+    }
+
     /// Build the client session
     ///
     /// Creates a new `ClientSession` with a unique client ID and the configured
@@ -191,6 +204,7 @@ impl ClientSessionBuilder {
             connection_stats: self.connection_stats,
             cache,
             adaptive_precheck: self.adaptive_precheck,
+            active_clients: self.active_clients,
         }
     }
 }
@@ -226,6 +240,7 @@ impl ClientSession {
             connection_stats: None,
             cache: Self::default_cache(),
             adaptive_precheck: false,
+            active_clients: None,
         }
     }
 
@@ -257,6 +272,7 @@ impl ClientSession {
             connection_stats: None,
             cache: Self::default_cache(),
             adaptive_precheck: false,
+            active_clients: None,
         }
     }
 
@@ -298,6 +314,7 @@ impl ClientSession {
             connection_stats: None,
             cache: BuilderCache::DefaultAvailability,
             adaptive_precheck: false,
+            active_clients: None,
         }
     }
 

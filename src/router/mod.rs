@@ -34,6 +34,7 @@
 //! ```
 
 mod backend_info;
+pub(crate) mod backend_queue;
 mod strategies;
 
 use anyhow::Result;
@@ -534,6 +535,65 @@ impl BackendSelector {
             .map(|backend| backend.availability_slot)
     }
 
+    #[inline]
+    pub(crate) fn get_backend_queue(
+        &self,
+        backend_id: BackendId,
+    ) -> Option<&Arc<backend_queue::BackendQueue>> {
+        self.find_backend(backend_id)
+            .and_then(|backend| backend.pipeline_queue.as_ref())
+    }
+
+    /// Total backend connection capacity across all backends in `tier`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn tier_capacity(&self, tier: u8) -> usize {
+        self.backends
+            .iter()
+            .filter(|backend| backend.tier == tier)
+            .map(|backend| backend.provider.max_size())
+            .sum()
+    }
+
+    /// Total backend connection capacity of the highest-priority tier that still
+    /// has an eligible backend with cross-client pipelining enabled.
+    #[inline]
+    #[must_use]
+    pub(crate) fn active_pipelined_tier_capacity(
+        &self,
+        availability: &ArticleAvailability,
+        suppressed_backends: SuppressedBackends,
+    ) -> Option<usize> {
+        for &tier in &self.sorted_tiers {
+            let mut has_eligible = false;
+            let mut has_pipeline = false;
+            for backend in self.backends.iter().filter(|backend| backend.tier == tier) {
+                if !suppressed_backends.contains(backend.id)
+                    && availability.should_try_slot(backend.availability_slot)
+                {
+                    has_eligible = true;
+                    if backend.pipeline_queue.is_some() {
+                        has_pipeline = true;
+                    }
+                }
+            }
+            if has_eligible {
+                return has_pipeline.then(|| self.tier_capacity(tier));
+            }
+        }
+        None
+    }
+
+    /// Signal all backend pipeline queues to shut down and release waiting clients.
+    pub(crate) fn shutdown_pipeline_queues(&self) {
+        for backend in &self.backends {
+            if let Some(queue) = &backend.pipeline_queue {
+                queue.shutdown();
+                queue.drain_on_shutdown();
+            }
+        }
+    }
+
     /// Create a guard for a backend already reserved by `route()`.
     #[must_use]
     pub fn guard_for_routed_backend(router: Arc<Self>, backend_id: BackendId) -> CommandGuard {
@@ -654,6 +714,17 @@ impl BackendSelector {
         tier: u8,
         availability_slot: AvailabilitySlot,
     ) -> BackendId {
+        self.add_backend_with_slot_and_queue(name, provider, tier, availability_slot, None)
+    }
+
+    pub(crate) fn add_backend_with_slot_and_queue(
+        &mut self,
+        name: ServerName,
+        provider: DeadpoolConnectionProvider,
+        tier: u8,
+        availability_slot: AvailabilitySlot,
+        pipeline_queue: Option<Arc<backend_queue::BackendQueue>>,
+    ) -> BackendId {
         let backend_id = BackendId::from_index(self.backends.len());
         let max_connections = provider.max_size();
 
@@ -694,6 +765,7 @@ impl BackendSelector {
             pending_count: PendingCount::new(),
             stateful_count: StatefulCount::new(),
             tier,
+            pipeline_queue,
         });
         self.availability_mask.insert(availability_slot);
 
@@ -956,15 +1028,27 @@ impl BackendSelector {
         }
 
         let hard_limit = Self::queue_depth_limit(max_size, self.queue_backpressure_limits.hard());
-        if hard_limit > 0 && pending <= hard_limit && !backend.provider.has_checkout_waiters() {
+        let pipeline_window = backend
+            .pipeline_queue
+            .as_ref()
+            .map_or(0, |queue| max_size.saturating_mul(queue.max_batch_size()));
+        if hard_limit > 0
+            && pending <= pipeline_window.saturating_add(hard_limit)
+            && !backend.provider.has_checkout_waiters()
+        {
             let status = capture_status_for_load.then(|| backend.provider.status_counts());
             return (false, status.map(|s| (s, pending)));
         }
 
         let status = backend.provider.status_counts();
         let checked_out = status.size.saturating_sub(status.available);
-        let over_hard =
-            self.exceeds_hard_queue_depth(pending, checked_out, status.waiting, status.max_size);
+        let over_hard = self.exceeds_hard_queue_depth_for_backend(
+            backend,
+            pending,
+            checked_out,
+            status.waiting,
+            status.max_size,
+        );
         (over_hard, Some((status, pending)))
     }
 
@@ -1044,7 +1128,8 @@ impl BackendSelector {
                 pending,
                 checked_out,
                 queue_depth,
-                over_hard_backpressure = self.exceeds_hard_queue_depth(
+                over_hard_backpressure = self.exceeds_hard_queue_depth_for_backend(
+                    backend,
                     pending,
                     checked_out,
                     status.waiting,
@@ -1104,40 +1189,6 @@ impl BackendSelector {
     }
 
     #[inline]
-    fn queue_soft_pressure_penalty(
-        &self,
-        pending: usize,
-        checked_out: usize,
-        waiting: usize,
-        max_connections: usize,
-    ) -> usize {
-        if !self.queue_backpressure_enabled || max_connections == 0 {
-            return 0;
-        }
-        let queue_depth = Self::queue_depth_for_score(pending, checked_out, waiting);
-        let soft_limit =
-            Self::queue_depth_limit(max_connections, self.queue_backpressure_limits.soft());
-        queue_depth.saturating_sub(soft_limit)
-    }
-
-    #[inline]
-    fn exceeds_hard_queue_depth(
-        &self,
-        pending: usize,
-        checked_out: usize,
-        waiting: usize,
-        max_connections: usize,
-    ) -> bool {
-        if !self.queue_backpressure_enabled || max_connections == 0 {
-            return false;
-        }
-        let queue_depth = Self::queue_depth_for_score(pending, checked_out, waiting);
-        let hard_limit =
-            Self::queue_depth_limit(max_connections, self.queue_backpressure_limits.hard());
-        queue_depth > hard_limit
-    }
-
-    #[inline]
     fn queue_depth_limit(
         max_connections: usize,
         per_connection_percent: crate::types::QueuePressurePercent,
@@ -1151,16 +1202,72 @@ impl BackendSelector {
         Self::active_for_score(pending, checked_out, waiting).saturating_sub(checked_out)
     }
 
+    #[inline]
+    fn exceeds_hard_queue_depth_for_backend(
+        &self,
+        backend: &BackendInfo,
+        pending: usize,
+        checked_out: usize,
+        waiting: usize,
+        max_connections: usize,
+    ) -> bool {
+        if !self.queue_backpressure_enabled || max_connections == 0 {
+            return false;
+        }
+        let queue_depth =
+            Self::queue_depth_for_backend(backend, pending, checked_out, waiting, max_connections);
+        let hard_limit =
+            Self::queue_depth_limit(max_connections, self.queue_backpressure_limits.hard());
+        queue_depth > hard_limit
+    }
+
+    #[inline]
+    fn queue_depth_for_backend(
+        backend: &BackendInfo,
+        pending: usize,
+        checked_out: usize,
+        waiting: usize,
+        max_connections: usize,
+    ) -> usize {
+        if let Some(queue) = &backend.pipeline_queue {
+            let pipeline_window = max_connections.saturating_mul(queue.max_batch_size());
+            Self::active_for_score(pending, checked_out, waiting).saturating_sub(pipeline_window)
+        } else {
+            Self::queue_depth_for_score(pending, checked_out, waiting)
+        }
+    }
+
+    #[inline]
+    fn queue_soft_pressure_penalty_for_backend(
+        &self,
+        backend: &BackendInfo,
+        pending: usize,
+        checked_out: usize,
+        waiting: usize,
+        max_connections: usize,
+    ) -> usize {
+        if !self.queue_backpressure_enabled || max_connections == 0 {
+            return 0;
+        }
+        let queue_depth =
+            Self::queue_depth_for_backend(backend, pending, checked_out, waiting, max_connections);
+        let soft_limit =
+            Self::queue_depth_limit(max_connections, self.queue_backpressure_limits.soft());
+        queue_depth.saturating_sub(soft_limit)
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn load_ratio_from_status_counts(
         &self,
+        backend: &BackendInfo,
         status: DeadpoolStatusCounts,
         pending: usize,
     ) -> LoadRatio {
         let max_conns = status.max_size as f64;
         if max_conns > 0.0 {
             let checked_out = status.size.saturating_sub(status.available);
-            let queue_penalty = self.queue_soft_pressure_penalty(
+            let queue_penalty = self.queue_soft_pressure_penalty_for_backend(
+                backend,
                 pending,
                 checked_out,
                 status.waiting,
@@ -1196,7 +1303,8 @@ impl BackendSelector {
             if status.max_size == 0 {
                 continue;
             }
-            let load = self.load_ratio_from_status_counts(status, candidate.pending);
+            let load =
+                self.load_ratio_from_status_counts(candidate.backend, status, candidate.pending);
             match load
                 .partial_cmp(&selected_load)
                 .unwrap_or(std::cmp::Ordering::Greater)
