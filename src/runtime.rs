@@ -87,16 +87,75 @@ impl RuntimeConfig {
     /// Build the tokio runtime
     ///
     /// Creates either a current-thread or multi-threaded runtime based on
-    /// the configured worker thread count. Applies CPU pinning if enabled.
+    /// the configured worker thread count. For single-threaded runtimes, CPU
+    /// pinning is scoped to [`Self::block_on`] rather than mutating the caller
+    /// thread during construction. Multi-threaded worker pinning uses `on_thread_park`.
     ///
     /// # Errors
-    /// Returns error if runtime creation fails or CPU pinning fails
+    /// Returns error if runtime creation fails.
     pub fn build_runtime(self) -> Result<tokio::runtime::Runtime> {
+        #[cfg(target_os = "linux")]
+        {
+            self.build_runtime_with_single_thread_blocking_affinity(None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.build_runtime_inner()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_runtime_with_single_thread_blocking_affinity(
+        self,
+        single_thread_blocking_affinity: Option<rustix::thread::CpuSet>,
+    ) -> Result<tokio::runtime::Runtime> {
         let rt = if self.is_single_threaded() {
             tracing::info!("Starting NNTP proxy with single-threaded runtime");
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();
-            build_single_thread_runtime(&mut builder, self.cpu_pinning)?
+            if let Some(blocking_affinity) = single_thread_blocking_affinity {
+                // Blocking-pool threads spawned after pinning in `block_on` inherit the
+                // single-CPU mask on Linux clone(); restore a mask that excludes the
+                // pinned event-loop core whenever spare CPUs exist.
+                builder.on_thread_start(move || {
+                    restore_current_thread_affinity(&blocking_affinity);
+                });
+            }
+            builder.build()?
+        } else {
+            let num_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            tracing::info!(
+                "Starting NNTP proxy with {} worker threads (detected {} CPUs)",
+                self.worker_threads,
+                num_cpus
+            );
+
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder
+                .worker_threads(self.worker_threads)
+                .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
+                .enable_all();
+
+            if self.cpu_pinning.is_enabled() {
+                configure_worker_cpu_pinning(&mut builder, self.worker_threads);
+            }
+
+            builder.build()?
+        };
+
+        Ok(rt)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn build_runtime_inner(self) -> Result<tokio::runtime::Runtime> {
+        let rt = if self.is_single_threaded() {
+            tracing::info!("Starting NNTP proxy with single-threaded runtime");
+            if self.cpu_pinning.is_enabled() {
+                tracing::info!("CPU pinning not available on this platform");
+            }
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
         } else {
             let num_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
             tracing::info!(
@@ -123,22 +182,28 @@ impl RuntimeConfig {
 
     /// Build the runtime and run `future` to completion.
     ///
-    /// For single-threaded runtimes with CPU pinning enabled on Linux, pins the
-    /// thread calling `block_on` for the duration of the call and restores its
-    /// original CPU affinity mask before returning.
+    /// For single-threaded runtimes with CPU pinning enabled on Linux, captures
+    /// the driving thread's affinity once, applies a blocking-pool exclusion mask
+    /// from that snapshot, pins the driving thread for `block_on`, and restores
+    /// its original affinity mask before returning.
     ///
     /// # Errors
     /// Returns error if runtime creation fails.
     pub fn block_on<F: std::future::Future>(self, future: F) -> Result<F::Output> {
         #[cfg(target_os = "linux")]
-        let pin_single_thread = self.is_single_threaded() && self.cpu_pinning.is_enabled();
-        let rt = self.build_runtime()?;
-        #[cfg(target_os = "linux")]
-        let _pin_guard = if pin_single_thread {
-            SingleThreadPinGuard::pin_first_core()
+        let pin_plan = if self.is_single_threaded() && self.cpu_pinning.is_enabled() {
+            SingleThreadPinPlan::capture()
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        let rt = self.build_runtime_with_single_thread_blocking_affinity(
+            pin_plan.as_ref().map(|plan| plan.blocking_affinity),
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let rt = self.build_runtime()?;
+        #[cfg(target_os = "linux")]
+        let _pin_guard = pin_plan.map(SingleThreadPinPlan::pin);
         Ok(rt.block_on(future))
     }
 }
@@ -180,38 +245,17 @@ fn build_single_cpu_affinity_set(core: usize) -> rustix::thread::CpuSet {
     cpu_set
 }
 
-/// Configure blocking-thread affinity before runtime startup without mutating
-/// the constructor thread's CPU affinity.
 #[cfg(target_os = "linux")]
-fn build_single_thread_runtime(
-    builder: &mut tokio::runtime::Builder,
-    cpu_pinning: CpuPinning,
-) -> Result<tokio::runtime::Runtime> {
-    if cpu_pinning.is_enabled() {
-        let core = available_cpu_cores(1)[0];
-        // Blocking-pool threads spawned after pinning in `block_on` inherit the
-        // single-CPU mask on Linux clone(); restore a mask that excludes `core`
-        // whenever spare CPUs exist.
-        if let Ok(inherited) = rustix::thread::sched_getaffinity(None) {
-            let blocking_affinity = blocking_thread_affinity(&inherited, &[core]);
-            builder.on_thread_start(move || {
-                restore_current_thread_affinity(&blocking_affinity);
-            });
-        }
-    }
-
-    Ok(builder.build()?)
-}
-
-#[cfg(target_os = "linux")]
-struct SingleThreadPinGuard {
+struct SingleThreadPinPlan {
     tid: rustix::thread::Pid,
     initial_affinity: rustix::thread::CpuSet,
+    core: usize,
+    blocking_affinity: rustix::thread::CpuSet,
 }
 
 #[cfg(target_os = "linux")]
-impl SingleThreadPinGuard {
-    fn pin_first_core() -> Option<Self> {
+impl SingleThreadPinPlan {
+    fn capture() -> Option<Self> {
         use rustix::thread::{gettid, sched_getaffinity};
 
         let tid = gettid();
@@ -224,13 +268,29 @@ impl SingleThreadPinGuard {
                 return None;
             }
         };
-        let core = available_cpu_cores(1)[0];
-        pin_current_thread_to_cpu(core);
+        let core = cpu_cores_from_affinity(&initial_affinity, 1)[0];
+        let blocking_affinity = blocking_thread_affinity(&initial_affinity, &[core]);
         Some(Self {
             tid,
             initial_affinity,
+            core,
+            blocking_affinity,
         })
     }
+
+    fn pin(self) -> SingleThreadPinGuard {
+        pin_current_thread_to_cpu(self.core);
+        SingleThreadPinGuard {
+            tid: self.tid,
+            initial_affinity: self.initial_affinity,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SingleThreadPinGuard {
+    tid: rustix::thread::Pid,
+    initial_affinity: rustix::thread::CpuSet,
 }
 
 #[cfg(target_os = "linux")]
@@ -1636,8 +1696,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(sched_getaffinity(Some(tid)).unwrap(), initial_affinity);
-        let in_rt_affinity = rt.block_on(async { sched_getaffinity(Some(gettid())).unwrap() });
+        let (in_rt_affinity, blocking_affinity) = rt.block_on(async {
+            let in_rt_affinity = sched_getaffinity(Some(gettid())).unwrap();
+            let blocking_affinity =
+                tokio::task::spawn_blocking(|| sched_getaffinity(Some(gettid())).unwrap())
+                    .await
+                    .unwrap();
+            (in_rt_affinity, blocking_affinity)
+        });
         assert_eq!(in_rt_affinity, initial_affinity);
+        assert_eq!(blocking_affinity, initial_affinity);
     }
 
     #[cfg(target_os = "linux")]

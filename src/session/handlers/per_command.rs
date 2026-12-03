@@ -2664,33 +2664,21 @@ mod tests {
         assert_eq!(anon.total_commands.get(), 3);
     }
 
-    struct PendingAfterBytesWriter {
+    struct PendingAfterFirstCommandWriter {
         remaining_bytes: usize,
-        first_write_done: Arc<tokio::sync::Notify>,
-        notified: bool,
-        written: Vec<u8>,
     }
 
-    impl tokio::io::AsyncWrite for PendingAfterBytesWriter {
+    impl tokio::io::AsyncWrite for PendingAfterFirstCommandWriter {
         fn poll_write(
             mut self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
             buf: &[u8],
         ) -> std::task::Poll<std::io::Result<usize>> {
             if self.remaining_bytes == 0 {
-                if !self.notified {
-                    self.notified = true;
-                    self.first_write_done.notify_one();
-                }
                 return std::task::Poll::Pending;
             }
             let take = self.remaining_bytes.min(buf.len());
             self.remaining_bytes -= take;
-            self.written.extend_from_slice(&buf[..take]);
-            if self.remaining_bytes == 0 && !self.notified {
-                self.notified = true;
-                self.first_write_done.notify_one();
-            }
             std::task::Poll::Ready(Ok(take))
         }
 
@@ -2728,18 +2716,13 @@ mod tests {
         ];
         let cmd0_len = requests[0].request_wire_len().get();
         let mut routes = vec![send_upstream_route(), send_upstream_route()];
-        let first_write_done = Arc::new(tokio::sync::Notify::new());
-        let mut writer = PendingAfterBytesWriter {
+        let mut writer = PendingAfterFirstCommandWriter {
             remaining_bytes: cmd0_len,
-            first_write_done: Arc::clone(&first_write_done),
-            notified: false,
-            written: Vec::new(),
         };
         let backend_id = BackendId::from_index(0);
 
-        tokio::select! {
-            biased;
-            res = super::write_coalesced_window_requests_from(
+        {
+            let write_fut = super::write_coalesced_window_requests_from(
                 &mut writer,
                 &mut routes,
                 0,
@@ -2749,10 +2732,9 @@ mod tests {
                     session.metrics.record_commands(backend_id, count);
                     session.record_user_commands(count);
                 },
-            ) => {
-                panic!("writer remained pending after first command; got {res:?}");
-            }
-            () = first_write_done.notified() => {}
+            );
+            tokio::pin!(write_fut);
+            assert!(futures::poll!(write_fut.as_mut()).is_pending());
         }
 
         assert!(matches!(

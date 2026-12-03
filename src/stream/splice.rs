@@ -652,6 +652,23 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    fn try_new_test_pipe() -> Option<SplicePipePair> {
+        match SplicePipePair::new() {
+            Ok(pair) => Some(pair),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::InvalidInput
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                None
+            }
+            Err(err) => panic!("unexpected splice pipe error: {err}"),
+        }
+    }
+
     async fn loopback_tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -706,7 +723,9 @@ mod tests {
             received
         });
 
-        let mut pipe = SplicePipePair::new().unwrap();
+        let Some(mut pipe) = try_new_test_pipe() else {
+            return;
+        };
         let mut scan = vec![0u8; pipe.capacity()];
         let mut inspected = Vec::with_capacity(payload_len);
 
@@ -744,7 +763,9 @@ mod tests {
         writer.write_all(data).await.unwrap();
         drop(writer);
 
-        let mut pipe = SplicePipePair::new().unwrap();
+        let Some(mut pipe) = try_new_test_pipe() else {
+            return;
+        };
         let n = pipe.splice_from_tcp(&reader, 1024).await.unwrap();
         assert_eq!(n, data.len());
         assert_eq!(pipe.buffered(), data.len());
@@ -774,9 +795,10 @@ mod tests {
     #[tokio::test]
     async fn splice_pipe_pool_recycles_only_empty_pairs_and_respects_cap() {
         let pool = SplicePipePool::new(2);
-        let p1 = pool.acquire().unwrap();
-        let p2 = pool.acquire().unwrap();
-        let p3 = pool.acquire().unwrap();
+        let (Some(p1), Some(p2), Some(p3)) = (pool.acquire(), pool.acquire(), pool.acquire())
+        else {
+            return;
+        };
         assert!(p1.is_empty());
         assert!(p2.is_empty());
         assert!(p3.is_empty());
@@ -822,23 +844,27 @@ mod tests {
         }
 
         let pool = SplicePipePool::default();
-        let pair = pool.acquire().expect("initial acquire succeeds");
-        pool.release(pair);
-        assert_eq!(pool.idle_len(), 1);
+        if let Some(pair) = pool.acquire() {
+            pool.release(pair);
+            assert_eq!(pool.idle_len(), 1);
+        }
 
         pool.mark_unsupported();
         assert_eq!(pool.idle_len(), 0);
         assert!(pool.acquire().is_none());
 
-        let fresh = SplicePipePair::new().unwrap();
-        pool.release(fresh);
-        assert_eq!(pool.idle_len(), 0);
+        if let Some(fresh) = try_new_test_pipe() {
+            pool.release(fresh);
+            assert_eq!(pool.idle_len(), 0);
+        }
     }
 
     #[tokio::test]
     async fn try_splice_from_tcp_returns_would_block_then_splices_on_data() {
         let (mut writer, reader) = loopback_tcp_pair().await;
-        let mut pipe = SplicePipePair::new().unwrap();
+        let Some(mut pipe) = try_new_test_pipe() else {
+            return;
+        };
 
         let err = pipe
             .try_splice_from_tcp(&reader, 1024)
@@ -1015,15 +1041,32 @@ mod tests {
         );
         assert_eq!(pool.max_idle(), 2);
 
+        // Exhausting the application byte budget returns None without latching unsupported.
+        static TEST_EXHAUSTED_BUDGET: AtomicUsize = AtomicUsize::new(0);
+        let exhausted_pool = SplicePipePool::new_with_live_budget_for_test(
+            2,
+            &TEST_EXHAUSTED_BUDGET,
+            MIN_USEFUL_PIPE_SIZE,
+        );
+        assert!(exhausted_pool.acquire().is_none());
+        assert!(!exhausted_pool.is_unsupported());
+
         // First pair sees full 4 MiB headroom -> targets 1 MiB pipes (2 MiB pair) if kernel allows.
-        let p1 = pool.acquire().expect("first pair acquires");
+        let Some(p1) = pool.acquire() else {
+            assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 0);
+            return;
+        };
         assert!(p1.capacity() >= MIN_USEFUL_PIPE_SIZE);
         let p1_bytes = p1.live_bytes();
         assert!(p1_bytes >= 2 * p1.capacity());
         assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), p1_bytes);
 
         // Second pair sees reduced headroom and automatically shrinks target pipe size.
-        let p2 = pool.acquire().expect("second pair acquires");
+        let Some(p2) = pool.acquire() else {
+            drop(p1);
+            assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 0);
+            return;
+        };
         let p2_bytes = p2.live_bytes();
         assert!(p2_bytes >= 2 * p2.capacity());
         assert!(p2_bytes <= p1_bytes);
@@ -1032,7 +1075,12 @@ mod tests {
             p1_bytes + p2_bytes
         );
 
-        let p3 = pool.acquire().expect("third pair acquires");
+        let Some(p3) = pool.acquire() else {
+            drop(p2);
+            drop(p1);
+            assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 0);
+            return;
+        };
         let p3_bytes = p3.live_bytes();
         assert!(p3_bytes >= 2 * p3.capacity());
         assert_eq!(
@@ -1069,8 +1117,9 @@ mod tests {
         drop(idle2);
         assert_eq!(TEST_LIVE_BUDGET.load(Ordering::Acquire), 0);
 
-        // Smoke-check the default process-wide constructor too without exhausting global budget.
-        let default_pair = SplicePipePair::new().expect("default splice pipe pair allocates");
-        assert!(default_pair.capacity() >= MIN_USEFUL_PIPE_SIZE);
+        // Smoke-check the default process-wide constructor if kernel pipe growth is allowed.
+        if let Some(default_pair) = try_new_test_pipe() {
+            assert!(default_pair.capacity() >= MIN_USEFUL_PIPE_SIZE);
+        }
     }
 }

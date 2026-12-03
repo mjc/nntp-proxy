@@ -945,6 +945,7 @@ impl ClientSession {
         RequestResponseMetadata::new(status_code, wire_len)
     }
 
+    #[cfg(target_os = "linux")]
     fn record_passthrough_response_completion(
         &self,
         backend_id: BackendId,
@@ -968,6 +969,7 @@ impl ClientSession {
         metadata
     }
 
+    #[cfg(target_os = "linux")]
     fn record_already_sent_passthrough_completion(
         &self,
         backend_id: BackendId,
