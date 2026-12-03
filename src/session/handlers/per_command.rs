@@ -124,6 +124,14 @@ struct CommandExecutionParams<'a> {
 
 const IDLE_BATCH_LEASE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum IdleLeaseTimerState {
+    #[default]
+    Disarmed,
+    ArmedIdle,
+    ArmedActive,
+}
+
 /// Session-owned reusable idle timer for retained per-command backend leases.
 ///
 /// Keeping one pinned `Sleep` armed across fast request bursts avoids
@@ -132,28 +140,26 @@ const IDLE_BATCH_LEASE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::
 #[derive(Default)]
 struct IdleLeaseTimer {
     sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-    armed: bool,
-    saw_activity_since_arm: bool,
+    state: IdleLeaseTimerState,
 }
 
 impl IdleLeaseTimer {
     #[inline]
     fn note_activity(&mut self) {
-        if self.armed {
-            self.saw_activity_since_arm = true;
+        if self.state == IdleLeaseTimerState::ArmedIdle {
+            self.state = IdleLeaseTimerState::ArmedActive;
         }
     }
 
     #[inline]
     fn arm_if_needed(&mut self) {
-        if !self.armed {
+        if self.state == IdleLeaseTimerState::Disarmed {
             let deadline = tokio::time::Instant::now() + IDLE_BATCH_LEASE_HOLD_TIMEOUT;
             match self.sleep.as_mut() {
                 Some(sleep) => sleep.as_mut().reset(deadline),
                 None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
             }
-            self.armed = true;
-            self.saw_activity_since_arm = false;
+            self.state = IdleLeaseTimerState::ArmedIdle;
         }
     }
 
@@ -169,18 +175,21 @@ impl IdleLeaseTimer {
     /// Return `true` when no activity occurred since arming and the lease should
     /// be released; otherwise re-arm for another idle interval.
     fn on_elapsed(&mut self) -> bool {
-        if self.saw_activity_since_arm {
-            let deadline = tokio::time::Instant::now() + IDLE_BATCH_LEASE_HOLD_TIMEOUT;
-            self.sleep
-                .as_mut()
-                .expect("idle lease timer must be initialized when elapsed")
-                .as_mut()
-                .reset(deadline);
-            self.saw_activity_since_arm = false;
-            false
-        } else {
-            self.armed = false;
-            true
+        match self.state {
+            IdleLeaseTimerState::ArmedActive => {
+                let deadline = tokio::time::Instant::now() + IDLE_BATCH_LEASE_HOLD_TIMEOUT;
+                self.sleep
+                    .as_mut()
+                    .expect("idle lease timer must be initialized when elapsed")
+                    .as_mut()
+                    .reset(deadline);
+                self.state = IdleLeaseTimerState::ArmedIdle;
+                false
+            }
+            IdleLeaseTimerState::ArmedIdle | IdleLeaseTimerState::Disarmed => {
+                self.state = IdleLeaseTimerState::Disarmed;
+                true
+            }
         }
     }
 }
@@ -644,6 +653,7 @@ impl ClientSession {
                 BatchLoopAction::SwitchToStateful(initial_request) => {
                     backend_connection.complete_success();
                     drop(batch);
+                    drop(idle_timer);
                     let client_write = client_writer.into_inner();
                     return self
                         .switch_to_stateful_mode(
