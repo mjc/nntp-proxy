@@ -373,8 +373,8 @@ impl SplicePipePool {
     /// Permanently disable splice pipe acquisition on this pool after a syscall
     /// policy denial (`ENOSYS`/`EPERM`/`EACCES`) and close any idle pipe pairs.
     pub(crate) fn mark_unsupported(&self) {
-        self.unsupported.store(true, Ordering::Relaxed);
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        self.unsupported.store(true, Ordering::Release);
         idle.clear();
     }
 
@@ -384,7 +384,7 @@ impl SplicePipePool {
     /// allocation fails (e.g. `EMFILE`/`ENFILE`) so callers can fall back to
     /// buffered forwarding.
     pub(crate) fn acquire(&self) -> Option<SplicePipePair> {
-        if self.unsupported.load(Ordering::Relaxed) {
+        if self.unsupported.load(Ordering::Acquire) {
             return None;
         }
         let popped = {
@@ -401,10 +401,13 @@ impl SplicePipePool {
     /// Return `pair` to the pool only when `pair.is_empty()`, splicing remains
     /// enabled, and capacity remains.
     pub(crate) fn release(&self, pair: SplicePipePair) {
-        if !pair.is_empty() || self.max_idle == 0 || self.unsupported.load(Ordering::Relaxed) {
+        if !pair.is_empty() || self.max_idle == 0 || self.unsupported.load(Ordering::Acquire) {
             return;
         }
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.unsupported.load(Ordering::Acquire) {
+            return;
+        }
         if idle.len() < self.max_idle {
             idle.push(pair);
         }

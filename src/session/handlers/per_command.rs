@@ -1495,26 +1495,20 @@ impl ClientSession {
                         && let Some(finished_conn) = conn.take()
                     {
                         #[cfg(target_os = "linux")]
-                        let (finished_conn, drain_ok) = if let Some(cursor) = splice_cursor.take() {
+                        let cursor_dirty = if let Some(cursor) = splice_cursor.take() {
                             if cursor.is_empty() {
                                 cursor.release_or_drop(&self.buffer_pool);
-                                (finished_conn, true)
+                                false
                             } else {
-                                let mut finished_conn = finished_conn;
-                                let ok = cursor
-                                    .drain_into_pending(
-                                        finished_conn.stream_mut(),
-                                        &self.buffer_pool,
-                                    )
-                                    .is_ok();
-                                (finished_conn, ok)
+                                drop(cursor);
+                                true
                             }
                         } else {
-                            (finished_conn, true)
+                            false
                         };
                         #[cfg(not(target_os = "linux"))]
-                        let drain_ok = true;
-                        if !drain_ok || finished_conn.has_pending_bytes() {
+                        let cursor_dirty = false;
+                        if cursor_dirty || finished_conn.has_pending_bytes() {
                             finished_conn.fail_client();
                         } else {
                             finished_conn.complete_success();
@@ -1842,9 +1836,11 @@ impl ClientSession {
         if let Some(cursor) = splice_cursor.take() {
             if cursor.is_empty() {
                 cursor.release_or_drop(&self.buffer_pool);
-            } else if let Some(mut live_conn) = conn.take() {
-                let _ = cursor.drain_into_pending(live_conn.stream_mut(), &self.buffer_pool);
-                live_conn.fail_client();
+            } else {
+                drop(cursor);
+                if let Some(live_conn) = conn.take() {
+                    live_conn.fail_client();
+                }
             }
         }
         if let Some(conn) = conn {

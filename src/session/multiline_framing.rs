@@ -3891,6 +3891,8 @@ pub(crate) struct SplicedBackendCursor {
     scan_filled: usize,
     #[cfg(test)]
     injected_initial_refill_error: Option<std::io::Error>,
+    #[cfg(test)]
+    injected_client_splice_error: Option<std::io::Error>,
 }
 
 #[cfg(target_os = "linux")]
@@ -3906,6 +3908,8 @@ impl SplicedBackendCursor {
             scan_filled: 0,
             #[cfg(test)]
             injected_initial_refill_error: None,
+            #[cfg(test)]
+            injected_client_splice_error: None,
         }
     }
 
@@ -4154,6 +4158,117 @@ async fn fallback_from_spliced_cursor<'pool>(
     }
 }
 
+#[cfg(target_os = "linux")]
+struct SplicedClientContext<'a, 'pool> {
+    client_tcp: &'a tokio::net::TcpStream,
+    request: &'a crate::protocol::RequestContext,
+    pool: &'pool crate::pool::BufferPool,
+    backend_id: crate::types::BackendId,
+}
+
+#[cfg(target_os = "linux")]
+enum SplicedClientWriteStep<'pool> {
+    Sent {
+        cursor: SplicedBackendCursor,
+        conn: crate::pool::ConnectionGuard,
+    },
+    Return(Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>>),
+}
+
+#[cfg(target_os = "linux")]
+async fn write_mirrored_fallback(
+    cursor: &mut SplicedBackendCursor,
+    client_tcp: &tokio::net::TcpStream,
+    to_send: usize,
+) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+    if let Err(err) = write_all_tcp(client_tcp, &cursor.mirrored_slice()[..to_send]).await {
+        return Err(
+            crate::session::response_transfer::ResponseTransferError::from_client_write(err),
+        );
+    }
+    if let Err(err) = cursor.pipe.discard_from_p1(to_send) {
+        return Err(
+            crate::session::response_transfer::ResponseTransferError::Io(
+                anyhow::Error::from(err)
+                    .context("failed to discard client-written bytes from splice pipe"),
+            )
+            .after_client_delivery(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn send_mirrored_prefix_to_client<'a, 'pool>(
+    mut cursor: SplicedBackendCursor,
+    conn: crate::pool::ConnectionGuard,
+    ctx: &SplicedClientContext<'a, 'pool>,
+    to_send: usize,
+    bytes_written: usize,
+    client_splice_denied: &mut bool,
+) -> SplicedClientWriteStep<'pool> {
+    if *client_splice_denied {
+        return match write_mirrored_fallback(&mut cursor, ctx.client_tcp, to_send).await {
+            Ok(()) => SplicedClientWriteStep::Sent { cursor, conn },
+            Err(error) => SplicedClientWriteStep::Return(Err(Box::new(
+                SplicedForwardError::AfterClientDelivery { conn, error },
+            ))),
+        };
+    }
+
+    let before_buffered = cursor.pipe.buffered();
+    #[cfg(test)]
+    let splice_res = if let Some(err) = cursor.injected_client_splice_error.take() {
+        Err(err)
+    } else {
+        cursor.pipe.splice_to_tcp(ctx.client_tcp, to_send).await
+    };
+    #[cfg(not(test))]
+    let splice_res = cursor.pipe.splice_to_tcp(ctx.client_tcp, to_send).await;
+
+    match splice_res {
+        Ok(_) => SplicedClientWriteStep::Sent { cursor, conn },
+        Err(err) => {
+            let unsupported = crate::stream::is_splice_syscall_unsupported(&err);
+            let is_denial =
+                unsupported || err.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error());
+            if is_denial && cursor.pipe.buffered() == before_buffered {
+                if unsupported {
+                    ctx.pool.mark_splice_unsupported();
+                }
+                if bytes_written == 0 {
+                    return SplicedClientWriteStep::Return(
+                        fallback_from_spliced_cursor(
+                            cursor,
+                            conn,
+                            ctx.request,
+                            ctx.pool,
+                            ctx.backend_id,
+                        )
+                        .await,
+                    );
+                }
+                *client_splice_denied = true;
+                return match write_mirrored_fallback(&mut cursor, ctx.client_tcp, to_send).await {
+                    Ok(()) => SplicedClientWriteStep::Sent { cursor, conn },
+                    Err(error) => SplicedClientWriteStep::Return(Err(Box::new(
+                        SplicedForwardError::AfterClientDelivery { conn, error },
+                    ))),
+                };
+            }
+            SplicedClientWriteStep::Return(Err(Box::new(
+                SplicedForwardError::AfterClientDelivery {
+                    conn,
+                    error:
+                        crate::session::response_transfer::ResponseTransferError::from_client_write(
+                            err,
+                        ),
+                },
+            )))
+        }
+    }
+}
+
 /// Frame and zero-copy splice a pass-through multiline response from backend
 /// TCP directly to client TCP via [`SplicedBackendCursor`].
 ///
@@ -4292,6 +4407,13 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
     let mut framer = MultilineFramer::default();
     let mut write_stats = ResponseWriteStats::default();
     let mut bytes_received: u64 = 0;
+    let mut client_splice_denied = false;
+    let client_ctx = SplicedClientContext {
+        client_tcp,
+        request,
+        pool,
+        backend_id,
+    };
 
     framer.update(&cursor.mirrored_slice()[..status_line_end]);
 
@@ -4351,11 +4473,24 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
                         // so a client disconnect during this final splice leaves the backend clean.
                         conn.mark_response_complete();
                     }
-                    if let Err(err) = cursor.pipe.splice_to_tcp(client_tcp, end_in_slice).await {
-                        return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                            conn,
-                            error: crate::session::response_transfer::ResponseTransferError::from_client_write(err),
-                        }));
+                    match send_mirrored_prefix_to_client(
+                        cursor,
+                        conn,
+                        &client_ctx,
+                        end_in_slice,
+                        write_stats.bytes_written,
+                        &mut client_splice_denied,
+                    )
+                    .await
+                    {
+                        SplicedClientWriteStep::Sent {
+                            cursor: next_cursor,
+                            conn: next_conn,
+                        } => {
+                            cursor = next_cursor;
+                            conn = next_conn;
+                        }
+                        SplicedClientWriteStep::Return(outcome) => return outcome,
                     }
                     write_stats.add_chunk(end_in_slice);
                     cursor.scan_pos += end_in_slice;
@@ -4379,11 +4514,24 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
             ChunkProgress::Incomplete => {
                 let chunk_len = cursor.mirrored_len();
                 if chunk_len > 0 {
-                    if let Err(err) = cursor.pipe.splice_to_tcp(client_tcp, chunk_len).await {
-                        return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                            conn,
-                            error: crate::session::response_transfer::ResponseTransferError::from_client_write(err),
-                        }));
+                    match send_mirrored_prefix_to_client(
+                        cursor,
+                        conn,
+                        &client_ctx,
+                        chunk_len,
+                        write_stats.bytes_written,
+                        &mut client_splice_denied,
+                    )
+                    .await
+                    {
+                        SplicedClientWriteStep::Sent {
+                            cursor: next_cursor,
+                            conn: next_conn,
+                        } => {
+                            cursor = next_cursor;
+                            conn = next_conn;
+                        }
+                        SplicedClientWriteStep::Return(outcome) => return outcome,
                     }
                     write_stats.add_chunk(chunk_len);
                     bytes_received += chunk_len as u64;
@@ -8244,14 +8392,52 @@ mod tests {
 
         #[tokio::test]
         async fn spliced_passthrough_exercises_multiple_tee_passes_from_single_splice() {
-            let body_len = 24 * 1024usize;
+            let body_len = 16 * 1024usize;
             let mut full = b"220 0 <partial-tee@test>\r\n".to_vec();
             for i in 0..body_len {
                 full.push(b'a'.wrapping_add((i % 26) as u8));
             }
             full.extend_from_slice(TERMINATOR);
 
-            let port = spawn_custom_response_server(vec![full.clone()], None).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (written_tx, written_rx) = tokio::sync::oneshot::channel::<()>();
+            let server_full = full.clone();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                w.write_all(b"200 Ready\r\n").await.unwrap();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                let mut written_tx = Some(written_tx);
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if let Some(req) = RequestContext::parse(line.as_bytes()) {
+                        match req.kind() {
+                            crate::protocol::RequestKind::Compress => {
+                                w.write_all(b"500 Not supported\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Mode => {
+                                w.write_all(b"200 Posting allowed\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Date => {
+                                w.write_all(b"111 20260520000000\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Article => {
+                                w.write_all(&server_full).await.unwrap();
+                                if let Some(tx) = written_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            crate::protocol::RequestKind::Quit => {
+                                let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    line.clear();
+                }
+            });
             let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
                 .max_connections(1)
                 .build()
@@ -8263,11 +8449,13 @@ mod tests {
                 .activate();
             let request = RequestContext::parse(b"ARTICLE <partial-tee@test>\r\n").unwrap();
             request.send_to(conn.stream_mut()).await.unwrap();
+            written_rx.await.unwrap();
 
             let (client_proxy, mut client_peer) = loopback_pair().await;
-            let small_pool = test_pool(4096);
+            let small_pool = test_pool(1024);
             let mut pipe = small_pool.acquire_splice_pipe().unwrap();
-            // Pull more bytes than small_pool's 4 KiB scan_buf read_limit in one splice_from_tcp.
+            // Pull more bytes than small_pool's 1 KiB scan_buf read_limit in one splice_from_tcp,
+            // so even a 1-page (4 KiB) pipe exercises multiple tee passes.
             let spliced = {
                 let backend_tcp = conn.stream_mut().as_tcp_stream().unwrap();
                 pipe.splice_from_tcp(backend_tcp, 64 * 1024).await.unwrap()
@@ -8423,6 +8611,155 @@ mod tests {
                 assert!(
                     pool.acquire_splice_pipe().is_some(),
                     "EINVAL must not permanently disable splice pipe acquisition"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_client_splice_denial_falls_back_and_latches() {
+            // Case 1: splice_to_tcp denied with EPERM before any client bytes are written ->
+            // falls back via FallbackExchange (resetting ConnectionGuard phase from Complete back
+            // to InFlight) and latches splice disabled on the pool.
+            {
+                let full = b"220 0 <client-splice-deny@test>\r\nhello world\r\n.\r\n".to_vec();
+                let port = spawn_custom_response_server(vec![full.clone()], None).await;
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let mut conn = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let request =
+                    RequestContext::parse(b"ARTICLE <client-splice-deny@test>\r\n").unwrap();
+                request.send_to(conn.stream_mut()).await.unwrap();
+
+                let (client_proxy, _client_peer) = loopback_pair().await;
+                let pool = test_pool(64 * 1024);
+                let mut cursor =
+                    SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+                cursor.injected_client_splice_error =
+                    Some(std::io::Error::from(rustix::io::Errno::PERM));
+
+                let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client_proxy,
+                    request: &request,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor,
+                    sample_timing: false,
+                })
+                .await
+                .unwrap_or_else(|_| panic!("EPERM on client splice must fall back cleanly"));
+
+                let SplicedForwardOutcome::FallbackExchange(mut exchange) = outcome else {
+                    panic!("expected FallbackExchange");
+                };
+                assert_eq!(exchange.status_code(), Some(StatusCode::new(220)));
+                let mut out = Vec::new();
+                let written = exchange.receiving().unwrap().write(&mut out).await.unwrap();
+                assert_eq!(written, full.len() as u64);
+                assert_eq!(out, full);
+                exchange.into_connection().complete_success();
+                assert!(
+                    pool.acquire_splice_pipe().is_none(),
+                    "EPERM must permanently disable splice pipe acquisition on this pool"
+                );
+            }
+
+            // Case 2: splice_to_tcp denied with EPERM after a rewritten status line was already
+            // written (bytes_written > 0) -> switches to write_all_tcp + discard_from_p1 for
+            // remaining chunks, completes cleanly, and latches splice disabled on the pool.
+            {
+                let body = vec![b'Z'; 16 * 1024];
+                let mut raw = b"220 12345 <client-splice-deny-rewrite@test>\r\n".to_vec();
+                raw.extend_from_slice(&body);
+                raw.extend_from_slice(TERMINATOR);
+
+                let mut expected = b"220 0 <client-splice-deny-rewrite@test>\r\n".to_vec();
+                expected.extend_from_slice(&body);
+                expected.extend_from_slice(TERMINATOR);
+
+                let port = spawn_custom_response_server(vec![raw.clone()], None).await;
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+
+                let owner_guard = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let mut parked = crate::pool::StatefulConnectionSession::new(owner_guard);
+                parked.park();
+
+                let request =
+                    RequestContext::parse(b"ARTICLE <client-splice-deny-rewrite@test>\r\n")
+                        .unwrap();
+                let mut conn = provider
+                    .checkout_connection_guard_for_request(&request)
+                    .await
+                    .unwrap()
+                    .activate();
+                assert!(conn.is_borrowed_stateful());
+                request.send_to(conn.stream_mut()).await.unwrap();
+
+                let (client_proxy, mut client_peer) = loopback_pair().await;
+                let pool = test_pool(4096);
+                let mut cursor =
+                    SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
+                cursor.injected_client_splice_error =
+                    Some(std::io::Error::from(rustix::io::Errno::PERM));
+
+                let expected_len = expected.len();
+                let read_task = tokio::spawn(async move {
+                    let mut out = vec![0u8; expected_len];
+                    client_peer.read_exact(&mut out).await.unwrap();
+                    out
+                });
+
+                let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client_proxy,
+                    request: &request,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor,
+                    sample_timing: false,
+                })
+                .await
+                .unwrap_or_else(|_| panic!("EPERM after rewritten status line must complete"));
+
+                let SplicedForwardOutcome::Forwarded {
+                    conn,
+                    cursor,
+                    status_code,
+                    bytes_written,
+                    bytes_received,
+                    ..
+                } = outcome
+                else {
+                    panic!("expected Forwarded");
+                };
+                assert_eq!(status_code, StatusCode::new(220));
+                assert_eq!(bytes_written, expected.len() as u64);
+                assert_eq!(bytes_received, raw.len() as u64);
+                assert!(cursor.is_empty());
+                cursor.release_or_drop(&pool);
+                conn.complete_success();
+
+                parked.reclaim().await.unwrap();
+                parked.finish(crate::pool::StatefulExitDisposition::RetireClient);
+
+                let received = read_task.await.unwrap();
+                assert_eq!(received, expected);
+                assert!(
+                    pool.acquire_splice_pipe().is_none(),
+                    "EPERM must permanently disable splice pipe acquisition on this pool"
                 );
             }
         }
