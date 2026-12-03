@@ -3,12 +3,12 @@
 //! This module provides the core data structure for representing an active NNTP client session,
 //! along with a builder pattern for flexible session construction.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::auth::AuthHandler;
 use crate::command::AuthenticationAccess;
 use crate::config::RoutingMode;
-use crate::metrics::MetricsCollector;
+use crate::metrics::{MetricsCollector, UserMetrics};
 use crate::pool::BufferPool;
 use crate::router::BackendSelector;
 use crate::types::{ClientAddress, ClientId};
@@ -37,6 +37,13 @@ pub struct ClientSession {
     /// `None` means the session is visible as the anonymous/unauthenticated
     /// user until authentication moves it to a concrete username.
     user_connection_username: Mutex<Option<String>>,
+
+    /// Cached handle for unauthenticated user metrics, opened with this session.
+    user_metrics_anon: Arc<UserMetrics>,
+
+    /// Cached handle for authenticated user metrics, populated on
+    /// authentication or first authenticated metric record.
+    user_metrics_auth: OnceLock<Arc<UserMetrics>>,
 
     /// Connection statistics aggregator for logging connection creation
     pub(super) connection_stats: Option<crate::metrics::ConnectionStatsAggregator>,
@@ -175,7 +182,7 @@ impl ClientSessionBuilder {
         };
 
         let metrics = self.metrics;
-        metrics.user_connection_opened(None);
+        let user_metrics_anon = metrics.open_user_connection_handle(None);
         let cache = self.cache.into_cache();
         ClientSession {
             client_addr: self.client_addr,
@@ -186,6 +193,8 @@ impl ClientSessionBuilder {
             auth_handler: self.auth_handler,
             auth_state: AuthState::new(),
             user_connection_username: Mutex::new(None),
+            user_metrics_anon,
+            user_metrics_auth: OnceLock::new(),
             metrics,
             connection_stats: self.connection_stats,
             cache,
@@ -210,7 +219,7 @@ impl ClientSession {
         auth_handler: Arc<AuthHandler>,
         metrics: MetricsCollector,
     ) -> Self {
-        metrics.user_connection_opened(None);
+        let user_metrics_anon = metrics.open_user_connection_handle(None);
         Self {
             client_addr,
             buffer_pool,
@@ -220,6 +229,8 @@ impl ClientSession {
             auth_handler,
             auth_state: AuthState::new(),
             user_connection_username: Mutex::new(None),
+            user_metrics_anon,
+            user_metrics_auth: OnceLock::new(),
             metrics,
             connection_stats: None,
             cache: Self::default_cache(),
@@ -240,7 +251,7 @@ impl ClientSession {
         auth_handler: Arc<AuthHandler>,
         metrics: MetricsCollector,
     ) -> Self {
-        metrics.user_connection_opened(None);
+        let user_metrics_anon = metrics.open_user_connection_handle(None);
         Self {
             client_addr,
             buffer_pool,
@@ -250,6 +261,8 @@ impl ClientSession {
             auth_handler,
             auth_state: AuthState::new(),
             user_connection_username: Mutex::new(None),
+            user_metrics_anon,
+            user_metrics_auth: OnceLock::new(),
             metrics,
             connection_stats: None,
             cache: Self::default_cache(),
@@ -345,13 +358,47 @@ impl ClientSession {
     pub(crate) fn set_username(&self, name: String) -> crate::session::AuthenticationTransition {
         let transition = self.auth_state.mark_authenticated(name.clone());
         if transition.is_new() {
-            self.metrics.user_connection_closed(None);
-            self.metrics.user_connection_opened(Some(&name));
+            self.user_metrics_anon.record_connection_closed();
+            let handle = self.metrics.open_user_connection_handle(Some(&name));
+            let _ = self.user_metrics_auth.set(handle);
             if let Ok(mut current) = self.user_connection_username.lock() {
                 *current = Some(name);
             }
         }
         transition
+    }
+
+    /// Resolve the session's active `UserMetrics` entry without hashing or
+    /// locking `DashMap` on steady-state commands and byte flushes.
+    #[inline]
+    pub(super) fn user_metrics(&self) -> &UserMetrics {
+        if let Some(handle) = self.user_metrics_auth.get() {
+            return handle;
+        }
+        if let Some(username) = self.username() {
+            return self
+                .user_metrics_auth
+                .get_or_init(|| self.metrics.user_metrics_handle(Some(username)));
+        }
+        &self.user_metrics_anon
+    }
+
+    #[inline]
+    pub(super) fn record_user_command(&self) {
+        self.user_metrics().record_command();
+    }
+
+    #[inline]
+    pub(super) fn record_user_bytes_transferred(&self, sent: u64, received: u64) {
+        if sent == 0 && received == 0 {
+            return;
+        }
+        self.user_metrics().record_bytes_transferred(sent, received);
+    }
+
+    #[inline]
+    pub(super) fn record_user_error(&self) {
+        self.user_metrics().record_error();
     }
 
     /// Get the connection stats aggregator (if enabled)
@@ -387,7 +434,15 @@ impl Drop for ClientSession {
             );
         }
         if let Ok(current) = self.user_connection_username.lock() {
-            self.metrics.user_connection_closed(current.as_deref());
+            if current.is_some() {
+                if let Some(handle) = self.user_metrics_auth.get() {
+                    handle.record_connection_closed();
+                } else {
+                    self.metrics.user_connection_closed(current.as_deref());
+                }
+            } else {
+                self.user_metrics_anon.record_connection_closed();
+            }
         }
     }
 }
@@ -1312,5 +1367,64 @@ mod tests {
             snapshot.stateful_sessions,
             crate::metrics::StatefulSessions::ZERO
         );
+    }
+
+    #[test]
+    fn test_cached_user_metrics_handles_and_auth_transition() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+        let buffer_pool = BufferPool::new(BufferSize::try_new(1024).unwrap(), 4);
+        let metrics = MetricsCollector::new(1);
+
+        let session = ClientSession::builder(
+            addr.into(),
+            buffer_pool,
+            test_auth_handler(),
+            metrics.clone(),
+        )
+        .build();
+
+        assert!(session.user_metrics_auth.get().is_none());
+
+        session.record_user_command();
+        session.record_user_bytes_transferred(128, 512);
+        assert!(session.user_metrics_auth.get().is_none());
+
+        let snapshot = metrics.snapshot(None);
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(anon.total_commands.get(), 1);
+        assert_eq!(anon.bytes_sent.as_u64(), 128);
+        assert_eq!(anon.bytes_received.as_u64(), 512);
+
+        assert_eq!(
+            session.set_username("alice".to_string()),
+            crate::session::AuthenticationTransition::NewlyAuthenticated
+        );
+        assert!(session.user_metrics_auth.get().is_some());
+
+        session.record_user_command();
+        session.record_user_bytes_transferred(64, 256);
+
+        let snapshot = metrics.snapshot(None);
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(anon.total_commands.get(), 1);
+        assert_eq!(anon.bytes_sent.as_u64(), 128);
+        assert_eq!(anon.bytes_received.as_u64(), 512);
+
+        let alice = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == "alice")
+            .expect("authenticated user stats present");
+        assert_eq!(alice.total_commands.get(), 1);
+        assert_eq!(alice.bytes_sent.as_u64(), 64);
+        assert_eq!(alice.bytes_received.as_u64(), 256);
     }
 }

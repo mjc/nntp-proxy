@@ -31,7 +31,8 @@ pub use article::{Article, ArticleView, HeaderIter, Headers, ParseError, YencVal
 pub(crate) use request::{
     MAX_COMMAND_LINE_OCTETS, RequestCacheArticleNumber, RequestCacheAvailability,
     RequestCacheEntryMetadata, RequestCachePayloadKind, RequestCacheStatus, RequestCacheTier,
-    RequestCacheTimestampMillis, RequestResponseMetadata, request_kind_has_response_body,
+    RequestCacheTimestampMillis, RequestLine, RequestResponseMetadata,
+    request_kind_has_response_body,
 };
 pub use request::{
     RequestContext, RequestKind, RequestRouteClass, RequestWireLen, ResponseWireLen,

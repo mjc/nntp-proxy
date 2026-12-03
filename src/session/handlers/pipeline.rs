@@ -5,7 +5,7 @@
 //!
 //! Single-command batches fall through to the existing sequential path with zero overhead.
 
-use crate::protocol::RequestContext;
+use crate::protocol::{RequestContext, RequestLine};
 use crate::session::ClientSession;
 use anyhow::Result;
 use futures::FutureExt;
@@ -23,6 +23,7 @@ const COMMAND_LINE_CAPACITY: usize = crate::protocol::MAX_COMMAND_LINE_OCTETS;
 pub(super) struct PipelineableRequest(RequestContext);
 
 impl PipelineableRequest {
+    #[cfg(test)]
     #[expect(
         clippy::result_large_err,
         reason = "the trailing path retains the parsed request without allocating"
@@ -44,30 +45,13 @@ impl PipelineableRequest {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "retain inline request storage without per-command allocation"
-)]
-#[derive(Debug)]
-enum CommandLine {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadLineOutcome {
     Eof,
-    Oversized { wire_len: usize },
+    Pipelineable,
+    Trailing,
     Invalid,
-    Parsed(RequestContext),
-}
-
-impl CommandLine {
-    const fn eof() -> Self {
-        Self::Eof
-    }
-
-    const fn oversized(wire_len: usize) -> Self {
-        Self::Oversized { wire_len }
-    }
-
-    fn parsed(request: Option<RequestContext>) -> Self {
-        request.map_or(Self::Invalid, Self::Parsed)
-    }
+    Oversized { wire_len: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,12 +73,13 @@ enum BatchTail {
 
 /// Reusable batch of requests read from the client's TCP buffer.
 ///
-/// The session owns one `RequestBatch` and clears it between reads so the
-/// pipelineable request vector keeps its heap capacity across batches without
-/// moving large inline arrays by value.
+/// The session owns one `RequestBatch` and resets only `len` between reads so
+/// allocated `PipelineableRequest` slots (and any spilled argument buffers) are
+/// reused in place across batches without constructing or moving large contexts.
 #[derive(Debug)]
 pub(super) struct RequestBatch {
     contexts: Vec<PipelineableRequest>,
+    len: usize,
     first_rejection: Option<RequestRejection>,
     trailing: BatchTail,
 }
@@ -110,36 +95,57 @@ impl RequestBatch {
     pub(super) fn new() -> Self {
         Self {
             contexts: Vec::with_capacity(MAX_PIPELINE_DEPTH),
+            len: 0,
             first_rejection: None,
             trailing: BatchTail::None,
         }
     }
 
-    /// Clear batch state while retaining the underlying vector allocation.
+    /// Reset active batch state while retaining allocated `PipelineableRequest` slots.
     pub(super) fn clear(&mut self) {
-        self.contexts.clear();
+        self.len = 0;
         self.first_rejection = None;
         self.trailing = BatchTail::None;
     }
 
     fn set_first_oversized(&mut self, wire_len: usize) {
-        debug_assert!(self.contexts.is_empty());
+        debug_assert_eq!(self.len, 0);
         self.first_rejection = Some(RequestRejection::Oversized { wire_len });
     }
 
     fn set_first_invalid(&mut self) {
-        debug_assert!(self.contexts.is_empty());
+        debug_assert_eq!(self.len, 0);
         self.first_rejection = Some(RequestRejection::Invalid);
     }
 
-    fn push_context(&mut self, request: PipelineableRequest) {
-        debug_assert!(self.first_rejection.is_none());
-        self.contexts.push(request);
-    }
+    fn push_raw_line(&mut self, line: &[u8]) -> ReadLineOutcome {
+        if line.len() > COMMAND_LINE_CAPACITY {
+            return ReadLineOutcome::Oversized {
+                wire_len: line.len(),
+            };
+        }
 
-    fn set_trailing_context(&mut self, context: RequestContext) {
+        let parsed = RequestLine::parse(line);
+        if parsed.verb().is_empty() {
+            return ReadLineOutcome::Invalid;
+        }
+
         debug_assert!(self.first_rejection.is_none());
-        self.trailing = BatchTail::Context(context);
+        if parsed.is_pipelineable() {
+            if self.len < self.contexts.len() {
+                self.contexts[self.len].0.reset_from_parsed_line(parsed);
+            } else {
+                self.contexts
+                    .push(PipelineableRequest(RequestContext::from_request_line(
+                        parsed,
+                    )));
+            }
+            self.len += 1;
+            ReadLineOutcome::Pipelineable
+        } else {
+            self.trailing = BatchTail::Context(RequestContext::from_request_line(parsed));
+            ReadLineOutcome::Trailing
+        }
     }
 
     fn set_trailing_oversized(&mut self, wire_len: usize) {
@@ -154,26 +160,39 @@ impl RequestBatch {
 
     /// Whether this batch is empty (client disconnected)
     pub(super) fn is_empty(&self) -> bool {
-        self.contexts.is_empty()
-            && self.first_rejection.is_none()
-            && matches!(self.trailing, BatchTail::None)
+        self.len == 0 && self.first_rejection.is_none() && matches!(self.trailing, BatchTail::None)
     }
 
     /// Get a pipelineable request by index.
     pub(super) fn context(&self, i: usize) -> &PipelineableRequest {
+        assert!(
+            i < self.len,
+            "request index {i} out of bounds for batch len {}",
+            self.len
+        );
         &self.contexts[i]
     }
 
     /// Mutably access a pipelineable request in-place.
     pub(super) fn request_mut(&mut self, i: usize) -> &mut RequestContext {
+        assert!(
+            i < self.len,
+            "request index {i} out of bounds for batch len {}",
+            self.len
+        );
         self.contexts[i].request_mut()
     }
 
     #[cfg(test)]
     pub(super) fn push_for_test(&mut self, request: RequestContext) {
-        self.push_context(
-            PipelineableRequest::partition(request).expect("test request must be pipelineable"),
-        );
+        let wrapped =
+            PipelineableRequest::partition(request).expect("test request must be pipelineable");
+        if self.len < self.contexts.len() {
+            self.contexts[self.len] = wrapped;
+        } else {
+            self.contexts.push(wrapped);
+        }
+        self.len += 1;
     }
     /// Get the trailing typed context if present.
     #[cfg(test)]
@@ -195,7 +214,7 @@ impl RequestBatch {
 
     /// Number of pipelineable commands
     pub(super) fn len(&self) -> usize {
-        self.contexts.len()
+        self.len
     }
 
     /// Whether the trailing command exceeded the 512-byte RFC 3977 limit
@@ -240,26 +259,27 @@ impl RequestBatch {
 }
 
 impl ClientSession {
-    async fn read_command_line<R>(
+    async fn read_command_line_into_batch<R>(
         reader: &mut tokio::io::BufReader<R>,
         line_buf: &mut [u8; COMMAND_LINE_CAPACITY],
-    ) -> std::io::Result<CommandLine>
+        batch: &mut RequestBatch,
+    ) -> std::io::Result<ReadLineOutcome>
     where
         R: tokio::io::AsyncRead + Unpin,
     {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
-            return Ok(CommandLine::eof());
+            return Ok(ReadLineOutcome::Eof);
         }
         if let Some(pos) = memchr::memchr(b'\n', available) {
             let wire_len = pos + 1;
             if wire_len > crate::protocol::MAX_COMMAND_LINE_OCTETS {
                 reader.consume(wire_len);
-                return Ok(CommandLine::oversized(wire_len));
+                return Ok(ReadLineOutcome::Oversized { wire_len });
             }
-            let request = RequestContext::parse(&available[..wire_len]);
+            let outcome = batch.push_raw_line(&available[..wire_len]);
             reader.consume(wire_len);
-            return Ok(CommandLine::parsed(request));
+            return Ok(outcome);
         }
 
         let mut len = 0usize;
@@ -267,9 +287,9 @@ impl ClientSession {
             let available = reader.fill_buf().await?;
             if available.is_empty() {
                 return Ok(if len == 0 {
-                    CommandLine::eof()
+                    ReadLineOutcome::Eof
                 } else {
-                    CommandLine::parsed(RequestContext::parse(&line_buf[..len]))
+                    batch.push_raw_line(&line_buf[..len])
                 });
             }
 
@@ -278,7 +298,9 @@ impl ClientSession {
             if len + take > crate::protocol::MAX_COMMAND_LINE_OCTETS {
                 reader.consume(take);
                 if newline.is_some() {
-                    return Ok(CommandLine::oversized(len + take));
+                    return Ok(ReadLineOutcome::Oversized {
+                        wire_len: len + take,
+                    });
                 }
                 return Self::drain_oversized_command_line(reader, len + take).await;
             }
@@ -288,7 +310,7 @@ impl ClientSession {
             len += take;
 
             if newline.is_some() {
-                return Ok(CommandLine::parsed(RequestContext::parse(&line_buf[..len])));
+                return Ok(batch.push_raw_line(&line_buf[..len]));
             }
         }
     }
@@ -296,14 +318,14 @@ impl ClientSession {
     async fn drain_oversized_command_line<R>(
         reader: &mut tokio::io::BufReader<R>,
         mut wire_len: usize,
-    ) -> std::io::Result<CommandLine>
+    ) -> std::io::Result<ReadLineOutcome>
     where
         R: tokio::io::AsyncRead + Unpin,
     {
         loop {
             let available = reader.fill_buf().await?;
             if available.is_empty() {
-                return Ok(CommandLine::oversized(wire_len));
+                return Ok(ReadLineOutcome::Oversized { wire_len });
             }
 
             let newline = memchr::memchr(b'\n', available);
@@ -312,7 +334,7 @@ impl ClientSession {
             wire_len += take;
 
             if newline.is_some() {
-                return Ok(CommandLine::oversized(wire_len));
+                return Ok(ReadLineOutcome::Oversized { wire_len });
             }
         }
     }
@@ -365,23 +387,15 @@ impl ClientSession {
         batch.clear();
 
         // First command: blocking read (must wait for client)
-        let line = Self::read_command_line(reader, line_buf).await?;
-        let request = match line {
-            CommandLine::Eof => return Ok(()),
-            CommandLine::Invalid => {
+        match Self::read_command_line_into_batch(reader, line_buf, batch).await? {
+            ReadLineOutcome::Eof | ReadLineOutcome::Trailing => return Ok(()),
+            ReadLineOutcome::Pipelineable => {}
+            ReadLineOutcome::Invalid => {
                 batch.set_first_invalid();
                 return Ok(());
             }
-            CommandLine::Oversized { wire_len } => {
+            ReadLineOutcome::Oversized { wire_len } => {
                 batch.set_first_oversized(wire_len);
-                return Ok(());
-            }
-            CommandLine::Parsed(request) => request,
-        };
-        match PipelineableRequest::partition(request) {
-            Ok(request) => batch.push_context(request),
-            Err(request) => {
-                batch.set_trailing_context(request);
                 return Ok(());
             }
         }
@@ -400,24 +414,18 @@ impl ClientSession {
                 break;
             }
 
-            let line = Self::read_command_line(reader, line_buf).await?;
-            match line {
-                CommandLine::Eof => break,
-                CommandLine::Oversized { wire_len } => {
+            match Self::read_command_line_into_batch(reader, line_buf, batch).await? {
+                ReadLineOutcome::Eof => break,
+                ReadLineOutcome::Pipelineable => {}
+                ReadLineOutcome::Trailing => return Ok(()),
+                ReadLineOutcome::Oversized { wire_len } => {
                     batch.set_trailing_oversized(wire_len);
                     return Ok(());
                 }
-                CommandLine::Invalid => {
+                ReadLineOutcome::Invalid => {
                     batch.set_trailing_invalid();
                     return Ok(());
                 }
-                CommandLine::Parsed(request) => match PipelineableRequest::partition(request) {
-                    Ok(request) => batch.push_context(request),
-                    Err(request) => {
-                        batch.set_trailing_context(request);
-                        return Ok(());
-                    }
-                },
             }
         }
 
@@ -811,5 +819,91 @@ mod tests {
         batch.clear();
         assert_eq!(batch.contexts.capacity(), initial_cap);
         assert!(batch.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reused_request_batch_slots_never_leak_stale_metadata_across_batches() {
+        use crate::protocol::{
+            RequestCacheArticleNumber, RequestCacheAvailability, RequestCacheEntryMetadata,
+            RequestCachePayloadKind, RequestCacheStatus, RequestCacheTier,
+            RequestCacheTimestampMillis, RequestResponseMetadata, StatusCode,
+        };
+        use crate::types::BackendId;
+
+        let session = test_session();
+        let (mut client, server) = tokio::io::duplex(4096);
+        client
+            .write_all(
+                concat!(
+                    "ARTICLE <first-0@example>\r\n",
+                    "BODY <first-1@example>\r\n",
+                    "HEAD <first-2@example>\r\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let mut reader = BufReader::new(server);
+        let mut command_buf = command_line_buf();
+        let mut batch = RequestBatch::new();
+
+        session
+            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 3);
+        let ptr_after_first = batch.contexts.as_ptr();
+        let cap_after_first = batch.contexts.capacity();
+
+        for idx in 0..3 {
+            let req = batch.request_mut(idx);
+            req.record_cache_status(RequestCacheStatus::PartialHit);
+            req.record_cache_entry_metadata(RequestCacheEntryMetadata::new(
+                StatusCode::try_new(220).unwrap(),
+                RequestCacheAvailability::from_bits(1, 0),
+                RequestCacheTier::new(2),
+                RequestCacheTimestampMillis::new(999),
+                RequestCachePayloadKind::Article,
+                Some(RequestCacheArticleNumber::new(idx as u64 + 1)),
+            ));
+            req.record_backend_response(
+                BackendId::from_index(0),
+                RequestResponseMetadata::new(StatusCode::try_new(220).unwrap(), 64usize.into()),
+            );
+        }
+
+        client
+            .write_all(b"STAT <second-0@example>\r\nGROUP alt.test\r\n")
+            .await
+            .unwrap();
+        drop(client);
+
+        session
+            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .await
+            .unwrap();
+
+        assert_eq!(batch.contexts.as_ptr(), ptr_after_first);
+        assert_eq!(batch.contexts.capacity(), cap_after_first);
+        assert_eq!(batch.contexts.len(), 3);
+        assert_eq!(batch.len(), 1);
+
+        let reused = batch.context(0).request();
+        assert_eq!(reused.kind(), RequestKind::Stat);
+        assert_eq!(reused.verb(), b"STAT");
+        assert_eq!(reused.args(), b"<second-0@example>");
+        assert_eq!(reused.message_id(), Some("<second-0@example>"));
+        assert_eq!(
+            reused.message_id_value().as_ref().map(|m| m.as_str()),
+            Some("<second-0@example>")
+        );
+        assert_eq!(reused.cache_status(), None);
+        assert_eq!(reused.cache_entry_metadata(), None);
+        assert_eq!(reused.response_metadata(), None);
+
+        let trailing = batch.trailing_context().expect("trailing GROUP present");
+        assert_eq!(trailing.kind(), RequestKind::Group);
+        assert_eq!(trailing.args(), b"alt.test");
     }
 }

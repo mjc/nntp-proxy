@@ -2995,12 +2995,51 @@ fn terminator_ends_in_chunk(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
 ))]
 mod vector_scanner {
     use super::{TERMINATOR, TERMINATOR_FINDER};
+
     // Keep candidate verification out of the vector loop's register allocation.
+    #[cfg(any(
+        test,
+        feature = "framing-bench",
+        target_arch = "aarch64",
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "avx512bw"
+        )
+    ))]
     #[inline(never)]
     pub(super) fn first_match(block: &[u8]) -> Option<usize> {
         block
             .windows(TERMINATOR.len())
             .position(|bytes| bytes == TERMINATOR)
+    }
+
+    // Verify only the candidate offsets indicated by the folded 32-byte CR mask
+    // across all four lanes in ascending order, keeping verification cold.
+    #[cfg(any(
+        test,
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512bw")
+        )
+    ))]
+    #[inline(never)]
+    pub(super) fn first_match_from_folded_mask(block: &[u8], candidates: u32) -> Option<usize> {
+        for lane_base in [0usize, 32, 64, 96] {
+            let mut bits = candidates;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let pos = lane_base + bit;
+                if pos + TERMINATOR.len() <= block.len()
+                    && &block[pos..pos + TERMINATOR.len()] == TERMINATOR
+                {
+                    return Some(pos);
+                }
+            }
+        }
+        None
     }
 
     /// Scan 128-byte windows by OR-folding four 32-byte `b'\r'` masks and stepping by
@@ -3044,8 +3083,9 @@ mod vector_scanner {
                 _mm256_movemask_epi8(folded).cast_unsigned()
             };
 
-            if (mask & mask.rotate_right(3)) != 0
-                && let Some(lane) = first_match(&remaining[..WINDOW])
+            let candidates = mask & mask.rotate_right(3);
+            if candidates != 0
+                && let Some(lane) = first_match_from_folded_mask(&remaining[..WINDOW], candidates)
             {
                 return Some(data.len() - remaining.len() + lane);
             }
@@ -3954,6 +3994,59 @@ pub(super) mod scanner_experiment {
                 );
                 check(&buf);
             }
+        }
+
+        #[test]
+        fn first_match_from_folded_mask_picks_earliest_across_lanes_and_boundaries() {
+            // Multiple false-positive and true-positive candidates across lanes,
+            // including cross-lane boundary offsets 29..31.
+            for boundary_pos in [29usize, 30, 31] {
+                let mut block = [b'x'; 128];
+                // Earlier false-positive candidate bit in lane 0 (bit 5) and lane 1 (bit 37)
+                // and a second real terminator later in lane 2 (offset 64 + 29 = 93).
+                let later_pos = 64 + boundary_pos;
+                block[boundary_pos..boundary_pos + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+                block[later_pos..later_pos + TERMINATOR.len()].copy_from_slice(TERMINATOR);
+
+                // Bit 5 is a false positive; bit `boundary_pos` matches both `boundary_pos`
+                // (lane 0) and `later_pos` (lane 2); bit 12 is another false positive.
+                let candidates = (1u32 << 5) | (1u32 << 12) | (1u32 << boundary_pos);
+                assert_eq!(
+                    super::super::vector_scanner::first_match_from_folded_mask(&block, candidates),
+                    Some(boundary_pos),
+                    "must return earliest lane-0 boundary terminator at {boundary_pos}"
+                );
+            }
+
+            // False positives in lane 0/1/2/3 before a true match at lane 3 (offset 96 + 27 = 123),
+            // plus out-of-window candidate bit 28 (offset 124, where terminator wouldn't fit).
+            let mut block = [b'x'; 128];
+            block[123..128].copy_from_slice(TERMINATOR);
+            let candidates = (1u32 << 3) | (1u32 << 19) | (1u32 << 27) | (1u32 << 28);
+            assert_eq!(
+                super::super::vector_scanner::first_match_from_folded_mask(&block, candidates),
+                Some(123)
+            );
+
+            // Real terminator in lane 2 (offset 64 + 7 = 71) and lane 1 (offset 32 + 30 = 62):
+            // lane 1 must win even though bit 7 < bit 30 within a single u32 mask.
+            let mut block = [b'x'; 128];
+            block[71..76].copy_from_slice(TERMINATOR);
+            block[62..67].copy_from_slice(TERMINATOR);
+            let candidates = (1u32 << 7) | (1u32 << 30);
+            assert_eq!(
+                super::super::vector_scanner::first_match_from_folded_mask(&block, candidates),
+                Some(62)
+            );
+
+            // Only false-positive candidate bits set (including offset 124 boundary).
+            let mut no_match = [b'x'; 128];
+            no_match[124..128].copy_from_slice(b"\r\n.\r");
+            let candidates = (1u32 << 0) | (1u32 << 15) | (1u32 << 28) | (1u32 << 31);
+            assert_eq!(
+                super::super::vector_scanner::first_match_from_folded_mask(&no_match, candidates),
+                None
+            );
         }
 
         proptest::proptest! {

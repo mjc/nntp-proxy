@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use std::fs;
 use std::path::Path;
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -198,7 +198,7 @@ pub struct MetricsStore {
     pub total_connections: AtomicU64,
     pub backend_stores: Vec<BackendStore>,
     /// User metrics (keyed by username) - uses `DashMap` for concurrent access
-    pub user_metrics: dashmap::DashMap<String, UserMetrics>,
+    pub user_metrics: dashmap::DashMap<String, Arc<UserMetrics>>,
     pub pipeline_batches: AtomicU64,
     pub pipeline_commands: AtomicU64,
     pub pipeline_requests_queued: AtomicU64,
@@ -427,7 +427,7 @@ impl MetricsStore {
 
         // Restore user stats
         for persisted_user in &stats_file.users {
-            let user = UserMetrics::new(persisted_user.username.clone());
+            let user = Arc::new(UserMetrics::new(persisted_user.username.clone()));
             user.restore_from(persisted_user);
             store
                 .user_metrics
@@ -685,7 +685,7 @@ mod tests {
 
         let user = UserMetrics::new("bob".to_string());
         user.total_connections.store(5, Ordering::Relaxed);
-        store.user_metrics.insert("bob".to_string(), user);
+        store.user_metrics.insert("bob".to_string(), Arc::new(user));
 
         // Save
         store.save(&stats_path, &server_names).unwrap();
@@ -723,19 +723,27 @@ mod tests {
         let active = UserMetrics::new("active".to_string());
         active.active_connections.store(1, Ordering::Relaxed);
         active.bytes_sent.store(1, Ordering::Relaxed);
-        store.user_metrics.insert("active".to_string(), active);
+        store
+            .user_metrics
+            .insert("active".to_string(), Arc::new(active));
 
         let heavy = UserMetrics::new("heavy".to_string());
         heavy.bytes_sent.store(10_000, Ordering::Relaxed);
-        store.user_metrics.insert("heavy".to_string(), heavy);
+        store
+            .user_metrics
+            .insert("heavy".to_string(), Arc::new(heavy));
 
         let medium = UserMetrics::new("medium".to_string());
         medium.bytes_sent.store(5_000, Ordering::Relaxed);
-        store.user_metrics.insert("medium".to_string(), medium);
+        store
+            .user_metrics
+            .insert("medium".to_string(), Arc::new(medium));
 
         let light = UserMetrics::new("light".to_string());
         light.bytes_sent.store(100, Ordering::Relaxed);
-        store.user_metrics.insert("light".to_string(), light);
+        store
+            .user_metrics
+            .insert("light".to_string(), Arc::new(light));
 
         let removed = store.prune_user_metrics_to(2);
 
@@ -756,7 +764,9 @@ mod tests {
         for i in 0..(MAX_RETAINED_USER_METRICS + 16) {
             let user = UserMetrics::new(format!("user-{i:04}"));
             user.bytes_sent.store(i as u64, Ordering::Relaxed);
-            store.user_metrics.insert(user.username.clone(), user);
+            store
+                .user_metrics
+                .insert(user.username.clone(), Arc::new(user));
         }
 
         store.save(&stats_path, &server_names).unwrap();

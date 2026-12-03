@@ -435,7 +435,7 @@ impl ClientSession {
         backend_id: crate::types::BackendId,
     ) {
         if state.check_and_maybe_flush_metrics() {
-            state.flush_byte_deltas(&self.metrics, backend_id, self.username());
+            state.flush_byte_deltas_for_session(self, backend_id);
         }
     }
 
@@ -1173,7 +1173,7 @@ impl ClientSession {
         };
 
         ctx.state
-            .flush_byte_deltas(&self.metrics, ctx.backend_id, self.username());
+            .flush_byte_deltas_for_session(self, ctx.backend_id);
 
         match loop_result {
             Ok(exit) => {
@@ -1484,7 +1484,7 @@ mod tests {
             };
 
             ctx.state
-                .flush_byte_deltas(&self.metrics, ctx.backend_id, self.username());
+                .flush_byte_deltas_for_session(self, ctx.backend_id);
 
             let disposition = exit.disposition();
             Ok(StatefulLoopResult::new(

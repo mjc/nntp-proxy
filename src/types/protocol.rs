@@ -25,26 +25,12 @@ impl<'a> ValidatedMessageId<'a> {
 
     #[inline]
     fn validate(s: &str) -> Result<(), ValidationError> {
-        let bytes = s.as_bytes();
-        if !(MIN_MESSAGE_ID_OCTETS..=MAX_MESSAGE_ID_OCTETS).contains(&bytes.len())
-            || bytes.first() != Some(&b'<')
-            || bytes.last() != Some(&b'>')
-        {
+        if !MessageId::is_valid_bytes(s.as_bytes()) {
             return Err(ValidationError::InvalidMessageId(
-                "must be 3..=250 printable US-ASCII octets enclosed in <...>".to_string(),
+                "must be 3..=250 printable US-ASCII octets enclosed in <...> except inner >"
+                    .to_string(),
             ));
         }
-
-        let inner = &bytes[1..bytes.len() - 1];
-        if inner
-            .iter()
-            .any(|&byte| !(0x21..=0x7e).contains(&byte) || byte == b'>')
-        {
-            return Err(ValidationError::InvalidMessageId(
-                "must contain only printable US-ASCII except >".to_string(),
-            ));
-        }
-
         Ok(())
     }
 
@@ -78,7 +64,25 @@ impl<'a> ValidatedMessageId<'a> {
 pub struct MessageId<'a>(ValidatedMessageId<'a>);
 
 impl<'a> MessageId<'a> {
+    /// Validate raw wire bytes against the RFC 3977 message-ID rules in a single pass.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_valid_bytes(bytes: &[u8]) -> bool {
+        if !(MIN_MESSAGE_ID_OCTETS..=MAX_MESSAGE_ID_OCTETS).contains(&bytes.len())
+            || bytes[0] != b'<'
+            || bytes[bytes.len() - 1] != b'>'
+        {
+            return false;
+        }
+
+        bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|&byte| (0x21..=0x7e).contains(&byte) && byte != b'>')
+    }
+
+    #[inline]
     pub(crate) fn from_validated(s: &'a str) -> Self {
+        debug_assert!(Self::is_valid_bytes(s.as_bytes()));
         Self(ValidatedMessageId(Cow::Borrowed(s)))
     }
 

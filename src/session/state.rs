@@ -143,6 +143,21 @@ impl SessionLoopState {
         self.backend_to_client = self.backend_to_client.add_u64(bytes);
     }
 
+    #[inline]
+    const fn take_byte_deltas(&mut self) -> (u64, u64) {
+        let delta_c2b = self
+            .client_to_backend
+            .as_u64()
+            .saturating_sub(self.last_reported_c2b.as_u64());
+        let delta_b2c = self
+            .backend_to_client
+            .as_u64()
+            .saturating_sub(self.last_reported_b2c.as_u64());
+        self.last_reported_c2b = self.client_to_backend;
+        self.last_reported_b2c = self.backend_to_client;
+        (delta_c2b, delta_b2c)
+    }
+
     /// Flush accumulated byte deltas to the metrics collector.
     ///
     /// Reports the difference since the last flush and updates the last-reported watermarks.
@@ -153,22 +168,28 @@ impl SessionLoopState {
         backend_id: crate::types::BackendId,
         username: Option<&str>,
     ) {
-        let delta_c2b = self
-            .client_to_backend
-            .as_u64()
-            .saturating_sub(self.last_reported_c2b.as_u64());
-        let delta_b2c = self
-            .backend_to_client
-            .as_u64()
-            .saturating_sub(self.last_reported_b2c.as_u64());
+        let (delta_c2b, delta_b2c) = self.take_byte_deltas();
 
         if delta_c2b > 0 || delta_b2c > 0 {
             metrics.record_backend_transfer_bytes(backend_id, delta_c2b, delta_b2c);
             metrics.user_bytes_transferred(username, delta_c2b, delta_b2c);
         }
+    }
 
-        self.last_reported_c2b = self.client_to_backend;
-        self.last_reported_b2c = self.backend_to_client;
+    /// Flush accumulated byte deltas using `session`'s cached user-metrics handle.
+    pub(in crate::session) fn flush_byte_deltas_for_session(
+        &mut self,
+        session: &crate::session::ClientSession,
+        backend_id: crate::types::BackendId,
+    ) {
+        let (delta_c2b, delta_b2c) = self.take_byte_deltas();
+
+        if delta_c2b > 0 || delta_b2c > 0 {
+            session
+                .metrics
+                .record_backend_transfer_bytes(backend_id, delta_c2b, delta_b2c);
+            session.record_user_bytes_transferred(delta_c2b, delta_b2c);
+        }
     }
 
     /// Convert to final transfer metrics

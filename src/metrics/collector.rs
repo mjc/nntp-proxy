@@ -114,6 +114,69 @@ impl MetricsCollector {
         }
     }
 
+    fn prune_after_user_insert(&self) {
+        let pruned = self.inner.store.prune_user_metrics();
+        if pruned > 0 {
+            tracing::warn!(
+                pruned,
+                retained_users = self.inner.store.user_metrics.len(),
+                "Pruned inactive user metrics after new user insertion"
+            );
+        }
+    }
+
+    /// Open a user connection and return its shared `UserMetrics` handle.
+    ///
+    /// Records the open connection before pruning so a newly inserted active
+    /// user cannot be evicted under `MAX_RETAINED_USER_METRICS` pressure.
+    #[must_use]
+    pub fn open_user_connection_handle(&self, username: Option<&str>) -> Arc<UserMetrics> {
+        let key = username.unwrap_or(crate::constants::user::ANONYMOUS);
+
+        if let Some(entry) = self.inner.store.user_metrics.get(key) {
+            entry.record_connection_opened();
+            return Arc::clone(&entry);
+        }
+
+        let handle = {
+            let entry = self
+                .inner
+                .store
+                .user_metrics
+                .entry(key.to_string())
+                .or_insert_with(|| Arc::new(UserMetrics::new(key.to_string())));
+            entry.record_connection_opened();
+            Arc::clone(&entry)
+        };
+        self.prune_after_user_insert();
+        handle
+    }
+
+    /// Return a shared handle to the `UserMetrics` entry for `username` (or `<anonymous>`).
+    ///
+    /// Fast path takes a shared shard read lock and clones the `Arc`; slow path
+    /// inserts once and prunes inactive entries if the map exceeds its retention cap.
+    #[must_use]
+    pub fn user_metrics_handle(&self, username: Option<&str>) -> Arc<UserMetrics> {
+        let key = username.unwrap_or(crate::constants::user::ANONYMOUS);
+
+        if let Some(entry) = self.inner.store.user_metrics.get(key) {
+            return Arc::clone(&entry);
+        }
+
+        let handle = {
+            let entry = self
+                .inner
+                .store
+                .user_metrics
+                .entry(key.to_string())
+                .or_insert_with(|| Arc::new(UserMetrics::new(key.to_string())));
+            Arc::clone(&entry)
+        };
+        self.prune_after_user_insert();
+        handle
+    }
+
     /// Update or insert user metrics using a shared-read fast path
     #[inline]
     fn update_user_metrics<F>(&self, username: Option<&str>, update: F)
@@ -135,17 +198,10 @@ impl MetricsCollector {
                 .store
                 .user_metrics
                 .entry(key.to_string())
-                .or_insert_with(|| UserMetrics::new(key.to_string()));
+                .or_insert_with(|| Arc::new(UserMetrics::new(key.to_string())));
             update(&entry);
         }
-        let pruned = self.inner.store.prune_user_metrics();
-        if pruned > 0 {
-            tracing::warn!(
-                pruned,
-                retained_users = self.inner.store.user_metrics.len(),
-                "Pruned inactive user metrics after new user insertion"
-            );
-        }
+        self.prune_after_user_insert();
     }
 
     /// Create a new metrics collector

@@ -328,7 +328,7 @@ pub struct RequestContext {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RequestLine<'a> {
+pub(crate) struct RequestLine<'a> {
     kind: RequestKind,
     verb: &'a [u8],
     args: &'a [u8],
@@ -337,7 +337,7 @@ struct RequestLine<'a> {
 
 impl<'a> RequestLine<'a> {
     #[must_use]
-    pub fn parse(line: &'a [u8]) -> Self {
+    pub(crate) fn parse(line: &'a [u8]) -> Self {
         let bytes = trim_line_end(line);
         let split = memchr::memchr2(b' ', b'\t', bytes).unwrap_or(bytes.len());
         let verb = &bytes[..split];
@@ -356,17 +356,17 @@ impl<'a> RequestLine<'a> {
     }
 
     #[must_use]
-    pub const fn kind(&self) -> RequestKind {
+    pub(crate) const fn kind(&self) -> RequestKind {
         self.kind
     }
 
     #[must_use]
-    pub const fn verb(&self) -> &'a [u8] {
+    pub(crate) const fn verb(&self) -> &'a [u8] {
         self.verb
     }
 
     #[must_use]
-    pub const fn args(&self) -> &'a [u8] {
+    pub(crate) const fn args(&self) -> &'a [u8] {
         self.args
     }
 
@@ -387,6 +387,14 @@ impl<'a> RequestLine<'a> {
     #[must_use]
     const fn message_id_span(&self) -> Option<(usize, usize)> {
         self.message_id
+    }
+
+    #[must_use]
+    pub(crate) const fn is_pipelineable(&self) -> bool {
+        matches!(
+            route_class(self.kind, self.message_id.is_some()),
+            RequestRouteClass::ArticleByMessageId
+        )
     }
 
     #[must_use]
@@ -501,13 +509,46 @@ impl RequestContext {
     }
 
     #[must_use]
-    fn from_request_line(line: RequestLine<'_>) -> Self {
+    pub(crate) fn from_request_line(line: RequestLine<'_>) -> Self {
         Self::from_parts(
             line.kind(),
             SmallVec::from_slice(line.verb()),
             SmallVec::from_slice(line.args()),
             line.message_id_span(),
         )
+    }
+
+    /// Reset this context in place from one complete client command line,
+    /// reusing existing `SmallVec` allocations and clearing completion/cache state.
+    ///
+    /// Returns `false` when `line` is empty or exceeds `MAX_COMMAND_LINE_OCTETS`.
+    #[cfg(test)]
+    pub(crate) fn reset_from_line(&mut self, line: &[u8]) -> bool {
+        if line.len() > MAX_COMMAND_LINE_OCTETS {
+            return false;
+        }
+
+        let parsed = RequestLine::parse(line);
+        if parsed.verb().is_empty() {
+            return false;
+        }
+
+        self.reset_from_parsed_line(parsed);
+        true
+    }
+
+    /// Reset this context in place from an already parsed [`RequestLine`],
+    /// reusing existing `SmallVec` allocations and clearing completion/cache state.
+    pub(crate) fn reset_from_parsed_line(&mut self, line: RequestLine<'_>) {
+        self.kind = line.kind();
+        self.verb.clear();
+        self.verb.extend_from_slice(line.verb());
+        self.args.clear();
+        self.args.extend_from_slice(line.args());
+        self.message_id = line.message_id_span();
+        self.cache_status = None;
+        self.cache_entry = None;
+        self.completion = None;
     }
 
     #[must_use]
@@ -797,17 +838,21 @@ impl RequestContext {
     }
 
     /// Return the message ID argument when this request has one.
+    #[inline]
     #[must_use]
     pub fn message_id(&self) -> Option<&str> {
         let (start, end) = self.message_id?;
-        std::str::from_utf8(&self.args[start..end]).ok()
+        // SAFETY: `self.args` and `self.message_id` are private fields only set by
+        // `RequestContext` parse/reset methods, which validate the `start..end` span
+        // via `MessageId::is_valid_bytes` (admitting only US-ASCII 0x21..=0x7e).
+        Some(unsafe { std::str::from_utf8_unchecked(&self.args[start..end]) })
     }
 
     /// Return the validated message ID argument when this request has one.
+    #[inline]
     #[must_use]
     pub fn message_id_value(&self) -> Option<MessageId<'_>> {
-        let (start, end) = self.message_id?;
-        MessageId::from_borrowed(std::str::from_utf8(&self.args[start..end]).ok()?).ok()
+        self.message_id().map(MessageId::from_validated)
     }
 
     /// Return whether this request contains a syntactically valid message ID.
@@ -1120,20 +1165,11 @@ const fn ascii_upper(byte: u8) -> u8 {
 
 fn find_message_id(args: &[u8]) -> Option<(usize, usize)> {
     let start = args.iter().position(|byte| !byte.is_ascii_whitespace())?;
-    let end = args.iter().rposition(|byte| !byte.is_ascii_whitespace())? + 1;
-    let trimmed = &args[start..end];
-
-    if !trimmed.starts_with(b"<")
-        || !trimmed.ends_with(b">")
-        || trimmed[1..trimmed.len() - 1]
-            .iter()
-            .any(u8::is_ascii_whitespace)
-    {
-        return None;
+    let mut end = args.len();
+    while end > start && args[end - 1].is_ascii_whitespace() {
+        end -= 1;
     }
-
-    MessageId::from_borrowed(std::str::from_utf8(trimmed).ok()?).ok()?;
-    Some((start, end))
+    MessageId::is_valid_bytes(&args[start..end]).then_some((start, end))
 }
 
 const fn status_implies_response_body(code: u16) -> bool {
@@ -1984,5 +2020,46 @@ mod tests {
         assert!(long_ctx.args.spilled());
         assert_eq!(long_ctx.message_id(), Some(long_id.as_str()));
         assert_eq!(wire(&long_ctx), long_line.as_bytes());
+    }
+
+    #[test]
+    fn reset_from_line_reuses_context_and_clears_previous_state() {
+        let mut ctx = request_context(b"ARTICLE <first@example.com>\r\n");
+        ctx.record_cache_status(RequestCacheStatus::PartialHit);
+        ctx.record_cache_entry_metadata(RequestCacheEntryMetadata::new(
+            StatusCode::try_new(220).unwrap(),
+            RequestCacheAvailability::from_bits(1, 0),
+            RequestCacheTier::new(1),
+            RequestCacheTimestampMillis::new(42),
+            RequestCachePayloadKind::Article,
+            Some(RequestCacheArticleNumber::new(7)),
+        ));
+        ctx.record_backend_response(
+            BackendId::from_index(0),
+            RequestResponseMetadata::new(StatusCode::try_new(220).unwrap(), 123usize.into()),
+        );
+
+        assert!(ctx.reset_from_line(b"STAT <second@example.com>\r\n"));
+        assert_eq!(ctx.kind(), RequestKind::Stat);
+        assert_eq!(ctx.verb(), b"STAT");
+        assert_eq!(ctx.args(), b"<second@example.com>");
+        assert_eq!(ctx.message_id(), Some("<second@example.com>"));
+        assert_eq!(
+            ctx.message_id_value().as_ref().map(MessageId::as_str),
+            Some("<second@example.com>")
+        );
+        assert_eq!(ctx.cache_status(), None);
+        assert_eq!(ctx.cache_entry_metadata(), None);
+        assert_eq!(ctx.response_metadata(), None);
+
+        assert!(ctx.reset_from_line(b"DATE\r\n"));
+        assert_eq!(ctx.kind(), RequestKind::Date);
+        assert_eq!(ctx.verb(), b"DATE");
+        assert_eq!(ctx.args(), b"");
+        assert_eq!(ctx.message_id(), None);
+        assert_eq!(ctx.message_id_value(), None);
+
+        assert!(!ctx.reset_from_line(b"\r\n"));
+        assert!(!ctx.reset_from_line(&vec![b'a'; MAX_COMMAND_LINE_OCTETS + 1]));
     }
 }

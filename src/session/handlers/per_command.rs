@@ -1298,7 +1298,7 @@ impl ClientSession {
             |i| batch.context(i).request(),
             || {
                 self.metrics.record_command(backend_id);
-                self.metrics.user_command(self.username());
+                self.record_user_command();
             },
         )
         .await
@@ -1556,7 +1556,7 @@ impl ClientSession {
                     if !*sent {
                         let request = params.batch.context(i).request();
                         self.metrics.record_command(backend_id);
-                        self.metrics.user_command(self.username());
+                        self.record_user_command();
                         let write_result = {
                             let connection = conn.as_mut().expect("backend connection is live");
                             match request.write_wire_to(connection.stream_mut()).await {
@@ -1872,7 +1872,7 @@ impl ClientSession {
                     |idx| params.batch.context(idx).request(),
                     || {
                         self.metrics.record_command(backend_id);
-                        self.metrics.user_command(self.username());
+                        self.record_user_command();
                     },
                 )
                 .await;

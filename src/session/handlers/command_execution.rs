@@ -828,7 +828,7 @@ impl ClientSession {
         let sample_timing = should_sample_backend_timing();
         let start = sample_timing.then(std::time::Instant::now);
         self.metrics.record_command(backend_id);
-        self.metrics.user_command(self.username());
+        self.record_user_command();
 
         if let Err(error) = request.send_to(conn.stream_mut()).await {
             self.buffer_pool.release_splice_pipe(pipe);
@@ -1313,7 +1313,7 @@ impl ClientSession {
                     "Response write error, removing connection from pool"
                 );
                 self.metrics.record_error(backend_id);
-                self.metrics.user_error(self.username());
+                self.record_user_error();
                 conn.fail_backend();
             }
             BackendConnectionOutcome::BackendDirty => {
@@ -1702,7 +1702,7 @@ impl ClientSession {
     ) -> Result<PreparedBackendAttempt<'_>, BackendReadAttemptError> {
         let backend_id = backend.backend_id();
         self.metrics.record_command(backend_id);
-        self.metrics.user_command(self.username());
+        self.record_user_command();
 
         let buffer = self.buffer_pool.acquire();
         let result = if should_sample_backend_timing() {
@@ -2342,8 +2342,7 @@ impl ClientSession {
 
         self.metrics
             .record_backend_transfer_bytes(backend_id, cmd_bytes, resp_bytes);
-        self.metrics
-            .user_bytes_transferred(self.username(), cmd_bytes, resp_bytes);
+        self.record_user_bytes_transferred(cmd_bytes, resp_bytes);
     }
 }
 
