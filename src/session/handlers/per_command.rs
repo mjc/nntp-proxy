@@ -1831,7 +1831,15 @@ impl ClientSession {
                                 conn = Some(next_conn);
                                 #[cfg(target_os = "linux")]
                                 {
-                                    splice_cursor = next_cursor;
+                                    // Release empty cursors immediately instead of retaining a pipe
+                                    // pair and 1 MiB scan buffer across subsequent awaits.
+                                    splice_cursor = match next_cursor {
+                                        Some(cursor) if cursor.is_empty() => {
+                                            cursor.release_or_drop(&self.buffer_pool);
+                                            None
+                                        }
+                                        other => other,
+                                    };
                                 }
                                 has_unflushed_known_missing = false;
                                 let completed_request = params.batch.context(i).request();

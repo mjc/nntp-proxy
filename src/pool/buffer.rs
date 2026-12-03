@@ -1475,6 +1475,14 @@ impl BufferPool {
         self
     }
 
+    /// Override the maximum number of idle Linux splice pipe pairs cached by this pool.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn with_max_idle_splice_pipes(mut self, max_idle: usize) -> Self {
+        self.splice_pipes = Arc::new(crate::stream::SplicePipePool::new(max_idle));
+        self
+    }
+
     /// Create a buffer pool suitable for testing
     ///
     /// Uses sensible defaults (8KB buffers, pool of 4) that work for most tests.
@@ -1679,6 +1687,11 @@ impl BufferPool {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn set_splice_acquire_denied_for_test(&self, denied: bool) {
         self.splice_pipes.set_deny_acquire_for_test(denied);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn max_idle_splice_pipes(&self) -> usize {
+        self.splice_pipes.max_idle()
     }
 }
 

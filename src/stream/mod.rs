@@ -9,4 +9,6 @@ mod splice;
 
 pub use connection_stream::{AsyncStream, ConnectionStream};
 #[cfg(target_os = "linux")]
-pub(crate) use splice::{SplicePipePair, SplicePipePool, is_splice_syscall_unsupported};
+pub(crate) use splice::{
+    DEFAULT_MAX_IDLE_PIPE_PAIRS, SplicePipePair, SplicePipePool, is_splice_syscall_unsupported,
+};

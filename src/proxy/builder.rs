@@ -219,6 +219,8 @@ pub struct NntpProxyBuilder {
     routing_mode: RoutingMode,
     buffer_size: Option<usize>,
     buffer_count: Option<usize>,
+    #[cfg(target_os = "linux")]
+    max_idle_splice_pipes: Option<usize>,
     metrics_store: Option<crate::metrics::MetricsStore>,
     shared_state: Option<SharedProxyState>,
 }
@@ -235,6 +237,8 @@ impl NntpProxyBuilder {
             routing_mode,
             buffer_size: None,
             buffer_count: None,
+            #[cfg(target_os = "linux")]
+            max_idle_splice_pipes: None,
             metrics_store: None,
             shared_state: None,
         }
@@ -269,6 +273,14 @@ impl NntpProxyBuilder {
     #[must_use]
     pub const fn with_buffer_pool_count(mut self, count: usize) -> Self {
         self.buffer_count = Some(count);
+        self
+    }
+
+    /// Override the maximum number of idle Linux splice pipe pairs cached by the buffer pool.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) const fn with_max_idle_splice_pipes(mut self, max_idle: usize) -> Self {
+        self.max_idle_splice_pipes = Some(max_idle);
         self
     }
 
@@ -343,6 +355,12 @@ impl NntpProxyBuilder {
             buffer_count,
         )
         .with_capture_pool(memory.capture_pool_size, memory.capture_pool_count);
+        #[cfg(target_os = "linux")]
+        let buffer_pool = if let Some(max_idle) = self.max_idle_splice_pipes {
+            buffer_pool.with_max_idle_splice_pipes(max_idle)
+        } else {
+            buffer_pool
+        };
 
         let adaptive_precheck = self.config.routing.adaptive_precheck;
         let queue_backpressure = self.config.routing.queue.backpressure.clone();
@@ -670,6 +688,18 @@ mod tests {
 
         assert_eq!(proxy.servers().len(), 3);
         assert_eq!(proxy.router.backend_count(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_builder_with_max_idle_splice_pipes() {
+        let config = create_test_config();
+        let proxy = NntpProxyBuilder::new(config)
+            .with_max_idle_splice_pipes(3)
+            .build_sync()
+            .expect("Failed to build proxy");
+
+        assert_eq!(proxy.buffer_pool().max_idle_splice_pipes(), 3);
     }
 
     #[test]

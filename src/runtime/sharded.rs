@@ -104,6 +104,23 @@ fn partition_pool_count(total: usize, workers: usize, worker_index: usize, floor
     }
 }
 
+#[cfg(target_os = "linux")]
+const DEFAULT_IDLE_SPLICE_PIPE_BUDGET: usize = crate::stream::DEFAULT_MAX_IDLE_PIPE_PAIRS;
+#[cfg(not(target_os = "linux"))]
+const DEFAULT_IDLE_SPLICE_PIPE_BUDGET: usize = 16;
+
+/// Compute the per-worker idle splice pipe pair cache limit so the sum across
+/// all workers stays equal to the default single-pool idle budget and leaves
+/// headroom under the process-wide live splice pipe cap.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[must_use]
+pub(crate) const fn partition_idle_splice_pipes_for_worker(
+    worker_count: usize,
+    worker_index: usize,
+) -> usize {
+    partition_budget_for_worker(DEFAULT_IDLE_SPLICE_PIPE_BUDGET, worker_count, worker_index)
+}
+
 /// Build the per-worker configuration with partitioned backend and buffer budgets.
 ///
 /// # Panics
@@ -394,6 +411,8 @@ struct WorkerAsyncContext {
     worker_config: Config,
     routing_mode: crate::RoutingMode,
     shared_state: crate::SharedProxyState,
+    #[cfg(target_os = "linux")]
+    max_idle_splice_pipes: usize,
     active_connections: Arc<AtomicUsize>,
     conn_rx: mpsc::UnboundedReceiver<DispatchedConnection>,
     shutdown_rx: watch::Receiver<bool>,
@@ -461,18 +480,20 @@ async fn run_worker_async(ctx: WorkerAsyncContext) -> Result<()> {
         worker_config,
         routing_mode,
         shared_state,
+        #[cfg(target_os = "linux")]
+        max_idle_splice_pipes,
         active_connections,
         conn_rx,
         mut shutdown_rx,
         init_tx,
         prewarm_tx,
     } = ctx;
-    let proxy = match crate::NntpProxy::builder(worker_config)
+    let builder = crate::NntpProxy::builder(worker_config)
         .with_routing_mode(routing_mode)
-        .with_shared_state(shared_state)
-        .build()
-        .await
-    {
+        .with_shared_state(shared_state);
+    #[cfg(target_os = "linux")]
+    let builder = builder.with_max_idle_splice_pipes(max_idle_splice_pipes);
+    let proxy = match builder.build().await {
         Ok(proxy) => Arc::new(proxy),
         Err(err) => {
             let _ = init_tx.send(Err(anyhow::anyhow!("{err:#}")));
@@ -575,6 +596,11 @@ pub async fn spawn_sharded_workers(cfg: ShardedWorkersConfig) -> Result<ShardedW
                 worker_config,
                 routing_mode: cfg.routing_mode,
                 shared_state: cfg.shared_state.clone(),
+                #[cfg(target_os = "linux")]
+                max_idle_splice_pipes: partition_idle_splice_pipes_for_worker(
+                    worker_count,
+                    worker_index,
+                ),
                 active_connections: Arc::clone(&active_connections),
                 conn_rx,
                 shutdown_rx: cfg.shutdown_rx.clone(),
@@ -861,6 +887,31 @@ mod tests {
             small.memory.capture_pool_count,
             MIN_WORKER_CAPTURE_POOL_COUNT
         );
+    }
+
+    #[test]
+    fn partition_idle_splice_pipes_for_worker_preserves_total_budget() {
+        for workers in [2usize, 4, 8, 16, 32] {
+            let per_worker: Vec<usize> = (0..workers)
+                .map(|worker_index| partition_idle_splice_pipes_for_worker(workers, worker_index))
+                .collect();
+            assert_eq!(
+                per_worker.iter().sum::<usize>(),
+                DEFAULT_IDLE_SPLICE_PIPE_BUDGET
+            );
+            if workers <= DEFAULT_IDLE_SPLICE_PIPE_BUDGET {
+                assert!(per_worker.iter().all(|&budget| budget >= 1));
+            } else {
+                assert_eq!(
+                    per_worker.iter().filter(|&&budget| budget == 1).count(),
+                    DEFAULT_IDLE_SPLICE_PIPE_BUDGET
+                );
+                assert_eq!(
+                    per_worker.iter().filter(|&&budget| budget == 0).count(),
+                    workers - DEFAULT_IDLE_SPLICE_PIPE_BUDGET
+                );
+            }
+        }
     }
 
     #[test]
