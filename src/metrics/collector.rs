@@ -420,6 +420,19 @@ impl MetricsCollector {
     }
 
     #[inline]
+    pub fn record_timing(
+        &self,
+        backend_id: BackendId,
+        ttfb_micros: u64,
+        send_micros: u64,
+        recv_micros: u64,
+    ) {
+        self.with_backend_store(backend_id, |store| {
+            store.record_timing(ttfb_micros, send_micros, recv_micros);
+        });
+    }
+
+    #[inline]
     pub fn set_backend_health(&self, backend_id: BackendId, health: BackendHealthStatus) {
         if let Some(backend) = self.backend_get(backend_id) {
             backend

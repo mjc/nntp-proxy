@@ -2360,8 +2360,7 @@ impl ClientSession {
         send: u64,
         recv: u64,
     ) {
-        self.metrics.record_ttfb_micros(backend_id, ttfb);
-        self.metrics.record_send_recv_micros(backend_id, send, recv);
+        self.metrics.record_timing(backend_id, ttfb, send, recv);
     }
 
     #[inline]

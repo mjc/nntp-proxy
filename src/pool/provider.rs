@@ -992,6 +992,7 @@ impl DeadpoolConnectionProvider {
     }
 
     /// Returns `true` when backend connections use plain TCP rather than TLS.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     #[must_use]
     #[inline]
     pub(crate) fn is_plain_tcp(&self) -> bool {

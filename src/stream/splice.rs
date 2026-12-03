@@ -580,13 +580,15 @@ impl SplicePipePool {
         if self.unsupported.load(Ordering::Acquire) {
             return None;
         }
-        let popped = {
-            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-            idle.pop()
-        };
-        if let Some(pair) = popped {
-            debug_assert!(pair.is_empty());
-            return Some(pair);
+        if self.max_idle > 0 {
+            let popped = {
+                let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+                idle.pop()
+            };
+            if let Some(pair) = popped {
+                debug_assert!(pair.is_empty());
+                return Some(pair);
+            }
         }
         #[cfg(test)]
         if let Some((counter, max_live)) = self.live_budget_override {
