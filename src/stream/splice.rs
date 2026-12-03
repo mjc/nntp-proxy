@@ -18,8 +18,13 @@ use tokio::net::TcpStream;
 const PREFERRED_PIPE_SIZES: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
 const DEFAULT_MAX_IDLE_PIPE_PAIRS: usize = 8;
 
-/// Returns `true` when Linux denied `splice(2)` or `tee(2)` due to kernel or
-/// sandbox policy (`ENOSYS`, `EPERM`, or `EACCES`).
+/// Returns `true` when Linux denied `splice(2)` or `tee(2)` due to kernel,
+/// sandbox, or unsupported socket-transport policy (`ENOSYS`, `EPERM`,
+/// `EACCES`, or `EINVAL`).
+///
+/// `SplicePipePair` only operates on verified plain `TcpStream` and pipe file
+/// descriptors, so a zero-transfer `EINVAL` indicates an unsupported kernel,
+/// seccomp, or transport splice path.
 pub(crate) fn is_splice_syscall_unsupported(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
@@ -27,6 +32,7 @@ pub(crate) fn is_splice_syscall_unsupported(err: &io::Error) -> bool {
             if code == Errno::NOSYS.raw_os_error()
                 || code == Errno::PERM.raw_os_error()
                 || code == Errno::ACCESS.raw_os_error()
+                || code == Errno::INVAL.raw_os_error()
     )
 }
 
@@ -582,14 +588,14 @@ mod tests {
     fn splice_syscall_unsupported_classification_and_pool_latch() {
         assert_eq!(DEFAULT_MAX_IDLE_PIPE_PAIRS, 8);
 
-        for errno in [Errno::NOSYS, Errno::PERM, Errno::ACCESS] {
+        for errno in [Errno::NOSYS, Errno::PERM, Errno::ACCESS, Errno::INVAL] {
             let err = io::Error::from(errno);
             assert!(
                 is_splice_syscall_unsupported(&err),
                 "expected {errno:?} to mark splice syscall unsupported"
             );
         }
-        for errno in [Errno::INVAL, Errno::PIPE, Errno::AGAIN] {
+        for errno in [Errno::PIPE, Errno::AGAIN] {
             let err = io::Error::from(errno);
             assert!(
                 !is_splice_syscall_unsupported(&err),

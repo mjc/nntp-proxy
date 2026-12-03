@@ -4089,7 +4089,7 @@ async fn write_all_tcp(
             Ok(0) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
-                    "failed to write rewritten status line to client tcp socket",
+                    "failed to write response bytes to client tcp socket",
                 ));
             }
             Ok(n) => bytes = &bytes[n..],
@@ -4229,13 +4229,10 @@ async fn send_mirrored_prefix_to_client<'a, 'pool>(
     match splice_res {
         Ok(_) => SplicedClientWriteStep::Sent { cursor, conn },
         Err(err) => {
-            let unsupported = crate::stream::is_splice_syscall_unsupported(&err);
-            let is_denial =
-                unsupported || err.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error());
-            if is_denial && cursor.pipe.buffered() == before_buffered {
-                if unsupported {
-                    ctx.pool.mark_splice_unsupported();
-                }
+            if crate::stream::is_splice_syscall_unsupported(&err)
+                && cursor.pipe.buffered() == before_buffered
+            {
+                ctx.pool.mark_splice_unsupported();
                 if bytes_written == 0 {
                     return SplicedClientWriteStep::Return(
                         fallback_from_spliced_cursor(
@@ -4303,13 +4300,8 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
             match cursor.refill_if_empty(backend_tcp).await {
                 Ok(n) => n,
                 Err(error) => {
-                    let unsupported = crate::stream::is_splice_syscall_unsupported(&error);
-                    if unsupported
-                        || error.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error())
-                    {
-                        if unsupported {
-                            pool.mark_splice_unsupported();
-                        }
+                    if crate::stream::is_splice_syscall_unsupported(&error) {
+                        pool.mark_splice_unsupported();
                         if cursor.pipe.is_empty() {
                             let SplicedBackendCursor {
                                 pipe, mut scan_buf, ..
@@ -8564,7 +8556,7 @@ mod tests {
             }
 
             // Case 2: tee denied with EINVAL after splice_from_tcp pulled bytes into p1 -> drains
-            // p1 without retiring the connection and without latching the pool disabled.
+            // p1 without retiring the connection and latches the pool disabled.
             {
                 let mut conn = provider
                     .checkout_connection_guard()
@@ -8609,18 +8601,18 @@ mod tests {
                 assert_eq!(out, full);
                 exchange.into_connection().complete_success();
                 assert!(
-                    pool.acquire_splice_pipe().is_some(),
-                    "EINVAL must not permanently disable splice pipe acquisition"
+                    pool.acquire_splice_pipe().is_none(),
+                    "EINVAL must permanently disable splice pipe acquisition on this pool"
                 );
             }
         }
 
         #[tokio::test]
         async fn spliced_passthrough_client_splice_denial_falls_back_and_latches() {
-            // Case 1: splice_to_tcp denied with EPERM before any client bytes are written ->
+            // Case 1: splice_to_tcp denied with EPERM or EINVAL before any client bytes are written ->
             // falls back via FallbackExchange (resetting ConnectionGuard phase from Complete back
             // to InFlight) and latches splice disabled on the pool.
-            {
+            for errno in [rustix::io::Errno::PERM, rustix::io::Errno::INVAL] {
                 let full = b"220 0 <client-splice-deny@test>\r\nhello world\r\n.\r\n".to_vec();
                 let port = spawn_custom_response_server(vec![full.clone()], None).await;
                 let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
@@ -8640,8 +8632,7 @@ mod tests {
                 let pool = test_pool(64 * 1024);
                 let mut cursor =
                     SplicedBackendCursor::new(pool.acquire_splice_pipe().unwrap(), pool.acquire());
-                cursor.injected_client_splice_error =
-                    Some(std::io::Error::from(rustix::io::Errno::PERM));
+                cursor.injected_client_splice_error = Some(std::io::Error::from(errno));
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
@@ -8653,7 +8644,7 @@ mod tests {
                     sample_timing: false,
                 })
                 .await
-                .unwrap_or_else(|_| panic!("EPERM on client splice must fall back cleanly"));
+                .unwrap_or_else(|_| panic!("{errno:?} on client splice must fall back cleanly"));
 
                 let SplicedForwardOutcome::FallbackExchange(mut exchange) = outcome else {
                     panic!("expected FallbackExchange");
@@ -8666,7 +8657,7 @@ mod tests {
                 exchange.into_connection().complete_success();
                 assert!(
                     pool.acquire_splice_pipe().is_none(),
-                    "EPERM must permanently disable splice pipe acquisition on this pool"
+                    "{errno:?} must permanently disable splice pipe acquisition on this pool"
                 );
             }
 
