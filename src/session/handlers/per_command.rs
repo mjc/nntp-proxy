@@ -243,17 +243,16 @@ struct PerCommandLoopState {
 const MAX_UPSTREAM_ARTICLE_WINDOW: usize = 16;
 const WINDOW_COALESCE_BUF_LEN: usize = 4096;
 
-async fn flush_coalesced_window_buffer<W, M>(
+async fn flush_coalesced_window_buffer<W>(
     writer: &mut W,
     buf: &[u8],
     spans: &[(usize, usize)],
     requests: &mut [ArticleWindowRequest],
-    record_command: &mut M,
     in_flight: &mut usize,
+    newly_sent: &mut usize,
 ) -> std::io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
-    M: FnMut(),
 {
     let total = spans.last().map_or(0, |&(_, end)| end);
     let mut written = 0usize;
@@ -277,7 +276,7 @@ where
                     {
                         *sent = true;
                     }
-                    record_command();
+                    *newly_sent += 1;
                     *in_flight += 1;
                     next_span += 1;
                 }
@@ -293,28 +292,27 @@ async fn write_coalesced_window_requests<'a, W, F, M>(
     writer: &mut W,
     requests: &mut [ArticleWindowRequest],
     request_at: F,
-    record_command: M,
+    record_commands: M,
 ) -> std::io::Result<usize>
 where
     W: tokio::io::AsyncWrite + Unpin,
     F: Fn(usize) -> &'a crate::protocol::RequestContext,
-    M: FnMut(),
+    M: FnMut(u64),
 {
-    write_coalesced_window_requests_from(writer, requests, 0, 0, request_at, record_command).await
+    write_coalesced_window_requests_from(writer, requests, 0, 0, request_at, record_commands).await
 }
 
-async fn write_coalesced_window_requests_from<'a, W, F, M>(
+async fn write_coalesced_window_requests_inner<'a, W, F>(
     writer: &mut W,
     requests: &mut [ArticleWindowRequest],
     start_index: usize,
     mut in_flight: usize,
+    newly_sent: &mut usize,
     request_at: F,
-    mut record_command: M,
 ) -> std::io::Result<usize>
 where
     W: tokio::io::AsyncWrite + Unpin,
     F: Fn(usize) -> &'a crate::protocol::RequestContext,
-    M: FnMut(),
 {
     let mut buf = [0u8; WINDOW_COALESCE_BUF_LEN];
     let mut spans = [(0usize, 0usize); MAX_UPSTREAM_ARTICLE_WINDOW];
@@ -337,8 +335,8 @@ where
                 &buf,
                 &spans[..buffered_count],
                 requests,
-                &mut record_command,
                 &mut in_flight,
+                newly_sent,
             )
             .await?;
             buffered = 0;
@@ -349,7 +347,7 @@ where
             if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
                 *sent = true;
             }
-            record_command();
+            *newly_sent += 1;
             in_flight += 1;
         } else {
             buffered += request.write_wire_into(&mut buf[buffered..]);
@@ -365,8 +363,8 @@ where
             &buf,
             &spans[..buffered_count],
             requests,
-            &mut record_command,
             &mut in_flight,
+            newly_sent,
         )
         .await?;
     }
@@ -374,6 +372,35 @@ where
         writer.flush().await?;
     }
     Ok(in_flight)
+}
+
+async fn write_coalesced_window_requests_from<'a, W, F, M>(
+    writer: &mut W,
+    requests: &mut [ArticleWindowRequest],
+    start_index: usize,
+    in_flight: usize,
+    request_at: F,
+    mut record_commands: M,
+) -> std::io::Result<usize>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    F: Fn(usize) -> &'a crate::protocol::RequestContext,
+    M: FnMut(u64),
+{
+    let mut newly_sent = 0usize;
+    let result = write_coalesced_window_requests_inner(
+        writer,
+        requests,
+        start_index,
+        in_flight,
+        &mut newly_sent,
+        request_at,
+    )
+    .await;
+    if newly_sent > 0 {
+        record_commands(newly_sent as u64);
+    }
+    result
 }
 
 enum ArticleWindowRequest {
@@ -1296,9 +1323,9 @@ impl ClientSession {
             conn.stream_mut(),
             requests,
             |i| batch.context(i).request(),
-            || {
-                self.metrics.record_command(backend_id);
-                self.record_user_command();
+            |count| {
+                self.metrics.record_commands(backend_id, count);
+                self.record_user_commands(count);
             },
         )
         .await
@@ -1870,9 +1897,9 @@ impl ClientSession {
                     i + step,
                     in_flight,
                     |idx| params.batch.context(idx).request(),
-                    || {
-                        self.metrics.record_command(backend_id);
-                        self.record_user_command();
+                    |count| {
+                        self.metrics.record_commands(backend_id, count);
+                        self.record_user_commands(count);
                     },
                 )
                 .await;
@@ -2344,17 +2371,22 @@ mod tests {
 
         let mut writer = ChunkRecordingWriter::default();
         let mut recorded_commands = 0usize;
+        let mut record_calls = 0usize;
         let in_flight = super::write_coalesced_window_requests(
             &mut writer,
             &mut routes,
             |idx| &requests[if idx == 0 { 0 } else { idx - 1 }],
-            || recorded_commands += 1,
+            |count| {
+                recorded_commands += count as usize;
+                record_calls += 1;
+            },
         )
         .await
         .unwrap();
 
         assert_eq!(in_flight, super::MAX_UPSTREAM_ARTICLE_WINDOW);
         assert_eq!(recorded_commands, super::MAX_UPSTREAM_ARTICLE_WINDOW);
+        assert_eq!(record_calls, 1);
         assert_eq!(writer.flushes, 1);
         assert_eq!(
             writer.chunks.len(),
@@ -2402,18 +2434,23 @@ mod tests {
         let mut routes: Vec<_> = (0..requests.len()).map(|_| send_upstream_route()).collect();
         let mut writer = ChunkRecordingWriter::default();
         let mut recorded_commands = 0usize;
+        let mut record_calls = 0usize;
 
         let in_flight = super::write_coalesced_window_requests(
             &mut writer,
             &mut routes,
             |i| &requests[i],
-            || recorded_commands += 1,
+            |count| {
+                recorded_commands += count as usize;
+                record_calls += 1;
+            },
         )
         .await
         .unwrap();
 
         assert_eq!(in_flight, requests.len());
         assert_eq!(recorded_commands, requests.len());
+        assert_eq!(record_calls, 1);
         assert_eq!(writer.flushes, 1);
         assert!(
             writer.chunks.len() >= 4,
@@ -2446,7 +2483,7 @@ mod tests {
             &mut writer,
             &mut routes,
             |i| &requests[i],
-            || recorded_commands += 1,
+            |count| recorded_commands += count as usize,
         )
         .await
         .expect_err("write failure must propagate");
@@ -2470,7 +2507,7 @@ mod tests {
             &mut boundary_writer,
             &mut boundary_routes,
             |i| &boundary_requests[i],
-            || boundary_recorded += 1,
+            |count| boundary_recorded += count as usize,
         )
         .await
         .expect_err("second chunk write failure must propagate");
@@ -2535,7 +2572,7 @@ mod tests {
             &mut writer,
             &mut routes,
             |i| &requests[i],
-            || recorded_commands += 1,
+            |count| recorded_commands += count as usize,
         )
         .await
         .expect_err("partial write followed by BrokenPipe must propagate");
@@ -2549,5 +2586,61 @@ mod tests {
             routes[1],
             super::ArticleWindowRequest::SendUpstream { sent: false, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn write_and_flush_article_window_requests_records_batched_command_totals() {
+        let (port, _accept_count) = spawn_greeting_server().await;
+        let provider = make_provider(port);
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(client_addr),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 1),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .build();
+
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        for i in 0..4 {
+            batch.push_for_test(
+                RequestContext::parse(format!("ARTICLE <batch-{i}@example.com>\r\n").as_bytes())
+                    .unwrap(),
+            );
+        }
+        let mut routes = vec![
+            send_upstream_route(),
+            super::ArticleWindowRequest::KnownMissing,
+            send_upstream_route(),
+            send_upstream_route(),
+        ];
+
+        let in_flight = session
+            .write_and_flush_article_window_requests(
+                BackendId::from_index(0),
+                &mut routes,
+                &batch,
+                &mut conn,
+            )
+            .await
+            .unwrap();
+        conn.fail_backend();
+
+        assert_eq!(in_flight, 3);
+        let snapshot = session.metrics.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].total_commands.get(), 3);
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(anon.total_commands.get(), 3);
     }
 }

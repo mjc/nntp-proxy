@@ -49,23 +49,19 @@ impl BackendMetrics {
             active_connections: ActiveConnections::new(
                 self.active_connections.load(Ordering::Relaxed),
             ),
-            total_commands: CommandCount::new(store.total_commands.load(Ordering::Relaxed)),
-            bytes_sent: BytesSent::new(store.bytes_sent.load(Ordering::Relaxed)),
-            bytes_received: BytesReceived::new(store.bytes_received.load(Ordering::Relaxed)),
-            errors: ErrorCount::new(store.errors.load(Ordering::Relaxed)),
-            errors_4xx: ErrorCount::new(store.errors_4xx.load(Ordering::Relaxed)),
-            errors_5xx: ErrorCount::new(store.errors_5xx.load(Ordering::Relaxed)),
-            article_bytes_total: ArticleBytesTotal::new(
-                store.article_bytes_total.load(Ordering::Relaxed),
-            ),
-            article_count: ArticleCount::new(store.article_count.load(Ordering::Relaxed)),
-            ttfb_micros_total: TtfbMicros::new(store.ttfb_micros_total.load(Ordering::Relaxed)),
-            ttfb_count: TimingMeasurementCount::new(store.ttfb_count.load(Ordering::Relaxed)),
-            send_micros_total: SendMicros::new(store.send_micros_total.load(Ordering::Relaxed)),
-            recv_micros_total: RecvMicros::new(store.recv_micros_total.load(Ordering::Relaxed)),
-            connection_failures: FailureCount::new(
-                store.connection_failures.load(Ordering::Relaxed),
-            ),
+            total_commands: CommandCount::new(store.total_commands()),
+            bytes_sent: BytesSent::new(store.bytes_sent()),
+            bytes_received: BytesReceived::new(store.bytes_received()),
+            errors: ErrorCount::new(store.errors()),
+            errors_4xx: ErrorCount::new(store.errors_4xx()),
+            errors_5xx: ErrorCount::new(store.errors_5xx()),
+            article_bytes_total: ArticleBytesTotal::new(store.article_bytes_total()),
+            article_count: ArticleCount::new(store.article_count()),
+            ttfb_micros_total: TtfbMicros::new(store.ttfb_micros_total()),
+            ttfb_count: TimingMeasurementCount::new(store.ttfb_count()),
+            send_micros_total: SendMicros::new(store.send_micros_total()),
+            recv_micros_total: RecvMicros::new(store.recv_micros_total()),
+            connection_failures: FailureCount::new(store.connection_failures()),
             health_status: self.health_status.load(Ordering::Relaxed).into(),
         }
     }
@@ -260,36 +256,40 @@ impl MetricsCollector {
 
     #[inline]
     pub fn record_command(&self, backend_id: BackendId) {
+        self.with_backend_store(backend_id, BackendStore::record_command);
+    }
+
+    #[inline]
+    pub fn record_commands(&self, backend_id: BackendId, count: u64) {
+        if count == 0 {
+            return;
+        }
         self.with_backend_store(backend_id, |store| {
-            store.total_commands.fetch_add(1, Ordering::Relaxed);
+            store.record_commands(count);
         });
     }
 
     #[inline]
     pub fn record_connection_failure(&self, backend_id: BackendId) {
-        self.with_backend_store(backend_id, |store| {
-            store.connection_failures.fetch_add(1, Ordering::Relaxed);
-        });
+        self.with_backend_store(backend_id, BackendStore::record_connection_failure);
     }
 
     #[inline]
     pub fn record_error(&self, backend_id: BackendId) {
-        self.with_backend_store(backend_id, |store| {
-            store.errors.fetch_add(1, Ordering::Relaxed);
-        });
+        self.with_backend_store(backend_id, BackendStore::record_error);
     }
 
     #[inline]
     pub fn record_client_to_backend_bytes_for(&self, backend_id: BackendId, bytes: u64) {
         self.with_backend_store(backend_id, |store| {
-            store.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
+            store.record_bytes_sent(bytes);
         });
     }
 
     #[inline]
     pub fn record_backend_to_client_bytes_for(&self, backend_id: BackendId, bytes: u64) {
         self.with_backend_store(backend_id, |store| {
-            store.bytes_received.fetch_add(bytes, Ordering::Relaxed);
+            store.record_bytes_received(bytes);
         });
     }
 
@@ -330,12 +330,7 @@ impl MetricsCollector {
             return;
         }
         self.with_backend_store(backend_id, |store| {
-            if sent > 0 {
-                store.bytes_sent.fetch_add(sent, Ordering::Relaxed);
-            }
-            if received > 0 {
-                store.bytes_received.fetch_add(received, Ordering::Relaxed);
-            }
+            store.record_transfer_bytes(sent, received);
         });
     }
 
@@ -361,13 +356,7 @@ impl MetricsCollector {
         let sent = client_to_backend.peek();
         let received = backend_to_client.peek();
         self.with_backend_store(backend_id, |store| {
-            store.total_commands.fetch_add(1, Ordering::Relaxed);
-            if sent > 0 {
-                store.bytes_sent.fetch_add(sent, Ordering::Relaxed);
-            }
-            if received > 0 {
-                store.bytes_received.fetch_add(received, Ordering::Relaxed);
-            }
+            store.record_command_execution(sent, received);
         });
 
         // Mark global bytes as recorded (type-state transition)
@@ -386,35 +375,35 @@ impl MetricsCollector {
 
     #[inline]
     pub fn record_error_4xx(&self, backend_id: BackendId) {
-        self.with_backend_store(backend_id, |store| {
-            store.errors_4xx.fetch_add(1, Ordering::Relaxed);
-            store.errors.fetch_add(1, Ordering::Relaxed);
-        });
+        self.with_backend_store(backend_id, BackendStore::record_error_4xx);
     }
 
     #[inline]
     pub fn record_error_5xx(&self, backend_id: BackendId) {
-        self.with_backend_store(backend_id, |store| {
-            store.errors_5xx.fetch_add(1, Ordering::Relaxed);
-            store.errors.fetch_add(1, Ordering::Relaxed);
-        });
+        self.with_backend_store(backend_id, BackendStore::record_error_5xx);
     }
 
     #[inline]
     pub fn record_article(&self, backend_id: BackendId, bytes: u64) {
         self.with_backend_store(backend_id, |store| {
-            store
-                .article_bytes_total
-                .fetch_add(bytes, Ordering::Relaxed);
-            store.article_count.fetch_add(1, Ordering::Relaxed);
+            store.record_article(bytes);
+        });
+    }
+
+    #[inline]
+    pub fn record_articles(&self, backend_id: BackendId, count: u64, total_bytes: u64) {
+        if count == 0 && total_bytes == 0 {
+            return;
+        }
+        self.with_backend_store(backend_id, |store| {
+            store.record_articles(count, total_bytes);
         });
     }
 
     #[inline]
     pub fn record_ttfb_micros(&self, backend_id: BackendId, micros: u64) {
         self.with_backend_store(backend_id, |store| {
-            store.ttfb_micros_total.fetch_add(micros, Ordering::Relaxed);
-            store.ttfb_count.fetch_add(1, Ordering::Relaxed);
+            store.record_ttfb_micros(micros);
         });
     }
 
@@ -426,12 +415,7 @@ impl MetricsCollector {
         recv_micros: u64,
     ) {
         self.with_backend_store(backend_id, |store| {
-            store
-                .send_micros_total
-                .fetch_add(send_micros, Ordering::Relaxed);
-            store
-                .recv_micros_total
-                .fetch_add(recv_micros, Ordering::Relaxed);
+            store.record_send_recv_micros(send_micros, recv_micros);
         });
     }
 
@@ -487,32 +471,19 @@ impl MetricsCollector {
     /// existing sequential path and are not counted).
     #[inline]
     pub fn record_pipeline_batch(&self, batch_size: u64) {
-        self.inner
-            .store
-            .pipeline_batches
-            .fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .store
-            .pipeline_commands
-            .fetch_add(batch_size, Ordering::Relaxed);
+        self.inner.store.record_pipeline_batch(batch_size);
     }
 
     /// Record a request being enqueued to a pipeline queue
     #[inline]
     pub fn record_pipeline_enqueue(&self) {
-        self.inner
-            .store
-            .pipeline_requests_queued
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.store.record_pipeline_enqueue();
     }
 
     /// Record a request being completed via pipeline
     #[inline]
     pub fn record_pipeline_complete(&self) {
-        self.inner
-            .store
-            .pipeline_requests_completed
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.store.record_pipeline_complete();
     }
 
     // Snapshot creation (pure functional transformations)
@@ -601,23 +572,13 @@ impl MetricsCollector {
             cache_size_bytes,
             cache_hit_rate,
             disk_cache,
-            pipeline_batches: PipelineBatches::new(
-                self.inner.store.pipeline_batches.load(Ordering::Relaxed),
-            ),
-            pipeline_commands: PipelineCommands::new(
-                self.inner.store.pipeline_commands.load(Ordering::Relaxed),
-            ),
+            pipeline_batches: PipelineBatches::new(self.inner.store.pipeline_batches()),
+            pipeline_commands: PipelineCommands::new(self.inner.store.pipeline_commands()),
             pipeline_requests_queued: PipelineRequestsQueued::new(
-                self.inner
-                    .store
-                    .pipeline_requests_queued
-                    .load(Ordering::Relaxed),
+                self.inner.store.pipeline_requests_queued(),
             ),
             pipeline_requests_completed: PipelineRequestsCompleted::new(
-                self.inner
-                    .store
-                    .pipeline_requests_completed
-                    .load(Ordering::Relaxed),
+                self.inner.store.pipeline_requests_completed(),
             ),
         }
     }
@@ -650,10 +611,11 @@ mod tests {
     fn test_backend_metrics_to_backend_stats() {
         let metrics = BackendMetrics::default();
         let store = BackendStore::default();
-        store.total_commands.store(42, Ordering::Relaxed);
-        store.bytes_sent.store(1024, Ordering::Relaxed);
-        store.bytes_received.store(2048, Ordering::Relaxed);
-        store.errors.store(3, Ordering::Relaxed);
+        store.record_commands(42);
+        store.record_transfer_bytes(1024, 2048);
+        for _ in 0..3 {
+            store.record_error();
+        }
 
         let stats = metrics.to_backend_stats(BackendId::from_index(5), &store);
 
@@ -669,20 +631,20 @@ mod tests {
         let metrics = UserMetrics::new("testuser".to_string());
         assert_eq!(metrics.username, "testuser");
         assert_eq!(metrics.total_connections.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.bytes_sent.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.bytes_received.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.total_commands.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.errors.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.bytes_sent(), 0);
+        assert_eq!(metrics.bytes_received(), 0);
+        assert_eq!(metrics.total_commands(), 0);
+        assert_eq!(metrics.errors(), 0);
     }
 
     #[test]
     fn test_user_metrics_to_user_stats() {
         let metrics = UserMetrics::new("alice".to_string());
         metrics.total_connections.store(3, Ordering::Relaxed);
-        metrics.bytes_sent.store(5000, Ordering::Relaxed);
-        metrics.bytes_received.store(10000, Ordering::Relaxed);
-        metrics.total_commands.store(100, Ordering::Relaxed);
-        metrics.errors.store(2, Ordering::Relaxed);
+        metrics.record_bytes_transferred(5000, 10000);
+        metrics.record_commands(100);
+        metrics.record_error();
+        metrics.record_error();
 
         let stats = metrics.to_user_stats();
         assert_eq!(stats.username, "alice");
@@ -874,12 +836,8 @@ mod tests {
 
         // Create initial store and save it
         let initial_store = MetricsStore::new(2);
-        initial_store.backend_stores[0]
-            .total_commands
-            .store(100, Ordering::Relaxed);
-        initial_store.backend_stores[1]
-            .total_commands
-            .store(200, Ordering::Relaxed);
+        initial_store.backend_stores[0].record_commands(100);
+        initial_store.backend_stores[1].record_commands(200);
         initial_store.save(&stats_path, &server_names).unwrap();
 
         // Load the store
@@ -916,16 +874,12 @@ mod tests {
             .unwrap()
             .expect("Should load store");
         assert_eq!(
-            final_store.backend_stores[0]
-                .total_commands
-                .load(Ordering::Relaxed),
+            final_store.backend_stores[0].total_commands(),
             102,
             "Backend 0 should have 102 persisted"
         );
         assert_eq!(
-            final_store.backend_stores[1]
-                .total_commands
-                .load(Ordering::Relaxed),
+            final_store.backend_stores[1].total_commands(),
             201,
             "Backend 1 should have 201 persisted"
         );
@@ -1116,5 +1070,65 @@ mod tests {
         assert_eq!(alice.total_commands.get(), 2000);
         assert_eq!(alice.bytes_sent.as_u64(), 2000 * 16);
         assert_eq!(alice.bytes_received.as_u64(), 2000 * 64);
+    }
+
+    #[test]
+    fn test_batched_collector_updates_across_threads() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let collector = Arc::new(MetricsCollector::new(1));
+        let backend_id = BackendId::from_index(0);
+        let threads = 8usize;
+        let iters = 100u64;
+
+        let handles = (0..threads)
+            .map(|_| {
+                let collector = Arc::clone(&collector);
+                thread::spawn(move || {
+                    for _ in 0..iters {
+                        collector.record_commands(backend_id, 4);
+                        collector.record_commands(backend_id, 0);
+                        collector.record_articles(backend_id, 3, 900);
+                        collector.record_articles(backend_id, 0, 0);
+                        collector.record_backend_transfer_bytes(backend_id, 40, 900);
+                        collector.user_bytes_transferred(Some("batcher"), 40, 900);
+                        collector.record_pipeline_batch(4);
+                        collector.record_pipeline_enqueue();
+                        collector.record_pipeline_complete();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let total = threads as u64 * iters;
+        let snapshot = collector.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].total_commands.get(), total * 4);
+        assert_eq!(snapshot.backend_stats[0].article_count.get(), total * 3);
+        assert_eq!(
+            snapshot.backend_stats[0].article_bytes_total.get(),
+            total * 900
+        );
+        assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), total * 40);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            total * 900
+        );
+        assert_eq!(snapshot.pipeline_batches.get(), total);
+        assert_eq!(snapshot.pipeline_commands.get(), total * 4);
+        assert_eq!(snapshot.pipeline_requests_queued.get(), total);
+        assert_eq!(snapshot.pipeline_requests_completed.get(), total);
+
+        let batcher = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == "batcher")
+            .expect("batcher user stats present");
+        assert_eq!(batcher.bytes_sent.as_u64(), total * 40);
+        assert_eq!(batcher.bytes_received.as_u64(), total * 900);
     }
 }

@@ -25,6 +25,26 @@ static SAVE_LOCK: Mutex<()> = Mutex::new(());
 /// so they cannot clobber each other before the final atomic rename.
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_RETAINED_USER_METRICS: usize = 1024;
+const METRICS_COUNTER_STRIPES: usize = 32;
+static NEXT_METRICS_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_METRICS_STRIPE: usize =
+        NEXT_METRICS_STRIPE.fetch_add(1, Ordering::Relaxed) % METRICS_COUNTER_STRIPES;
+}
+
+#[inline]
+fn current_stripe() -> usize {
+    THREAD_METRICS_STRIPE.with(|&stripe| stripe)
+}
+
+fn alloc_stripes<T: Default, const N: usize>() -> Box<[T; N]> {
+    let mut vec = Vec::with_capacity(N);
+    vec.resize_with(N, T::default);
+    vec.into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("stripe vector length matches constant N"))
+}
 
 // ============================================================================
 // Serializable Format Types
@@ -92,102 +112,366 @@ pub(crate) struct PersistedPipeline {
 // BackendStore - Persistable per-backend atomics
 // ============================================================================
 
-/// Persistable backend metrics storage (atomic counters only)
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct BackendCounterStripe {
+    total_commands: AtomicU64,
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
+    errors: AtomicU64,
+    errors_4xx: AtomicU64,
+    errors_5xx: AtomicU64,
+    article_bytes_total: AtomicU64,
+    article_count: AtomicU64,
+    ttfb_micros_total: AtomicU64,
+    ttfb_count: AtomicU64,
+    send_micros_total: AtomicU64,
+    recv_micros_total: AtomicU64,
+    connection_failures: AtomicU64,
+}
+
+impl BackendCounterStripe {
+    fn clear(&self) {
+        self.total_commands.store(0, Ordering::Relaxed);
+        self.bytes_sent.store(0, Ordering::Relaxed);
+        self.bytes_received.store(0, Ordering::Relaxed);
+        self.errors.store(0, Ordering::Relaxed);
+        self.errors_4xx.store(0, Ordering::Relaxed);
+        self.errors_5xx.store(0, Ordering::Relaxed);
+        self.article_bytes_total.store(0, Ordering::Relaxed);
+        self.article_count.store(0, Ordering::Relaxed);
+        self.ttfb_micros_total.store(0, Ordering::Relaxed);
+        self.ttfb_count.store(0, Ordering::Relaxed);
+        self.send_micros_total.store(0, Ordering::Relaxed);
+        self.recv_micros_total.store(0, Ordering::Relaxed);
+        self.connection_failures.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Persistable backend metrics storage (striped atomic counters)
 ///
 /// This struct contains only cumulative counters that should survive restarts.
 /// Live gauges (`active_connections`, `health_status`) are kept separately on `BackendMetrics`.
-#[repr(align(64))]
 #[derive(Debug)]
 pub struct BackendStore {
-    pub total_commands: AtomicU64,
-    pub bytes_sent: AtomicU64,
-    pub bytes_received: AtomicU64,
-    pub errors: AtomicU64,
-    pub errors_4xx: AtomicU64,
-    pub errors_5xx: AtomicU64,
-    pub article_bytes_total: AtomicU64,
-    pub article_count: AtomicU64,
-    pub ttfb_micros_total: AtomicU64,
-    pub ttfb_count: AtomicU64,
-    pub send_micros_total: AtomicU64,
-    pub recv_micros_total: AtomicU64,
-    pub connection_failures: AtomicU64,
+    stripes: Box<[BackendCounterStripe; METRICS_COUNTER_STRIPES]>,
 }
 
 impl Default for BackendStore {
     fn default() -> Self {
         Self {
-            total_commands: AtomicU64::new(0),
-            bytes_sent: AtomicU64::new(0),
-            bytes_received: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            errors_4xx: AtomicU64::new(0),
-            errors_5xx: AtomicU64::new(0),
-            article_bytes_total: AtomicU64::new(0),
-            article_count: AtomicU64::new(0),
-            ttfb_micros_total: AtomicU64::new(0),
-            ttfb_count: AtomicU64::new(0),
-            send_micros_total: AtomicU64::new(0),
-            recv_micros_total: AtomicU64::new(0),
-            connection_failures: AtomicU64::new(0),
+            stripes: alloc_stripes(),
         }
     }
 }
 
 impl BackendStore {
+    #[inline]
+    fn current(&self) -> &BackendCounterStripe {
+        &self.stripes[current_stripe()]
+    }
+
+    #[inline]
+    fn sum_field(&self, field: impl Fn(&BackendCounterStripe) -> &AtomicU64) -> u64 {
+        self.stripes
+            .iter()
+            .map(|stripe| field(stripe).load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[inline]
+    pub fn record_command(&self) {
+        self.record_commands(1);
+    }
+
+    #[inline]
+    pub fn record_commands(&self, count: u64) {
+        if count > 0 {
+            self.current()
+                .total_commands
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_bytes_sent(&self, bytes: u64) {
+        if bytes > 0 {
+            self.current()
+                .bytes_sent
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_bytes_received(&self, bytes: u64) {
+        if bytes > 0 {
+            self.current()
+                .bytes_received
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_transfer_bytes(&self, sent: u64, received: u64) {
+        if sent == 0 && received == 0 {
+            return;
+        }
+        let stripe = self.current();
+        if sent > 0 {
+            stripe.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+        if received > 0 {
+            stripe.bytes_received.fetch_add(received, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_command_execution(&self, sent: u64, received: u64) {
+        let stripe = self.current();
+        stripe.total_commands.fetch_add(1, Ordering::Relaxed);
+        if sent > 0 {
+            stripe.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+        if received > 0 {
+            stripe.bytes_received.fetch_add(received, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_article(&self, bytes: u64) {
+        self.record_articles(1, bytes);
+    }
+
+    #[inline]
+    pub fn record_articles(&self, count: u64, total_bytes: u64) {
+        if count == 0 && total_bytes == 0 {
+            return;
+        }
+        let stripe = self.current();
+        if total_bytes > 0 {
+            stripe
+                .article_bytes_total
+                .fetch_add(total_bytes, Ordering::Relaxed);
+        }
+        if count > 0 {
+            stripe.article_count.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_ttfb_micros(&self, micros: u64) {
+        let stripe = self.current();
+        stripe
+            .ttfb_micros_total
+            .fetch_add(micros, Ordering::Relaxed);
+        stripe.ttfb_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_send_recv_micros(&self, send_micros: u64, recv_micros: u64) {
+        let stripe = self.current();
+        stripe
+            .send_micros_total
+            .fetch_add(send_micros, Ordering::Relaxed);
+        stripe
+            .recv_micros_total
+            .fetch_add(recv_micros, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_timing(&self, ttfb_micros: u64, send_micros: u64, recv_micros: u64) {
+        let stripe = self.current();
+        stripe
+            .ttfb_micros_total
+            .fetch_add(ttfb_micros, Ordering::Relaxed);
+        stripe.ttfb_count.fetch_add(1, Ordering::Relaxed);
+        stripe
+            .send_micros_total
+            .fetch_add(send_micros, Ordering::Relaxed);
+        stripe
+            .recv_micros_total
+            .fetch_add(recv_micros, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_error(&self) {
+        self.current().errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_error_4xx(&self) {
+        let stripe = self.current();
+        stripe.errors_4xx.fetch_add(1, Ordering::Relaxed);
+        stripe.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_error_5xx(&self) {
+        let stripe = self.current();
+        stripe.errors_5xx.fetch_add(1, Ordering::Relaxed);
+        stripe.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_connection_failure(&self) {
+        self.current()
+            .connection_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn total_commands(&self) -> u64 {
+        self.sum_field(|s| &s.total_commands)
+    }
+
+    #[must_use]
+    pub fn bytes_sent(&self) -> u64 {
+        self.sum_field(|s| &s.bytes_sent)
+    }
+
+    #[must_use]
+    pub fn bytes_received(&self) -> u64 {
+        self.sum_field(|s| &s.bytes_received)
+    }
+
+    #[must_use]
+    pub fn errors(&self) -> u64 {
+        self.sum_field(|s| &s.errors)
+    }
+
+    #[must_use]
+    pub fn errors_4xx(&self) -> u64 {
+        self.sum_field(|s| &s.errors_4xx)
+    }
+
+    #[must_use]
+    pub fn errors_5xx(&self) -> u64 {
+        self.sum_field(|s| &s.errors_5xx)
+    }
+
+    #[must_use]
+    pub fn article_bytes_total(&self) -> u64 {
+        self.sum_field(|s| &s.article_bytes_total)
+    }
+
+    #[must_use]
+    pub fn article_count(&self) -> u64 {
+        self.sum_field(|s| &s.article_count)
+    }
+
+    #[must_use]
+    pub fn ttfb_micros_total(&self) -> u64 {
+        self.sum_field(|s| &s.ttfb_micros_total)
+    }
+
+    #[must_use]
+    pub fn ttfb_count(&self) -> u64 {
+        self.sum_field(|s| &s.ttfb_count)
+    }
+
+    #[must_use]
+    pub fn send_micros_total(&self) -> u64 {
+        self.sum_field(|s| &s.send_micros_total)
+    }
+
+    #[must_use]
+    pub fn recv_micros_total(&self) -> u64 {
+        self.sum_field(|s| &s.recv_micros_total)
+    }
+
+    #[must_use]
+    pub fn connection_failures(&self) -> u64 {
+        self.sum_field(|s| &s.connection_failures)
+    }
+
     /// Convert to serializable format (reads atomics with Relaxed ordering)
     pub(crate) fn to_persisted(&self, name: &str) -> PersistedBackend {
         PersistedBackend {
             name: name.to_string(),
-            total_commands: self.total_commands.load(Ordering::Relaxed),
-            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
-            bytes_received: self.bytes_received.load(Ordering::Relaxed),
-            errors: self.errors.load(Ordering::Relaxed),
-            errors_4xx: self.errors_4xx.load(Ordering::Relaxed),
-            errors_5xx: self.errors_5xx.load(Ordering::Relaxed),
-            article_bytes_total: self.article_bytes_total.load(Ordering::Relaxed),
-            article_count: self.article_count.load(Ordering::Relaxed),
-            ttfb_micros_total: self.ttfb_micros_total.load(Ordering::Relaxed),
-            ttfb_count: self.ttfb_count.load(Ordering::Relaxed),
-            send_micros_total: self.send_micros_total.load(Ordering::Relaxed),
-            recv_micros_total: self.recv_micros_total.load(Ordering::Relaxed),
-            connection_failures: self.connection_failures.load(Ordering::Relaxed),
+            total_commands: self.total_commands(),
+            bytes_sent: self.bytes_sent(),
+            bytes_received: self.bytes_received(),
+            errors: self.errors(),
+            errors_4xx: self.errors_4xx(),
+            errors_5xx: self.errors_5xx(),
+            article_bytes_total: self.article_bytes_total(),
+            article_count: self.article_count(),
+            ttfb_micros_total: self.ttfb_micros_total(),
+            ttfb_count: self.ttfb_count(),
+            send_micros_total: self.send_micros_total(),
+            recv_micros_total: self.recv_micros_total(),
+            connection_failures: self.connection_failures(),
         }
     }
 
     /// Restore from serializable format (writes atomics with Relaxed ordering)
     pub(crate) fn restore_from(&self, persisted: &PersistedBackend) {
-        self.total_commands
+        let primary = &self.stripes[0];
+        primary
+            .total_commands
             .store(persisted.total_commands, Ordering::Relaxed);
-        self.bytes_sent
+        primary
+            .bytes_sent
             .store(persisted.bytes_sent, Ordering::Relaxed);
-        self.bytes_received
+        primary
+            .bytes_received
             .store(persisted.bytes_received, Ordering::Relaxed);
-        self.errors.store(persisted.errors, Ordering::Relaxed);
-        self.errors_4xx
+        primary.errors.store(persisted.errors, Ordering::Relaxed);
+        primary
+            .errors_4xx
             .store(persisted.errors_4xx, Ordering::Relaxed);
-        self.errors_5xx
+        primary
+            .errors_5xx
             .store(persisted.errors_5xx, Ordering::Relaxed);
-        self.article_bytes_total
+        primary
+            .article_bytes_total
             .store(persisted.article_bytes_total, Ordering::Relaxed);
-        self.article_count
+        primary
+            .article_count
             .store(persisted.article_count, Ordering::Relaxed);
-        self.ttfb_micros_total
+        primary
+            .ttfb_micros_total
             .store(persisted.ttfb_micros_total, Ordering::Relaxed);
-        self.ttfb_count
+        primary
+            .ttfb_count
             .store(persisted.ttfb_count, Ordering::Relaxed);
-        self.send_micros_total
+        primary
+            .send_micros_total
             .store(persisted.send_micros_total, Ordering::Relaxed);
-        self.recv_micros_total
+        primary
+            .recv_micros_total
             .store(persisted.recv_micros_total, Ordering::Relaxed);
-        self.connection_failures
+        primary
+            .connection_failures
             .store(persisted.connection_failures, Ordering::Relaxed);
+
+        for stripe in &self.stripes[1..] {
+            stripe.clear();
+        }
     }
 }
 
 // ============================================================================
 // MetricsStore - Persistable metrics storage
 // ============================================================================
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PipelineCounterStripe {
+    batches: AtomicU64,
+    commands: AtomicU64,
+    requests_queued: AtomicU64,
+    requests_completed: AtomicU64,
+}
+
+impl PipelineCounterStripe {
+    fn clear(&self) {
+        self.batches.store(0, Ordering::Relaxed);
+        self.commands.store(0, Ordering::Relaxed);
+        self.requests_queued.store(0, Ordering::Relaxed);
+        self.requests_completed.store(0, Ordering::Relaxed);
+    }
+}
 
 /// Persistable metrics storage
 ///
@@ -199,40 +483,67 @@ pub struct MetricsStore {
     pub backend_stores: Vec<BackendStore>,
     /// User metrics (keyed by username) - uses `DashMap` for concurrent access
     pub user_metrics: dashmap::DashMap<String, Arc<UserMetrics>>,
-    pub pipeline_batches: AtomicU64,
-    pub pipeline_commands: AtomicU64,
-    pub pipeline_requests_queued: AtomicU64,
-    pub pipeline_requests_completed: AtomicU64,
+    pipeline_stripes: Box<[PipelineCounterStripe; METRICS_COUNTER_STRIPES]>,
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct UserCounterStripe {
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
+    total_commands: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl UserCounterStripe {
+    fn clear(&self) {
+        self.bytes_sent.store(0, Ordering::Relaxed);
+        self.bytes_received.store(0, Ordering::Relaxed);
+        self.total_commands.store(0, Ordering::Relaxed);
+        self.errors.store(0, Ordering::Relaxed);
+    }
 }
 
 /// User metrics (internal storage)
 ///
-/// Counters are atomic so steady-state updates only need a shared `DashMap::get`
-/// read lock instead of an exclusive shard write lock.
-#[repr(align(64))]
-#[derive(Debug, Default)]
+/// Counters are striped and atomic so steady-state updates only need a shared
+/// `DashMap::get` read lock and touch a thread-local cache line.
+#[derive(Debug)]
 pub struct UserMetrics {
     pub username: String,
     pub active_connections: AtomicUsize, // Not persisted (live gauge)
     pub total_connections: AtomicU64,
-    pub bytes_sent: AtomicU64,
-    pub bytes_received: AtomicU64,
-    pub total_commands: AtomicU64,
-    pub errors: AtomicU64,
+    stripes: Box<[UserCounterStripe; METRICS_COUNTER_STRIPES]>,
+}
+
+impl Default for UserMetrics {
+    fn default() -> Self {
+        Self::new(String::new())
+    }
 }
 
 impl UserMetrics {
     #[must_use]
-    pub const fn new(username: String) -> Self {
+    pub fn new(username: String) -> Self {
         Self {
             username,
             active_connections: AtomicUsize::new(0),
             total_connections: AtomicU64::new(0),
-            bytes_sent: AtomicU64::new(0),
-            bytes_received: AtomicU64::new(0),
-            total_commands: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
+            stripes: alloc_stripes(),
         }
+    }
+
+    #[inline]
+    fn current(&self) -> &UserCounterStripe {
+        &self.stripes[current_stripe()]
+    }
+
+    #[inline]
+    fn sum_field(&self, field: impl Fn(&UserCounterStripe) -> &AtomicU64) -> u64 {
+        self.stripes
+            .iter()
+            .map(|stripe| field(stripe).load(Ordering::Relaxed))
+            .sum()
     }
 
     #[inline]
@@ -252,32 +563,73 @@ impl UserMetrics {
 
     #[inline]
     pub fn record_bytes_sent(&self, bytes: u64) {
-        self.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
+        if bytes > 0 {
+            self.current()
+                .bytes_sent
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     #[inline]
     pub fn record_bytes_received(&self, bytes: u64) {
-        self.bytes_received.fetch_add(bytes, Ordering::Relaxed);
+        if bytes > 0 {
+            self.current()
+                .bytes_received
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     #[inline]
     pub fn record_bytes_transferred(&self, sent: u64, received: u64) {
+        if sent == 0 && received == 0 {
+            return;
+        }
+        let stripe = self.current();
         if sent > 0 {
-            self.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+            stripe.bytes_sent.fetch_add(sent, Ordering::Relaxed);
         }
         if received > 0 {
-            self.bytes_received.fetch_add(received, Ordering::Relaxed);
+            stripe.bytes_received.fetch_add(received, Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub fn record_command(&self) {
-        self.total_commands.fetch_add(1, Ordering::Relaxed);
+        self.record_commands(1);
+    }
+
+    #[inline]
+    pub fn record_commands(&self, count: u64) {
+        if count > 0 {
+            self.current()
+                .total_commands
+                .fetch_add(count, Ordering::Relaxed);
+        }
     }
 
     #[inline]
     pub fn record_error(&self) {
-        self.errors.fetch_add(1, Ordering::Relaxed);
+        self.current().errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn bytes_sent(&self) -> u64 {
+        self.sum_field(|s| &s.bytes_sent)
+    }
+
+    #[must_use]
+    pub fn bytes_received(&self) -> u64 {
+        self.sum_field(|s| &s.bytes_received)
+    }
+
+    #[must_use]
+    pub fn total_commands(&self) -> u64 {
+        self.sum_field(|s| &s.total_commands)
+    }
+
+    #[must_use]
+    pub fn errors(&self) -> u64 {
+        self.sum_field(|s| &s.errors)
     }
 
     /// Convert to `UserStats` for snapshot (used by collector)
@@ -291,10 +643,10 @@ impl UserMetrics {
             total_connections: TotalConnections::new(
                 self.total_connections.load(Ordering::Relaxed),
             ),
-            bytes_sent: BytesSent::new(self.bytes_sent.load(Ordering::Relaxed)),
-            bytes_received: BytesReceived::new(self.bytes_received.load(Ordering::Relaxed)),
-            total_commands: CommandCount::new(self.total_commands.load(Ordering::Relaxed)),
-            errors: ErrorCount::new(self.errors.load(Ordering::Relaxed)),
+            bytes_sent: BytesSent::new(self.bytes_sent()),
+            bytes_received: BytesReceived::new(self.bytes_received()),
+            total_commands: CommandCount::new(self.total_commands()),
+            errors: ErrorCount::new(self.errors()),
             bytes_sent_per_sec: BytesPerSecondRate::ZERO,
             bytes_received_per_sec: BytesPerSecondRate::ZERO,
         }
@@ -304,31 +656,36 @@ impl UserMetrics {
         PersistedUser {
             username: self.username.clone(),
             total_connections: self.total_connections.load(Ordering::Relaxed),
-            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
-            bytes_received: self.bytes_received.load(Ordering::Relaxed),
-            total_commands: self.total_commands.load(Ordering::Relaxed),
-            errors: self.errors.load(Ordering::Relaxed),
+            bytes_sent: self.bytes_sent(),
+            bytes_received: self.bytes_received(),
+            total_commands: self.total_commands(),
+            errors: self.errors(),
         }
     }
 
     fn restore_from(&self, persisted: &PersistedUser) {
         self.total_connections
             .store(persisted.total_connections, Ordering::Relaxed);
-        self.bytes_sent
+        let primary = &self.stripes[0];
+        primary
+            .bytes_sent
             .store(persisted.bytes_sent, Ordering::Relaxed);
-        self.bytes_received
+        primary
+            .bytes_received
             .store(persisted.bytes_received, Ordering::Relaxed);
-        self.total_commands
+        primary
+            .total_commands
             .store(persisted.total_commands, Ordering::Relaxed);
-        self.errors.store(persisted.errors, Ordering::Relaxed);
+        primary.errors.store(persisted.errors, Ordering::Relaxed);
+        for stripe in &self.stripes[1..] {
+            stripe.clear();
+        }
         // active_connections intentionally not restored (live gauge)
     }
 
     #[inline]
     fn total_bytes(&self) -> u64 {
-        self.bytes_sent
-            .load(Ordering::Relaxed)
-            .saturating_add(self.bytes_received.load(Ordering::Relaxed))
+        self.bytes_sent().saturating_add(self.bytes_received())
     }
 }
 
@@ -340,10 +697,78 @@ impl MetricsStore {
             total_connections: AtomicU64::new(0),
             backend_stores: (0..num_backends).map(|_| BackendStore::default()).collect(),
             user_metrics: dashmap::DashMap::new(),
-            pipeline_batches: AtomicU64::new(0),
-            pipeline_commands: AtomicU64::new(0),
-            pipeline_requests_queued: AtomicU64::new(0),
-            pipeline_requests_completed: AtomicU64::new(0),
+            pipeline_stripes: alloc_stripes(),
+        }
+    }
+
+    #[inline]
+    fn current_pipeline(&self) -> &PipelineCounterStripe {
+        &self.pipeline_stripes[current_stripe()]
+    }
+
+    #[inline]
+    fn sum_pipeline_field(&self, field: impl Fn(&PipelineCounterStripe) -> &AtomicU64) -> u64 {
+        self.pipeline_stripes
+            .iter()
+            .map(|stripe| field(stripe).load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[inline]
+    pub fn record_pipeline_batch(&self, batch_size: u64) {
+        let stripe = self.current_pipeline();
+        stripe.batches.fetch_add(1, Ordering::Relaxed);
+        stripe.commands.fetch_add(batch_size, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_pipeline_enqueue(&self) {
+        self.current_pipeline()
+            .requests_queued
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_pipeline_complete(&self) {
+        self.current_pipeline()
+            .requests_completed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn pipeline_batches(&self) -> u64 {
+        self.sum_pipeline_field(|s| &s.batches)
+    }
+
+    #[must_use]
+    pub fn pipeline_commands(&self) -> u64 {
+        self.sum_pipeline_field(|s| &s.commands)
+    }
+
+    #[must_use]
+    pub fn pipeline_requests_queued(&self) -> u64 {
+        self.sum_pipeline_field(|s| &s.requests_queued)
+    }
+
+    #[must_use]
+    pub fn pipeline_requests_completed(&self) -> u64 {
+        self.sum_pipeline_field(|s| &s.requests_completed)
+    }
+
+    fn restore_pipeline_from(&self, persisted: &PersistedPipeline) {
+        let primary = &self.pipeline_stripes[0];
+        primary.batches.store(persisted.batches, Ordering::Relaxed);
+        primary
+            .commands
+            .store(persisted.commands, Ordering::Relaxed);
+        primary
+            .requests_queued
+            .store(persisted.requests_queued, Ordering::Relaxed);
+        primary
+            .requests_completed
+            .store(persisted.requests_completed, Ordering::Relaxed);
+        for stripe in &self.pipeline_stripes[1..] {
+            stripe.clear();
         }
     }
 
@@ -392,18 +817,7 @@ impl MetricsStore {
             .store(stats_file.global.total_connections, Ordering::Relaxed);
 
         // Restore pipeline stats
-        store
-            .pipeline_batches
-            .store(stats_file.pipeline.batches, Ordering::Relaxed);
-        store
-            .pipeline_commands
-            .store(stats_file.pipeline.commands, Ordering::Relaxed);
-        store
-            .pipeline_requests_queued
-            .store(stats_file.pipeline.requests_queued, Ordering::Relaxed);
-        store
-            .pipeline_requests_completed
-            .store(stats_file.pipeline.requests_completed, Ordering::Relaxed);
+        store.restore_pipeline_from(&stats_file.pipeline);
 
         // Restore backend stats by matching names
         for persisted_backend in &stats_file.backends {
@@ -499,10 +913,10 @@ impl MetricsStore {
                 .map(|entry| entry.value().to_persisted())
                 .collect(),
             pipeline: PersistedPipeline {
-                batches: self.pipeline_batches.load(Ordering::Relaxed),
-                commands: self.pipeline_commands.load(Ordering::Relaxed),
-                requests_queued: self.pipeline_requests_queued.load(Ordering::Relaxed),
-                requests_completed: self.pipeline_requests_completed.load(Ordering::Relaxed),
+                batches: self.pipeline_batches(),
+                commands: self.pipeline_commands(),
+                requests_queued: self.pipeline_requests_queued(),
+                requests_completed: self.pipeline_requests_completed(),
             },
         };
 
@@ -574,8 +988,8 @@ impl MetricsStore {
                     user.active_connections.load(Ordering::Relaxed) > 0,
                     user.total_bytes(),
                     user.total_connections.load(Ordering::Relaxed),
-                    user.total_commands.load(Ordering::Relaxed),
-                    user.errors.load(Ordering::Relaxed),
+                    user.total_commands(),
+                    user.errors(),
                 )
             })
             .collect::<Vec<_>>();
@@ -624,9 +1038,11 @@ mod tests {
         let store = BackendStore::default();
 
         // Set some values
-        store.total_commands.store(100, Ordering::Relaxed);
-        store.bytes_sent.store(50000, Ordering::Relaxed);
-        store.errors.store(5, Ordering::Relaxed);
+        store.record_commands(100);
+        store.record_bytes_sent(50000);
+        for _ in 0..5 {
+            store.record_error();
+        }
 
         // Convert to persisted
         let persisted = store.to_persisted("test-backend");
@@ -638,16 +1054,16 @@ mod tests {
         // Restore to new store
         let new_store = BackendStore::default();
         new_store.restore_from(&persisted);
-        assert_eq!(new_store.total_commands.load(Ordering::Relaxed), 100);
-        assert_eq!(new_store.bytes_sent.load(Ordering::Relaxed), 50000);
-        assert_eq!(new_store.errors.load(Ordering::Relaxed), 5);
+        assert_eq!(new_store.total_commands(), 100);
+        assert_eq!(new_store.bytes_sent(), 50000);
+        assert_eq!(new_store.errors(), 5);
     }
 
     #[test]
     fn test_user_metrics_roundtrip() {
         let user = UserMetrics::new("alice".to_string());
         user.total_connections.store(10, Ordering::Relaxed);
-        user.bytes_sent.store(1000, Ordering::Relaxed);
+        user.record_bytes_sent(1000);
         user.active_connections.store(5, Ordering::Relaxed); // Live gauge, should not be persisted
 
         let persisted = user.to_persisted();
@@ -659,7 +1075,7 @@ mod tests {
         let new_user = UserMetrics::new("alice".to_string());
         new_user.restore_from(&persisted);
         assert_eq!(new_user.total_connections.load(Ordering::Relaxed), 10);
-        assert_eq!(new_user.bytes_sent.load(Ordering::Relaxed), 1000);
+        assert_eq!(new_user.bytes_sent(), 1000);
         assert_eq!(new_user.active_connections.load(Ordering::Relaxed), 0); // Not restored
     }
 
@@ -676,10 +1092,10 @@ mod tests {
 
         assert_eq!(user.active_connections.load(Ordering::Relaxed), 0);
         assert_eq!(user.total_connections.load(Ordering::Relaxed), 1);
-        assert_eq!(user.bytes_sent.load(Ordering::Relaxed), 150);
-        assert_eq!(user.bytes_received.load(Ordering::Relaxed), 250);
-        assert_eq!(user.total_commands.load(Ordering::Relaxed), 1);
-        assert_eq!(user.errors.load(Ordering::Relaxed), 1);
+        assert_eq!(user.bytes_sent(), 150);
+        assert_eq!(user.bytes_received(), 250);
+        assert_eq!(user.total_commands(), 1);
+        assert_eq!(user.errors(), 1);
     }
 
     #[test]
@@ -691,13 +1107,11 @@ mod tests {
         // Create and populate store
         let store = MetricsStore::new(2);
         store.total_connections.store(42, Ordering::Relaxed);
-        store.backend_stores[0]
-            .total_commands
-            .store(100, Ordering::Relaxed);
-        store.backend_stores[1]
-            .total_commands
-            .store(200, Ordering::Relaxed);
-        store.pipeline_batches.store(10, Ordering::Relaxed);
+        store.backend_stores[0].record_commands(100);
+        store.backend_stores[1].record_commands(200);
+        for _ in 0..10 {
+            store.record_pipeline_batch(2);
+        }
 
         let user = UserMetrics::new("bob".to_string());
         user.total_connections.store(5, Ordering::Relaxed);
@@ -713,19 +1127,10 @@ mod tests {
 
         // Verify
         assert_eq!(loaded.total_connections.load(Ordering::Relaxed), 42);
-        assert_eq!(
-            loaded.backend_stores[0]
-                .total_commands
-                .load(Ordering::Relaxed),
-            100
-        );
-        assert_eq!(
-            loaded.backend_stores[1]
-                .total_commands
-                .load(Ordering::Relaxed),
-            200
-        );
-        assert_eq!(loaded.pipeline_batches.load(Ordering::Relaxed), 10);
+        assert_eq!(loaded.backend_stores[0].total_commands(), 100);
+        assert_eq!(loaded.backend_stores[1].total_commands(), 200);
+        assert_eq!(loaded.pipeline_batches(), 10);
+        assert_eq!(loaded.pipeline_commands(), 20);
 
         let bob = loaded.user_metrics.get("bob").unwrap();
         assert_eq!(bob.total_connections.load(Ordering::Relaxed), 5);
@@ -738,25 +1143,25 @@ mod tests {
 
         let active = UserMetrics::new("active".to_string());
         active.active_connections.store(1, Ordering::Relaxed);
-        active.bytes_sent.store(1, Ordering::Relaxed);
+        active.record_bytes_sent(1);
         store
             .user_metrics
             .insert("active".to_string(), Arc::new(active));
 
         let heavy = UserMetrics::new("heavy".to_string());
-        heavy.bytes_sent.store(10_000, Ordering::Relaxed);
+        heavy.record_bytes_sent(10_000);
         store
             .user_metrics
             .insert("heavy".to_string(), Arc::new(heavy));
 
         let medium = UserMetrics::new("medium".to_string());
-        medium.bytes_sent.store(5_000, Ordering::Relaxed);
+        medium.record_bytes_sent(5_000);
         store
             .user_metrics
             .insert("medium".to_string(), Arc::new(medium));
 
         let light = UserMetrics::new("light".to_string());
-        light.bytes_sent.store(100, Ordering::Relaxed);
+        light.record_bytes_sent(100);
         store
             .user_metrics
             .insert("light".to_string(), Arc::new(light));
@@ -785,7 +1190,7 @@ mod tests {
 
         for i in 0..(MAX_RETAINED_USER_METRICS + 16) {
             let user = UserMetrics::new(format!("user-{i:04}"));
-            user.bytes_sent.store(i as u64, Ordering::Relaxed);
+            user.record_bytes_sent(i as u64);
             store
                 .user_metrics
                 .insert(user.username.clone(), Arc::new(user));
@@ -860,15 +1265,9 @@ mod tests {
             "backend3".to_string(),
         ];
         let store = MetricsStore::new(3);
-        store.backend_stores[0]
-            .total_commands
-            .store(100, Ordering::Relaxed);
-        store.backend_stores[1]
-            .total_commands
-            .store(200, Ordering::Relaxed);
-        store.backend_stores[2]
-            .total_commands
-            .store(300, Ordering::Relaxed);
+        store.backend_stores[0].record_commands(100);
+        store.backend_stores[1].record_commands(200);
+        store.backend_stores[2].record_commands(300);
         store.save(&stats_path, &orig_names).unwrap();
 
         // New config: backend3, backend1 (backend2 removed, reordered)
@@ -878,19 +1277,9 @@ mod tests {
             .expect("Should load");
 
         // backend3 is now at index 0 (was index 2)
-        assert_eq!(
-            loaded.backend_stores[0]
-                .total_commands
-                .load(Ordering::Relaxed),
-            300
-        );
+        assert_eq!(loaded.backend_stores[0].total_commands(), 300);
         // backend1 is now at index 1 (was index 0)
-        assert_eq!(
-            loaded.backend_stores[1]
-                .total_commands
-                .load(Ordering::Relaxed),
-            100
-        );
+        assert_eq!(loaded.backend_stores[1].total_commands(), 100);
     }
 
     #[test]
@@ -924,12 +1313,8 @@ mod tests {
         // Save with backend1, backend2
         let orig_names = vec!["backend1".to_string(), "backend2".to_string()];
         let store = MetricsStore::new(2);
-        store.backend_stores[0]
-            .total_commands
-            .store(100, Ordering::Relaxed);
-        store.backend_stores[1]
-            .total_commands
-            .store(200, Ordering::Relaxed);
+        store.backend_stores[0].record_commands(100);
+        store.backend_stores[1].record_commands(200);
         store.save(&stats_path, &orig_names).unwrap();
 
         // Load with completely different backends
@@ -939,18 +1324,8 @@ mod tests {
             .expect("Should load");
 
         // New backends should have zero stats (no name match)
-        assert_eq!(
-            loaded.backend_stores[0]
-                .total_commands
-                .load(Ordering::Relaxed),
-            0
-        );
-        assert_eq!(
-            loaded.backend_stores[1]
-                .total_commands
-                .load(Ordering::Relaxed),
-            0
-        );
+        assert_eq!(loaded.backend_stores[0].total_commands(), 0);
+        assert_eq!(loaded.backend_stores[1].total_commands(), 0);
     }
 
     #[test]
@@ -967,5 +1342,221 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("out of bounds"), "error was: {err}");
+    }
+
+    #[test]
+    fn test_backend_store_striped_concurrent_updates_and_restore() {
+        let store = Arc::new(BackendStore::default());
+        let threads = 16usize;
+        let iters = 100u64;
+
+        let handles = (0..threads)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    for _ in 0..iters {
+                        store.record_commands(3);
+                        store.record_transfer_bytes(10, 20);
+                        store.record_articles(2, 500);
+                        store.record_timing(100, 20, 30);
+                        store.record_error_4xx();
+                        store.record_error_5xx();
+                        store.record_connection_failure();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let active_stripes = store
+            .stripes
+            .iter()
+            .filter(|stripe| stripe.total_commands.load(Ordering::Relaxed) > 0)
+            .count();
+        assert!(
+            active_stripes > 1,
+            "expected multiple OS threads to hit distinct stripes, got {active_stripes}"
+        );
+
+        let t = threads as u64;
+        assert_eq!(store.total_commands(), t * iters * 3);
+        assert_eq!(store.bytes_sent(), t * iters * 10);
+        assert_eq!(store.bytes_received(), t * iters * 20);
+        assert_eq!(store.article_count(), t * iters * 2);
+        assert_eq!(store.article_bytes_total(), t * iters * 500);
+        assert_eq!(store.ttfb_micros_total(), t * iters * 100);
+        assert_eq!(store.ttfb_count(), t * iters);
+        assert_eq!(store.send_micros_total(), t * iters * 20);
+        assert_eq!(store.recv_micros_total(), t * iters * 30);
+        assert_eq!(store.errors_4xx(), t * iters);
+        assert_eq!(store.errors_5xx(), t * iters);
+        assert_eq!(store.errors(), t * iters * 2);
+        assert_eq!(store.connection_failures(), t * iters);
+
+        let persisted = store.to_persisted("striped-backend");
+        assert_eq!(persisted.total_commands, t * iters * 3);
+        assert_eq!(persisted.article_bytes_total, t * iters * 500);
+
+        // Restoring into the already-populated store must zero stripes[1..].
+        let replacement = PersistedBackend {
+            name: "striped-backend".to_string(),
+            total_commands: 7,
+            bytes_sent: 11,
+            bytes_received: 13,
+            errors: 2,
+            errors_4xx: 1,
+            errors_5xx: 1,
+            article_bytes_total: 99,
+            article_count: 3,
+            ttfb_micros_total: 40,
+            ttfb_count: 4,
+            send_micros_total: 5,
+            recv_micros_total: 6,
+            connection_failures: 1,
+        };
+        store.restore_from(&replacement);
+        assert_eq!(store.total_commands(), 7);
+        assert_eq!(store.bytes_sent(), 11);
+        assert_eq!(store.bytes_received(), 13);
+        assert_eq!(store.errors(), 2);
+        assert_eq!(store.errors_4xx(), 1);
+        assert_eq!(store.errors_5xx(), 1);
+        assert_eq!(store.article_bytes_total(), 99);
+        assert_eq!(store.article_count(), 3);
+        assert_eq!(store.ttfb_micros_total(), 40);
+        assert_eq!(store.ttfb_count(), 4);
+        assert_eq!(store.send_micros_total(), 5);
+        assert_eq!(store.recv_micros_total(), 6);
+        assert_eq!(store.connection_failures(), 1);
+        assert!(
+            store.stripes[1..]
+                .iter()
+                .all(|s| s.total_commands.load(Ordering::Relaxed) == 0)
+        );
+    }
+
+    #[test]
+    fn test_user_metrics_striped_concurrent_updates_and_restore() {
+        let user = Arc::new(UserMetrics::new("striped-user".to_string()));
+        let threads = 16usize;
+        let iters = 100u64;
+
+        let handles = (0..threads)
+            .map(|_| {
+                let user = Arc::clone(&user);
+                std::thread::spawn(move || {
+                    for _ in 0..iters {
+                        user.record_commands(4);
+                        user.record_bytes_transferred(15, 25);
+                        user.record_error();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let active_stripes = user
+            .stripes
+            .iter()
+            .filter(|stripe| stripe.total_commands.load(Ordering::Relaxed) > 0)
+            .count();
+        assert!(
+            active_stripes > 1,
+            "expected multiple OS threads to hit distinct user stripes, got {active_stripes}"
+        );
+
+        let t = threads as u64;
+        assert_eq!(user.total_commands(), t * iters * 4);
+        assert_eq!(user.bytes_sent(), t * iters * 15);
+        assert_eq!(user.bytes_received(), t * iters * 25);
+        assert_eq!(user.errors(), t * iters);
+        assert_eq!(user.total_bytes(), t * iters * 40);
+
+        let stats = user.to_user_stats();
+        assert_eq!(stats.total_commands.get(), t * iters * 4);
+        assert_eq!(stats.bytes_sent.as_u64(), t * iters * 15);
+        assert_eq!(stats.bytes_received.as_u64(), t * iters * 25);
+        assert_eq!(stats.errors.get(), t * iters);
+
+        let persisted = PersistedUser {
+            username: "striped-user".to_string(),
+            total_connections: 2,
+            bytes_sent: 10,
+            bytes_received: 20,
+            total_commands: 3,
+            errors: 1,
+        };
+        user.restore_from(&persisted);
+        assert_eq!(user.bytes_sent(), 10);
+        assert_eq!(user.bytes_received(), 20);
+        assert_eq!(user.total_commands(), 3);
+        assert_eq!(user.errors(), 1);
+        assert!(
+            user.stripes[1..]
+                .iter()
+                .all(|s| s.total_commands.load(Ordering::Relaxed) == 0)
+        );
+    }
+
+    #[test]
+    fn test_metrics_store_pipeline_striped_concurrent_updates_and_restore() {
+        let store = Arc::new(MetricsStore::new(1));
+        let threads = 16usize;
+        let iters = 50u64;
+
+        let handles = (0..threads)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    for _ in 0..iters {
+                        store.record_pipeline_batch(5);
+                        store.record_pipeline_enqueue();
+                        store.record_pipeline_complete();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let active_stripes = store
+            .pipeline_stripes
+            .iter()
+            .filter(|stripe| stripe.batches.load(Ordering::Relaxed) > 0)
+            .count();
+        assert!(
+            active_stripes > 1,
+            "expected multiple OS threads to hit distinct pipeline stripes, got {active_stripes}"
+        );
+
+        let t = threads as u64;
+        assert_eq!(store.pipeline_batches(), t * iters);
+        assert_eq!(store.pipeline_commands(), t * iters * 5);
+        assert_eq!(store.pipeline_requests_queued(), t * iters);
+        assert_eq!(store.pipeline_requests_completed(), t * iters);
+
+        store.restore_pipeline_from(&PersistedPipeline {
+            batches: 2,
+            commands: 9,
+            requests_queued: 4,
+            requests_completed: 3,
+        });
+        assert_eq!(store.pipeline_batches(), 2);
+        assert_eq!(store.pipeline_commands(), 9);
+        assert_eq!(store.pipeline_requests_queued(), 4);
+        assert_eq!(store.pipeline_requests_completed(), 3);
+        assert!(
+            store.pipeline_stripes[1..]
+                .iter()
+                .all(|s| s.batches.load(Ordering::Relaxed) == 0)
+        );
     }
 }

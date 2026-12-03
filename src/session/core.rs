@@ -370,6 +370,14 @@ impl ClientSession {
     }
 
     #[inline]
+    pub(super) fn record_user_commands(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.user_metrics().record_commands(count);
+    }
+
+    #[inline]
     pub(super) fn record_user_bytes_transferred(&self, sent: u64, received: u64) {
         if sent == 0 && received == 0 {
             return;

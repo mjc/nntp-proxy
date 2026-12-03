@@ -970,6 +970,64 @@ impl ClientSession {
         *backend_to_client_bytes = backend_to_client_bytes.add(metadata.wire_len().get());
     }
 
+    /// Record cache updates, response metadata, and batched metrics for a packed window.
+    fn record_packed_window_completions(
+        &self,
+        backend_id: BackendId,
+        batch: &mut crate::session::handlers::pipeline::RequestBatch,
+        start_index: usize,
+        responses: &[crate::session::multiline_framing::PackedWindowResponseMeta],
+        backend_to_client_bytes: &mut BackendToClientBytes,
+    ) {
+        let mut total_cmd_bytes = 0u64;
+        let mut total_resp_bytes = 0u64;
+        let mut article_count = 0u64;
+        let mut total_article_bytes = 0u64;
+
+        for (offset, meta) in responses.iter().enumerate() {
+            let request = batch.request_mut(start_index + offset);
+            let article_request = crate::command::CommandHandler::article_lookup_request(request);
+            let cache_action = determine_cache_action_for_request(
+                article_request,
+                meta.status_code,
+                self.cache.payload_policy(),
+            );
+            let params = ResponseWriteParams {
+                request,
+                article_request,
+                status_code: meta.status_code,
+            };
+            self.apply_cache_action(cache_action, params, backend_id, None);
+
+            let cmd_bytes = request.request_wire_len().as_u64();
+            let resp_bytes = meta.wire_len as u64;
+            total_cmd_bytes = total_cmd_bytes.wrapping_add(cmd_bytes);
+            total_resp_bytes = total_resp_bytes.wrapping_add(resp_bytes);
+
+            match determine_metrics_action_for_request(request, meta.status_code) {
+                MetricsAction::Error4xx => self.metrics.record_error_4xx(backend_id),
+                MetricsAction::Error5xx => self.metrics.record_error_5xx(backend_id),
+                MetricsAction::Article => {
+                    article_count += 1;
+                    total_article_bytes = total_article_bytes.wrapping_add(resp_bytes);
+                }
+                MetricsAction::None => {}
+            }
+
+            let metadata = RequestResponseMetadata::new(meta.status_code, meta.wire_len.into());
+            request.record_backend_response(backend_id, metadata);
+            *backend_to_client_bytes = backend_to_client_bytes.add(metadata.wire_len().get());
+        }
+
+        if article_count > 0 {
+            self.metrics
+                .record_articles(backend_id, article_count, total_article_bytes);
+        }
+        self.metrics
+            .record_backend_transfer_bytes(backend_id, total_cmd_bytes, total_resp_bytes);
+        self.record_user_bytes_transferred(total_cmd_bytes, total_resp_bytes);
+    }
+
     pub(super) async fn prepare_backend_attempt(
         &self,
         provider: &crate::pool::DeadpoolConnectionProvider,
@@ -1894,15 +1952,13 @@ impl ClientSession {
                 let count = packed_batch.len();
                 match packed_batch.write(client_write, in_flight).await {
                     Ok((conn, responses)) => {
-                        for (offset, meta) in responses.iter().enumerate() {
-                            self.record_already_sent_passthrough_completion(
-                                backend_id,
-                                batch.request_mut(start_index + offset),
-                                meta.status_code,
-                                meta.wire_len as u64,
-                                backend_to_client_bytes,
-                            );
-                        }
+                        self.record_packed_window_completions(
+                            backend_id,
+                            batch,
+                            start_index,
+                            &responses,
+                            backend_to_client_bytes,
+                        );
                         Ok((conn, count))
                     }
                     Err(err) => Err(match err {
@@ -4749,5 +4805,98 @@ mod tests {
                 "cleanly completed packed connection with no leftovers must be reused"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn packed_window_responses_batch_metrics_match_exact_totals() {
+        let session = test_session();
+        let (port, _accept_count) = spawn_greeting_server().await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let resp0 = b"220 0 <pack-ok-0@example.com>\r\nArticle body 0\r\n.\r\n";
+        let resp1 = b"222 0 <pack-ok-1@example.com>\r\nBody only 1\r\n.\r\n";
+        let resp2 = b"221 0 <pack-ok-2@example.com>\r\nSubject: Head 2\r\n.\r\n";
+
+        let req0 = request_context(b"ARTICLE <pack-ok-0@example.com>\r\n");
+        let req1 = request_context(b"BODY <pack-ok-1@example.com>\r\n");
+        let req2 = request_context(b"HEAD <pack-ok-2@example.com>\r\n");
+
+        let expected_cmd_bytes = (req0.request_wire_len().get()
+            + req1.request_wire_len().get()
+            + req2.request_wire_len().get()) as u64;
+        let expected_resp_bytes = (resp0.len() + resp1.len() + resp2.len()) as u64;
+
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut buf = session.buffer_pool.acquire();
+        buf.copy_from_slice(&[resp0.as_slice(), resp1.as_slice(), resp2.as_slice()].concat());
+        let len = buf.initialized();
+        conn.stream_mut()
+            .queue_pooled_pending_bytes_first(buf, 0..len)
+            .unwrap();
+
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        batch.push_for_test(req0);
+        batch.push_for_test(req1);
+        batch.push_for_test(req2);
+
+        let backend_id = BackendId::from_index(0);
+        let mut availability = crate::cache::ArticleAvailability::new();
+        let backend = ArticleBackend::from_availability(backend_id, &availability).unwrap();
+        let mut bytes = BackendToClientBytes::default();
+        let mut writer = Vec::new();
+
+        let Ok((conn, completed)) = session
+            .forward_packed_window_responses(
+                conn,
+                &mut writer,
+                PackedWindowForwardContext {
+                    backend: &backend,
+                    batch: &mut batch,
+                    start_index: 0,
+                    consecutive_sent: 3,
+                    in_flight: 3,
+                    first_availability: &mut availability,
+                    backend_to_client_bytes: &mut bytes,
+                },
+            )
+            .await
+        else {
+            panic!("packed window should forward cleanly");
+        };
+        conn.complete_success();
+
+        assert_eq!(completed, 3);
+        assert_eq!(bytes.as_u64(), expected_resp_bytes);
+        assert_eq!(writer.len() as u64, expected_resp_bytes);
+
+        let snapshot = session.metrics.snapshot(None);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_sent.as_u64(),
+            expected_cmd_bytes
+        );
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            expected_resp_bytes
+        );
+        assert_eq!(snapshot.backend_stats[0].article_count.get(), 3);
+        assert_eq!(
+            snapshot.backend_stats[0].article_bytes_total.get(),
+            expected_resp_bytes
+        );
+
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(anon.bytes_sent.as_u64(), expected_cmd_bytes);
+        assert_eq!(anon.bytes_received.as_u64(), expected_resp_bytes);
     }
 }
