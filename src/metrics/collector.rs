@@ -152,31 +152,6 @@ impl MetricsCollector {
         handle
     }
 
-    /// Return a shared handle to the `UserMetrics` entry for `username` (or `<anonymous>`).
-    ///
-    /// Fast path takes a shared shard read lock and clones the `Arc`; slow path
-    /// inserts once and prunes inactive entries if the map exceeds its retention cap.
-    #[must_use]
-    pub fn user_metrics_handle(&self, username: Option<&str>) -> Arc<UserMetrics> {
-        let key = username.unwrap_or(crate::constants::user::ANONYMOUS);
-
-        if let Some(entry) = self.inner.store.user_metrics.get(key) {
-            return Arc::clone(&entry);
-        }
-
-        let handle = {
-            let entry = self
-                .inner
-                .store
-                .user_metrics
-                .entry(key.to_string())
-                .or_insert_with(|| Arc::new(UserMetrics::new(key.to_string())));
-            Arc::clone(&entry)
-        };
-        self.prune_after_user_insert();
-        handle
-    }
-
     /// Update or insert user metrics using a shared-read fast path
     #[inline]
     fn update_user_metrics<F>(&self, username: Option<&str>, update: F)

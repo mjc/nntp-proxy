@@ -3,6 +3,26 @@ use std::io::{Error, ErrorKind, IoSlice};
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
 
+async fn write_all_retry_interrupted<W>(writer: &mut W, mut buf: &[u8]) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    while !buf.is_empty() {
+        match writer.write(buf).await {
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 pub async fn write_all_vectored<W>(
     writer: &mut W,
     slices: &mut [IoSlice<'_>],
@@ -14,12 +34,12 @@ where
         return Ok(());
     }
     if slices.len() == 1 {
-        return writer.write_all(&slices[0]).await;
+        return write_all_retry_interrupted(writer, &slices[0]).await;
     }
     if !writer.is_write_vectored() {
         for slice in slices.iter() {
             if !slice.is_empty() {
-                writer.write_all(slice).await?;
+                write_all_retry_interrupted(writer, slice).await?;
             }
         }
         return Ok(());

@@ -41,8 +41,7 @@ pub struct ClientSession {
     /// Cached handle for unauthenticated user metrics, opened with this session.
     user_metrics_anon: Arc<UserMetrics>,
 
-    /// Cached handle for authenticated user metrics, populated on
-    /// authentication or first authenticated metric record.
+    /// Cached handle for authenticated user metrics, populated on authentication.
     user_metrics_auth: OnceLock<Arc<UserMetrics>>,
 
     /// Connection statistics aggregator for logging connection creation
@@ -372,15 +371,9 @@ impl ClientSession {
     /// locking `DashMap` on steady-state commands and byte flushes.
     #[inline]
     pub(super) fn user_metrics(&self) -> &UserMetrics {
-        if let Some(handle) = self.user_metrics_auth.get() {
-            return handle;
-        }
-        if let Some(username) = self.username() {
-            return self
-                .user_metrics_auth
-                .get_or_init(|| self.metrics.user_metrics_handle(Some(username)));
-        }
-        &self.user_metrics_anon
+        self.user_metrics_auth
+            .get()
+            .map_or(&self.user_metrics_anon, Arc::as_ref)
     }
 
     #[inline]

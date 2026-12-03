@@ -544,9 +544,17 @@ impl MetricsStore {
                 .iter()
                 .map(|entry| entry.key().clone())
                 .collect::<Vec<_>>();
-            let removed = keys.len();
+            let mut removed = 0;
             for username in keys {
-                self.user_metrics.remove(&username);
+                if self
+                    .user_metrics
+                    .remove_if(&username, |_, user| {
+                        user.active_connections.load(Ordering::Relaxed) == 0
+                    })
+                    .is_some()
+                {
+                    removed += 1;
+                }
             }
             return removed;
         }
@@ -588,10 +596,18 @@ impl MetricsStore {
             .skip(keep_count)
             .map(|(username, _, _, _, _, _)| username)
             .collect::<Vec<_>>();
-        let removed = to_remove.len();
+        let mut removed = 0;
 
         for username in to_remove {
-            self.user_metrics.remove(&username);
+            if self
+                .user_metrics
+                .remove_if(&username, |_, user| {
+                    user.active_connections.load(Ordering::Relaxed) == 0
+                })
+                .is_some()
+            {
+                removed += 1;
+            }
         }
 
         removed
@@ -752,6 +768,12 @@ mod tests {
         assert!(store.user_metrics.contains_key("heavy"));
         assert!(!store.user_metrics.contains_key("medium"));
         assert!(!store.user_metrics.contains_key("light"));
+
+        // limit == 0 still preserves users with live active_connections.
+        let removed_zero = store.prune_user_metrics_to(0);
+        assert_eq!(removed_zero, 1);
+        assert!(store.user_metrics.contains_key("active"));
+        assert!(!store.user_metrics.contains_key("heavy"));
     }
 
     #[test]

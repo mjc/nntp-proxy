@@ -193,7 +193,8 @@ impl<R: tokio::io::AsyncRead> BufferedClientStream<R> {
     }
 
     fn has_buffered_newline(&self) -> bool {
-        self.reclaim_readahead.contains(&b'\n') || self.reader.buffer().contains(&b'\n')
+        (!self.reclaim_readahead.is_empty() && self.reclaim_readahead.contains(&b'\n'))
+            || memchr::memchr(b'\n', self.reader.buffer()).is_some()
     }
 }
 
@@ -1344,9 +1345,7 @@ impl ClientSession {
                         NextStatefulCommand::Forward(request) => {
                             Self::forward_stateful_request(&request, ctx);
                             pending_backend_writes = pending_backend_writes.saturating_add(1);
-                            if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH
-                                || ctx.backend_write_buf.len() >= 16 * 1024
-                            {
+                            if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH {
                                 Self::flush_pending_backend_writes(
                                     ctx,
                                     backend_write,
