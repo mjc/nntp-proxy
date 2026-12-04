@@ -140,14 +140,14 @@ impl ClientSession {
                 CacheLookupResult::Miss => None,
             }
         };
-        let availability = availability.or(preloaded_availability).or_else(|| {
+        let mut availability = availability.or(preloaded_availability).or_else(|| {
             request
                 .message_id_value()
                 .is_some()
                 .then(ArticleAvailability::new)
         });
         if self
-            .try_adaptive_precheck(router, request, io, availability.as_ref())
+            .try_adaptive_precheck(router, request, io, availability.as_mut())
             .await?
         {
             return Ok(PreparedRequest::Served);
@@ -167,7 +167,7 @@ impl ClientSession {
         router: &Arc<BackendSelector>,
         request: &RequestContext,
         io: &mut RequestExecutionIo<'_>,
-        availability: Option<&ArticleAvailability>,
+        availability: Option<&mut ArticleAvailability>,
     ) -> Result<bool, SessionError> {
         if !self.adaptive_precheck || !(request.is_stat() || request.is_head()) {
             return Ok(false);
@@ -185,6 +185,10 @@ impl ClientSession {
         release_backend_lease(io.backend_connection);
         let deps = self.precheck_deps(router);
         let Some(response) = precheck::precheck(&deps, request, &msg_id, availability).await else {
+            if let Some(cached) = self.cache.get_request_message_id(msg_id.as_str()).await {
+                let merged = availability.missing_bits() | cached.to_availability().missing_bits();
+                *availability = ArticleAvailability::from_missing_bits(merged);
+            }
             return Ok(false);
         };
 
@@ -721,5 +725,540 @@ mod tests {
         assert!(!availability.should_try_slot(crate::cache::AvailabilitySlot::new(1).unwrap()));
         assert!(availability.should_try_slot(crate::cache::AvailabilitySlot::new(2).unwrap()));
         assert_eq!(availability.missing_bits(), 0b0000_0010);
+    }
+
+    mod prop_tests {
+        use super::super::RequestExecutionIo;
+        use crate::auth::AuthHandler;
+        use crate::cache::{AvailabilitySlot, UnifiedCache};
+        use crate::config::BackendSelectionStrategy;
+        use crate::metrics::MetricsCollector;
+        use crate::pool::{BufferPool, DeadpoolConnectionProvider};
+        use crate::protocol::{RequestContext, StatusCode};
+        use crate::router::BackendSelector;
+        use crate::session::ClientSession;
+        use crate::session::handlers::PassthroughTransferMode;
+        use crate::types::{
+            BackendToClientBytes, BufferSize, ClientAddress, ClientToBackendBytes, MessageId,
+            ServerName,
+        };
+        use proptest::prelude::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum AttemptOutcome {
+            Hit,
+            Missing430,
+            Refusal451,
+            PoolExhausted,
+            IoError,
+        }
+
+        #[derive(Debug, Clone)]
+        struct BackendNodeSpec {
+            tier: u8,
+            cached_430: bool,
+            precheck_430: bool,
+            stateful_excluded: bool,
+            outcome: AttemptOutcome,
+        }
+
+        fn attempt_outcome_strategy() -> impl Strategy<Value = AttemptOutcome> {
+            prop_oneof![
+                Just(AttemptOutcome::Hit),
+                Just(AttemptOutcome::Missing430),
+                Just(AttemptOutcome::Refusal451),
+                Just(AttemptOutcome::PoolExhausted),
+                Just(AttemptOutcome::IoError),
+            ]
+        }
+
+        fn topology_strategy() -> impl Strategy<Value = Vec<BackendNodeSpec>> {
+            prop::collection::vec((1usize..=2, any::<bool>()), 1..=3)
+                .prop_flat_map(|tiers| {
+                    let mut node_strategies = Vec::new();
+                    for (tier_idx, (count, _)) in tiers.into_iter().enumerate() {
+                        let tier = u8::try_from(tier_idx).unwrap();
+                        for _ in 0..count {
+                            node_strategies.push((
+                                Just(tier),
+                                any::<bool>(),
+                                any::<bool>(),
+                                any::<bool>(),
+                                attempt_outcome_strategy(),
+                            ));
+                        }
+                    }
+                    node_strategies
+                })
+                .prop_map(|nodes| {
+                    nodes
+                        .into_iter()
+                        .map(
+                            |(tier, cached_430, precheck_430, stateful_excluded, outcome)| {
+                                BackendNodeSpec {
+                                    tier,
+                                    cached_430,
+                                    precheck_430,
+                                    stateful_excluded,
+                                    outcome,
+                                }
+                            },
+                        )
+                        .collect()
+                })
+        }
+
+        async fn spawn_outcome_server(
+            outcome: AttemptOutcome,
+            body_attempts: Arc<AtomicUsize>,
+        ) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let body_attempts = Arc::clone(&body_attempts);
+                    tokio::spawn(async move {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+                        if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
+                                Some(crate::protocol::RequestKind::Mode) => {
+                                    let _ = write_half.write_all(b"200 Posting allowed\r\n").await;
+                                }
+                                Some(crate::protocol::RequestKind::Quit) => {
+                                    let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                }
+                                Some(crate::protocol::RequestKind::Date) => {
+                                    let _ = write_half.write_all(b"111 20260526120000\r\n").await;
+                                }
+                                Some(
+                                    crate::protocol::RequestKind::Body
+                                    | crate::protocol::RequestKind::Article,
+                                ) => {
+                                    body_attempts.fetch_add(1, Ordering::SeqCst);
+                                    match outcome {
+                                        AttemptOutcome::Hit => {
+                                            let _ = write_half
+                                                .write_all(
+                                                    b"222 0 <prop@example.com> body follows\r\npayload\r\n.\r\n",
+                                                )
+                                                .await;
+                                        }
+                                        AttemptOutcome::Missing430 => {
+                                            let _ = write_half
+                                                .write_all(b"430 No such article\r\n")
+                                                .await;
+                                        }
+                                        AttemptOutcome::Refusal451 => {
+                                            let _ = write_half
+                                                .write_all(b"451 Local error in processing\r\n")
+                                                .await;
+                                        }
+                                        AttemptOutcome::IoError => {
+                                            drop(write_half);
+                                            drop(reader);
+                                            break;
+                                        }
+                                        AttemptOutcome::PoolExhausted => {
+                                            let _ = write_half
+                                                .write_all(
+                                                    b"222 0 <prop@example.com> body follows\r\npayload\r\n.\r\n",
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let _ = write_half.write_all(b"200 OK\r\n").await;
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+
+            port
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn prop_article_retry_escalation_suppression_430_vs_503(
+                specs in topology_strategy(),
+                seed_counter in 0usize..10_000usize,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+
+                rt.block_on(async move {
+                    let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                    let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+                    let session = ClientSession::builder(
+                        ClientAddress::from(addr),
+                        BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                        Arc::new(AuthHandler::new(None, None).unwrap()),
+                        MetricsCollector::new(specs.len().max(1)),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
+
+                    // Use LeastLoaded with deterministic backpressure disabled so pool saturation
+                    // from held connections surfaces as PoolExhausted cleanly.
+                    let mut router = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded);
+                    let mut attempt_counters = Vec::with_capacity(specs.len());
+                    let mut providers = Vec::with_capacity(specs.len());
+
+                    for spec in &specs {
+                        let counter = Arc::new(AtomicUsize::new(0));
+                        let port = spawn_outcome_server(spec.outcome, Arc::clone(&counter)).await;
+                        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                            .max_connections(1)
+                            .build()
+                            .unwrap();
+                        router.add_backend(
+                            ServerName::try_new(format!("b-{}", attempt_counters.len())).unwrap(),
+                            provider.clone(),
+                            spec.tier,
+                        );
+                        providers.push(provider);
+                        attempt_counters.push(counter);
+                    }
+                    let router = Arc::new(router);
+
+                    // Hold the single slot on PoolExhausted or stateful-excluded backends before pausing time.
+                    let mut held_guards = Vec::new();
+                    for (idx, spec) in specs.iter().enumerate() {
+                        if !spec.cached_430
+                            && !spec.precheck_430
+                            && (spec.stateful_excluded || spec.outcome == AttemptOutcome::PoolExhausted)
+                        {
+                            let guard = providers[idx]
+                                .checkout_connection_guard()
+                                .await
+                                .unwrap()
+                                .activate();
+                            held_guards.push(guard);
+                        }
+                    }
+
+                    let msg_text = format!("<prop-tier-{seed_counter}@example.com>");
+                    let msg_id = MessageId::new(msg_text.clone()).unwrap();
+                    for (idx, spec) in specs.iter().enumerate() {
+                        if spec.cached_430 || spec.precheck_430 {
+                            cache
+                                .record_availability_missing(
+                                    msg_id.clone(),
+                                    AvailabilitySlot::new(idx).unwrap(),
+                                )
+                                .await;
+                        }
+                    }
+                    cache.sync().await;
+
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let client_port = listener.local_addr().unwrap().port();
+                    let client_stream = TcpStream::connect(("127.0.0.1", client_port)).await.unwrap();
+                    let (proxy_side, _) = listener.accept().await.unwrap();
+                    let (_proxy_read, proxy_write) = proxy_side.into_split();
+                    let (client_read, _client_write) = client_stream.into_split();
+                    let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+                    tokio::time::pause();
+
+                    let raw_cmd = format!("BODY {msg_text}\r\n");
+                    let mut request = RequestContext::parse(raw_cmd.as_bytes()).unwrap();
+                    let mut backend_connection = None;
+                    let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+                    let mut backend_to_client_bytes = BackendToClientBytes::zero();
+                    let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                    session
+                        .route_and_execute_request(
+                            Arc::clone(&router),
+                            &mut request,
+                            RequestExecutionIo {
+                                client_writer: &mut client_writer,
+                                backend_connection: &mut backend_connection,
+                                client_to_backend_bytes: &mut client_to_backend_bytes,
+                                backend_to_client_bytes: &mut backend_to_client_bytes,
+                                transfer_mode: &mut transfer_mode,
+                            },
+                        )
+                        .await
+                        .expect("route_and_execute_request should answer client cleanly");
+
+                    if let Some(lease) = backend_connection.take() {
+                        lease.complete_success();
+                    }
+                    drop(client_writer);
+                    drop(held_guards);
+                    tokio::time::resume();
+
+                    let mut client_reader = BufReader::new(client_read);
+                    let mut reply_line = String::new();
+                    client_reader.read_line(&mut reply_line).await.unwrap();
+                    let reply_status = StatusCode::parse(reply_line.as_bytes())
+                        .expect("client must receive a valid NNTP status line");
+
+                    cache.sync().await;
+                    let cached_missing = cache
+                        .get(&msg_id)
+                        .await
+                        .map_or(0usize, |entry| entry.availability().missing_bits());
+
+                    // 1. Non-430 refusals, PoolExhausted, and IoError never record 430 bits.
+                    for (idx, spec) in specs.iter().enumerate() {
+                        let slot = AvailabilitySlot::new(idx).unwrap();
+                        let bit_set = (cached_missing & slot.bit()) != 0;
+                        let was_pre_missing = spec.cached_430 || spec.precheck_430;
+                        if !was_pre_missing
+                            && (spec.stateful_excluded || spec.outcome != AttemptOutcome::Missing430)
+                        {
+                            assert!(
+                                !bit_set,
+                                "non-430 outcome {:?} (stateful_excluded={}) recorded 430 bit on backend {}",
+                                spec.outcome,
+                                spec.stateful_excluded,
+                                idx
+                            );
+                        }
+                    }
+
+                    // 2. A lower tier never receives attempts while any eligible current-tier
+                    //    backend has not confirmed 430.
+                    let max_tier = specs.iter().map(|s| s.tier).max().unwrap_or(0);
+                    for tier in 0..=max_tier {
+                        let lower_tier_attempted = specs.iter().enumerate().any(|(idx, s)| {
+                            s.tier > tier && attempt_counters[idx].load(Ordering::SeqCst) > 0
+                        });
+                        if lower_tier_attempted {
+                            let current_tier_all_430 = specs
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, s)| s.tier == tier)
+                                .all(|(idx, _)| {
+                                    (cached_missing & AvailabilitySlot::new(idx).unwrap().bit()) != 0
+                                });
+                            assert!(
+                                current_tier_all_430,
+                                "lower tier > {} received attempt before tier {} confirmed all 430",
+                                tier,
+                                tier
+                            );
+                        }
+                    }
+
+                    // 3. 430 is returned iff every eligible backend confirmed missing;
+                    //    incomplete lookups answer 503.
+                    let all_confirmed_missing = (0..specs.len())
+                        .all(|idx| (cached_missing & AvailabilitySlot::new(idx).unwrap().bit()) != 0);
+                    assert_eq!(
+                        reply_status.is_article_missing(),
+                        all_confirmed_missing,
+                        "430 must be returned iff all backends confirmed missing; got status {} (missing={:b}, specs={:?})",
+                        reply_status,
+                        cached_missing,
+                        specs
+                    );
+
+                    if !all_confirmed_missing {
+                        let any_hit = specs.iter().enumerate().any(|(idx, s)| {
+                            attempt_counters[idx].load(Ordering::SeqCst) > 0
+                                && !s.stateful_excluded
+                                && s.outcome == AttemptOutcome::Hit
+                        });
+                        let any_451 = specs.iter().enumerate().any(|(idx, s)| {
+                            attempt_counters[idx].load(Ordering::SeqCst) > 0
+                                && !s.stateful_excluded
+                                && s.outcome == AttemptOutcome::Refusal451
+                        });
+                        if any_hit {
+                            assert_eq!(reply_status.as_u16(), 222);
+                        } else if any_451 {
+                            assert_eq!(reply_status.as_u16(), 451);
+                        } else {
+                            assert_eq!(
+                                reply_status.as_u16(),
+                                crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                                "incomplete lookup must answer 503, got {}",
+                                reply_status
+                            );
+                        }
+                    }
+                });
+            }
+        }
+
+        #[tokio::test]
+        async fn adaptive_precheck_430_set_is_preserved_into_retry_loop() {
+            let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+            let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(2),
+            )
+            .with_cache(Arc::clone(&cache))
+            .with_adaptive_precheck(true)
+            .build();
+
+            let tier0_stat_attempts = Arc::new(AtomicUsize::new(0));
+            let tier1_stat_attempts = Arc::new(AtomicUsize::new(0));
+
+            let l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p0 = l0.local_addr().unwrap().port();
+            let c0 = Arc::clone(&tier0_stat_attempts);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = l0.accept().await {
+                    let c0 = Arc::clone(&c0);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        if w.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    c0.fetch_add(1, Ordering::SeqCst);
+                                    let _ = w.write_all(b"430 No such article\r\n").await;
+                                }
+                                Some(crate::protocol::RequestKind::Quit) => {
+                                    let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                }
+                                _ => {
+                                    let _ = w.write_all(b"200 OK\r\n").await;
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+
+            let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p1 = l1.local_addr().unwrap().port();
+            let c1 = Arc::clone(&tier1_stat_attempts);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = l1.accept().await {
+                    let c1 = Arc::clone(&c1);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        if w.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    c1.fetch_add(1, Ordering::SeqCst);
+                                    // Drop connection on STAT so precheck is inconclusive on tier 1.
+                                    drop(w);
+                                    break;
+                                }
+                                Some(crate::protocol::RequestKind::Quit) => {
+                                    let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                }
+                                _ => {
+                                    let _ = w.write_all(b"200 OK\r\n").await;
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+
+            let mut router = BackendSelector::new();
+            router.add_backend(
+                ServerName::try_new("tier0".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+            );
+            router.add_backend(
+                ServerName::try_new("tier1".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                1,
+            );
+            let router = Arc::new(router);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_port = listener.local_addr().unwrap().port();
+            let client_stream = TcpStream::connect(("127.0.0.1", client_port))
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+            let mut request =
+                RequestContext::parse(b"STAT <precheck-430@example.com>\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+            let mut backend_to_client_bytes = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut client_to_backend_bytes,
+                        backend_to_client_bytes: &mut backend_to_client_bytes,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let mut client_reader = BufReader::new(client_read);
+            let mut reply_line = String::new();
+            client_reader.read_line(&mut reply_line).await.unwrap();
+            let status = StatusCode::parse(reply_line.as_bytes()).unwrap();
+            assert_eq!(
+                status.as_u16(),
+                crate::protocol::codes::FEATURE_NOT_SUPPORTED
+            );
+            assert_eq!(
+                tier0_stat_attempts.load(Ordering::SeqCst),
+                1,
+                "tier 0 already confirmed 430 in precheck and must not be re-queried by retry loop"
+            );
+            assert!(tier1_stat_attempts.load(Ordering::SeqCst) >= 1);
+        }
     }
 }

@@ -2756,6 +2756,150 @@ mod tests {
                     .unwrap();
                 prop_assert_ne!(next_picked.backend_id(), BackendId::from_index(0));
             }
+
+            #[test]
+            fn prop_tier_escalation_respects_430_masks_suppressions_and_shared_slots(
+                tier_specs in prop::collection::vec(
+                    prop::collection::vec((1usize..=8, any::<bool>()), 1..=3),
+                    1..=4,
+                ),
+                cached_430_mask in any::<u16>(),
+                precheck_430_mask in any::<u16>(),
+                suppressed_mask in any::<u16>(),
+                stateful_hold_mask in any::<u16>(),
+                use_least_loaded in any::<bool>(),
+            ) {
+                let strategy = if use_least_loaded {
+                    BackendSelectionStrategy::LeastLoaded
+                } else {
+                    BackendSelectionStrategy::WeightedRoundRobin
+                };
+                let mut selector = BackendSelector::with_strategy(strategy)
+                    .with_queue_backpressure(false, QueuePressureLimits::default(), 0);
+
+                // Assign tiers in strictly increasing order (e.g. 0, 1, 2, ...), allowing
+                // optional shared availability slots within the same tier.
+                let mut slot_counter = 0usize;
+                let mut backend_slots = Vec::new();
+                let mut backend_tiers = Vec::new();
+                let mut backend_caps = Vec::new();
+
+                for (tier_idx, backends_in_tier) in tier_specs.iter().enumerate() {
+                    let tier = u8::try_from(tier_idx).unwrap();
+                    let mut tier_first_slot = None;
+                    for &(max_conn, share_tier_slot) in backends_in_tier {
+                        if backend_slots.len() >= BackendId::MAX_COUNT {
+                            break;
+                        }
+                        let slot = if share_tier_slot {
+                            if let Some(existing) = tier_first_slot {
+                                existing
+                            } else {
+                                let s = AvailabilitySlot::new(slot_counter).unwrap();
+                                slot_counter += 1;
+                                tier_first_slot = Some(s);
+                                s
+                            }
+                        } else {
+                            let s = AvailabilitySlot::new(slot_counter).unwrap();
+                            slot_counter += 1;
+                            if tier_first_slot.is_none() {
+                                tier_first_slot = Some(s);
+                            }
+                            s
+                        };
+                        let idx = backend_slots.len();
+                        selector.add_backend_with_slot(
+                            ServerName::try_new(format!("t{tier}-b{idx}")).unwrap(),
+                            DeadpoolConnectionProvider::new(
+                                "localhost".to_string(),
+                                119,
+                                format!("t{tier}-b{idx}"),
+                                max_conn,
+                                None,
+                                None,
+                            ),
+                            tier,
+                            slot,
+                        );
+                        backend_slots.push(slot);
+                        backend_tiers.push(tier);
+                        backend_caps.push(max_conn);
+                    }
+                }
+
+                // Exercise stateful slot reservation invariant: max_connections - 1 max stateful.
+                for (idx, &max_conn) in backend_caps.iter().enumerate() {
+                    let id = BackendId::from_index(idx);
+                    if (stateful_hold_mask & (1u16 << (idx % 16))) != 0 {
+                        let mut acquired = 0usize;
+                        while selector.try_acquire_stateful(id) {
+                            acquired += 1;
+                            prop_assert!(acquired <= max_conn.saturating_sub(1));
+                        }
+                        prop_assert_eq!(acquired, max_conn.saturating_sub(1));
+                    }
+                }
+
+                // Build combined cached + precheck 430 availability mask and transient suppressions.
+                let mut availability = ArticleAvailability::new();
+                let mut suppressed = SuppressedBackends::empty();
+                for (idx, &slot) in backend_slots.iter().enumerate() {
+                    let bit = 1u16 << (idx % 16);
+                    if (cached_430_mask & bit) != 0 || (precheck_430_mask & bit) != 0 {
+                        availability.record_missing_slot(slot);
+                    }
+                    if (suppressed_mask & bit) != 0 {
+                        suppressed.suppress(BackendId::from_index(idx));
+                    }
+                }
+
+                // Highest-priority (lowest tier number) tier with any backend lacking a 430.
+                let active_tier = backend_tiers
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| availability.should_try_slot(backend_slots[*idx]))
+                    .map(|(_, &tier)| tier)
+                    .min();
+
+                let decision = selector.route(
+                    RouteRequest::new(ClientId::new())
+                        .with_availability(&availability)
+                        .suppressing_backends(suppressed),
+                );
+
+                match active_tier {
+                    None => {
+                        prop_assert!(availability.all_exhausted(selector.availability_mask()));
+                        prop_assert!(decision.is_err());
+                    }
+                    Some(expected_tier) => {
+                        prop_assert!(!availability.all_exhausted(selector.availability_mask()));
+                        let any_selectable_in_tier = backend_tiers.iter().enumerate().any(|(idx, &t)| {
+                            t == expected_tier
+                                && availability.should_try_slot(backend_slots[idx])
+                                && !suppressed.contains(BackendId::from_index(idx))
+                        });
+                        if any_selectable_in_tier {
+                            let selected = decision.expect("selectable backend in active tier must route");
+                            prop_assert_eq!(
+                                selector.get_tier(selected.backend_id()),
+                                Some(expected_tier),
+                                "must never escalate past tier {} with unconfirmed backends",
+                                expected_tier
+                            );
+                            prop_assert!(!availability.is_missing_slot(selected.availability_slot()));
+                            prop_assert!(!suppressed.contains(selected.backend_id()));
+                        } else {
+                            prop_assert!(
+                                decision.is_err(),
+                                "tier {} blocked by suppression must not escalate to lower tier",
+                                expected_tier
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
