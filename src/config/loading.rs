@@ -22,13 +22,23 @@ struct CredentialsOverlay {
     client_auth: ClientAuthCredentialsOverlay,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct ServerCredentialsOverlay {
     name: crate::types::ServerName,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
     password: Option<String>,
+}
+
+impl std::fmt::Debug for ServerCredentialsOverlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerCredentialsOverlay")
+            .field("name", &self.name)
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1638,6 +1648,43 @@ backend_selection = "least-loaded"
                     &overlay_env,
                 );
                 prop_assert!(overlay_res.is_err(), "duplicate overlay server names must fail");
+            }
+
+            #[test]
+            fn prop_overlay_credentials_redacted_in_debug(
+                username in "[A-Za-z0-9!#$%&*+?^_~-]{8,20}",
+                password in "[A-Za-z0-9!#$%&*+?^_~-]{8,20}",
+            ) {
+                prop_assume!(username != password);
+                prop_assume!(!username.to_ascii_lowercase().contains("redacted"));
+                prop_assume!(!password.to_ascii_lowercase().contains("redacted"));
+
+                let overlay = CredentialsOverlay {
+                    servers: vec![ServerCredentialsOverlay {
+                        name: crate::types::ServerName::try_new("primary").unwrap(),
+                        username: Some(username.clone()),
+                        password: Some(password.clone()),
+                    }],
+                    client_auth: ClientAuthCredentialsOverlay {
+                        users: vec![UserCredentials {
+                            username: username.clone(),
+                            password: password.clone(),
+                        }],
+                    },
+                };
+
+                let compact = format!("{overlay:?}");
+                let pretty = format!("{overlay:#?}");
+                for rendered in [compact, pretty] {
+                    prop_assert!(
+                        !rendered.contains(&username),
+                        "CredentialsOverlay leaked username: {rendered}"
+                    );
+                    prop_assert!(
+                        !rendered.contains(&password),
+                        "CredentialsOverlay leaked password: {rendered}"
+                    );
+                }
             }
         }
     }

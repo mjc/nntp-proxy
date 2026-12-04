@@ -1163,3 +1163,165 @@ async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_mod
         backend_task.abort();
     }
 }
+
+// =============================================================================
+// 13. Credential redaction in Debug output
+// =============================================================================
+
+fn secret_token_strategy() -> impl Strategy<Value = String> {
+    proptest::string::string_regex("[A-Za-z0-9!#$%&*+?^_~-]{8,20}")
+        .unwrap()
+        .prop_filter("avoid matching fixed struct/field/redaction tokens", |s| {
+            let lower = s.to_ascii_lowercase();
+            ![
+                "redacted",
+                "username",
+                "password",
+                "credentials",
+                "authenticated",
+                "awaiting",
+                "deadpool",
+                "manager",
+                "provider",
+                "compress",
+                "localhost",
+                "example",
+                "backend",
+                "routing",
+                "cache",
+                "health",
+                "pipeline",
+                "keepalive",
+                "replacement",
+                "default",
+                "anonymous",
+            ]
+            .iter()
+            .any(|tok| lower.contains(tok) || tok.contains(&lower))
+        })
+}
+
+fn assert_redacted_debug(
+    value: &impl std::fmt::Debug,
+    label: &str,
+    username: &str,
+    password: &str,
+) {
+    let compact = format!("{value:?}");
+    let pretty = format!("{value:#?}");
+    for (mode, rendered) in [("compact", &compact), ("pretty", &pretty)] {
+        assert!(
+            !rendered.contains(username),
+            "{label} ({mode} Debug) leaked raw username {username:?}: {rendered}"
+        );
+        assert!(
+            !rendered.contains(password),
+            "{label} ({mode} Debug) leaked raw password {password:?}: {rendered}"
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn prop_debug_redacts_credentials_across_all_types(
+        username in secret_token_strategy(),
+        password in secret_token_strategy(),
+    ) {
+        use nntp_proxy::command::{AuthAction, AuthenticationAccess, CommandHandler};
+        use nntp_proxy::config::{ClientAuth, Config, RoutingMode, Server, UserCredentials};
+        use nntp_proxy::pool::DeadpoolConnectionProvider;
+        use nntp_proxy::session::{AuthState, ClientAuthEvent, ClientAuthState};
+        use nntp_proxy::types::{Password, Port, Username};
+
+        prop_assume!(username != password);
+
+        let typed_user = Username::try_new(username.as_str()).unwrap();
+        let typed_pass = Password::try_new(password.as_str()).unwrap();
+        assert_redacted_debug(&typed_user, "Username", &username, &password);
+        assert_redacted_debug(&typed_pass, "Password", &username, &password);
+
+        let user_creds = UserCredentials {
+            username: username.clone(),
+            password: password.clone(),
+        };
+        assert_redacted_debug(&user_creds, "UserCredentials", &username, &password);
+
+        let client_auth = ClientAuth {
+            greeting: Some("200 proxy".to_string()),
+            users: vec![user_creds],
+        };
+        assert_redacted_debug(&client_auth, "ClientAuth", &username, &password);
+
+        let server = Server::builder("127.0.0.1", Port::try_new(119).unwrap())
+            .name("upstream")
+            .username(username.clone())
+            .password(password.clone())
+            .build()
+            .unwrap();
+        assert_redacted_debug(&server, "Server", &username, &password);
+
+        let config = Config {
+            servers: vec![server],
+            client_auth,
+            ..Default::default()
+        };
+        assert_redacted_debug(&config, "Config", &username, &password);
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .name("upstream")
+            .username(username.clone())
+            .password(password.clone())
+            .build()
+            .unwrap();
+        assert_redacted_debug(&provider, "DeadpoolConnectionProvider", &username, &password);
+
+        let user_line = format!("AUTHINFO USER {username}\r\n");
+        let user_ctx = RequestContext::parse(user_line.as_bytes()).unwrap();
+        let user_plan = CommandHandler::classify_request(
+            &user_ctx,
+            AuthenticationAccess::from_auth_enabled(true),
+            RoutingMode::PerCommand,
+        );
+        let user_action = AuthAction::RequestPassword(&username);
+        assert_redacted_debug(&user_plan, "CommandPlan(User)", &username, &password);
+        assert_redacted_debug(&user_action, "AuthAction::RequestPassword", &username, &password);
+
+        let pass_line = format!("AUTHINFO PASS {password}\r\n");
+        let pass_ctx = RequestContext::parse(pass_line.as_bytes()).unwrap();
+        let pass_plan = CommandHandler::classify_request(
+            &pass_ctx,
+            AuthenticationAccess::from_auth_enabled(true),
+            RoutingMode::PerCommand,
+        );
+        let pass_action = AuthAction::ValidateAndRespond { password: &password };
+        assert_redacted_debug(&pass_plan, "CommandPlan(Pass)", &username, &password);
+        assert_redacted_debug(&pass_action, "AuthAction::ValidateAndRespond", &username, &password);
+
+        let event_user = ClientAuthEvent::User(typed_user.clone());
+        let event_pass = ClientAuthEvent::Password {
+            bytes: password.as_bytes().to_vec(),
+        };
+        assert_redacted_debug(&event_user, "ClientAuthEvent::User", &username, &password);
+        assert_redacted_debug(&event_pass, "ClientAuthEvent::Password", &username, &password);
+
+        // Also ensure password bytes aren't printed verbatim as a decimal array
+        let pass_bytes_dbg = format!("{:?}", password.as_bytes());
+        let event_pass_compact = format!("{event_pass:?}");
+        let event_pass_pretty = format!("{event_pass:#?}");
+        prop_assert!(
+            !event_pass_compact.contains(&pass_bytes_dbg) && !event_pass_pretty.contains(&pass_bytes_dbg),
+            "ClientAuthEvent::Password leaked raw password byte slice"
+        );
+
+        let awaiting = ClientAuthState::AwaitingPassword(typed_user.clone());
+        let authed = ClientAuthState::Authenticated(typed_user);
+        let decision = ClientAuthState::anonymous().decide(event_user, false);
+        assert_redacted_debug(&awaiting, "ClientAuthState::AwaitingPassword", &username, &password);
+        assert_redacted_debug(&authed, "ClientAuthState::Authenticated", &username, &password);
+        assert_redacted_debug(&decision, "AuthDecision", &username, &password);
+
+        let auth_state = AuthState::new();
+        let _ = auth_state.mark_authenticated(username.as_str());
+        assert_redacted_debug(&auth_state, "AuthState", &username, &password);
+    }
+}

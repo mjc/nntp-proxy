@@ -280,7 +280,7 @@ impl CompressionPolicy {
 ///
 /// Groups optional parameters (credentials, TLS, compression) to keep
 /// the `TcpManager::new()` signature concise.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpManagerOptions {
     pub username: Option<String>,
     pub password: Option<String>,
@@ -300,6 +300,21 @@ pub struct TcpManagerOptions {
     pub send_mode_reader: bool,
 }
 
+impl std::fmt::Debug for TcpManagerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpManagerOptions")
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("tls_config", &self.tls_config)
+            .field("recv_buffer_size", &self.recv_buffer_size)
+            .field("send_buffer_size", &self.send_buffer_size)
+            .field("compress", &self.compress)
+            .field("compress_level", &self.compress_level)
+            .field("send_mode_reader", &self.send_mode_reader)
+            .finish()
+    }
+}
+
 impl Default for TcpManagerOptions {
     fn default() -> Self {
         Self {
@@ -316,7 +331,7 @@ impl Default for TcpManagerOptions {
 }
 
 /// TCP connection manager for deadpool with cached TLS config
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpManager {
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -332,6 +347,25 @@ pub struct TcpManager {
     compression_support: Arc<OnceCell<CompressionSupport>>,
     /// Whether to send MODE READER after authentication (RFC 3977 §5.3)
     pub(crate) send_mode_reader: bool,
+}
+
+impl std::fmt::Debug for TcpManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpManager")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("name", &self.name)
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("tls_policy", &self.tls_policy)
+            .field("tls_manager", &self.tls_manager.is_some())
+            .field("recv_buffer_size", &self.recv_buffer_size)
+            .field("send_buffer_size", &self.send_buffer_size)
+            .field("compression", &self.compression)
+            .field("compression_support", &self.compression_support)
+            .field("send_mode_reader", &self.send_mode_reader)
+            .finish()
+    }
 }
 
 impl TcpManager {

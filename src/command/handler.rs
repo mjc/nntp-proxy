@@ -268,7 +268,7 @@ const fn wire_status(wire: &str) -> u16 {
 }
 
 /// Specific authentication action
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum AuthAction<'a> {
     /// Send password required response (username provided)
@@ -277,6 +277,22 @@ pub enum AuthAction<'a> {
     ValidateAndRespond { password: &'a str },
     /// AUTHINFO with an unrecognized subcommand — reject with 501 per RFC 4643 §2.3.1
     UnknownSubcommand,
+}
+
+impl std::fmt::Debug for AuthAction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RequestPassword(_) => f
+                .debug_tuple("RequestPassword")
+                .field(&"[redacted]")
+                .finish(),
+            Self::ValidateAndRespond { .. } => f
+                .debug_struct("ValidateAndRespond")
+                .field("password", &"[redacted]")
+                .finish(),
+            Self::UnknownSubcommand => f.write_str("UnknownSubcommand"),
+        }
+    }
 }
 
 /// Handler for processing commands and determining actions

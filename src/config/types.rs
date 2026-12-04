@@ -563,12 +563,21 @@ pub struct ClientAuth {
 }
 
 /// Individual user credentials
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserCredentials {
     /// Username accepted by the proxy's client authentication layer.
     pub username: String,
     /// Password paired with [`Self::username`].
     pub password: String,
+}
+
+impl std::fmt::Debug for UserCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserCredentials")
+            .field("username", &"[redacted]")
+            .field("password", &"[redacted]")
+            .finish()
+    }
 }
 
 impl ClientAuth {
@@ -589,7 +598,7 @@ impl ClientAuth {
 }
 
 /// Configuration for a single backend server
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Server {
     /// Backend hostname or IP address.
     pub host: HostName,
@@ -693,6 +702,37 @@ pub struct Server {
     /// Maximum number of commands kept in flight concurrently per backend connection.
     #[serde(default = "super::defaults::pipeline_batch_size")]
     pub pipeline_batch_size: usize,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("name", &self.name)
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("max_connections", &self.max_connections)
+            .field("stat_missing", &self.stat_missing)
+            .field("use_tls", &self.use_tls)
+            .field("tls_verify_cert", &self.tls_verify_cert)
+            .field("tls_cert_path", &self.tls_cert_path)
+            .field("connection_keepalive", &self.connection_keepalive)
+            .field("replacement_cooldown", &self.replacement_cooldown)
+            .field(
+                "health_check_max_per_cycle",
+                &self.health_check_max_per_cycle,
+            )
+            .field("health_check_pool_timeout", &self.health_check_pool_timeout)
+            .field("tier", &self.tier)
+            .field("compress", &self.compress)
+            .field("compress_level", &self.compress_level)
+            .field("backend_idle_timeout", &self.backend_idle_timeout)
+            .field("backend_pipelining", &self.backend_pipelining)
+            .field("pipeline_queue_depth", &self.pipeline_queue_depth)
+            .field("pipeline_batch_size", &self.pipeline_batch_size)
+            .finish()
+    }
 }
 
 /// Builder for constructing `Server` instances

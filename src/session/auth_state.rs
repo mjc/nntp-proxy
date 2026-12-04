@@ -6,8 +6,16 @@
 use crate::types::Username;
 use std::sync::{Arc, OnceLock};
 /// Final authenticated identity, published exactly once.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthenticatedUser(Arc<str>);
+
+impl std::fmt::Debug for AuthenticatedUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AuthenticatedUser")
+            .field(&"[redacted]")
+            .finish()
+    }
+}
 
 impl AuthenticatedUser {
     fn new(username: impl Into<Arc<str>>) -> Self {
@@ -131,11 +139,24 @@ impl ClientAuthState {
 }
 
 /// Parsed authentication input for ClientAuthState::reduce.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ClientAuthEvent {
     User(Username),
     Password { bytes: Vec<u8> },
     Unknown,
+}
+
+impl std::fmt::Debug for ClientAuthEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::User(user) => f.debug_tuple("User").field(user).finish(),
+            Self::Password { .. } => f
+                .debug_struct("Password")
+                .field("bytes", &"[redacted]")
+                .finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
 }
 
 /// Result of reducing one authentication input.
