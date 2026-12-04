@@ -192,8 +192,7 @@ impl CompleteResponseWindow {
         pool: &crate::pool::BufferPool,
         buffer: &mut crate::pool::PooledBuffer,
     ) {
-        let old = std::mem::replace(buffer, pool.acquire());
-        response.push_buffer_range(old, self.response.clone());
+        push_response_slice_or_move_buffer(self.response.clone(), buffer, response, pool);
     }
 
     fn queue_next_response_input(
@@ -230,14 +229,8 @@ impl CompleteResponseWindow {
         response: &mut crate::pool::ChunkedResponse,
         pool: &crate::pool::BufferPool,
     ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-        let total_len = io_buffer.initialized();
-        let old = std::mem::replace(io_buffer, pool.acquire());
-        if self.next_response_input.start < total_len {
-            conn.queue_pending_bytes_first(&old[self.next_response_input.clone()])
-                .map_err(crate::session::response_transfer::ResponseTransferError::Io)?;
-        }
-
-        response.push_buffer_range(old, self.response.clone());
+        self.queue_next_response_input(io_buffer, conn)?;
+        push_response_slice_or_move_buffer(self.response.clone(), io_buffer, response, pool);
         Ok(())
     }
 
@@ -674,8 +667,24 @@ impl IncompleteResponseWindow {
         pool: &crate::pool::BufferPool,
         buffer: &mut crate::pool::PooledBuffer,
     ) {
+        push_response_slice_or_move_buffer(self.response.clone(), buffer, response, pool);
+    }
+}
+
+/// Move dense pooled read buffers zero-copy when at least half of `read_limit()`
+/// holds active response bytes; pack sparse/tiny slices into capture buffers to
+/// bound retained memory relative to logical payload bytes.
+fn push_response_slice_or_move_buffer(
+    range: Range<usize>,
+    buffer: &mut crate::pool::PooledBuffer,
+    response: &mut crate::pool::ChunkedResponse,
+    pool: &crate::pool::BufferPool,
+) {
+    if range.len().saturating_mul(2) >= buffer.read_limit() {
         let old = std::mem::replace(buffer, pool.acquire());
-        response.push_buffer_range(old, self.response.clone());
+        response.push_buffer_range(old, range);
+    } else {
+        response.extend_from_slice(pool, &buffer[range]);
     }
 }
 
@@ -7113,6 +7122,174 @@ mod tests {
                     }
                 });
             }
+
+            #[test]
+            fn capture_and_write_bounds_retained_capacity_across_chunk_schedules(
+                lines in prop::collection::vec(
+                    prop::collection::vec(prop_oneof![Just(b'.'), b'a'..=b'z'], 0..64),
+                    0..160,
+                ),
+                packed_suffix in any::<bool>(),
+                over_limit in any::<bool>(),
+                schedule_kind in 0u8..4,
+                chunk_seed in prop::collection::vec(1usize..128, 1..12),
+                quotas in prop::collection::vec(1usize..64, 1..8),
+            ) {
+                runtime().block_on(async {
+                    let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 16)
+                        .with_capture_pool(4096, 16);
+                    let status = b"222 0 <cap@example.com>\r\n";
+                    let wire = [status.as_slice(), &body(&lines), b".\r\n"].concat();
+                    let next = framing_pipeline_fixture(1, 5).1;
+                    let full_stream = if packed_suffix {
+                        [wire.clone(), next.clone()].concat()
+                    } else {
+                        wire.clone()
+                    };
+                    let sizes: Vec<usize> = match schedule_kind {
+                        0 => chunk_seed.iter().map(|s| 1 + (s % 29)).collect(),
+                        1 => chunk_seed.iter().map(|s| 16 + (s % 240)).collect(),
+                        2 => vec![3200, 4096, 2600],
+                        _ => vec![13, 3000, 7, 4096, 29, 2400],
+                    };
+                    let retention_limit = if over_limit && wire.len() > 32 {
+                        wire.len() - 1 - (chunk_seed[0] % (wire.len() / 2))
+                    } else {
+                        wire.len() + 512
+                    };
+
+                    let mut conn = crate::stream::ConnectionStream::for_test(
+                        ScriptedBackend::new(&full_stream, &sizes),
+                    );
+                    let mut io_buffer = pool.acquire();
+                    io_buffer.read_from(&mut conn).await.unwrap();
+                    let request =
+                        crate::protocol::RequestContext::parse(b"BODY <cap@example.com>\r\n")
+                            .unwrap();
+                    let mut classified =
+                        ClassifiedResponse::read_for_test(&mut conn, &request, io_buffer)
+                            .await
+                            .unwrap();
+                    let mut captured = crate::pool::ChunkedResponse::default();
+                    let mut writer = QuotaWriter::new(quotas, None);
+                    let (written, retained) = classified
+                        .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                        .unwrap()
+                        .capture_and_write(&mut writer, &mut captured, retention_limit)
+                        .await
+                        .unwrap();
+
+                    assert_eq!(written as usize, wire.len());
+                    assert_eq!(writer.bytes, wire);
+                    assert!(captured.is_empty());
+                    if wire.len() <= retention_limit {
+                        let retained = retained.expect("within retention limit");
+                        assert_eq!(retained.bytes().to_vec(), wire);
+                        assert!(
+                            retained.bytes().total_capacity() <= 2 * wire.len() + 4096,
+                            "schedule_kind={schedule_kind}, wire_len={}, total_cap={}",
+                            wire.len(),
+                            retained.bytes().total_capacity()
+                        );
+                    } else {
+                        assert!(retained.is_none());
+                    }
+
+                    drop(classified);
+                    if packed_suffix {
+                        let remaining = read_following_response(&mut conn, &pool, 1).await;
+                        assert_eq!(remaining, next);
+                    }
+                    assert_backend_eof(&mut conn).await;
+                    drop(conn);
+                    assert_eq!(pool.buffers_in_use(), 0);
+                    assert_eq!(pool.capture_buffers_in_use(), 0);
+                });
+            }
+
+            #[test]
+            fn capture_and_write_moves_dense_buffers_zero_copy(
+                chunk_count in 1usize..4,
+                extra_bytes in 0usize..1500,
+                packed_suffix in any::<bool>(),
+            ) {
+                runtime().block_on(async {
+                    let regular_size = 4096usize;
+                    let pool =
+                        crate::pool::BufferPool::new(BufferSize::try_new(regular_size).unwrap(), 16)
+                            .with_capture_pool(4096, 16);
+                    let per_chunk_target = 2560 + (extra_bytes % 1500);
+                    let target_total = chunk_count * per_chunk_target;
+                    let mut wire = b"222 0 <dense@example.com>\r\n".to_vec();
+                    while wire.len() + b".\r\n".len() < target_total {
+                        let line_len = (target_total - wire.len() - b".\r\n".len()).min(120);
+                        let fill = line_len.saturating_sub(2);
+                        wire.extend(std::iter::repeat_n(b'd', fill));
+                        wire.extend_from_slice(b"\r\n");
+                    }
+                    wire.extend_from_slice(b".\r\n");
+
+                    let mut chunk_sizes = Vec::with_capacity(chunk_count);
+                    let base = wire.len() / chunk_count;
+                    let rem = wire.len() % chunk_count;
+                    for i in 0..chunk_count {
+                        let sz = base + usize::from(i == chunk_count - 1) * rem;
+                        assert!(sz * 2 >= regular_size);
+                        chunk_sizes.push(sz);
+                    }
+
+                    let next = framing_pipeline_fixture(1, 5).1;
+                    let full_stream = if packed_suffix {
+                        [wire.clone(), next.clone()].concat()
+                    } else {
+                        wire.clone()
+                    };
+                    let mut conn = crate::stream::ConnectionStream::for_test(
+                        ScriptedBackend::new(&full_stream, &chunk_sizes),
+                    );
+                    let mut io_buffer = pool.acquire();
+                    let read = io_buffer.read_from(&mut conn).await.unwrap();
+                    assert!(read * 2 >= io_buffer.read_limit());
+                    let initial_ptr = io_buffer.as_ptr() as usize;
+
+                    let request =
+                        crate::protocol::RequestContext::parse(b"BODY <dense@example.com>\r\n")
+                            .unwrap();
+                    let mut classified =
+                        ClassifiedResponse::read_for_test(&mut conn, &request, io_buffer)
+                            .await
+                            .unwrap();
+                    let mut captured = crate::pool::ChunkedResponse::default();
+                    let mut writer = RecordingWriter::default();
+                    let (written, retained) = classified
+                        .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                        .unwrap()
+                        .capture_and_write(&mut writer, &mut captured, wire.len())
+                        .await
+                        .unwrap();
+
+                    assert_eq!(written as usize, wire.len());
+                    assert_eq!(writer.bytes, wire);
+                    let retained = retained.expect("dense response fits retention limit");
+                    assert_eq!(retained.bytes().to_vec(), wire);
+                    assert_eq!(pool.capture_buffers_in_use(), 0);
+                    assert!(pool.buffers_in_use() >= chunk_count);
+                    if chunk_count == 1 && !packed_suffix {
+                        assert_eq!(retained.bytes().chunk_ptrs(), vec![initial_ptr]);
+                    }
+
+                    drop(retained);
+                    drop(classified);
+                    if packed_suffix {
+                        let remaining = read_following_response(&mut conn, &pool, 1).await;
+                        assert_eq!(remaining, next);
+                    }
+                    assert_backend_eof(&mut conn).await;
+                    drop(conn);
+                    assert_eq!(pool.buffers_in_use(), 0);
+                    assert_eq!(pool.capture_buffers_in_use(), 0);
+                });
+            }
         }
 
         #[tokio::test]
@@ -8016,9 +8193,12 @@ mod tests {
                     .expect("single-line response should capture cleanly");
 
             assert_eq!(captured.to_vec(), b"223 0 <test@example>\r\n");
+            drop(captured);
+            assert!(conn.has_pending_bytes());
+            assert_eq!(pool.stats(), (1, 0, 2));
         }
 
-        assert_eq!(pool.stats(), (2, 0, 2));
+        assert_eq!(pool.stats(), (1, 0, 2));
     }
 
     #[tokio::test]
