@@ -2760,8 +2760,21 @@ impl MultilineFramer {
             if matches!(suffix_policy, PackedPendingBytesPolicy::Reject) {
                 return Err(FramingError::UnexpectedTrailingResponseBytes);
             }
+            // A demoted offset-1 spanning match (`\r\n.\r` + `\n`) leaves its trailing
+            // `\r` in `self.data`, so check whether an offset-4 spanning terminator
+            // (`\r` + `\n.\r\n`) shares that `\r\n`.
+            if end == 1 && chunk.len() >= 4 && chunk[..4] == *b"\n.\r\n" {
+                let overlap_end = 4;
+                if overlap_end == chunk.len() || plausible_status_prefix(&chunk[overlap_end..]) {
+                    return Ok(ChunkProgress::Complete(CompleteChunk {
+                        consumed: ChunkConsumed(overlap_end),
+                    }));
+                }
+            }
         }
-        for end in terminator_ends_in_chunk(chunk) {
+        let mut scan_start = 0usize;
+        while let Some(rel_end) = first_terminator_end(&chunk[scan_start..]) {
+            let end = scan_start + rel_end;
             if end == chunk.len() {
                 return Ok(ChunkProgress::Complete(CompleteChunk {
                     consumed: ChunkConsumed(end),
@@ -2779,7 +2792,11 @@ impl MultilineFramer {
                         consumed: ChunkConsumed(end),
                     }));
                 }
-                PackedPendingBytesPolicy::AllowIfStatusPrefix => {}
+                PackedPendingBytesPolicy::AllowIfStatusPrefix => {
+                    // Two `\r\n.\r\n` terminators can overlap at their 2-byte `\r\n`
+                    // border, so resume at `start + 3` (`end - 2`) after demotion.
+                    scan_start = end - 2;
+                }
             }
         }
 
@@ -2809,7 +2826,7 @@ impl MultilineFramer {
         // in-chunk terminator must end at byte 5 or later, so spanning-first is
         // also earliest-first.
         self.find_spanning_terminator(chunk)
-            .or_else(|| terminator_ends_in_chunk(chunk).next())
+            .or_else(|| first_terminator_end(chunk))
     }
 
     /// Return the earliest terminator end offset, updating rolling state on miss.
@@ -3110,6 +3127,27 @@ fn find_terminator_end(data: &[u8]) -> Option<usize> {
 }
 
 #[inline]
+fn first_terminator_end(data: &[u8]) -> Option<usize> {
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "avx2")
+    ))]
+    {
+        vector_scanner::find(data).map(|start| start + TERMINATOR.len())
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
+    {
+        TERMINATOR_FINDER
+            .find(data)
+            .map(|start| start + TERMINATOR.len())
+    }
+}
+
+#[inline]
+#[cfg(any(test, feature = "framing-bench"))]
 fn terminator_ends_in_chunk(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
     #[cfg(any(
         target_arch = "aarch64",
@@ -4378,22 +4416,16 @@ fn find_spanning_terminator(
         return None;
     }
 
-    // Check all possible split positions of the 5-byte terminator "\r\n.\r\n"
-    // Split after byte 1: tail ends with "\r", current starts with "\n.\r\n" → offset 4
-    if tail_len >= 1
-        && current_len >= 4
-        && tail[tail_len - 1] == b'\r'
-        && current[..4] == *b"\n.\r\n"
+    // Check shortest current-chunk suffixes first (1, 2, 3, then 4 bytes) so
+    // overlapping terminators (e.g. "\r\n.\r" + "\n.\r\n") return the earliest
+    // terminator end touching `current`, matching a whole-stream scan.
+    // Split after byte 4: tail ends with "\r\n.\r", current starts with "\n" → offset 1
+    if tail_len >= 4
+        && current_len >= 1
+        && tail[tail_len - 4..tail_len] == *b"\r\n.\r"
+        && current[0] == b'\n'
     {
-        return Some(4);
-    }
-    // Split after byte 2: tail ends with "\r\n", current starts with ".\r\n" → offset 3
-    if tail_len >= 2
-        && current_len >= 3
-        && tail[tail_len - 2..tail_len] == *b"\r\n"
-        && current[..3] == *b".\r\n"
-    {
-        return Some(3);
+        return Some(1);
     }
     // Split after byte 3: tail ends with "\r\n.", current starts with "\r\n" → offset 2
     if tail_len >= 3
@@ -4403,13 +4435,21 @@ fn find_spanning_terminator(
     {
         return Some(2);
     }
-    // Split after byte 4: tail ends with "\r\n.\r", current starts with "\n" → offset 1
-    if tail_len >= 4
-        && current_len >= 1
-        && tail[tail_len - 4..tail_len] == *b"\r\n.\r"
-        && current[0] == b'\n'
+    // Split after byte 2: tail ends with "\r\n", current starts with ".\r\n" → offset 3
+    if tail_len >= 2
+        && current_len >= 3
+        && tail[tail_len - 2..tail_len] == *b"\r\n"
+        && current[..3] == *b".\r\n"
     {
-        return Some(1);
+        return Some(3);
+    }
+    // Split after byte 1: tail ends with "\r", current starts with "\n.\r\n" → offset 4
+    if tail_len >= 1
+        && current_len >= 4
+        && tail[tail_len - 1] == b'\r'
+        && current[..4] == *b"\n.\r\n"
+    {
+        return Some(4);
     }
 
     None
@@ -9004,6 +9044,192 @@ mod tests {
             framer.update(tail);
             assert_eq!(framer.find_spanning_terminator(chunk), Some(expected));
             assert_eq!(framer.next_terminator_end(chunk), Some(expected));
+        }
+    }
+
+    #[test]
+    fn spanning_overlapping_terminator_returns_earliest_offset() {
+        let mut framer = MultilineFramer::default();
+        framer.update(b"\r\n.\r");
+        // Both offset 1 (\n) and offset 4 (\n.\r\n) match; earliest touching offset is 1.
+        assert_eq!(framer.find_spanning_terminator(b"\n.\r\n"), Some(1));
+        assert_eq!(framer.next_terminator_end(b"\n.\r\n"), Some(1));
+        assert_eq!(
+            framer.split_chunk(b"\n.\r\n", PackedPendingBytesPolicy::Reject),
+            Err(FramingError::UnexpectedTrailingResponseBytes)
+        );
+    }
+
+    #[test]
+    fn allow_if_status_prefix_recognizes_overlapping_terminators_after_demotion() {
+        // Single overlapping pair sharing `\r\n`: `\r\n.\r\n` demoted before `.\r\n223`,
+        // followed by overlapping `\r\n.\r\n` ending before `223 0\r\n`.
+        let mut framer = MultilineFramer::default();
+        let one_overlap = b"220 0\r\n.\r\n.\r\n223 0 <next>\r\n";
+        assert_eq!(
+            framer.split_chunk(one_overlap, PackedPendingBytesPolicy::AllowIfStatusPrefix),
+            Ok(ChunkProgress::Complete(CompleteChunk {
+                consumed: ChunkConsumed(b"220 0\r\n.\r\n.\r\n".len()),
+            }))
+        );
+
+        // Consecutive overlapping terminators sharing `\r\n` borders.
+        let mut framer = MultilineFramer::default();
+        let multi_overlap = b"220 0\r\n.\r\n.\r\n.\r\n223 0 <next>\r\n";
+        assert_eq!(
+            framer.split_chunk(multi_overlap, PackedPendingBytesPolicy::AllowIfStatusPrefix),
+            Ok(ChunkProgress::Complete(CompleteChunk {
+                consumed: ChunkConsumed(b"220 0\r\n.\r\n.\r\n.\r\n".len()),
+            }))
+        );
+
+        // Spanning overlap where offset 1 (\r\n.\r + \n) is demoted and offset 4 (\r + \n.\r\n) completes.
+        let mut framer = MultilineFramer::default();
+        assert_eq!(
+            framer.split_chunk(
+                b"220 0\r\n.\r",
+                PackedPendingBytesPolicy::AllowIfStatusPrefix
+            ),
+            Ok(ChunkProgress::Incomplete)
+        );
+        assert_eq!(
+            framer.split_chunk(
+                b"\n.\r\n223 0 <next>\r\n",
+                PackedPendingBytesPolicy::AllowIfStatusPrefix
+            ),
+            Ok(ChunkProgress::Complete(CompleteChunk {
+                consumed: ChunkConsumed(b"\n.\r\n".len()),
+            }))
+        );
+    }
+
+    #[test]
+    fn session_loop_state_pipelined_handles_overlapping_terminator_splits() {
+        let stream = b"220 0 <a@test>\r\nbody\r\n.\r\n.\r\n111 20260520120000\r\n";
+        let run_stream = |splits: &[usize]| -> Vec<Vec<u8>> {
+            let mut state = crate::session::state::SessionLoopState::new(false);
+            state.mark_backend_request_sent(crate::protocol::RequestKind::Article);
+            state.mark_backend_request_sent(crate::protocol::RequestKind::Date);
+
+            let mut completed_replies = Vec::new();
+            let mut current = Vec::new();
+            let mut offset = 0usize;
+            for &end in splits {
+                let chunk = &stream[offset..end];
+                for write in state.client_writes_for_backend_read(chunk) {
+                    if let OrderedClientWrite::Backend { bytes, completed } = write {
+                        current.extend_from_slice(bytes);
+                        if completed {
+                            completed_replies.push(std::mem::take(&mut current));
+                        }
+                    }
+                }
+                offset = end;
+            }
+            if !current.is_empty() {
+                completed_replies.push(current);
+            }
+            completed_replies
+        };
+
+        let whole = run_stream(&[stream.len()]);
+        assert_eq!(whole[0], b"220 0 <a@test>\r\nbody\r\n.\r\n");
+        let one_byte_splits: Vec<usize> = (1..=stream.len()).collect();
+        assert_eq!(run_stream(&one_byte_splits), whole);
+
+        for cut in 1..stream.len() {
+            assert_eq!(run_stream(&[cut, stream.len()]), whole, "cut={cut}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn partition_independent_earliest_terminator_under_reject_and_reply_tracker(
+            body in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just(b'\r'),
+                    proptest::strategy::Just(b'\n'),
+                    proptest::strategy::Just(b'.'),
+                    proptest::strategy::Just(b'x'),
+                ],
+                0..48
+            ),
+            split_positions in proptest::collection::vec(1usize..64, 1..24),
+        ) {
+            let mut full_payload = b"220 0 <prop@test>\r\n".to_vec();
+            full_payload.extend_from_slice(&body);
+            full_payload.extend_from_slice(b"\r\n.\r\n");
+
+            let expected_end = TERMINATOR_FINDER
+                .find(&full_payload)
+                .map(|start| start + TERMINATOR.len())
+                .expect("payload ends with terminator");
+
+            // 1. PackedPendingBytesPolicy::Reject across whole, 1-byte, and random partitions.
+            let run_reject = |cuts: &[usize]| -> usize {
+                let mut framer = MultilineFramer::default();
+                let mut start = 0usize;
+                for &end in cuts {
+                    let end = end.min(full_payload.len());
+                    if end <= start {
+                        continue;
+                    }
+                    match framer.split_chunk(&full_payload[start..end], PackedPendingBytesPolicy::Reject) {
+                        Ok(ChunkProgress::Complete(c)) => return start + c.consumed.0,
+                        Err(FramingError::UnexpectedTrailingResponseBytes) => {
+                            return start + framer
+                                .next_terminator_end(&full_payload[start..end])
+                                .expect("Reject only triggers on a found terminator");
+                        }
+                        Ok(ChunkProgress::Incomplete) => start = end,
+                        Err(err) => panic!("unexpected framing error: {err:?}"),
+                    }
+                }
+                panic!("stream never terminated")
+            };
+
+            let whole_cuts = [full_payload.len()];
+            let one_byte_cuts: Vec<usize> = (1..=full_payload.len()).collect();
+            let mut random_cuts: Vec<usize> = split_positions
+                .iter()
+                .map(|p| *p % full_payload.len())
+                .filter(|&p| p > 0)
+                .collect();
+            random_cuts.sort_unstable();
+            random_cuts.dedup();
+            random_cuts.push(full_payload.len());
+
+            proptest::prop_assert_eq!(run_reject(&whole_cuts), expected_end);
+            proptest::prop_assert_eq!(run_reject(&one_byte_cuts), expected_end);
+            proptest::prop_assert_eq!(run_reject(&random_cuts), expected_end);
+
+            // 2. BackendReplyTracker / SessionLoopState matches whole-stream reply boundary across all cuts.
+            let run_tracker = |cuts: &[usize]| -> Vec<u8> {
+                let mut state = crate::session::state::SessionLoopState::new(false);
+                state.mark_backend_request_sent(crate::protocol::RequestKind::Article);
+                let mut first_reply = Vec::new();
+                let mut start = 0usize;
+                for &end in cuts {
+                    let end = end.min(full_payload.len());
+                    if end <= start {
+                        continue;
+                    }
+                    for write in state.client_writes_for_backend_read(&full_payload[start..end]) {
+                        if let OrderedClientWrite::Backend { bytes, completed } = write {
+                            first_reply.extend_from_slice(bytes);
+                            if completed {
+                                return first_reply;
+                            }
+                        }
+                    }
+                    start = end;
+                }
+                panic!("reply tracker never completed")
+            };
+
+            proptest::prop_assert_eq!(run_tracker(&whole_cuts), &full_payload[..expected_end]);
+            proptest::prop_assert_eq!(run_tracker(&one_byte_cuts), &full_payload[..expected_end]);
+            proptest::prop_assert_eq!(run_tracker(&random_cuts), &full_payload[..expected_end]);
         }
     }
 
