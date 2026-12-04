@@ -44,7 +44,7 @@ pub(super) struct RequestExecutionIo<'a> {
 /// Outcome of attempting one request through cross-client backend pipelining.
 enum PipelineAttemptDecision {
     Completed,
-    RetryNext,
+    RetryNext { confirmed_430: bool },
     NoRetryableBackend,
     FallbackDirect,
 }
@@ -281,7 +281,7 @@ impl ClientSession {
 
         let mut availability = availability.unwrap_or_default();
         let mut unavailable_backends = SuppressedBackends::empty();
-        let mut is_retry_attempt = false;
+        let mut has_confirmed_430 = availability.has_availability_info();
         let mut non_primary_tier_prefetch_started = false;
         let mut retry_stat_sweep_done = false;
         trace!(
@@ -292,7 +292,7 @@ impl ClientSession {
         );
 
         while !availability.all_exhausted(router.availability_mask()) {
-            if !is_retry_attempt && !non_primary_tier_prefetch_started {
+            if !has_confirmed_430 && !non_primary_tier_prefetch_started {
                 self.spawn_non_primary_tier_stat_prefetch(
                     router,
                     request,
@@ -302,7 +302,7 @@ impl ClientSession {
                 non_primary_tier_prefetch_started = true;
             }
 
-            if is_retry_attempt && !retry_stat_sweep_done {
+            if has_confirmed_430 && !retry_stat_sweep_done {
                 self.parallel_retry_stat_sweep(
                     router,
                     request,
@@ -334,8 +334,10 @@ impl ClientSession {
                     .await?
                 {
                     PipelineAttemptDecision::Completed => return Ok(()),
-                    PipelineAttemptDecision::RetryNext => {
-                        is_retry_attempt = true;
+                    PipelineAttemptDecision::RetryNext { confirmed_430 } => {
+                        if confirmed_430 {
+                            has_confirmed_430 = true;
+                        }
                         continue;
                     }
                     PipelineAttemptDecision::NoRetryableBackend => {
@@ -362,7 +364,7 @@ impl ClientSession {
                         backend_connection: io.backend_connection,
                         unavailable_backends: &mut unavailable_backends,
                     },
-                    is_retry_attempt,
+                    has_confirmed_430,
                     *io.transfer_mode,
                 )
                 .await;
@@ -382,16 +384,14 @@ impl ClientSession {
                     return Ok(());
                 }
                 Ok(BackendAttemptResult::ArticleNotFound { missing }) => {
-                    is_retry_attempt = true;
+                    has_confirmed_430 = true;
                     let backend_id = missing.backend_id();
                     trace!(
                         "Client {} backend {:?} returned 430 during retry",
                         self.client_addr, backend_id
                     );
                 }
-                Ok(BackendAttemptResult::BackendUnavailable) => {
-                    is_retry_attempt = true;
-                }
+                Ok(BackendAttemptResult::BackendUnavailable) => {}
                 Ok(BackendAttemptResult::NoRetryableBackend) => {
                     release_backend_lease(io.backend_connection);
                     let bytes_written = {
@@ -483,7 +483,9 @@ impl ClientSession {
             Ok(ArticleRouteDecision::Selected(backend)) => backend,
             Ok(ArticleRouteDecision::BackpressureDelay(delay)) => {
                 tokio::time::sleep(delay).await;
-                return Ok(PipelineAttemptDecision::RetryNext);
+                return Ok(PipelineAttemptDecision::RetryNext {
+                    confirmed_430: false,
+                });
             }
             Err(_) => return Ok(PipelineAttemptDecision::NoRetryableBackend),
         };
@@ -574,13 +576,16 @@ impl ClientSession {
                 *io.client_to_backend_bytes = io
                     .client_to_backend_bytes
                     .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
-                if let Ok(missing) =
+                let confirmed_430 = if let Ok(missing) =
                     AuthoritativeArticleMissing::from_status_code(article_backend, status_code)
                 {
                     self.record_authoritative_missing_for_request(&missing, request, availability)
                         .await;
-                }
-                Ok(PipelineAttemptDecision::RetryNext)
+                    true
+                } else {
+                    false
+                };
+                Ok(PipelineAttemptDecision::RetryNext { confirmed_430 })
             }
             Ok(PipelineRequestOutcome::BackendRetryable {
                 request: returned_req,
@@ -602,7 +607,9 @@ impl ClientSession {
                     "Backend pipeline attempt failed before client delivery; retrying next backend"
                 );
                 unavailable_backends.suppress(backend_id);
-                Ok(PipelineAttemptDecision::RetryNext)
+                Ok(PipelineAttemptDecision::RetryNext {
+                    confirmed_430: false,
+                })
             }
             Ok(PipelineRequestOutcome::TransferError {
                 request: returned_req,
@@ -629,7 +636,9 @@ impl ClientSession {
                             "Backend pipeline transfer error before delivery; retrying next backend"
                         );
                         unavailable_backends.suppress(backend_id);
-                        Ok(PipelineAttemptDecision::RetryNext)
+                        Ok(PipelineAttemptDecision::RetryNext {
+                            confirmed_430: false,
+                        })
                     }
                 }
             }
@@ -893,7 +902,10 @@ mod tests {
         }
 
         proptest! {
-            #![proptest_config(ProptestConfig::with_cases(24))]
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                ..ProptestConfig::with_cases(24)
+            })]
 
             #[test]
             fn prop_article_retry_escalation_suppression_430_vs_503(
@@ -1259,6 +1271,350 @@ mod tests {
                 "tier 0 already confirmed 430 in precheck and must not be re-queried by retry loop"
             );
             assert!(tier1_stat_attempts.load(Ordering::SeqCst) >= 1);
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Tier0StepOutcome {
+            Hit222,
+            Missing430,
+            IoError,
+            PoolExhausted,
+            Refusal451,
+            SessionFatal480,
+        }
+
+        fn tier0_step_strategy() -> impl Strategy<Value = Tier0StepOutcome> {
+            prop_oneof![
+                Just(Tier0StepOutcome::Hit222),
+                Just(Tier0StepOutcome::Missing430),
+                Just(Tier0StepOutcome::IoError),
+                Just(Tier0StepOutcome::PoolExhausted),
+                Just(Tier0StepOutcome::Refusal451),
+                Just(Tier0StepOutcome::SessionFatal480),
+            ]
+        }
+
+        async fn spawn_stat_and_body_server(
+            body_outcome: Tier0StepOutcome,
+            stat_reply: &'static [u8],
+            stat_attempts: Arc<AtomicUsize>,
+            body_attempts: Arc<AtomicUsize>,
+        ) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let stat_attempts = Arc::clone(&stat_attempts);
+                    let body_attempts = Arc::clone(&body_attempts);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        if w.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    stat_attempts.fetch_add(1, Ordering::SeqCst);
+                                    if w.write_all(stat_reply).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(
+                                    crate::protocol::RequestKind::Body
+                                    | crate::protocol::RequestKind::Article,
+                                ) => {
+                                    body_attempts.fetch_add(1, Ordering::SeqCst);
+                                    match body_outcome {
+                                        Tier0StepOutcome::Hit222
+                                        | Tier0StepOutcome::PoolExhausted => {
+                                            let _ = w
+                                                .write_all(
+                                                    b"222 0 <gating@example.com> body follows\r\npayload\r\n.\r\n",
+                                                )
+                                                .await;
+                                        }
+                                        Tier0StepOutcome::Missing430 => {
+                                            let _ = w.write_all(b"430 No such article\r\n").await;
+                                        }
+                                        Tier0StepOutcome::Refusal451 => {
+                                            let _ = w
+                                                .write_all(b"451 Local error in processing\r\n")
+                                                .await;
+                                        }
+                                        Tier0StepOutcome::SessionFatal480 => {
+                                            let _ = w
+                                                .write_all(b"480 Authentication required\r\n")
+                                                .await;
+                                        }
+                                        Tier0StepOutcome::IoError => {
+                                            drop(w);
+                                            drop(reader);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(crate::protocol::RequestKind::Date) => {
+                                    let _ = w.write_all(b"111 20260526120000\r\n").await;
+                                }
+                                Some(crate::protocol::RequestKind::Quit) => {
+                                    let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                }
+                                _ => {
+                                    let _ = w.write_all(b"200 OK\r\n").await;
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+
+            port
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                ..ProptestConfig::with_cases(24)
+            })]
+
+            #[test]
+            fn prop_stat_probe_gating_and_prefetch_once_across_outcome_sequences(
+                tier0_outcomes in prop::collection::vec(tier0_step_strategy(), 2..=3),
+                trigger_pipeline_backpressure in any::<bool>(),
+                seed_counter in 0usize..10_000usize,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+
+                rt.block_on(async move {
+                    let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                    let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+                    let active_clients = Arc::new(AtomicUsize::new(if trigger_pipeline_backpressure {
+                        16
+                    } else {
+                        1
+                    }));
+                    let session = ClientSession::builder(
+                        ClientAddress::from(addr),
+                        BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                        Arc::new(AuthHandler::new(None, None).unwrap()),
+                        MetricsCollector::new(tier0_outcomes.len() + 1),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .with_active_clients(Arc::clone(&active_clients))
+                    .build();
+
+                    let mut router = BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+                    let mut tier0_stat_counts = Vec::new();
+                    let mut tier0_providers = Vec::new();
+
+                    for (idx, &outcome) in tier0_outcomes.iter().enumerate() {
+                        let stat_c = Arc::new(AtomicUsize::new(0));
+                        let body_c = Arc::new(AtomicUsize::new(0));
+                        let stat_reply = if outcome == Tier0StepOutcome::Missing430 {
+                            b"430 No such article\r\n".as_slice()
+                        } else {
+                            b"223 0 <gating@example.com> status\r\n".as_slice()
+                        };
+                        let port = spawn_stat_and_body_server(
+                            outcome,
+                            stat_reply,
+                            Arc::clone(&stat_c),
+                            Arc::clone(&body_c),
+                        )
+                        .await;
+                        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                            .max_connections(1)
+                            .stat_missing(true)
+                            .build()
+                            .unwrap();
+                        let queue = trigger_pipeline_backpressure.then(|| {
+                            Arc::new(crate::router::backend_queue::BackendQueue::new(1, 1, 8))
+                        });
+                        router.add_backend_with_slot_and_queue(
+                            ServerName::try_new(format!("t0-{idx}")).unwrap(),
+                            provider.clone(),
+                            0,
+                            AvailabilitySlot::new(idx).unwrap(),
+                            queue,
+                        );
+                        tier0_stat_counts.push(stat_c);
+                        tier0_providers.push(provider);
+                    }
+
+                    // Backup tier 1 backend with stat_missing=true.
+                    let tier1_stat_count = Arc::new(AtomicUsize::new(0));
+                    let tier1_body_count = Arc::new(AtomicUsize::new(0));
+                    let tier1_port = spawn_stat_and_body_server(
+                        Tier0StepOutcome::Hit222,
+                        b"223 0 <gating@example.com> status\r\n",
+                        Arc::clone(&tier1_stat_count),
+                        Arc::clone(&tier1_body_count),
+                    )
+                    .await;
+                    let tier1_provider = DeadpoolConnectionProvider::builder("127.0.0.1", tier1_port)
+                        .max_connections(1)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let tier1_slot = AvailabilitySlot::new(tier0_outcomes.len()).unwrap();
+                    router.add_backend_with_slot(
+                        ServerName::try_new("t1-backup".to_string()).unwrap(),
+                        tier1_provider,
+                        1,
+                        tier1_slot,
+                    );
+                    let router = Arc::new(router);
+
+                    // Hold PoolExhausted backends before pausing time.
+                    let mut held_guards = Vec::new();
+                    for (idx, &outcome) in tier0_outcomes.iter().enumerate() {
+                        if outcome == Tier0StepOutcome::PoolExhausted {
+                            let guard = tier0_providers[idx]
+                                .checkout_connection_guard()
+                                .await
+                                .unwrap()
+                                .activate();
+                            held_guards.push(guard);
+                        }
+                    }
+
+                    // If testing BackpressureDelay on the pipeline path, briefly push pending
+                    // above hard queue depth on all tier-0 backends and release on a 1ms timer.
+                    if trigger_pipeline_backpressure {
+                        for idx in 0..tier0_outcomes.len() {
+                            let id = crate::types::BackendId::from_index(idx);
+                            router.mark_backend_pending(id);
+                            router.mark_backend_pending(id);
+                        }
+                        let r_rel = Arc::clone(&router);
+                        let count = tier0_outcomes.len();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            for idx in 0..count {
+                                let id = crate::types::BackendId::from_index(idx);
+                                r_rel.complete_command(id);
+                                r_rel.complete_command(id);
+                            }
+                        });
+                    }
+
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let client_port = listener.local_addr().unwrap().port();
+                    let client_stream = TcpStream::connect(("127.0.0.1", client_port)).await.unwrap();
+                    let (proxy_side, _) = listener.accept().await.unwrap();
+                    let (_proxy_read, proxy_write) = proxy_side.into_split();
+                    let (client_read, _client_write) = client_stream.into_split();
+                    let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+                    tokio::time::pause();
+
+                    let raw_cmd = format!("BODY <gating-{seed_counter}@example.com>\r\n");
+                    let mut request = RequestContext::parse(raw_cmd.as_bytes()).unwrap();
+                    let mut backend_connection = None;
+                    let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+                    let mut backend_to_client_bytes = BackendToClientBytes::zero();
+                    let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                    session
+                        .route_and_execute_request(
+                            Arc::clone(&router),
+                            &mut request,
+                            RequestExecutionIo {
+                                client_writer: &mut client_writer,
+                                backend_connection: &mut backend_connection,
+                                client_to_backend_bytes: &mut client_to_backend_bytes,
+                                backend_to_client_bytes: &mut backend_to_client_bytes,
+                                transfer_mode: &mut transfer_mode,
+                            },
+                        )
+                        .await
+                        .unwrap();
+
+                    if let Some(lease) = backend_connection.take() {
+                        lease.complete_success();
+                    }
+                    // Yield so spawned lower-tier prefetch task can run its single probe.
+                    for _ in 0..16 {
+                        tokio::task::yield_now().await;
+                    }
+                    drop(client_writer);
+                    drop(held_guards);
+                    tokio::time::resume();
+
+                    let mut client_reader = BufReader::new(client_read);
+                    let mut reply_line = String::new();
+                    client_reader.read_line(&mut reply_line).await.unwrap();
+                    let reply_status = StatusCode::parse(reply_line.as_bytes()).unwrap();
+                    assert!(reply_status.as_u16() >= 200);
+
+                    let msg_id =
+                        MessageId::new(format!("<gating-{seed_counter}@example.com>")).unwrap();
+                    cache.sync().await;
+                    let cached_missing = cache
+                        .get(&msg_id)
+                        .await
+                        .map_or(0usize, |entry| entry.availability().missing_bits());
+
+                    // Check whether any 430 was actually confirmed by tier 0 during this request.
+                    let any_confirmed_430 = tier0_outcomes
+                        .iter()
+                        .enumerate()
+                        .any(|(idx, &o)| o == Tier0StepOutcome::Missing430 && (cached_missing & AvailabilitySlot::new(idx).unwrap().bit()) != 0);
+
+                    let total_tier0_stats: usize = tier0_stat_counts
+                        .iter()
+                        .map(|c| c.load(Ordering::SeqCst))
+                        .sum();
+                    let t1_stats = tier1_stat_count.load(Ordering::SeqCst);
+
+                    if !any_confirmed_430 {
+                        // Without a confirmed 430:
+                        // - retry STAT sweep and pre-lookup STAT probes must NEVER fire on tier 0
+                        // - lower-tier prefetch fires at most once
+                        assert_eq!(
+                            total_tier0_stats, 0,
+                            "STAT sweep or pre-lookup STAT probe fired without a confirmed 430! (outcomes={:?}, pipeline_bp={}, tier0_stats={:?})",
+                            tier0_outcomes,
+                            trigger_pipeline_backpressure,
+                            tier0_stat_counts.iter().map(|c| c.load(Ordering::SeqCst)).collect::<Vec<_>>()
+                        );
+                        assert!(
+                            t1_stats <= 1,
+                            "lower-tier prefetch fired more than once ({t1_stats} times) without a 430"
+                        );
+                        assert_eq!(
+                            tier1_body_count.load(Ordering::SeqCst),
+                            0,
+                            "backup tier must never receive BODY attempts without confirmed tier-0 430s"
+                        );
+                    } else {
+                        // Even with 430s, tier 1 gets at most 1 prefetch + 1 retry sweep STAT (+1 if escalated).
+                        assert!(t1_stats <= 3);
+                    }
+
+                    // Fatal / unavailable / PoolExhausted backends never record 430 bits.
+                    for (idx, &outcome) in tier0_outcomes.iter().enumerate() {
+                        if outcome != Tier0StepOutcome::Missing430 {
+                            assert_eq!(
+                                cached_missing & AvailabilitySlot::new(idx).unwrap().bit(),
+                                0,
+                                "non-430 outcome {:?} recorded 430 bit",
+                                outcome
+                            );
+                        }
+                    }
+
+                    router.shutdown_pipeline_queues();
+                });
+            }
         }
     }
 }
