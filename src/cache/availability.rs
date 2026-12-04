@@ -407,4 +407,183 @@ mod tests {
             AvailabilitySlot::new(0).unwrap()
         );
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        #[derive(Clone, Debug)]
+        enum RestartOp {
+            Add(u16),
+            Remove(usize),
+            Reorder(usize, usize),
+        }
+
+        fn server_for_host_id(id: u16) -> Server {
+            Server::builder(format!("host-{id:03}.example"), Port::try_new(119).unwrap())
+                .build()
+                .unwrap()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_hybrid_registry_compaction_and_epoch_isolation_across_restarts(
+                initial in prop::collection::vec(0u16..256, 1..=20),
+                restarts in prop::collection::vec(
+                    prop::collection::vec(
+                        prop_oneof![
+                            3 => (0u16..256).prop_map(RestartOp::Add),
+                            2 => any::<usize>().prop_map(RestartOp::Remove),
+                            1 => (any::<usize>(), any::<usize>()).prop_map(|(a, b)| RestartOp::Reorder(a, b)),
+                        ],
+                        2..=12,
+                    ),
+                    24..=48,
+                ),
+            ) {
+                let dir = tempfile::tempdir().unwrap();
+                let mut active: Vec<u16> = Vec::new();
+                for id in initial {
+                    if !active.contains(&id) && active.len() < 64 {
+                        active.push(id);
+                    }
+                }
+                if active.is_empty() {
+                    active.push(0);
+                }
+
+                let mut all_seen: BTreeSet<u16> = active.iter().copied().collect();
+                let mut cumulative_in_epoch: BTreeSet<u16> = active.iter().copied().collect();
+                let servers: Vec<Server> = active.iter().copied().map(server_for_host_id).collect();
+                let mut layout = AvailabilityLayout::from_hybrid_registry(&servers, dir.path()).unwrap();
+                let mut current_epoch = layout.availability_epoch();
+                prop_assert_ne!(current_epoch, 0);
+
+                // Track cached (epoch, slot_bitset_per_entry, host_id_recorded) entries.
+                let mut cached_entries: Vec<(u64, ArticleAvailability, u16)> = Vec::new();
+                if let Some(&first_host) = active.first() {
+                    let slot = layout.slot_for_backend(BackendId::from_index(0));
+                    let mut avail = ArticleAvailability::new();
+                    avail.record_missing_slot(slot);
+                    cached_entries.push((current_epoch, avail, first_host));
+                }
+
+                let mut compactions = 0usize;
+                let mut next_fresh_host = 256u16;
+
+                for (restart_idx, ops) in restarts.into_iter().enumerate() {
+                    for op in ops {
+                        match op {
+                            RestartOp::Add(id) => {
+                                if !active.contains(&id) && active.len() < 64 {
+                                    active.push(id);
+                                }
+                            }
+                            RestartOp::Remove(idx) => {
+                                if active.len() > 1 {
+                                    let pos = idx % active.len();
+                                    active.remove(pos);
+                                }
+                            }
+                            RestartOp::Reorder(a, b) => {
+                                if active.len() > 1 {
+                                    let i = a % active.len();
+                                    let j = b % active.len();
+                                    active.swap(i, j);
+                                }
+                            }
+                        }
+                    }
+
+                    // Ensure cumulative distinct hosts exceed 64 across the restart sequence.
+                    if restart_idx >= 16 && all_seen.len() <= 72 {
+                        if active.len() == 64 {
+                            active.remove(0);
+                        }
+                        active.push(next_fresh_host);
+                        next_fresh_host = next_fresh_host.wrapping_add(1);
+                    }
+                    all_seen.extend(active.iter().copied());
+
+                    let would_overflow = active
+                        .iter()
+                        .filter(|id| !cumulative_in_epoch.contains(id))
+                        .count()
+                        + cumulative_in_epoch.len()
+                        > 64;
+
+                    let servers: Vec<Server> =
+                        active.iter().copied().map(server_for_host_id).collect();
+                    let next_layout =
+                        AvailabilityLayout::from_hybrid_registry(&servers, dir.path()).unwrap();
+                    let next_epoch = next_layout.availability_epoch();
+
+                    prop_assert_ne!(next_epoch, 0);
+                    prop_assert!(next_layout.identity_count() <= 64);
+
+                    // Every active host resolves to a unique slot < 64.
+                    let mut seen_slots: BTreeMap<usize, u16> = BTreeMap::new();
+                    for (idx, &host_id) in active.iter().enumerate() {
+                        let slot = next_layout.slot_for_backend(BackendId::from_index(idx));
+                        prop_assert!(slot.index() < 64);
+                        if let Some(prev) = seen_slots.insert(slot.index(), host_id) {
+                            prop_assert_eq!(prev, host_id, "distinct hosts collided on slot {}", slot.index());
+                        }
+                    }
+
+                    if would_overflow {
+                        compactions += 1;
+                        prop_assert_ne!(
+                            next_epoch,
+                            current_epoch,
+                            "compaction must choose a fresh epoch distinct from prior epoch"
+                        );
+                        cumulative_in_epoch = active.iter().copied().collect();
+                    } else {
+                        prop_assert_eq!(next_epoch, current_epoch);
+                        cumulative_in_epoch.extend(active.iter().copied());
+                    }
+
+                    // Stale entries from compacted epochs must never attribute 430s to current hosts.
+                    for &(entry_epoch, stored_avail, recorded_host) in &cached_entries {
+                        let resolved = next_layout.availability_for_epoch(entry_epoch, stored_avail);
+                        if entry_epoch != next_epoch {
+                            prop_assert_eq!(
+                                resolved.missing_bits(),
+                                0,
+                                "stale entry from compacted epoch {} leaked 430 bits into epoch {}",
+                                entry_epoch,
+                                next_epoch
+                            );
+                            for (idx, _) in active.iter().enumerate() {
+                                let slot = next_layout.slot_for_backend(BackendId::from_index(idx));
+                                prop_assert!(resolved.should_try_slot(slot));
+                            }
+                        } else if let Some(active_idx) = active.iter().position(|&h| h == recorded_host) {
+                            let slot = next_layout.slot_for_backend(BackendId::from_index(active_idx));
+                            prop_assert!(!resolved.should_try_slot(slot));
+                        }
+                    }
+
+                    // Record a new cached 430 entry in the current epoch for the last active host.
+                    if let Some(&last_host) = active.last() {
+                        let slot = next_layout.slot_for_backend(BackendId::from_index(active.len() - 1));
+                        let mut avail = ArticleAvailability::new();
+                        avail.record_missing_slot(slot);
+                        cached_entries.push((next_epoch, avail, last_host));
+                    }
+
+                    layout = next_layout;
+                    current_epoch = next_epoch;
+                }
+
+                prop_assert!(all_seen.len() > 64);
+                prop_assert!(compactions > 0);
+                let _ = layout;
+            }
+        }
+    }
 }

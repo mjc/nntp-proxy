@@ -17,6 +17,19 @@ const MAX_REGISTRY_FIELD_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RegistryEpoch(NonZeroU64);
 
+impl RegistryEpoch {
+    fn fresh(previous: Option<Self>) -> Self {
+        loop {
+            if let Some(candidate) = NonZeroU64::new(uuid::Uuid::new_v4().as_u128() as u64) {
+                let epoch = Self(candidate);
+                if previous != Some(epoch) {
+                    return epoch;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LayoutEpoch {
     Derived,
@@ -186,28 +199,52 @@ impl AvailabilityLayout {
     pub(crate) fn from_hybrid_registry(servers: &[Server], cache_path: &Path) -> Result<Self> {
         fs::create_dir_all(cache_path)
             .with_context(|| format!("create hybrid cache directory {}", cache_path.display()))?;
+        let mut active_identities = Vec::new();
+        for server in servers {
+            let identity = AvailabilityIdentity::from(&server.host);
+            if !active_identities.contains(&identity) {
+                active_identities.push(identity);
+            }
+        }
+        if active_identities.len() > usize::BITS as usize {
+            return Err(AvailabilityLayoutError::TooManyIdentities.into());
+        }
+
         let path = cache_path.join("availability.registry");
         let loaded = match fs::read(&path) {
             Ok(data) => parse_registry(&data).ok(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
-        let mut changed = loaded.is_none();
-        let (mut identities, epoch) = loaded.unwrap_or_else(|| {
-            let epoch =
-                NonZeroU64::new(uuid::Uuid::new_v4().as_u128() as u64).unwrap_or(NonZeroU64::MIN);
-            (Vec::new(), RegistryEpoch(epoch))
-        });
-        for server in servers {
-            let identity = AvailabilityIdentity::from(&server.host);
-            if !identities.contains(&identity) {
-                identities.push(identity);
-                changed = true;
+
+        let (identities, epoch, changed) = match loaded {
+            None => (active_identities, RegistryEpoch::fresh(None), true),
+            Some((mut identities, prior_epoch)) => {
+                let new_count = active_identities
+                    .iter()
+                    .filter(|identity| !identities.contains(identity))
+                    .count();
+                if identities.len() + new_count <= usize::BITS as usize {
+                    let mut changed = false;
+                    for identity in active_identities {
+                        if !identities.contains(&identity) {
+                            identities.push(identity);
+                            changed = true;
+                        }
+                    }
+                    (identities, prior_epoch, changed)
+                } else {
+                    // Cumulative distinct hosts exceeded 64: compact to currently
+                    // active identities and rotate to a fresh epoch so stale
+                    // persisted 430 bits cannot alias newly assigned slots.
+                    (
+                        active_identities,
+                        RegistryEpoch::fresh(Some(prior_epoch)),
+                        true,
+                    )
+                }
             }
-        }
-        if identities.len() > usize::BITS as usize {
-            anyhow::bail!("hybrid availability registry has no free slot");
-        }
+        };
         if changed {
             publish_registry(&path, epoch, &identities)?;
         }
@@ -276,6 +313,20 @@ impl AvailabilityLayout {
         match self.epoch {
             LayoutEpoch::Derived => self.fingerprint(),
             LayoutEpoch::Registered(epoch) => epoch.0.get(),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn availability_for_epoch(
+        &self,
+        entry_epoch: u64,
+        stored: super::ArticleAvailability,
+    ) -> super::ArticleAvailability {
+        if entry_epoch == self.availability_epoch() {
+            stored
+        } else {
+            super::ArticleAvailability::new()
         }
     }
 }
