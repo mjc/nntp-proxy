@@ -25,13 +25,206 @@ use crate::protocol::{RequestContext, authinfo_pass, authinfo_user};
 use crate::stream::ConnectionStream;
 use crate::tls::{TlsConfig, TlsManager, TlsPolicy};
 
+/// Shared slot ledger coordinating `live`, `in_setup`, `cooling`, and `target_max_size`.
+#[derive(Debug)]
+struct SlotTrackerState {
+    target_max_size: usize,
+    active_cooldowns: usize,
+    checked_out_leases: usize,
+    in_setup: usize,
+    live: usize,
+}
+
+impl SlotTrackerState {
+    const fn effective_max_size(&self) -> usize {
+        self.target_max_size.saturating_sub(self.active_cooldowns)
+    }
+
+    const fn can_acquire_lease(&self) -> bool {
+        let effective = self.effective_max_size();
+        self.checked_out_leases < effective && self.live + self.in_setup <= effective
+    }
+}
+
+/// Live, setup, cooldown, and target-capacity accounting shared between
+/// `TcpManager` and `DeadpoolConnectionProvider`.
+#[derive(Debug)]
+pub(crate) struct PoolSlotTracker {
+    state: std::sync::Mutex<SlotTrackerState>,
+    notify: tokio::sync::Notify,
+}
+
+impl PoolSlotTracker {
+    pub(crate) fn new(target_max_size: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SlotTrackerState {
+                target_max_size,
+                active_cooldowns: 0,
+                checked_out_leases: 0,
+                in_setup: 0,
+                live: 0,
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SlotTrackerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub(crate) fn try_acquire_lease(self: &Arc<Self>) -> Option<CheckoutLease> {
+        let mut state = self.lock_state();
+        if state.can_acquire_lease() {
+            state.checked_out_leases += 1;
+            Some(CheckoutLease(Arc::clone(self)))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn try_reserve_setup(self: &Arc<Self>) -> Option<InSetupGuard> {
+        let mut state = self.lock_state();
+        let effective = state.effective_max_size();
+        if state.live + state.in_setup < effective {
+            state.in_setup += 1;
+            Some(InSetupGuard {
+                tracker: Arc::clone(self),
+                armed: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn should_retire_on_return(&self) -> bool {
+        let state = self.lock_state();
+        state.live > state.effective_max_size()
+    }
+
+    pub(crate) fn set_target_max_size(&self, new_target: usize) -> (usize, usize) {
+        let mut state = self.lock_state();
+        state.target_max_size = new_target;
+        let effective = state.effective_max_size();
+        let excess_idle = (state.live + state.in_setup).saturating_sub(effective);
+        (effective, excess_idle)
+    }
+
+    pub(crate) fn excess_over_effective(&self, effective: usize) -> usize {
+        let state = self.lock_state();
+        (state.live + state.in_setup).saturating_sub(effective)
+    }
+
+    pub(crate) fn try_begin_cooldown(&self) -> Option<(usize, usize, usize)> {
+        let mut state = self.lock_state();
+        let max_reduction = state.target_max_size / 2;
+        if state.active_cooldowns >= max_reduction {
+            return None;
+        }
+        state.active_cooldowns += 1;
+        let new_max = state.effective_max_size().max(1);
+        Some((new_max, state.active_cooldowns, state.target_max_size))
+    }
+
+    pub(crate) fn finish_cooldown(&self) -> (usize, usize) {
+        let mut state = self.lock_state();
+        state.active_cooldowns = state.active_cooldowns.saturating_sub(1);
+        (state.effective_max_size(), state.active_cooldowns)
+    }
+
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
+        let state = self.lock_state();
+        (
+            state.live,
+            state.in_setup,
+            state.active_cooldowns,
+            state.target_max_size,
+            state.effective_max_size(),
+        )
+    }
+
+    pub(crate) fn effective_max_size(&self) -> usize {
+        self.lock_state().effective_max_size()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CheckoutLease(Arc<PoolSlotTracker>);
+
+impl Drop for CheckoutLease {
+    fn drop(&mut self) {
+        {
+            let mut state = self.0.lock_state();
+            state.checked_out_leases = state.checked_out_leases.saturating_sub(1);
+        }
+        self.0.notify_waiters();
+    }
+}
+
+#[derive(Debug)]
+struct LiveConnectionGuard(Arc<PoolSlotTracker>);
+
+impl Drop for LiveConnectionGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.0.lock_state();
+            state.live = state.live.saturating_sub(1);
+        }
+        self.0.notify_waiters();
+    }
+}
+
+pub(crate) struct InSetupGuard {
+    tracker: Arc<PoolSlotTracker>,
+    armed: bool,
+}
+
+impl InSetupGuard {
+    fn into_live(mut self) -> LiveConnectionGuard {
+        self.armed = false;
+        {
+            let mut state = self.tracker.lock_state();
+            state.live += 1;
+            state.in_setup = state.in_setup.saturating_sub(1);
+        }
+        LiveConnectionGuard(Arc::clone(&self.tracker))
+    }
+}
+
+impl Drop for InSetupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            {
+                let mut state = self.tracker.lock_state();
+                state.in_setup = state.in_setup.saturating_sub(1);
+            }
+            self.tracker.notify_waiters();
+        }
+    }
+}
+
 /// A backend connection that has completed all setup negotiations.
 #[derive(Debug)]
-pub struct ReadyBackendConnection(ConnectionStream);
+pub struct ReadyBackendConnection {
+    stream: ConnectionStream,
+    _live_guard: LiveConnectionGuard,
+}
 
 impl ReadyBackendConnection {
-    fn new(stream: ConnectionStream) -> Self {
-        Self(stream)
+    fn new(stream: ConnectionStream, live_guard: LiveConnectionGuard) -> Self {
+        Self {
+            stream,
+            _live_guard: live_guard,
+        }
     }
 }
 
@@ -39,13 +232,13 @@ impl std::ops::Deref for ReadyBackendConnection {
     type Target = ConnectionStream;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.stream
     }
 }
 
 impl std::ops::DerefMut for ReadyBackendConnection {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.stream
     }
 }
 
@@ -55,7 +248,7 @@ impl tokio::io::AsyncRead for ReadyBackendConnection {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
     }
 }
 
@@ -65,34 +258,98 @@ impl tokio::io::AsyncWrite for ReadyBackendConnection {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
     }
 
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_flush(cx)
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_flush(cx)
     }
 
     fn poll_shutdown(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
     }
 }
 
 /// Type alias for the deadpool connection pool
 pub type Pool = managed::Pool<TcpManager>;
-pub(crate) type PooledConnection = managed::Object<TcpManager>;
+
+/// Guarded pooled connection holding a slot lease and retiring excess sockets on shrink.
+#[derive(Debug)]
+pub struct PooledConnection {
+    inner: Option<managed::Object<TcpManager>>,
+    lease: Option<CheckoutLease>,
+    slot_tracker: Arc<PoolSlotTracker>,
+}
+
+impl PooledConnection {
+    pub(crate) fn new(
+        inner: managed::Object<TcpManager>,
+        lease: CheckoutLease,
+        slot_tracker: Arc<PoolSlotTracker>,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            lease: Some(lease),
+            slot_tracker,
+        }
+    }
+
+    pub(crate) fn retire(mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _ = socket2::SockRef::from(inner.underlying_tcp_stream())
+                .shutdown(std::net::Shutdown::Both);
+            drop(managed::Object::take(inner));
+        }
+        drop(self.lease.take());
+    }
+}
+
+impl std::ops::Deref for PooledConnection {
+    type Target = ReadyBackendConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
+            .as_ref()
+            .expect("PooledConnection accessed after retirement")
+    }
+}
+
+impl std::ops::DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
+            .as_mut()
+            .expect("PooledConnection accessed after retirement")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            if self.slot_tracker.should_retire_on_return() {
+                let _ = socket2::SockRef::from(inner.underlying_tcp_stream())
+                    .shutdown(std::net::Shutdown::Both);
+                drop(managed::Object::take(inner));
+            } else {
+                drop(inner);
+            }
+        }
+        drop(self.lease.take());
+    }
+}
 
 /// Build a pool whose wait, create, and recycle deadlines match connection setup.
 ///
 /// Deadpool reports those deadlines as distinct timeout kinds. Callers can tell
 /// a full pool from a setup timeout instead of treating every failure as an
 /// empty pool.
-pub(crate) fn configured_pool(manager: TcpManager, max_size: usize) -> Pool {
+pub(crate) fn configured_pool(mut manager: TcpManager, max_size: usize) -> Pool {
+    manager.slot_tracker = Arc::new(PoolSlotTracker::new(max_size));
     let limit = crate::constants::timeout::CONNECTION;
     Pool::builder(manager)
         .max_size(max_size)
@@ -332,6 +589,7 @@ pub struct TcpManager {
     compression_support: Arc<OnceCell<CompressionSupport>>,
     /// Whether to send MODE READER after authentication (RFC 3977 §5.3)
     pub(crate) send_mode_reader: bool,
+    pub(crate) slot_tracker: Arc<PoolSlotTracker>,
 }
 
 impl TcpManager {
@@ -451,6 +709,7 @@ impl TcpManager {
             compression,
             compression_support: Arc::new(OnceCell::new()),
             send_mode_reader: options.send_mode_reader,
+            slot_tracker: Arc::new(PoolSlotTracker::new(usize::MAX)),
         })
     }
 
@@ -874,6 +1133,12 @@ impl managed::Manager for TcpManager {
     type Error = ConnectionError;
 
     async fn create(&self) -> Result<ReadyBackendConnection, ConnectionError> {
+        let Some(setup_guard) = self.slot_tracker.try_reserve_setup() else {
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.clone(),
+                max_size: self.slot_tracker.effective_max_size(),
+            });
+        };
         tokio::time::timeout(crate::constants::timeout::CONNECTION, async {
             let mut stream = self.create_optimized_stream().await?;
             let mut buffer = [0u8; 4096];
@@ -890,7 +1155,7 @@ impl managed::Manager for TcpManager {
                 stream = stream.into_compressed(level)?;
             }
 
-            Ok(ReadyBackendConnection::new(stream))
+            Ok(ReadyBackendConnection::new(stream, setup_guard.into_live()))
         })
         .await
         .map_err(|_| {
@@ -907,7 +1172,7 @@ impl managed::Manager for TcpManager {
         _metrics: &managed::Metrics,
     ) -> managed::RecycleResult<ConnectionError> {
         use super::health_check::check_tcp_alive;
-        match check_tcp_alive(&mut conn.0) {
+        match check_tcp_alive(&mut conn.stream) {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Shut down TCP immediately so backend releases the slot
