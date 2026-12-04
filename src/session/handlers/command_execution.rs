@@ -459,17 +459,8 @@ impl ClientSession {
                 msg_id = ?request.message_id_value(),
                 "Direct backend attempt returned 430 before writing response"
             );
-            self.record_authoritative_article_missing(&missing, state.availability);
-            if let Some(article_request) =
-                crate::command::CommandHandler::article_lookup_request(request)
-            {
-                self.cache
-                    .record_availability_missing(
-                        article_request.message_id(),
-                        missing.availability_slot(),
-                    )
-                    .await;
-            }
+            self.record_authoritative_missing_for_request(&missing, request, state.availability)
+                .await;
             let conn = attempt.observe().await?;
             self.release_or_reuse_connection(
                 conn,
@@ -600,17 +591,12 @@ impl ClientSession {
                             .availability_slot(backend_id)
                             .expect("probe backend is registered"),
                     };
-                    self.record_authoritative_article_missing(&missing, state.availability);
-                    if let Some(article_request) =
-                        crate::command::CommandHandler::article_lookup_request(request)
-                    {
-                        self.cache
-                            .record_availability_missing(
-                                article_request.message_id(),
-                                missing.availability_slot(),
-                            )
-                            .await;
-                    }
+                    self.record_authoritative_missing_for_request(
+                        &missing,
+                        request,
+                        state.availability,
+                    )
+                    .await;
                 }
                 RetryStatProbeOutcome::Present => {}
                 RetryStatProbeOutcome::Unavailable(backend_id) => {
@@ -2022,17 +2008,8 @@ impl ClientSession {
         };
 
         if let Ok(missing) = AuthoritativeArticleMissing::from_status_code(*backend, status_code) {
-            self.record_authoritative_article_missing(&missing, availability);
-            if let Some(article_request) =
-                crate::command::CommandHandler::article_lookup_request(request)
-            {
-                self.cache
-                    .record_availability_missing(
-                        article_request.message_id(),
-                        missing.availability_slot(),
-                    )
-                    .await;
-            }
+            self.record_authoritative_missing_for_request(&missing, request, availability)
+                .await;
             let response = exchange
                 .receiving()
                 .map_err(AlreadySentResponseError::Read)?;
@@ -2220,49 +2197,18 @@ impl ClientSession {
         backend: BackendId,
         captured: Option<crate::session::multiline_framing::CapturedChunkedResponse>,
     ) {
-        let backend_id = backend;
-        let msg_id = params
-            .article_request
-            .map(|article_request| article_request.message_id());
-        match (cache_action, msg_id.as_ref(), captured) {
-            (CacheAction::CaptureArticle, msg_id, Some(response)) => {
-                self.maybe_cache_upsert_framed(msg_id, response.into_cache_ingest(), backend);
-            }
-            (CacheAction::TrackAvailability, Some(msg_id), _)
-            | (CacheAction::CaptureArticle, Some(msg_id), None)
-                if !params.request.cache_records_backend_has_article(backend_id) =>
-            {
-                self.spawn_cache_upsert_availability(
-                    msg_id,
-                    params.status_code,
-                    backend,
-                    self.tier_for_backend(backend_id),
-                );
-            }
-            (CacheAction::TrackStat, msg_id, _) if self.cache.stores_payload_responses() => {
-                if let Some(msg_id_ref) = msg_id {
-                    self.spawn_cache_record_stat(
-                        msg_id_ref,
-                        backend,
-                        self.tier_for_backend(backend),
-                    );
-                }
-            }
-            (CacheAction::TrackStat, Some(msg_id), _)
-                if !params.request.cache_records_backend_has_article(backend_id) =>
-            {
-                self.spawn_cache_upsert_availability(
-                    msg_id,
-                    params.status_code,
-                    backend,
-                    self.tier_for_backend(backend_id),
-                );
-            }
-            (CacheAction::None, _, _)
-            | (CacheAction::TrackAvailability, _, _)
-            | (CacheAction::TrackStat, _, _)
-            | (CacheAction::CaptureArticle, _, None) => {}
-        }
+        super::cache_operations::apply_article_cache_action(
+            super::cache_operations::CacheActionTarget {
+                cache: &self.cache,
+                backend_id: backend,
+                tier: self.tier_for_backend(backend),
+            },
+            cache_action,
+            params.request,
+            params.article_request,
+            params.status_code,
+            captured,
+        );
     }
 
     async fn write_response_without_retention<W>(
@@ -2373,20 +2319,6 @@ impl ClientSession {
         self.metrics.record_timing(backend_id, ttfb, send, recv);
     }
 
-    #[inline]
-    fn maybe_cache_upsert_framed(
-        &self,
-        msg_id: Option<&crate::types::MessageId<'_>>,
-        data: crate::cache::FramedChunkedResponse,
-        backend: BackendId,
-    ) {
-        if let Some(msg_id_ref) = msg_id {
-            let backend_id = backend;
-            let tier = self.tier_for_backend(backend_id);
-            self.spawn_cache_upsert_framed(msg_id_ref, data, backend, tier);
-        }
-    }
-
     /// Record response metrics (errors, article sizes, transfer bytes).
     ///
     /// Command counts are already recorded when the request is dispatched to the
@@ -2399,15 +2331,14 @@ impl ClientSession {
         cmd_bytes: u64,
         resp_bytes: u64,
     ) {
-        match determine_metrics_action_for_request(request, status_code) {
-            MetricsAction::Error4xx => self.metrics.record_error_4xx(backend_id),
-            MetricsAction::Error5xx => self.metrics.record_error_5xx(backend_id),
-            MetricsAction::Article => self.metrics.record_article(backend_id, resp_bytes),
-            MetricsAction::None => {}
-        }
-
-        self.metrics
-            .record_backend_transfer_bytes(backend_id, cmd_bytes, resp_bytes);
+        super::record_backend_response_metrics(
+            &self.metrics,
+            backend_id,
+            request,
+            status_code,
+            cmd_bytes,
+            resp_bytes,
+        );
         self.record_user_bytes_transferred(cmd_bytes, resp_bytes);
     }
 }

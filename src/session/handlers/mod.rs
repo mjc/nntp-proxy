@@ -9,8 +9,32 @@
 //!
 //! All handler functions are implemented as methods on `ClientSession` in their
 //! respective modules. No need to re-export since they're all impl blocks.
+use crate::metrics::MetricsCollector;
 use crate::pool::ConnectionGuard;
+use crate::protocol::{RequestContext, StatusCode};
+use crate::session::routing::{MetricsAction, determine_metrics_action_for_request};
 use crate::types::BackendId;
+
+/// Record backend-scoped response metrics (4xx/5xx errors, article sizes, transfer bytes).
+///
+/// Command counts are already recorded when requests are dispatched upstream.
+pub(super) fn record_backend_response_metrics(
+    metrics: &MetricsCollector,
+    backend_id: BackendId,
+    request: &RequestContext,
+    status_code: StatusCode,
+    cmd_bytes: u64,
+    resp_bytes: u64,
+) {
+    match determine_metrics_action_for_request(request, status_code) {
+        MetricsAction::Error4xx => metrics.record_error_4xx(backend_id),
+        MetricsAction::Error5xx => metrics.record_error_5xx(backend_id),
+        MetricsAction::Article => metrics.record_article(backend_id, resp_bytes),
+        MetricsAction::None => {}
+    }
+
+    metrics.record_backend_transfer_bytes(backend_id, cmd_bytes, resp_bytes);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BatchLeaseReuse {

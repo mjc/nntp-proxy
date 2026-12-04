@@ -17,15 +17,13 @@ use crate::cache::ttl::CacheTier;
 use crate::command::CommandHandler;
 use crate::metrics::MetricsCollector;
 use crate::pool::{BufferPool, ConnectionGuard, DeadpoolConnectionProvider};
-use crate::protocol::{RequestContext, StatusCode};
 use crate::router::backend_queue::{BackendQueue, InFlightCounterGuard, QueuedPipelineRequest};
 use crate::session::backend::BackendResponseExchange;
+use crate::session::handlers::cache_operations::{CacheActionTarget, apply_article_cache_action};
+use crate::session::handlers::record_backend_response_metrics;
 use crate::session::multiline_framing::take_queued_input_or_acquire_empty;
 use crate::session::response_transfer::ResponseTransferError;
-use crate::session::routing::{
-    CacheAction, MetricsAction, determine_cache_action_for_request,
-    determine_metrics_action_for_request,
-};
+use crate::session::routing::{CacheAction, determine_cache_action_for_request};
 use crate::types::BackendId;
 
 /// Shared dependencies for one backend's cross-client pipeline workers.
@@ -576,11 +574,15 @@ async fn complete_in_flight_response(
     // remains clean even if flushing the client socket fails below.
     let next_conn = exchange.into_connection();
 
-    apply_pipeline_cache_action(
-        state.ctx,
+    apply_article_cache_action(
+        CacheActionTarget {
+            cache: &state.ctx.cache,
+            backend_id,
+            tier: state.ctx.tier,
+        },
+        cache_action,
         &front.queued.request,
         article_request,
-        cache_action,
         status_code,
         captured,
     );
@@ -596,7 +598,7 @@ async fn complete_in_flight_response(
         return Some(next_conn);
     }
 
-    record_pipeline_backend_metrics(
+    record_backend_response_metrics(
         &state.ctx.metrics,
         backend_id,
         &front.queued.request,
@@ -615,100 +617,4 @@ async fn complete_in_flight_response(
     );
 
     Some(next_conn)
-}
-
-fn apply_pipeline_cache_action(
-    ctx: &PipelineWorkerContext,
-    request: &RequestContext,
-    article_request: Option<crate::command::ArticleLookupRequest<'_>>,
-    cache_action: CacheAction,
-    status_code: StatusCode,
-    captured: Option<crate::session::multiline_framing::CapturedChunkedResponse>,
-) {
-    let msg_id = article_request.map(|lookup| lookup.message_id());
-    match (cache_action, msg_id, captured) {
-        (CacheAction::CaptureArticle, Some(msg_id), Some(response)) => {
-            if let Some(permit) = ctx.cache.try_acquire_update() {
-                let cache = Arc::clone(&ctx.cache);
-                let msg_id_owned = msg_id.to_owned();
-                let backend = ctx.backend_id;
-                let tier = ctx.tier;
-                let framed = response.into_cache_ingest();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    cache
-                        .upsert_framed_ingest(msg_id_owned, framed, backend, tier)
-                        .await;
-                });
-            }
-        }
-        (CacheAction::TrackAvailability, Some(msg_id), _)
-        | (CacheAction::CaptureArticle, Some(msg_id), None)
-            if ctx.cache.records_backend_has_status() =>
-        {
-            if let Some(permit) = ctx.cache.try_acquire_update() {
-                let cache = Arc::clone(&ctx.cache);
-                let msg_id_owned = msg_id.to_owned();
-                let backend = ctx.backend_id;
-                let tier = ctx.tier;
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    cache
-                        .record_backend_has_status(msg_id_owned, status_code, backend, tier)
-                        .await;
-                });
-            }
-        }
-        (CacheAction::TrackStat, Some(msg_id), _) if ctx.cache.stores_payload_responses() => {
-            if let Some(permit) = ctx.cache.try_acquire_update() {
-                let cache = Arc::clone(&ctx.cache);
-                let msg_id_owned = msg_id.to_owned();
-                let backend = ctx.backend_id;
-                let tier = ctx.tier;
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    cache.record_backend_stat(msg_id_owned, backend, tier).await;
-                });
-            }
-        }
-        (CacheAction::TrackStat, Some(msg_id), _)
-            if ctx.cache.records_backend_has_status()
-                && !request.cache_records_backend_has_article(ctx.backend_id) =>
-        {
-            if let Some(permit) = ctx.cache.try_acquire_update() {
-                let cache = Arc::clone(&ctx.cache);
-                let msg_id_owned = msg_id.to_owned();
-                let backend = ctx.backend_id;
-                let tier = ctx.tier;
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    cache
-                        .record_backend_has_status(msg_id_owned, status_code, backend, tier)
-                        .await;
-                });
-            }
-        }
-        (CacheAction::None, _, _)
-        | (CacheAction::TrackAvailability, _, _)
-        | (CacheAction::TrackStat, _, _)
-        | (CacheAction::CaptureArticle, _, _) => {}
-    }
-}
-
-fn record_pipeline_backend_metrics(
-    metrics: &MetricsCollector,
-    backend_id: BackendId,
-    request: &RequestContext,
-    status_code: StatusCode,
-    cmd_bytes: u64,
-    resp_bytes: u64,
-) {
-    match determine_metrics_action_for_request(request, status_code) {
-        MetricsAction::Error4xx => metrics.record_error_4xx(backend_id),
-        MetricsAction::Error5xx => metrics.record_error_5xx(backend_id),
-        MetricsAction::Article => metrics.record_article(backend_id, resp_bytes),
-        MetricsAction::None => {}
-    }
-
-    metrics.record_backend_transfer_bytes(backend_id, cmd_bytes, resp_bytes);
 }

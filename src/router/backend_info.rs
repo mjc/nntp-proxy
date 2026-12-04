@@ -5,6 +5,7 @@
 
 use derive_more::{AsRef, Deref, Display, From};
 use std::cmp::Ordering as CmpOrdering;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -33,6 +34,21 @@ impl LoadRatio {
         Self(ratio)
     }
 
+    /// Create a load ratio from integer `(active, max_size)` counts.
+    ///
+    /// Keeps connection capacity as an integer for the zero-capacity guard and
+    /// converts to `f64` only for the final display/ranking ratio.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn from_counts(active: usize, max_size: usize) -> Self {
+        if max_size > 0 {
+            Self(active as f64 / max_size as f64)
+        } else {
+            Self::MAX
+        }
+    }
+
     /// Get the inner f64 value
     #[inline]
     #[must_use]
@@ -44,6 +60,49 @@ impl LoadRatio {
 impl PartialOrd for LoadRatio {
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
         self.0.partial_cmp(&other.0)
+    }
+}
+
+/// Exact rational load score (`active / capacity`) for integer least-loaded routing.
+///
+/// Compares candidates via exact `u128` cross-multiplication so routing avoids
+/// floating-point conversion, division, and `NaN`/rounding edge cases.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExactLoadRatio {
+    active: usize,
+    capacity: NonZeroUsize,
+}
+
+impl ExactLoadRatio {
+    #[inline]
+    #[must_use]
+    pub(super) const fn new(active: usize, capacity: NonZeroUsize) -> Self {
+        Self { active, capacity }
+    }
+}
+
+impl PartialEq for ExactLoadRatio {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == CmpOrdering::Equal
+    }
+}
+
+impl Eq for ExactLoadRatio {}
+
+impl PartialOrd for ExactLoadRatio {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExactLoadRatio {
+    #[inline]
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        let lhs = (self.active as u128) * (other.capacity.get() as u128);
+        let rhs = (other.active as u128) * (self.capacity.get() as u128);
+        lhs.cmp(&rhs)
     }
 }
 
@@ -231,16 +290,39 @@ impl BackendInfo {
     /// Lower ratios indicate less loaded backends.
     #[must_use]
     pub(super) fn load_ratio(&self) -> LoadRatio {
-        // Load ratio is a relative routing score. Exact integer counts are kept
-        // separately; float precision is sufficient for comparing backend load.
-        #[allow(clippy::cast_precision_loss)]
-        // This relative load score is display/ranking data, not exact accounting.
-        // Ratio comparisons do not require exact integer preservation.
         let (active, max_size) = self.load_counts();
-        if max_size > 0 {
-            LoadRatio::new(active as f64 / max_size as f64)
-        } else {
-            LoadRatio::MAX
-        }
+        LoadRatio::from_counts(active, max_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExactLoadRatio, LoadRatio};
+    use std::cmp::Ordering;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn exact_load_ratio_orders_and_ties_without_floats() {
+        let half_a = ExactLoadRatio::new(3, NonZeroUsize::new(6).unwrap());
+        let half_b = ExactLoadRatio::new(4, NonZeroUsize::new(8).unwrap());
+        let third = ExactLoadRatio::new(1, NonZeroUsize::new(3).unwrap());
+        let two_fifths = ExactLoadRatio::new(2, NonZeroUsize::new(5).unwrap());
+
+        assert_eq!(half_a.cmp(&half_b), Ordering::Equal);
+        assert_eq!(half_a, half_b);
+        assert!(third < two_fifths);
+        assert!(two_fifths < half_a);
+
+        // Large values do not overflow u128 cross-multiplication.
+        let max_a = ExactLoadRatio::new(usize::MAX, NonZeroUsize::new(usize::MAX).unwrap());
+        let one = ExactLoadRatio::new(1, NonZeroUsize::new(1).unwrap());
+        assert_eq!(max_a, one);
+    }
+
+    #[test]
+    fn load_ratio_from_counts_handles_zero_capacity() {
+        assert_eq!(LoadRatio::from_counts(0, 0), LoadRatio::MAX);
+        assert_eq!(LoadRatio::from_counts(5, 0), LoadRatio::MAX);
+        assert!((LoadRatio::from_counts(3, 8).get() - 0.375).abs() < 1e-12);
     }
 }

@@ -580,15 +580,8 @@ impl ClientSession {
                 if let Ok(missing) =
                     AuthoritativeArticleMissing::from_status_code(article_backend, status_code)
                 {
-                    self.record_authoritative_article_missing(&missing, availability);
-                    if let Some(article_request) = CommandHandler::article_lookup_request(request) {
-                        self.cache
-                            .record_availability_missing(
-                                article_request.message_id(),
-                                missing.availability_slot(),
-                            )
-                            .await;
-                    }
+                    self.record_authoritative_missing_for_request(&missing, request, availability)
+                        .await;
                 }
                 Ok(PipelineAttemptDecision::RetryNext)
             }
@@ -664,6 +657,24 @@ impl ClientSession {
         // While 430 is normal retry behavior (not a failure), users want to see
         // these counted to understand backend article distribution
         self.metrics.record_error_4xx(backend_id);
+    }
+
+    /// Record an authoritative 430 in both request-local availability and the shared cache.
+    pub(super) async fn record_authoritative_missing_for_request(
+        &self,
+        missing: &AuthoritativeArticleMissing,
+        request: &RequestContext,
+        availability: &mut crate::cache::ArticleAvailability,
+    ) {
+        self.record_authoritative_article_missing(missing, availability);
+        if let Some(article_request) = CommandHandler::article_lookup_request(request) {
+            self.cache
+                .record_availability_missing(
+                    article_request.message_id(),
+                    missing.availability_slot(),
+                )
+                .await;
+        }
     }
 }
 

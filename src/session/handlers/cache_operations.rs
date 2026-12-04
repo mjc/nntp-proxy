@@ -4,13 +4,16 @@
 //! and tier-aware cache operations.
 
 use super::{BackendLease, release_backend_lease};
-use crate::cache::ArticleAvailability;
 use crate::cache::ttl::CacheTier;
+use crate::cache::{ArticleAvailability, FramedChunkedResponse, UnifiedCache};
+use crate::command::ArticleLookupRequest;
 use crate::protocol::{
     RequestCacheEntryMetadata, RequestCacheStatus, RequestContext, RequestKind,
     RequestResponseMetadata, ResponseWireLen, StatusCode,
 };
 use crate::router::BackendSelector;
+use crate::session::multiline_framing::CapturedChunkedResponse;
+use crate::session::routing::CacheAction;
 use crate::session::{ClientSession, precheck};
 use crate::types::{BackendId, BackendToClientBytes, MessageId};
 use anyhow::Result;
@@ -158,84 +161,6 @@ impl ClientSession {
         Ok(CacheLookupResult::Hit)
     }
 
-    /// Spawn async cache upsert task with owned hot-path storage.
-    pub(super) fn spawn_cache_upsert_framed(
-        &self,
-        msg_id: &crate::types::MessageId<'_>,
-        buffer: crate::cache::FramedChunkedResponse,
-        backend: BackendId,
-        tier: CacheTier,
-    ) {
-        if !self.cache.stores_payload_responses() {
-            return;
-        }
-
-        let Some(update_permit) = self.cache.try_acquire_update() else {
-            debug!("Skipping cache payload update because the update queue is full");
-            return;
-        };
-        let cache_clone = self.cache.clone();
-        let msg_id_owned = msg_id.to_owned();
-        tokio::spawn(async move {
-            let _update_permit = update_permit;
-            cache_clone
-                .upsert_framed_ingest(msg_id_owned, buffer, backend, tier)
-                .await;
-        });
-    }
-
-    /// Spawn async availability-only cache update without response payload storage.
-    pub(super) fn spawn_cache_upsert_availability(
-        &self,
-        msg_id: &crate::types::MessageId<'_>,
-        status_code: StatusCode,
-        backend: BackendId,
-        tier: CacheTier,
-    ) {
-        if !self.cache.records_backend_has_status() {
-            return;
-        }
-
-        let Some(update_permit) = self.cache.try_acquire_update() else {
-            debug!("Skipping cache availability update because the update queue is full");
-            return;
-        };
-        let cache_clone = self.cache.clone();
-        let msg_id_owned = msg_id.to_owned();
-        tokio::spawn(async move {
-            let _update_permit = update_permit;
-            cache_clone
-                .record_backend_has_status(msg_id_owned, status_code, backend, tier)
-                .await;
-        });
-    }
-
-    /// Spawn a typed STAT cache update without manufacturing an unframed
-    /// response buffer.
-    pub(super) fn spawn_cache_record_stat(
-        &self,
-        msg_id: &crate::types::MessageId<'_>,
-        backend: BackendId,
-        tier: CacheTier,
-    ) {
-        if !self.cache.stores_payload_responses() {
-            return;
-        }
-
-        let Some(update_permit) = self.cache.try_acquire_update() else {
-            debug!("Skipping cache STAT update because the update queue is full");
-            return;
-        };
-        let cache_clone = self.cache.clone();
-        let msg_id_owned = msg_id.to_owned();
-        tokio::spawn(async move {
-            let _update_permit = update_permit;
-            cache_clone
-                .record_backend_stat(msg_id_owned, backend, tier)
-                .await;
-        });
-    }
-
     /// Get the tier for a backend, defaulting to 0 if router or backend not found.
     pub(super) fn tier_for_backend(&self, backend_id: BackendId) -> CacheTier {
         self.router
@@ -256,6 +181,166 @@ impl ClientSession {
             buffer_pool: &self.buffer_pool,
             metrics: &self.metrics,
         }
+    }
+}
+
+/// Target cache and backend coordinates for background article cache updates.
+pub(super) struct CacheActionTarget<'a> {
+    pub(super) cache: &'a Arc<UnifiedCache>,
+    pub(super) backend_id: BackendId,
+    pub(super) tier: CacheTier,
+}
+
+enum CacheUpdateJob {
+    UpsertFramed { buffer: Box<FramedChunkedResponse> },
+    RecordBackendHasStatus { status_code: StatusCode },
+    RecordBackendStat,
+}
+
+fn spawn_cache_update(
+    cache: &Arc<UnifiedCache>,
+    msg_id: &MessageId<'_>,
+    backend: BackendId,
+    tier: CacheTier,
+    kind_label: &'static str,
+    job: CacheUpdateJob,
+) {
+    let Some(update_permit) = cache.try_acquire_update() else {
+        debug!("Skipping cache {kind_label} update because the update queue is full");
+        return;
+    };
+    let cache_clone = Arc::clone(cache);
+    let msg_id_owned = msg_id.to_owned();
+    tokio::spawn(async move {
+        let _update_permit = update_permit;
+        match job {
+            CacheUpdateJob::UpsertFramed { buffer } => {
+                cache_clone
+                    .upsert_framed_ingest(msg_id_owned, *buffer, backend, tier)
+                    .await;
+            }
+            CacheUpdateJob::RecordBackendHasStatus { status_code } => {
+                cache_clone
+                    .record_backend_has_status(msg_id_owned, status_code, backend, tier)
+                    .await;
+            }
+            CacheUpdateJob::RecordBackendStat => {
+                cache_clone
+                    .record_backend_stat(msg_id_owned, backend, tier)
+                    .await;
+            }
+        }
+    });
+}
+
+fn spawn_cache_upsert_framed_on(
+    cache: &Arc<UnifiedCache>,
+    msg_id: &MessageId<'_>,
+    buffer: FramedChunkedResponse,
+    backend: BackendId,
+    tier: CacheTier,
+) {
+    if cache.stores_payload_responses() {
+        spawn_cache_update(
+            cache,
+            msg_id,
+            backend,
+            tier,
+            "payload",
+            CacheUpdateJob::UpsertFramed {
+                buffer: Box::new(buffer),
+            },
+        );
+    }
+}
+
+fn spawn_cache_upsert_availability_on(
+    cache: &Arc<UnifiedCache>,
+    msg_id: &MessageId<'_>,
+    status_code: StatusCode,
+    backend: BackendId,
+    tier: CacheTier,
+) {
+    if cache.records_backend_has_status() {
+        spawn_cache_update(
+            cache,
+            msg_id,
+            backend,
+            tier,
+            "availability",
+            CacheUpdateJob::RecordBackendHasStatus { status_code },
+        );
+    }
+}
+
+fn spawn_cache_record_stat_on(
+    cache: &Arc<UnifiedCache>,
+    msg_id: &MessageId<'_>,
+    backend: BackendId,
+    tier: CacheTier,
+) {
+    if cache.stores_payload_responses() {
+        spawn_cache_update(
+            cache,
+            msg_id,
+            backend,
+            tier,
+            "STAT",
+            CacheUpdateJob::RecordBackendStat,
+        );
+    }
+}
+
+/// Dispatch the post-response cache update shared by direct and pipelined article execution.
+pub(super) fn apply_article_cache_action(
+    target: CacheActionTarget<'_>,
+    cache_action: CacheAction,
+    request: &RequestContext,
+    article_request: Option<ArticleLookupRequest<'_>>,
+    status_code: StatusCode,
+    captured: Option<CapturedChunkedResponse>,
+) {
+    let msg_id = article_request.map(|lookup| lookup.message_id());
+    match (cache_action, msg_id.as_ref(), captured) {
+        (CacheAction::CaptureArticle, Some(msg_id), Some(response)) => {
+            spawn_cache_upsert_framed_on(
+                target.cache,
+                msg_id,
+                response.into_cache_ingest(),
+                target.backend_id,
+                target.tier,
+            );
+        }
+        (CacheAction::TrackAvailability, Some(msg_id), _)
+        | (CacheAction::CaptureArticle, Some(msg_id), None)
+            if !request.cache_records_backend_has_article(target.backend_id) =>
+        {
+            spawn_cache_upsert_availability_on(
+                target.cache,
+                msg_id,
+                status_code,
+                target.backend_id,
+                target.tier,
+            );
+        }
+        (CacheAction::TrackStat, Some(msg_id), _) if target.cache.stores_payload_responses() => {
+            spawn_cache_record_stat_on(target.cache, msg_id, target.backend_id, target.tier);
+        }
+        (CacheAction::TrackStat, Some(msg_id), _)
+            if !request.cache_records_backend_has_article(target.backend_id) =>
+        {
+            spawn_cache_upsert_availability_on(
+                target.cache,
+                msg_id,
+                status_code,
+                target.backend_id,
+                target.tier,
+            );
+        }
+        (CacheAction::None, _, _)
+        | (CacheAction::TrackAvailability, _, _)
+        | (CacheAction::TrackStat, _, _)
+        | (CacheAction::CaptureArticle, _, _) => {}
     }
 }
 

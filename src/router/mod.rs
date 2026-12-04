@@ -53,7 +53,7 @@ use crate::pool::provider::DeadpoolStatusCounts;
 use crate::types::{BackendId, ClientId, ServerName};
 use strategies::{LeastLoaded, WeightedRoundRobin};
 
-use backend_info::BackendInfo;
+use backend_info::{BackendInfo, ExactLoadRatio};
 pub use backend_info::{LoadRatio, PendingCount, StatefulCount};
 
 mod route_mode {
@@ -1096,7 +1096,6 @@ impl BackendSelector {
             .or_else(|| self.backends.iter().find(&filter))
     }
 
-    #[allow(clippy::cast_precision_loss)]
     fn debug_log_selection_candidates(
         &self,
         tier: u8,
@@ -1109,13 +1108,15 @@ impl BackendSelector {
             let status = backend.provider.status_counts();
             let checked_out = status.size.saturating_sub(status.available);
             let pending = backend.pending_count.get();
-            let queue_depth = Self::queue_depth_for_score(pending, checked_out, status.waiting);
+            let queue_depth = Self::queue_depth_for_backend(
+                backend,
+                pending,
+                checked_out,
+                status.waiting,
+                status.max_size,
+            );
             let active_for_score = Self::active_for_score(pending, checked_out, status.waiting);
-            let load_ratio = if status.max_size > 0 {
-                active_for_score as f64 / status.max_size as f64
-            } else {
-                f64::MAX
-            };
+            let load_ratio = LoadRatio::from_counts(active_for_score, status.max_size).get();
 
             tracing::trace!(
                 backend_id = backend.id.as_index(),
@@ -1256,29 +1257,24 @@ impl BackendSelector {
         queue_depth.saturating_sub(soft_limit)
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    fn load_ratio_from_status_counts(
+    fn exact_load_ratio_from_status_counts(
         &self,
         backend: &BackendInfo,
         status: DeadpoolStatusCounts,
         pending: usize,
-    ) -> LoadRatio {
-        let max_conns = status.max_size as f64;
-        if max_conns > 0.0 {
-            let checked_out = status.size.saturating_sub(status.available);
-            let queue_penalty = self.queue_soft_pressure_penalty_for_backend(
-                backend,
-                pending,
-                checked_out,
-                status.waiting,
-                status.max_size,
-            );
-            let waiting_for_score = status.waiting.saturating_add(queue_penalty);
-            let active = Self::active_for_score(pending, checked_out, waiting_for_score) as f64;
-            LoadRatio::new(active / max_conns)
-        } else {
-            LoadRatio::MAX
-        }
+    ) -> Option<ExactLoadRatio> {
+        let capacity = std::num::NonZeroUsize::new(status.max_size)?;
+        let checked_out = status.size.saturating_sub(status.available);
+        let queue_penalty = self.queue_soft_pressure_penalty_for_backend(
+            backend,
+            pending,
+            checked_out,
+            status.waiting,
+            capacity.get(),
+        );
+        let waiting_for_score = status.waiting.saturating_add(queue_penalty);
+        let active = Self::active_for_score(pending, checked_out, waiting_for_score);
+        Some(ExactLoadRatio::new(active, capacity))
     }
 
     fn select_least_loaded_from_snapshots<'a>(
@@ -1290,7 +1286,7 @@ impl BackendSelector {
             unreachable!("select_least_loaded_from_snapshots called for non-LeastLoaded strategy");
         };
         let mut selected: Option<SelectedBackend<'a>> = None;
-        let mut selected_load = LoadRatio::MAX;
+        let mut selected_load: Option<ExactLoadRatio> = None;
         let mut ties = 0usize;
 
         for candidate in snapshots {
@@ -1300,21 +1296,24 @@ impl BackendSelector {
             let status = candidate
                 .status
                 .expect("LeastLoaded candidate snapshot includes pool status");
-            if status.max_size == 0 {
+            let Some(load) = self.exact_load_ratio_from_status_counts(
+                candidate.backend,
+                status,
+                candidate.pending,
+            ) else {
                 continue;
-            }
-            let load =
-                self.load_ratio_from_status_counts(candidate.backend, status, candidate.pending);
-            match load
-                .partial_cmp(&selected_load)
-                .unwrap_or(std::cmp::Ordering::Greater)
-            {
+            };
+            let ordering = match selected_load {
+                Some(best) => load.cmp(&best),
+                None => std::cmp::Ordering::Less,
+            };
+            match ordering {
                 std::cmp::Ordering::Less => {
                     selected = Some(SelectedBackend {
                         backend: candidate.backend,
                         pending_snapshot: Some(candidate.pending),
                     });
-                    selected_load = load;
+                    selected_load = Some(load);
                     ties = 1;
                 }
                 std::cmp::Ordering::Equal => {
@@ -1637,12 +1636,7 @@ impl BackendSelector {
             return None;
         }
 
-        if total_max_size > 0 {
-            #[allow(clippy::cast_precision_loss)]
-            Some(LoadRatio::new(total_active as f64 / total_max_size as f64))
-        } else {
-            Some(LoadRatio::MAX)
-        }
+        Some(LoadRatio::from_counts(total_active, total_max_size))
     }
 
     /// Get the traffic share percentage for a backend
