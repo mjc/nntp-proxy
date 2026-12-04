@@ -458,4 +458,63 @@ mod tests {
         let updated = ewma.get().unwrap().get();
         assert!(updated > 90_000 && updated < 120_000);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn pending_count_returns_to_zero_across_concurrent_cas_and_cancellations(
+            ops in proptest::collection::vec((proptest::bool::ANY, proptest::bool::ANY), 1..64),
+        ) {
+            struct Guard(super::PendingCount);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.decrement();
+                }
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let pending = super::PendingCount::new();
+                let mut handles = Vec::with_capacity(ops.len());
+                for (use_cas, cancel_after_acquire) in ops {
+                    let p = pending.clone();
+                    let handle = tokio::spawn(async move {
+                        if use_cas {
+                            loop {
+                                let observed = p.get();
+                                if p.try_increment_from(observed) {
+                                    break;
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        } else {
+                            p.increment();
+                        }
+                        let _guard = Guard(p);
+                        if cancel_after_acquire {
+                            std::future::pending::<()>().await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                    handles.push((cancel_after_acquire, handle));
+                }
+
+                // Drive spawned tasks so some reach mid-flight before cancellation.
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+
+                for (cancel_after_acquire, handle) in handles {
+                    if cancel_after_acquire {
+                        handle.abort();
+                    }
+                    let _ = handle.await;
+                }
+
+                assert_eq!(pending.get(), 0);
+            });
+        }
+    }
 }
