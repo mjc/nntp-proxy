@@ -100,12 +100,12 @@ fn validate_server(server: &Server) -> Result<()> {
         ));
     }
 
-    if server.max_connections.get() > tokio::sync::Semaphore::MAX_PERMITS {
+    let max_limit = crate::constants::pool::max_pool_connections_limit();
+    if server.max_connections.get() > max_limit {
         return Err(anyhow::anyhow!(
-            "backend '{}' max_connections {} exceeds tokio::sync::Semaphore::MAX_PERMITS ({})",
+            "backend '{}' max_connections {} exceeds maximum supported pool size ({max_limit})",
             server.name.as_str(),
             server.max_connections.get(),
-            tokio::sync::Semaphore::MAX_PERMITS
         ));
     }
 
@@ -399,22 +399,27 @@ mod tests {
         }
 
         #[test]
-        fn max_connections_above_semaphore_limit_fails_validation() {
-            let over_limit = tokio::sync::Semaphore::MAX_PERMITS.saturating_add(1);
-            let server = Server::builder("localhost", Port::try_new(119).unwrap())
-                .name("too-large")
-                .max_connections(crate::types::MaxConnections::try_new(over_limit).unwrap())
-                .build()
-                .unwrap();
-            let config = Config {
-                servers: vec![server],
-                ..Default::default()
-            };
-            let err = config.validate().unwrap_err();
-            assert!(
-                err.to_string().contains("Semaphore::MAX_PERMITS"),
-                "unexpected error: {err}"
-            );
+        fn max_connections_above_supported_limit_fails_validation() {
+            for candidate in [
+                crate::constants::pool::max_pool_connections_limit().saturating_add(1),
+                tokio::sync::Semaphore::MAX_PERMITS,
+                tokio::sync::Semaphore::MAX_PERMITS.saturating_add(1),
+            ] {
+                let server = Server::builder("localhost", Port::try_new(119).unwrap())
+                    .name("too-large")
+                    .max_connections(crate::types::MaxConnections::try_new(candidate).unwrap())
+                    .build()
+                    .unwrap();
+                let config = Config {
+                    servers: vec![server],
+                    ..Default::default()
+                };
+                let err = config.validate().unwrap_err();
+                assert!(
+                    err.to_string().contains("maximum supported pool size"),
+                    "unexpected error for {candidate}: {err}"
+                );
+            }
         }
     }
 }

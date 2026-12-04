@@ -431,12 +431,7 @@ impl DeadpoolConnectionProvider {
                 ..TcpManagerOptions::default()
             },
         )?;
-        Ok(Self::from_manager(
-            manager,
-            name,
-            max_size,
-            StatMissingPolicy::Disabled,
-        ))
+        Self::try_from_manager(manager, name, max_size, StatMissingPolicy::Disabled)
     }
 
     /// Construct a provider from a pre-built `TcpManager`, rejecting pool sizes above Tokio's limit.

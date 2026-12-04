@@ -93,11 +93,9 @@ pub(crate) type PooledConnection = managed::Object<TcpManager>;
 /// a full pool from a setup timeout instead of treating every failure as an
 /// empty pool.
 pub(crate) fn try_configured_pool(manager: TcpManager, max_size: usize) -> anyhow::Result<Pool> {
-    if max_size > tokio::sync::Semaphore::MAX_PERMITS {
-        anyhow::bail!(
-            "pool max_size {max_size} exceeds tokio::sync::Semaphore::MAX_PERMITS ({})",
-            tokio::sync::Semaphore::MAX_PERMITS
-        );
+    let max_limit = crate::constants::pool::max_pool_connections_limit();
+    if max_size > max_limit {
+        anyhow::bail!("pool max_size {max_size} exceeds maximum supported pool size ({max_limit})");
     }
     let limit = crate::constants::timeout::CONNECTION;
     Pool::builder(manager)
