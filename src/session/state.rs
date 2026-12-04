@@ -17,7 +17,7 @@ pub enum StatefulReadMode {
 }
 
 /// Deferred local `AUTHINFO` outcome waiting for its queued reply to write and flush.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub(in crate::session) enum PendingAuthPublication {
     /// No local `AUTHINFO` transition is awaiting client delivery.
     #[default]
@@ -29,6 +29,26 @@ pub(in crate::session) enum PendingAuthPublication {
         next_state: Option<ClientAuthState>,
         username: Option<String>,
     },
+}
+
+impl std::fmt::Debug for PendingAuthPublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::StateTransition { next_state } => f
+                .debug_struct("StateTransition")
+                .field("next_state", next_state)
+                .finish(),
+            Self::Authenticated {
+                next_state,
+                username,
+            } => f
+                .debug_struct("Authenticated")
+                .field("next_state", next_state)
+                .field("username", &username.as_ref().map(|_| "[redacted]"))
+                .finish(),
+        }
+    }
 }
 
 /// Session loop state for tracking bytes, auth, and metrics
@@ -639,6 +659,13 @@ mod tests {
         );
 
         let authenticated = ClientAuthState::Authenticated(alice);
+        let pub_event = PendingAuthPublication::Authenticated {
+            next_state: Some(authenticated.clone()),
+            username: Some("alice".to_string()),
+        };
+        let pub_dbg = format!("{pub_event:?}");
+        let pub_pretty = format!("{pub_event:#?}");
+        assert!(!pub_dbg.contains("alice") && !pub_pretty.contains("alice"));
         state.defer_auth_publication(Some(authenticated.clone()), true);
         assert_eq!(
             state.take_pending_auth_publication(),

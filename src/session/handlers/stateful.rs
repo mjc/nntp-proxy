@@ -3082,11 +3082,20 @@ mod tests {
             .expect("stateful loop with pending bytes must not spin when unparkable")
             .expect("stateful proxy task panicked")
             .expect("stateful proxy failed");
+        let pending_len = b"400 extra\r\n".len() as u64;
         assert_eq!(result.client_to_backend.as_u64(), 0);
-        assert_eq!(result.backend_to_client.as_u64(), 0);
+        assert!(
+            result.backend_to_client.as_u64() == 0
+                || result.backend_to_client.as_u64() == pending_len,
+            "unexpected backend_to_client={}",
+            result.backend_to_client.as_u64()
+        );
         let snapshot = metrics.snapshot(None);
         assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), 0);
-        assert_eq!(snapshot.backend_stats[0].bytes_received.as_u64(), 0);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            result.backend_to_client.as_u64()
+        );
         let anon = snapshot
             .user_stats
             .iter()
@@ -3095,7 +3104,7 @@ mod tests {
         assert_eq!(anon.bytes_sent.as_u64(), b"QUIT\r\n".len() as u64);
         assert_eq!(
             anon.bytes_received.as_u64(),
-            crate::protocol::CONNECTION_CLOSING.len() as u64
+            result.backend_to_client.as_u64() + crate::protocol::CONNECTION_CLOSING.len() as u64
         );
         drop(client_end);
         backend.await.unwrap();

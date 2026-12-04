@@ -316,7 +316,6 @@ enum RequestCompletion {
 /// The context owns the parsed verb and arguments, so it can cross backend
 /// worker boundaries without borrowing the client's input buffer. Response
 /// status and wire length become available after the request is completed.
-#[derive(Debug)]
 pub struct RequestContext {
     kind: RequestKind,
     verb: SmallVec<[u8; 16]>,
@@ -327,12 +326,42 @@ pub struct RequestContext {
     completion: Option<RequestCompletion>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl std::fmt::Debug for RequestContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut dbg = f.debug_struct("RequestContext");
+        dbg.field("kind", &self.kind).field("verb", &self.verb);
+        if self.kind == RequestKind::AuthInfo {
+            dbg.field("args", &"[redacted]");
+        } else {
+            dbg.field("args", &self.args);
+        }
+        dbg.field("message_id", &self.message_id)
+            .field("cache_status", &self.cache_status)
+            .field("cache_entry", &self.cache_entry)
+            .field("completion", &self.completion)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RequestLine<'a> {
     kind: RequestKind,
     verb: &'a [u8],
     args: &'a [u8],
     message_id: Option<(usize, usize)>,
+}
+
+impl std::fmt::Debug for RequestLine<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut dbg = f.debug_struct("RequestLine");
+        dbg.field("kind", &self.kind).field("verb", &self.verb);
+        if self.kind == RequestKind::AuthInfo {
+            dbg.field("args", &"[redacted]");
+        } else {
+            dbg.field("args", &self.args);
+        }
+        dbg.field("message_id", &self.message_id).finish()
+    }
 }
 
 impl<'a> RequestLine<'a> {

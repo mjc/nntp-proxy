@@ -405,9 +405,11 @@ fn strip_authinfo_arg<'a>(args: &'a [u8], subcommand: &[u8]) -> Option<&'a str> 
     let head = &args[..split];
     let tail = trim_ascii(args.get(split..).unwrap_or_default());
 
-    (head.eq_ignore_ascii_case(subcommand) && !tail.is_empty())
+    head.eq_ignore_ascii_case(subcommand)
         .then(|| std::str::from_utf8(tail).ok())
         .flatten()
+        .map(str::trim)
+        .filter(|arg| !arg.is_empty())
 }
 
 fn trim_ascii(bytes: &[u8]) -> &[u8] {
@@ -455,6 +457,25 @@ mod tests {
             action,
             CommandAction::InterceptAuth(AuthAction::ValidateAndRespond { password }) if password == "secret"
         ));
+    }
+
+    #[test]
+    fn test_auth_unicode_and_vertical_tab_only_args_map_to_unknown_subcommand() {
+        for cmd in [
+            "AUTHINFO USER \u{00A0}\r\n",
+            "AUTHINFO USER \x0b\r\n",
+            "AUTHINFO PASS \u{00A0}\r\n",
+            "AUTHINFO PASS \x0b\r\n",
+        ] {
+            let action = classify(cmd);
+            assert!(
+                matches!(
+                    action,
+                    CommandAction::InterceptAuth(AuthAction::UnknownSubcommand)
+                ),
+                "whitespace-only auth arg must map to UnknownSubcommand for {cmd:?}, got {action:?}"
+            );
+        }
     }
 
     #[test]

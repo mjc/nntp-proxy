@@ -1195,6 +1195,8 @@ fn secret_token_strategy() -> impl Strategy<Value = String> {
                 "replacement",
                 "default",
                 "anonymous",
+                "upstream",
+                "proxy",
             ]
             .iter()
             .any(|tok| lower.contains(tok) || tok.contains(&lower))
@@ -1277,6 +1279,7 @@ proptest! {
 
         let user_line = format!("AUTHINFO USER {username}\r\n");
         let user_ctx = RequestContext::parse(user_line.as_bytes()).unwrap();
+        assert_redacted_debug(&user_ctx, "RequestContext(User)", &username, &password);
         let user_plan = CommandHandler::classify_request(
             &user_ctx,
             AuthenticationAccess::from_auth_enabled(true),
@@ -1288,6 +1291,14 @@ proptest! {
 
         let pass_line = format!("AUTHINFO PASS {password}\r\n");
         let pass_ctx = RequestContext::parse(pass_line.as_bytes()).unwrap();
+        assert_redacted_debug(&pass_ctx, "RequestContext(Pass)", &username, &password);
+        let pass_ctx_dbg = format!("{pass_ctx:?}");
+        let pass_ctx_pretty = format!("{pass_ctx:#?}");
+        let pass_bytes_dbg = format!("{:?}", password.as_bytes());
+        prop_assert!(
+            !pass_ctx_dbg.contains(&pass_bytes_dbg) && !pass_ctx_pretty.contains(&pass_bytes_dbg),
+            "RequestContext(Pass) leaked raw password byte slice"
+        );
         let pass_plan = CommandHandler::classify_request(
             &pass_ctx,
             AuthenticationAccess::from_auth_enabled(true),

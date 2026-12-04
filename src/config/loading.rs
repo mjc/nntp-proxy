@@ -1478,7 +1478,9 @@ backend_selection = "least-loaded"
                 Just("-1".to_string()),
                 Just("maybe".to_string()),
                 Just("99999999999999999999999".to_string()),
-                "[a-zA-Z]{4,10}",
+                "[a-zA-Z]{4,10}".prop_filter("not a valid boolean spelling", |s| {
+                    !matches!(s.to_ascii_lowercase().as_str(), "true" | "false")
+                }),
             ]
         }
 
