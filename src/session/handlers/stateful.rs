@@ -577,6 +577,7 @@ impl ClientSession {
     }
 
     async fn flush_pending_backend_writes<R, W, BW>(
+        &self,
         ctx: &mut StatefulLoopContext<R, W>,
         backend_write: &mut BW,
         pending_backend_writes: &mut usize,
@@ -595,6 +596,12 @@ impl ClientSession {
                 .map_err(|error| StatefulLoopError::backend(error.into()))?;
             ctx.state.add_client_to_backend(ctx.backend_write_buf.len());
             ctx.backend_write_buf.clear();
+            let flushed_commands = *pending_backend_writes as u64;
+            if flushed_commands > 0 {
+                self.metrics
+                    .record_commands(ctx.backend_id, flushed_commands);
+                self.record_user_commands(flushed_commands);
+            }
         }
         *pending_backend_writes = 0;
         Ok(())
@@ -1293,7 +1300,7 @@ impl ClientSession {
 
             if let StatefulReadMode::DrainBackendReplies = ctx.state.read_mode() {
                 if pending_backend_writes != 0 {
-                    Self::flush_pending_backend_writes(
+                    self.flush_pending_backend_writes(
                         ctx,
                         backend_write,
                         &mut pending_backend_writes,
@@ -1331,7 +1338,7 @@ impl ClientSession {
             // Flush the buffered window before waiting for more client bytes.
             // A partial next command must not hold already complete requests.
             if pending_backend_writes != 0 && !ctx.has_buffered_newline() {
-                Self::flush_pending_backend_writes(ctx, backend_write, &mut pending_backend_writes)
+                self.flush_pending_backend_writes(ctx, backend_write, &mut pending_backend_writes)
                     .await?;
             }
 
@@ -1388,7 +1395,7 @@ impl ClientSession {
                             Self::forward_stateful_request(&request, ctx);
                             pending_backend_writes = pending_backend_writes.saturating_add(1);
                             if pending_backend_writes >= MAX_UPSTREAM_PIPELINE_DEPTH {
-                                Self::flush_pending_backend_writes(
+                                self.flush_pending_backend_writes(
                                     ctx,
                                     backend_write,
                                     &mut pending_backend_writes,
@@ -4491,5 +4498,187 @@ mod tests {
         let mut leftover = [0u8; 8];
         assert_eq!(backend_write_tx.read(&mut leftover).await.unwrap(), 0);
         drop(client_end);
+    }
+
+    #[derive(Clone, Debug)]
+    enum StatefulMixOp {
+        Date,
+        List,
+        SyntaxError,
+        Oversized,
+        Capabilities,
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn prop_stateful_byte_command_and_disconnect_conservation(
+            ops in prop::collection::vec(
+                prop_oneof![
+                    Just(StatefulMixOp::Date),
+                    Just(StatefulMixOp::List),
+                    Just(StatefulMixOp::SyntaxError),
+                    Just(StatefulMixOp::Oversized),
+                    Just(StatefulMixOp::Capabilities),
+                ],
+                1..=12,
+            ),
+            send_quit in proptest::bool::ANY,
+        ) {
+            let mut client_wire = Vec::new();
+            let mut expected_client_read = Vec::new();
+            let mut expected_backend_reqs: Vec<&'static [u8]> = Vec::new();
+            let mut expected_backend_resps: Vec<Vec<u8>> = Vec::new();
+            let mut expected_backend_sent = 0u64;
+            let mut expected_backend_recv = 0u64;
+            let mut expected_forwarded_cmds = 0u64;
+
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    StatefulMixOp::Date => {
+                        let req = b"DATE\r\n";
+                        let resp = format!("111 20260526{:06}\r\n", idx).into_bytes();
+                        client_wire.extend_from_slice(req);
+                        expected_client_read.extend_from_slice(&resp);
+                        expected_backend_reqs.push(req);
+                        expected_backend_sent += req.len() as u64;
+                        expected_backend_recv += resp.len() as u64;
+                        expected_backend_resps.push(resp);
+                        expected_forwarded_cmds += 1;
+                    }
+                    StatefulMixOp::List => {
+                        let req = b"LIST\r\n";
+                        let resp = format!("215 list\r\nalt.test.{idx} 1 1 y\r\n.\r\n").into_bytes();
+                        client_wire.extend_from_slice(req);
+                        expected_client_read.extend_from_slice(&resp);
+                        expected_backend_reqs.push(req);
+                        expected_backend_sent += req.len() as u64;
+                        expected_backend_recv += resp.len() as u64;
+                        expected_backend_resps.push(resp);
+                        expected_forwarded_cmds += 1;
+                    }
+                    StatefulMixOp::SyntaxError => {
+                        let req = b"\r\n";
+                        client_wire.extend_from_slice(req);
+                        expected_client_read
+                            .extend_from_slice(crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE);
+                    }
+                    StatefulMixOp::Oversized => {
+                        let oversized = vec![b'z'; crate::protocol::MAX_COMMAND_LINE_OCTETS + 16];
+                        client_wire.extend_from_slice(&oversized);
+                        client_wire.extend_from_slice(b"\r\n");
+                        expected_client_read.extend_from_slice(crate::protocol::COMMAND_TOO_LONG);
+                    }
+                    StatefulMixOp::Capabilities => {
+                        let req = b"CAPABILITIES\r\n";
+                        client_wire.extend_from_slice(req);
+                        expected_client_read.extend_from_slice(
+                            crate::session::backend::capabilities_without_authinfo_response(),
+                        );
+                    }
+                }
+            }
+
+            if send_quit {
+                client_wire.extend_from_slice(b"QUIT\r\n");
+                expected_client_read.extend_from_slice(crate::protocol::CONNECTION_CLOSING);
+            }
+
+            let expected_client_sent = client_wire.len() as u64;
+            let expected_client_recv = expected_client_read.len() as u64;
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let session = test_session();
+                let metrics = session.metrics.clone();
+                let backend_id = BackendId::from_index(0);
+                let state = SessionLoopState::new(false);
+
+                let (mut client_end, proxy_client_end) = tokio::io::duplex(32_768);
+                let (mut backend_end, proxy_backend_end) = tokio::io::duplex(32_768);
+
+                let backend_task = tokio::spawn(async move {
+                    let mut got_req = Vec::new();
+                    for (expected_req, resp) in expected_backend_reqs
+                        .into_iter()
+                        .zip(expected_backend_resps.into_iter())
+                    {
+                        got_req.resize(expected_req.len(), 0);
+                        tokio::io::AsyncReadExt::read_exact(&mut backend_end, &mut got_req)
+                            .await
+                            .unwrap();
+                        assert_eq!(&got_req, expected_req);
+                        backend_end.write_all(&resp).await.unwrap();
+                        backend_end.flush().await.unwrap();
+                    }
+                    backend_end
+                });
+
+                let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+                let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+                let proxy_task = tokio::spawn(async move {
+                    session
+                        .run_stateful_proxy_loop(
+                            BufReader::new(proxy_client_read),
+                            proxy_client_write,
+                            backend_read,
+                            backend_write,
+                            state,
+                            backend_id,
+                        )
+                        .await
+                });
+
+                client_end.write_all(&client_wire).await.unwrap();
+                client_end.flush().await.unwrap();
+                let mut got_client = vec![0u8; expected_client_read.len()];
+                tokio::io::AsyncReadExt::read_exact(&mut client_end, &mut got_client)
+                    .await
+                    .unwrap();
+                assert_eq!(got_client, expected_client_read);
+                drop(client_end);
+
+                let loop_res = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task)
+                    .await
+                    .expect("stateful loop timed out")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    loop_res.disposition(),
+                    super::StatefulExitDisposition::RetireClient
+                );
+                let _backend_end = backend_task.await.unwrap();
+
+                assert_eq!(loop_res.client_to_backend.as_u64(), expected_backend_sent);
+                assert_eq!(loop_res.backend_to_client.as_u64(), expected_backend_recv);
+
+                let snapshot = metrics.snapshot(None);
+                assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), expected_backend_sent);
+                assert_eq!(
+                    snapshot.backend_stats[0].bytes_received.as_u64(),
+                    expected_backend_recv
+                );
+                assert_eq!(
+                    snapshot.backend_stats[0].total_commands.get(),
+                    expected_forwarded_cmds
+                );
+                assert_eq!(snapshot.backend_stats[0].errors.get(), 0);
+                assert_eq!(snapshot.backend_stats[0].errors_4xx.get(), 0);
+                assert_eq!(snapshot.backend_stats[0].errors_5xx.get(), 0);
+
+                let anon = snapshot
+                    .user_stats
+                    .iter()
+                    .find(|u| u.username == crate::constants::user::ANONYMOUS)
+                    .expect("anonymous user stats present");
+                assert_eq!(anon.total_commands.get(), expected_forwarded_cmds);
+                assert_eq!(anon.bytes_sent.as_u64(), expected_client_sent);
+                assert_eq!(anon.bytes_received.as_u64(), expected_client_recv);
+                assert_eq!(anon.errors.get(), 0);
+            });
+        }
     }
 }
