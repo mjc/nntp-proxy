@@ -252,6 +252,17 @@ impl ConnectionGuard {
         }
     }
 
+    /// Returns true if an uncompressed TLS backend stream already has decrypted
+    /// plaintext buffered, without disturbing the guard's protocol phase.
+    #[must_use]
+    pub(crate) fn has_tls_buffered_plaintext(&mut self) -> bool {
+        self.state
+            .as_mut()
+            .expect("ConnectionGuard already consumed")
+            .as_mut()
+            .has_tls_buffered_plaintext()
+    }
+
     /// Get mutable reference to the connection
     ///
     /// # Panics

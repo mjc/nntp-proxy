@@ -24,11 +24,14 @@ use crate::session::backend::BackendResponseExchange;
 use crate::session::handlers::PassthroughTransferMode;
 use crate::session::handlers::cache_operations::{CacheActionTarget, apply_article_cache_action};
 use crate::session::handlers::record_backend_response_metrics;
-use crate::session::multiline_framing::take_queued_input_or_acquire_empty;
 #[cfg(target_os = "linux")]
 use crate::session::multiline_framing::{
     SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
     forward_spliced_passthrough_response,
+};
+use crate::session::multiline_framing::{
+    TlsForwardError, TlsForwardOutcome, TlsForwardRequest, forward_tls_passthrough_response,
+    take_queued_input_or_acquire_empty,
 };
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
@@ -141,10 +144,10 @@ async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
             max_batch_size
         };
 
-        if let Some(clean_conn) =
+        if let Some(mut clean_conn) =
             run_active_burst(&ctx, conn, first_req, effective_max_window, &mut scratch).await
         {
-            if clean_conn.pending_bytes_len() > 0 {
+            if clean_conn.pending_bytes_len() > 0 || clean_conn.has_tls_buffered_plaintext() {
                 warn!(
                     backend = ctx.backend_id.as_index(),
                     "Backend pipeline burst ended with trailing buffered bytes; retiring connection"
@@ -254,6 +257,12 @@ async fn run_active_burst(
             return None;
         }
 
+        let tls_passthrough_eligible = !ctx.cache.stores_payload_responses()
+            && front.queued.is_client_waiting()
+            && conn.get().as_tls_stream().is_some()
+            && conn.pending_bytes_len() == 0
+            && !conn.is_borrowed_stateful();
+
         #[cfg(target_os = "linux")]
         let next_conn = {
             let splice_eligible = *state.transfer_mode
@@ -297,12 +306,20 @@ async fn run_active_burst(
                         return None;
                     }
                 }
-                complete_buffered_in_flight_response(&mut state, conn, front).await
+                if tls_passthrough_eligible {
+                    complete_tls_in_flight_response(&mut state, conn, front).await
+                } else {
+                    complete_buffered_in_flight_response(&mut state, conn, front).await
+                }
             }
         };
 
         #[cfg(not(target_os = "linux"))]
-        let next_conn = complete_buffered_in_flight_response(&mut state, conn, front).await;
+        let next_conn = if tls_passthrough_eligible {
+            complete_tls_in_flight_response(&mut state, conn, front).await
+        } else {
+            complete_buffered_in_flight_response(&mut state, conn, front).await
+        };
 
         conn = match next_conn {
             Some(next_conn) => next_conn,
@@ -394,12 +411,14 @@ async fn complete_buffered_in_flight_response(
     complete_in_flight_response(state, front, exchange).await
 }
 
-#[cfg(target_os = "linux")]
 async fn wait_readable_or_refill_tcp(
     state: &mut ActiveBurstState<'_>,
     conn: &mut ConnectionGuard,
 ) -> Result<(), &'static str> {
     loop {
+        if conn.has_tls_buffered_plaintext() {
+            return Ok(());
+        }
         let worker_in_flight = state.in_flight_counter.current();
         let can_refill_more = worker_in_flight < state.effective_max_window
             && !state.ctx.queue.is_shutdown()
@@ -417,9 +436,7 @@ async fn wait_readable_or_refill_tcp(
                 continue;
             }
 
-            let Some(tcp) = conn.get().as_tcp_stream() else {
-                return Ok(());
-            };
+            let tcp = conn.get().underlying_tcp_stream();
             tokio::select! {
                 biased;
                 ready = tcp.readable() => {
@@ -430,6 +447,128 @@ async fn wait_readable_or_refill_tcp(
         } else {
             return Ok(());
         }
+    }
+}
+
+fn finalize_passthrough_forwarded_response(
+    state: &mut ActiveBurstState<'_>,
+    front: InFlightPipelineRequest,
+    status_code: crate::protocol::StatusCode,
+    bytes_written: u64,
+) {
+    let article_request = CommandHandler::article_lookup_request(&front.queued.request);
+    let cache_action = determine_cache_action_for_request(
+        article_request,
+        status_code,
+        state.ctx.cache.payload_policy(),
+    );
+    apply_article_cache_action(
+        CacheActionTarget {
+            cache: &state.ctx.cache,
+            backend_id: state.ctx.backend_id,
+            tier: state.ctx.tier,
+        },
+        cache_action,
+        &front.queued.request,
+        article_request,
+        status_code,
+        None,
+    );
+    finish_delivered_response(state, front, status_code, bytes_written);
+}
+
+async fn complete_tls_in_flight_response(
+    state: &mut ActiveBurstState<'_>,
+    mut conn: ConnectionGuard,
+    mut front: InFlightPipelineRequest,
+) -> Option<ConnectionGuard> {
+    if let Err(reason) = wait_readable_or_refill_tcp(state, &mut conn).await {
+        conn.fail_backend();
+        state.in_flight_counter.resolve(1);
+        front
+            .queued
+            .fail_backend_retryable(front.sent_wire_len, reason);
+        return None;
+    }
+
+    let backend_id = state.ctx.backend_id;
+    let outcome = forward_tls_passthrough_response(TlsForwardRequest {
+        conn,
+        writer: front.queued.client_writer.get_mut(),
+        request: &front.queued.request,
+        pool: &state.ctx.buffer_pool,
+        backend_id,
+        sample_timing: false,
+    })
+    .await;
+
+    match outcome {
+        Ok(TlsForwardOutcome::Forwarded {
+            conn: next_conn,
+            status_code,
+            bytes_written,
+            ..
+        }) => {
+            if let Err(io_err) = front.queued.client_writer.get_mut().flush().await {
+                state.in_flight_counter.resolve(1);
+                state.ctx.metrics.record_pipeline_complete();
+                state.burst_pipelined_responses += 1;
+                front.queued.complete_transfer_error(
+                    ResponseTransferError::from_client_write(io_err),
+                    front.sent_wire_len,
+                );
+                return Some(next_conn);
+            }
+            finalize_passthrough_forwarded_response(state, front, status_code, bytes_written);
+            Some(next_conn)
+        }
+        Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
+            complete_in_flight_response(state, front, exchange).await
+        }
+        Err(err) => match *err {
+            TlsForwardError::BeforeClientDelivery { conn, error } => {
+                debug!(
+                    backend = backend_id.as_index(),
+                    error = %error,
+                    "Backend pipeline TLS passthrough failed before client delivery"
+                );
+                if let Some(conn) = conn {
+                    conn.fail_backend();
+                }
+                state.in_flight_counter.resolve(1);
+                front.queued.fail_backend_retryable(
+                    front.sent_wire_len,
+                    "backend pipeline TLS read failed",
+                );
+                None
+            }
+            TlsForwardError::AfterClientDelivery { conn, error } => {
+                let is_client_error = error.is_client_write_error();
+                let keep_conn = match &error {
+                    ResponseTransferError::ClientDisconnect(_)
+                    | ResponseTransferError::ClientWrite(_) => conn.response_is_complete(),
+                    ResponseTransferError::ClientWriteUnpreserved(_)
+                    | ResponseTransferError::DeliveredPrefix(_)
+                    | ResponseTransferError::BackendEof { .. }
+                    | ResponseTransferError::Io(_) => false,
+                };
+                state.in_flight_counter.resolve(1);
+                front
+                    .queued
+                    .complete_transfer_error(error, front.sent_wire_len);
+                if keep_conn {
+                    state.ctx.metrics.record_pipeline_complete();
+                    state.burst_pipelined_responses += 1;
+                    return Some(conn);
+                }
+                if is_client_error {
+                    conn.fail_client();
+                } else {
+                    conn.fail_backend();
+                }
+                None
+            }
+        },
     }
 }
 
@@ -473,25 +612,7 @@ async fn complete_spliced_in_flight_response(
             ..
         }) => {
             state.splice_cursor = Some(cursor);
-            let article_request = CommandHandler::article_lookup_request(&front.queued.request);
-            let cache_action = determine_cache_action_for_request(
-                article_request,
-                status_code,
-                state.ctx.cache.payload_policy(),
-            );
-            apply_article_cache_action(
-                CacheActionTarget {
-                    cache: &state.ctx.cache,
-                    backend_id,
-                    tier: state.ctx.tier,
-                },
-                cache_action,
-                &front.queued.request,
-                article_request,
-                status_code,
-                None,
-            );
-            finish_delivered_response(state, front, status_code, bytes_written);
+            finalize_passthrough_forwarded_response(state, front, status_code, bytes_written);
             Some(next_conn)
         }
         Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {

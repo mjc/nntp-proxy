@@ -186,20 +186,17 @@ impl PreparedBackendAttempt<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
-enum SplicedDirectOutcome<'pool> {
+enum PassthroughDirectOutcome<'pool> {
     AlreadyForwarded(RequestResponseMetadata),
     FallbackAttempt(Box<PreparedBackendAttempt<'pool>>),
     BackendUnavailable,
 }
 
-#[cfg(target_os = "linux")]
-enum SplicedAttemptResult<'pool> {
+enum PassthroughAttemptResult<'pool> {
     Forwarded(RequestResponseMetadata),
     FallbackAttempt(Box<PreparedBackendAttempt<'pool>>),
 }
 
-#[cfg(target_os = "linux")]
 fn compute_timings(
     start: std::time::Instant,
     after_send: std::time::Instant,
@@ -395,58 +392,85 @@ impl ClientSession {
             return Ok(BackendAttemptResult::BackendUnavailable);
         };
 
-        #[cfg(target_os = "linux")]
-        let attempt = if transfer_mode == super::PassthroughTransferMode::SpliceLargeBodies
-            && !self.cache.stores_payload_responses()
-            && matches!(request.kind(), RequestKind::Article | RequestKind::Body)
-            && provider.is_plain_tcp()
-            && !Self::should_use_stat_missing_probe(provider, request, is_retry_attempt)
+        let is_article_or_body =
+            request.kind() == RequestKind::Article || request.kind() == RequestKind::Body;
+        let is_tls_multiline_article = is_article_or_body || request.kind() == RequestKind::Head;
+        let can_bypass_stat_probe =
+            !Self::should_use_stat_missing_probe(provider, request, is_retry_attempt);
+        let passthrough_outcome = if !self.cache.stores_payload_responses() && can_bypass_stat_probe
         {
-            match Box::pin(self.try_spliced_backend_for_article(
-                provider,
-                &backend,
-                request,
-                client_writer,
-                state,
-            ))
-            .await?
-            {
-                SplicedDirectOutcome::AlreadyForwarded(response) => {
-                    guard.complete();
-                    request.record_backend_response(backend_id, response);
-                    return Ok(BackendAttemptResult::Success);
+            #[cfg(target_os = "linux")]
+            let use_splice = transfer_mode == super::PassthroughTransferMode::SpliceLargeBodies
+                && is_article_or_body
+                && provider.is_plain_tcp();
+            #[cfg(not(target_os = "linux"))]
+            let use_splice = {
+                let _ = transfer_mode;
+                false
+            };
+
+            if use_splice {
+                #[cfg(target_os = "linux")]
+                {
+                    Some(
+                        Box::pin(self.try_spliced_backend_for_article(
+                            provider,
+                            &backend,
+                            request,
+                            client_writer,
+                            state,
+                        ))
+                        .await?,
+                    )
                 }
-                SplicedDirectOutcome::FallbackAttempt(attempt) => {
-                    let Some(attempt) = self.finalize_prepared_backend_attempt(
-                        provider, backend_id, request, state, *attempt,
-                    ) else {
-                        return Ok(BackendAttemptResult::BackendUnavailable);
-                    };
-                    attempt
+                #[cfg(not(target_os = "linux"))]
+                {
+                    None
                 }
-                SplicedDirectOutcome::BackendUnavailable => {
-                    return Ok(BackendAttemptResult::BackendUnavailable);
-                }
+            } else if !provider.is_plain_tcp() && is_tls_multiline_article {
+                Some(
+                    Box::pin(self.try_tls_backend_for_article(
+                        provider,
+                        &backend,
+                        request,
+                        client_writer,
+                        state,
+                    ))
+                    .await?,
+                )
+            } else {
+                None
             }
-        } else if let Some(attempt) = self
-            .prepare_backend_attempt(provider, &backend, request, state, is_retry_attempt)
-            .await?
-        {
-            attempt
         } else {
-            return Ok(BackendAttemptResult::BackendUnavailable);
+            None
         };
 
-        #[cfg(not(target_os = "linux"))]
-        let attempt = {
-            let _ = transfer_mode;
-            let Some(attempt) = self
-                .prepare_backend_attempt(provider, &backend, request, state, is_retry_attempt)
-                .await?
-            else {
+        let attempt = match passthrough_outcome {
+            Some(PassthroughDirectOutcome::AlreadyForwarded(response)) => {
+                guard.complete();
+                request.record_backend_response(backend_id, response);
+                return Ok(BackendAttemptResult::Success);
+            }
+            Some(PassthroughDirectOutcome::FallbackAttempt(attempt)) => {
+                let Some(attempt) = self.finalize_prepared_backend_attempt(
+                    provider, backend_id, request, state, *attempt,
+                ) else {
+                    return Ok(BackendAttemptResult::BackendUnavailable);
+                };
+                attempt
+            }
+            Some(PassthroughDirectOutcome::BackendUnavailable) => {
                 return Ok(BackendAttemptResult::BackendUnavailable);
-            };
-            attempt
+            }
+            None => {
+                let Some(attempt) = self
+                    .prepare_backend_attempt(provider, &backend, request, state, is_retry_attempt)
+                    .await?
+                else {
+                    return Ok(BackendAttemptResult::BackendUnavailable);
+                };
+                attempt
+            }
         };
 
         let status_code = attempt.status_code();
@@ -722,6 +746,196 @@ impl ClientSession {
         .await
     }
 
+    fn finish_passthrough_direct_attempt<'pool>(
+        &self,
+        backend_id: BackendId,
+        request: &RequestContext,
+        state: &mut ArticleAttemptState<'_>,
+        retry_result: Result<Result<PassthroughAttemptResult<'pool>, SessionError>>,
+        label: &'static str,
+    ) -> Result<PassthroughDirectOutcome<'pool>, SessionError> {
+        let outcome = match retry_result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                state.unavailable_backends.suppress(backend_id);
+                debug!(
+                    client = %self.client_addr,
+                    backend = backend_id.as_index(),
+                    unavailable_backends = format_args!("{:08b}", state.unavailable_backends.bits()),
+                    command_verb = ?request.verb(),
+                    msg_id = ?request.message_id_value(),
+                    error = %err,
+                    "{label} backend attempt failed before client delivery; suppressing backend"
+                );
+                return Ok(PassthroughDirectOutcome::BackendUnavailable);
+            }
+        };
+
+        *state.client_to_backend_bytes = state
+            .client_to_backend_bytes
+            .add(request.request_wire_len().get());
+        match outcome {
+            Ok(PassthroughAttemptResult::Forwarded(response)) => {
+                Ok(PassthroughDirectOutcome::AlreadyForwarded(response))
+            }
+            Ok(PassthroughAttemptResult::FallbackAttempt(attempt)) => {
+                Ok(PassthroughDirectOutcome::FallbackAttempt(attempt))
+            }
+            Err(error) => {
+                match error {
+                    SessionError::ClientDisconnect(_) => {}
+                    SessionError::Backend(_) => state.unavailable_backends.suppress(backend_id),
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn try_tls_backend_for_article(
+        &self,
+        provider: &crate::pool::DeadpoolConnectionProvider,
+        backend: &ArticleBackend,
+        request: &RequestContext,
+        client_writer: &mut crate::session::ClientWriter,
+        state: &mut ArticleAttemptState<'_>,
+    ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
+        let backend_id = backend.backend_id();
+        let retry_result = retry_once!(
+            self.execute_tls_backend_attempt(
+                provider,
+                backend,
+                request,
+                client_writer.get_mut(),
+                state.backend_connection,
+            )
+            .await,
+            client = self.client_addr,
+            backend = backend_id.as_index()
+        );
+        self.finish_passthrough_direct_attempt(
+            backend_id,
+            request,
+            state,
+            retry_result,
+            "TLS passthrough",
+        )
+    }
+
+    async fn execute_tls_backend_attempt<W: AsyncWrite + Unpin>(
+        &self,
+        provider: &crate::pool::DeadpoolConnectionProvider,
+        backend: &ArticleBackend,
+        request: &RequestContext,
+        client_write: &mut W,
+        backend_connection: &mut Option<BackendLease>,
+    ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
+        use crate::session::multiline_framing::{
+            TlsForwardError, TlsForwardOutcome, TlsForwardRequest, forward_tls_passthrough_response,
+        };
+
+        let backend_id = backend.backend_id();
+        let mut conn = self
+            .checkout_direct_backend_connection(provider, backend_id, request, backend_connection)
+            .await?;
+
+        if conn.get().as_tls_stream().is_none()
+            || conn.has_pending_bytes()
+            || conn.is_borrowed_stateful()
+        {
+            let attempt = self
+                .execute_and_read_response(conn, backend, request)
+                .await
+                .map_err(|BackendReadAttemptError::Backend(e)| e)?;
+            return Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
+                attempt,
+            ))));
+        }
+
+        let sample_timing = should_sample_backend_timing();
+        let start = sample_timing.then(std::time::Instant::now);
+        self.metrics.record_command(backend_id);
+        self.record_user_command();
+
+        if let Err(error) = request.send_to(conn.stream_mut()).await {
+            conn.fail_backend();
+            return Err(error.into());
+        }
+        let after_send = start.map(|_| std::time::Instant::now());
+
+        match forward_tls_passthrough_response(TlsForwardRequest {
+            conn,
+            writer: client_write,
+            request,
+            pool: &self.buffer_pool,
+            backend_id,
+            sample_timing,
+        })
+        .await
+        {
+            Ok(TlsForwardOutcome::Forwarded {
+                conn,
+                status_code,
+                bytes_written,
+                first_read_at,
+            }) => {
+                if let Err(io_err) = client_write.flush().await {
+                    return Ok(Err(self.handle_passthrough_response_transfer_error(
+                        conn,
+                        backend_id,
+                        request,
+                        ResponseTransferError::from_client_write(io_err),
+                        PipelineReusePolicy::SingleInFlight,
+                    )));
+                }
+                if let (Some(start), Some(after_send), Some(first_read_at)) =
+                    (start, after_send, first_read_at)
+                {
+                    let (ttfb, send, recv) = compute_timings(start, after_send, first_read_at);
+                    self.record_timing_metrics(backend_id, ttfb, send, recv);
+                }
+
+                let metadata = self.record_passthrough_response_completion(
+                    backend_id,
+                    request,
+                    status_code,
+                    bytes_written,
+                );
+                self.release_or_reuse_connection(
+                    conn,
+                    backend_id,
+                    request,
+                    Some(backend_connection),
+                );
+
+                Ok(Ok(PassthroughAttemptResult::Forwarded(metadata)))
+            }
+            Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
+                let timings = start.zip(after_send).map(|(start, after_send)| {
+                    compute_timings(start, after_send, std::time::Instant::now())
+                });
+                Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
+                    PreparedBackendAttempt { exchange, timings },
+                ))))
+            }
+            Err(err) => match *err {
+                TlsForwardError::BeforeClientDelivery { conn, error } => {
+                    if let Some(conn) = conn {
+                        conn.fail_backend();
+                    }
+                    Err(error)
+                }
+                TlsForwardError::AfterClientDelivery { conn, error } => Ok(Err(self
+                    .handle_passthrough_response_transfer_error(
+                        conn,
+                        backend_id,
+                        request,
+                        error,
+                        PipelineReusePolicy::SingleInFlight,
+                    ))),
+            },
+        }
+    }
+
     #[cfg(target_os = "linux")]
     async fn try_spliced_backend_for_article(
         &self,
@@ -730,11 +944,9 @@ impl ClientSession {
         request: &RequestContext,
         client_writer: &mut crate::session::ClientWriter,
         state: &mut ArticleAttemptState<'_>,
-    ) -> Result<SplicedDirectOutcome<'_>, SessionError> {
+    ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
         let backend_id = backend.backend_id();
-        let request_wire_len = request.request_wire_len().get();
         let client_tcp = client_writer.as_tcp_stream();
-
         let retry_result = retry_once!(
             self.execute_spliced_backend_attempt(
                 provider,
@@ -747,39 +959,7 @@ impl ClientSession {
             client = self.client_addr,
             backend = backend_id.as_index()
         );
-
-        let outcome = match retry_result {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                state.unavailable_backends.suppress(backend_id);
-                debug!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    unavailable_backends = format_args!("{:08b}", state.unavailable_backends.bits()),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    error = %err,
-                    "Spliced backend attempt failed before client delivery; suppressing backend"
-                );
-                return Ok(SplicedDirectOutcome::BackendUnavailable);
-            }
-        };
-
-        *state.client_to_backend_bytes = state.client_to_backend_bytes.add(request_wire_len);
-        match outcome {
-            Ok(SplicedAttemptResult::Forwarded(response)) => {
-                Ok(SplicedDirectOutcome::AlreadyForwarded(response))
-            }
-            Ok(SplicedAttemptResult::FallbackAttempt(attempt)) => {
-                Ok(SplicedDirectOutcome::FallbackAttempt(attempt))
-            }
-            Err(error) => {
-                if !matches!(error, SessionError::ClientDisconnect(_)) {
-                    state.unavailable_backends.suppress(backend_id);
-                }
-                Err(error)
-            }
-        }
+        self.finish_passthrough_direct_attempt(backend_id, request, state, retry_result, "Spliced")
     }
 
     #[cfg(target_os = "linux")]
@@ -790,7 +970,7 @@ impl ClientSession {
         request: &RequestContext,
         client_tcp: &tokio::net::TcpStream,
         backend_connection: &mut Option<BackendLease>,
-    ) -> Result<Result<SplicedAttemptResult<'_>, SessionError>> {
+    ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
         use crate::session::multiline_framing::{
             SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome,
             SplicedForwardRequest, forward_spliced_passthrough_response,
@@ -811,7 +991,9 @@ impl ClientSession {
                 .execute_and_read_response(conn, backend, request)
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
-            return Ok(Ok(SplicedAttemptResult::FallbackAttempt(Box::new(attempt))));
+            return Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
+                attempt,
+            ))));
         };
 
         let sample_timing = should_sample_backend_timing();
@@ -880,13 +1062,13 @@ impl ClientSession {
                     conn.fail_client();
                 }
 
-                Ok(Ok(SplicedAttemptResult::Forwarded(metadata)))
+                Ok(Ok(PassthroughAttemptResult::Forwarded(metadata)))
             }
             Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {
                 let timings = start.zip(after_send).map(|(start, after_send)| {
                     compute_timings(start, after_send, std::time::Instant::now())
                 });
-                Ok(Ok(SplicedAttemptResult::FallbackAttempt(Box::new(
+                Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
                     PreparedBackendAttempt { exchange, timings },
                 ))))
             }
@@ -898,7 +1080,7 @@ impl ClientSession {
                     Err(error)
                 }
                 SplicedForwardError::AfterClientDelivery { conn, error } => Ok(Err(self
-                    .handle_spliced_response_transfer_error(
+                    .handle_passthrough_response_transfer_error(
                         conn,
                         backend_id,
                         request,
@@ -1302,8 +1484,7 @@ impl ClientSession {
         ))
     }
 
-    #[cfg(target_os = "linux")]
-    fn handle_spliced_response_transfer_error(
+    fn handle_passthrough_response_transfer_error(
         &self,
         conn: crate::pool::ConnectionGuard,
         backend_id: BackendId,
@@ -1318,7 +1499,7 @@ impl ClientSession {
                     backend = backend_id.as_index(),
                     command_verb = ?request.verb(),
                     error = %io_err,
-                    "Client disconnected mid-splice; retiring incomplete backend connection without cooldown"
+                    "Client disconnected mid-passthrough; retiring incomplete backend connection without cooldown"
                 );
                 conn.fail_client();
                 SessionError::ClientDisconnect(io_err)
@@ -1412,11 +1593,23 @@ impl ClientSession {
 
     pub(super) fn release_or_reuse_connection(
         &self,
-        conn: crate::pool::ConnectionGuard,
+        mut conn: crate::pool::ConnectionGuard,
         backend_id: BackendId,
         request: &RequestContext,
         backend_connection: Option<&mut Option<BackendLease>>,
     ) {
+        if conn.has_tls_buffered_plaintext() {
+            warn!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                msg_id = ?request.message_id_value(),
+                connection_type = conn.connection_type(),
+                "Direct per-command TLS response left buffered backend plaintext; retiring connection"
+            );
+            conn.fail_client();
+            return;
+        }
         let reuse = crate::session::response_transfer::connection_reuse_after_response(&conn);
         match reuse.pool_fate() {
             BackendConnectionOutcome::BackendDirty => {
@@ -1858,7 +2051,7 @@ impl ClientSession {
                 }
                 SplicedForwardError::AfterClientDelivery { conn, error } => {
                     Err(AlreadySentResponseError::Transfer(
-                        self.handle_spliced_response_transfer_error(
+                        self.handle_passthrough_response_transfer_error(
                             conn,
                             backend_id,
                             context.request,
@@ -1881,6 +2074,68 @@ impl ClientSession {
         W: AsyncWrite + Unpin,
     {
         let backend_id = context.backend.backend_id();
+        if !self.cache.stores_payload_responses()
+            && conn.get().as_tls_stream().is_some()
+            && !conn.has_pending_bytes()
+            && !conn.is_borrowed_stateful()
+        {
+            use crate::session::multiline_framing::{
+                TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
+                forward_tls_passthrough_response,
+            };
+
+            let reuse_policy = context.reuse_policy;
+            return match forward_tls_passthrough_response(TlsForwardRequest {
+                conn,
+                writer: client_write,
+                request: context.request,
+                pool: &self.buffer_pool,
+                backend_id,
+                sample_timing: false,
+            })
+            .await
+            {
+                Ok(TlsForwardOutcome::Forwarded {
+                    conn,
+                    status_code,
+                    bytes_written,
+                    ..
+                }) => {
+                    self.record_already_sent_passthrough_completion(
+                        backend_id,
+                        context.request,
+                        status_code,
+                        bytes_written,
+                        context.backend_to_client_bytes,
+                    );
+                    Ok(conn)
+                }
+                Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
+                    self.complete_already_sent_exchange(exchange, client_write, context)
+                        .await
+                }
+                Err(err) => match *err {
+                    TlsForwardError::BeforeClientDelivery { conn, error } => {
+                        if let Some(conn) = conn {
+                            conn.fail_backend();
+                        }
+                        Err(AlreadySentResponseError::Read(error))
+                    }
+                    TlsForwardError::AfterClientDelivery { conn, error } => {
+                        Err(AlreadySentResponseError::Transfer(
+                            self.handle_passthrough_response_transfer_error(
+                                conn,
+                                backend_id,
+                                context.request,
+                                error,
+                                reuse_policy,
+                            ),
+                        ))
+                    }
+                },
+            };
+        }
+
         let exchange = backend::read_exchange_for_already_sent_request(
             conn,
             context.request,

@@ -379,6 +379,18 @@ impl ConnectionStream {
         }
     }
 
+    /// Returns true if an uncompressed TLS stream already has decrypted plaintext buffered.
+    #[must_use]
+    pub fn has_tls_buffered_plaintext(&mut self) -> bool {
+        match &mut self.transport {
+            ConnectionTransport::Tls(tls) => {
+                std::io::BufRead::fill_buf(&mut tls.get_mut().1.reader())
+                    .is_ok_and(|buf| !buf.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     /// Get the underlying TCP stream reference regardless of connection type
     ///
     /// For plain TCP, returns the stream directly.
