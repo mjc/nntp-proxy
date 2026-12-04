@@ -695,12 +695,6 @@ impl DeadpoolConnectionProvider {
                 }
             };
 
-            let setup_revision = slot_tracker.revision();
-
-            // Deadpool's wait timer ends when a slot is taken, and its create
-            // timer starts then. A checkout that never takes a slot is an empty
-            // pool. A setup that starts after the wait, including one that takes
-            // the slot as the wait timer elapses, keeps the setup timeout.
             let active_deadline = wait_deadline;
             let pool_result = {
                 let get_fut = async {
@@ -747,6 +741,7 @@ impl DeadpoolConnectionProvider {
                     conn_err @ ConnectionError::PoolExhausted { .. },
                 )) if !self.pool.is_closed() => {
                     drop(lease);
+                    let retry_revision = slot_tracker.revision();
                     let deadline = *wait_deadline.get_or_insert_with(|| {
                         tokio::time::Instant::now() + crate::constants::timeout::CONNECTION
                     });
@@ -763,7 +758,11 @@ impl DeadpoolConnectionProvider {
                             let notified = slot_tracker.notified();
                             tokio::pin!(notified);
                             notified.as_mut().enable();
-                            if slot_tracker.revision() != setup_revision {
+                            let (live, in_setup, _, _, effective) = slot_tracker.snapshot();
+                            if slot_tracker.revision() != retry_revision
+                                || live + in_setup < effective
+                                || self.pool.status().available > 0
+                            {
                                 break;
                             }
                             if self.pool.is_closed() {
@@ -1085,7 +1084,7 @@ impl DeadpoolConnectionProvider {
     ///
     /// Use this to clear potentially stale connections after an idle period.
     pub fn clear_idle_connections(&self) {
-        let removed = {
+        {
             let _resize_guard = self.resize_state.lock();
             if self.pool.is_closed() {
                 return;
@@ -1098,9 +1097,9 @@ impl DeadpoolConnectionProvider {
                     "Clearing idle connections from pool"
                 );
             }
-            self.pool.retain(|_, _| false)
-        };
-        drop(removed);
+            let removed = self.pool.retain(|_, _| false);
+            drop(removed);
+        }
         self.resize_state.slot_tracker.notify_waiters();
     }
 
@@ -1425,11 +1424,12 @@ impl DeadpoolConnectionProvider {
                 drop(lease);
                 break;
             }
-            if let Ok(mut conn_obj) = pool.timeout_get(&timeouts).await {
+            if let Ok(conn_obj) = pool.timeout_get(&timeouts).await {
+                let mut pooled = PooledConnection::new(conn_obj, lease);
                 checked += 1;
 
                 // Perform DATE health check
-                if let Err(e) = check_date_response(&mut *conn_obj).await {
+                if let Err(e) = check_date_response(&mut **pooled).await {
                     failed += 1;
                     warn!(
                         pool = %name,
@@ -1437,12 +1437,12 @@ impl DeadpoolConnectionProvider {
                         "Health check failed, discarding connection"
                     );
                     // Shut down the raw TCP socket so recycle reliably detects it as dead
-                    let _ = socket2::SockRef::from(conn_obj.underlying_tcp_stream())
+                    let _ = socket2::SockRef::from(pooled.underlying_tcp_stream())
                         .shutdown(std::net::Shutdown::Both);
                 }
-                // Return to pool (or let shrink-retirement drop excess) before freeing lease.
-                drop(conn_obj);
-                drop(lease);
+                // Drops PooledConnection: retires excess sockets via try_claim_retirement()
+                // or returns to deadpool before releasing lease.
+                drop(pooled);
             } else {
                 drop(lease);
                 break;

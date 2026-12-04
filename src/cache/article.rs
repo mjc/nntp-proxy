@@ -635,7 +635,7 @@ impl CachedArticle {
             .iter_mut()
             .find(|(recorded, _)| *recorded == slot)
         {
-            *timestamp = now;
+            *timestamp = (*timestamp).max(now);
         } else {
             self.negative_timestamps.push((slot, now));
         }
@@ -1905,6 +1905,7 @@ mod tests {
         entry.record_availability_missing(slot_a);
 
         clock.set(1_500);
+        entry.record_availability_missing(slot_a);
         entry.record_availability_missing(slot_b);
 
         clock.set(2_500);

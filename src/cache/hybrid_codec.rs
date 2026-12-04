@@ -660,7 +660,7 @@ impl DiskCachedArticle {
     pub(crate) fn record_availability_missing(&mut self, slot: AvailabilitySlot) {
         let now = ttl::CacheTimestampMillis::now();
         self.availability.record_missing_slot(slot);
-        self.negative_timestamps[slot.index()] = now;
+        self.negative_timestamps[slot.index()] = self.negative_timestamps[slot.index()].max(now);
         if matches!(self.payload, CachedPayload::Missing) {
             self.timestamp = self.timestamp.max(now);
         }
@@ -1038,8 +1038,9 @@ mod tests {
         let mut entry = DiskCachedArticle::missing(0.into());
         entry.record_availability_missing(slot_a);
 
-        // Simulated backward wall-clock jump before recording slot_b.
+        // Simulated backward wall-clock jump before re-recording slot_a and recording slot_b.
         clock.set(1_500);
+        entry.record_availability_missing(slot_a);
         entry.record_availability_missing(slot_b);
 
         // At t = 2500, slot_a (recorded at 2000) and slot_b (1500+1000 -> expires at 2500)

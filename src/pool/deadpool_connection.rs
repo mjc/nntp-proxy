@@ -14,7 +14,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -121,7 +121,10 @@ impl PoolSlotTracker {
         let mut state = self.lock_state();
         if state.live + state.in_setup > state.effective_max_size().saturating_add(state.retiring) {
             state.retiring += 1;
-            Some(RetirementReservation(Arc::clone(self)))
+            Some(RetirementReservation {
+                tracker: Arc::clone(self),
+                armed: true,
+            })
         } else {
             None
         }
@@ -193,12 +196,23 @@ impl Drop for CheckoutLease {
 
 /// Coordinates concurrent excess-connection retirement so at most `excess` droppers retire sockets.
 #[derive(Debug)]
-pub(crate) struct RetirementReservation(Arc<PoolSlotTracker>);
+pub(crate) struct RetirementReservation {
+    tracker: Arc<PoolSlotTracker>,
+    armed: bool,
+}
+
+impl RetirementReservation {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for RetirementReservation {
     fn drop(&mut self) {
-        let mut state = self.0.lock_state();
-        state.retiring = state.retiring.saturating_sub(1);
+        if self.armed {
+            let mut state = self.tracker.lock_state();
+            state.retiring = state.retiring.saturating_sub(1);
+        }
     }
 }
 
@@ -207,6 +221,7 @@ struct LiveConnectionRelease {
     _addr: Option<AddrLiveGuard>,
     tracker: Arc<PoolSlotTracker>,
     last_exchange_nanos: AtomicU64,
+    retired: AtomicBool,
 }
 
 impl Drop for LiveConnectionRelease {
@@ -214,6 +229,9 @@ impl Drop for LiveConnectionRelease {
         {
             let mut state = self.tracker.lock_state();
             state.live = state.live.saturating_sub(1);
+            if self.retired.load(Ordering::Acquire) {
+                state.retiring = state.retiring.saturating_sub(1);
+            }
             state.notify_revision = state.notify_revision.wrapping_add(1);
         }
         self.tracker.notify_waiters();
@@ -475,6 +493,7 @@ impl InSetupGuard {
             _addr: addr,
             tracker: Arc::clone(&self.tracker),
             last_exchange_nanos: AtomicU64::new(now_nanos),
+            retired: AtomicBool::new(false),
         }))
     }
 }
@@ -507,6 +526,10 @@ impl ReadyBackendConnection {
 
     fn new(stream: ConnectionStream, live_guard: LiveConnectionGuard) -> Self {
         Self { stream, live_guard }
+    }
+
+    pub(crate) fn mark_retired_on_drop(&self) {
+        self.live_guard.0.retired.store(true, Ordering::Release);
     }
 
     pub(crate) fn mark_exchange_activity(&mut self) {
@@ -631,11 +654,13 @@ impl Drop for PooledConnection {
                 .lease
                 .as_ref()
                 .and_then(|lease| lease.0.try_claim_retirement());
-            if retirement.is_some() {
+            if let Some(retirement) = retirement {
                 let _ = socket2::SockRef::from(inner.underlying_tcp_stream())
                     .shutdown(std::net::Shutdown::Both);
-                drop(managed::Object::take(inner));
-                drop(retirement);
+                let detached = managed::Object::take(inner);
+                detached.mark_retired_on_drop();
+                retirement.disarm();
+                drop(detached);
             } else {
                 drop(inner);
             }
