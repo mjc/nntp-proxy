@@ -60,16 +60,23 @@ struct PoolResizeState {
     active_cooldowns: AtomicUsize,
     /// Shared slot ledger enforcing live + in_setup + cooling <= target_max_size
     slot_tracker: Arc<PoolSlotTracker>,
+    /// Configured per-connection idle timeout (`Duration::ZERO` disables idle eviction).
+    backend_idle_timeout: std::time::Duration,
     /// Serializes rare pool resize/close transitions with `current_max_size` updates.
     lock: std::sync::Mutex<()>,
 }
 
 impl PoolResizeState {
-    fn new(max_size: usize, slot_tracker: Arc<PoolSlotTracker>) -> Self {
+    fn new(
+        max_size: usize,
+        slot_tracker: Arc<PoolSlotTracker>,
+        backend_idle_timeout: std::time::Duration,
+    ) -> Self {
         Self {
             current_max_size: AtomicUsize::new(max_size),
             active_cooldowns: AtomicUsize::new(0),
             slot_tracker,
+            backend_idle_timeout,
             lock: std::sync::Mutex::new(()),
         }
     }
@@ -163,6 +170,7 @@ pub struct Builder {
     username: Option<String>,
     password: Option<String>,
     tls_config: Option<TlsConfig>,
+    backend_idle_timeout: std::time::Duration,
 }
 
 impl Builder {
@@ -182,6 +190,7 @@ impl Builder {
             username: None,
             password: None,
             tls_config: None,
+            backend_idle_timeout: std::time::Duration::ZERO,
         }
     }
 
@@ -227,6 +236,13 @@ impl Builder {
         self
     }
 
+    /// Set the idle timeout for pooled backend connections (`Duration::ZERO` disables eviction).
+    #[must_use]
+    pub const fn backend_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.backend_idle_timeout = timeout;
+        self
+    }
+
     /// Build the connection provider
     ///
     /// # Errors
@@ -249,11 +265,12 @@ impl Builder {
             },
         )?;
 
-        Ok(DeadpoolConnectionProvider::from_manager(
+        Ok(DeadpoolConnectionProvider::from_manager_with_idle_timeout(
             manager,
             name,
             self.max_size,
             self.stat_missing,
+            self.backend_idle_timeout,
         ))
     }
 }
@@ -458,6 +475,22 @@ impl DeadpoolConnectionProvider {
         max_size: usize,
         stat_missing: StatMissingPolicy,
     ) -> Self {
+        Self::from_manager_with_idle_timeout(
+            manager,
+            name,
+            max_size,
+            stat_missing,
+            std::time::Duration::ZERO,
+        )
+    }
+
+    fn from_manager_with_idle_timeout(
+        manager: TcpManager,
+        name: String,
+        max_size: usize,
+        stat_missing: StatMissingPolicy,
+        backend_idle_timeout: std::time::Duration,
+    ) -> Self {
         let pool = super::deadpool_connection::configured_pool(manager, max_size);
         let slot_tracker = Arc::clone(&pool.manager().slot_tracker);
 
@@ -467,7 +500,11 @@ impl DeadpoolConnectionProvider {
             stat_missing,
             shutdown_tx: None,
             health_check_metrics: Arc::new(HealthCheckMetrics::new()),
-            resize_state: Arc::new(PoolResizeState::new(max_size, slot_tracker)),
+            resize_state: Arc::new(PoolResizeState::new(
+                max_size,
+                slot_tracker,
+                backend_idle_timeout,
+            )),
             replacement_cooldown: None, // Default: no cooldown
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
@@ -556,7 +593,11 @@ impl DeadpoolConnectionProvider {
             stat_missing: server.stat_missing_enabled().into(),
             shutdown_tx,
             health_check_metrics: metrics,
-            resize_state: Arc::new(PoolResizeState::new(max_size, slot_tracker)),
+            resize_state: Arc::new(PoolResizeState::new(
+                max_size,
+                slot_tracker,
+                server.backend_idle_timeout,
+            )),
             replacement_cooldown: server.replacement_cooldown,
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
@@ -1007,6 +1048,39 @@ impl DeadpoolConnectionProvider {
         self.resize_state.slot_tracker.notify_waiters();
     }
 
+    /// Evict pooled idle connections whose idle time exceeds the configured `backend_idle_timeout`.
+    pub fn evict_idle_connections(&self) -> usize {
+        self.evict_idle_connections_for(self.resize_state.backend_idle_timeout)
+    }
+
+    /// Evict pooled idle connections whose idle time exceeds `timeout` (`Duration::ZERO` disables eviction).
+    pub fn evict_idle_connections_for(&self, timeout: std::time::Duration) -> usize {
+        if timeout.is_zero() {
+            return 0;
+        }
+        let removed = {
+            let _resize_guard = self.resize_state.lock();
+            if self.pool.is_closed() {
+                return 0;
+            }
+            let now = tokio::time::Instant::now();
+            self.pool
+                .retain(|conn, _metrics| conn.idle_elapsed_at(now) <= timeout)
+        };
+        let evicted = removed.removed.len();
+        drop(removed);
+        if evicted > 0 {
+            debug!(
+                pool = %self.name,
+                evicted = evicted,
+                timeout_secs = timeout.as_secs(),
+                "Evicted idle connections exceeding backend_idle_timeout"
+            );
+            self.resize_state.slot_tracker.notify_waiters();
+        }
+        evicted
+    }
+
     /// Remove a connection without temporarily reducing pool size.
     ///
     /// Use this when the connection cannot be safely returned to the pool, but
@@ -1227,10 +1301,7 @@ impl DeadpoolConnectionProvider {
         mut shutdown_rx: broadcast::Receiver<()>,
         metrics: Arc<HealthCheckMetrics>,
     ) {
-        use crate::constants::pool::{
-            HEALTH_CHECK_POOL_TIMEOUT_MS, MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE,
-        };
-        use tokio::time::{Duration, sleep};
+        use tokio::time::sleep;
 
         info!(
             pool = %name,
@@ -1249,64 +1320,77 @@ impl DeadpoolConnectionProvider {
                 }
             }
 
-            let status = pool.status();
-            if status.available == 0 {
-                continue;
-            }
-
-            debug!(
-                pool = %name,
-                available = status.available,
-                max_check = MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE,
-                "Running health check cycle"
-            );
-
-            // Check up to MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE idle connections per cycle
-            let check_count =
-                std::cmp::min(status.available, MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE);
-            let mut checked = 0;
-            let mut failed = 0;
-
-            let mut timeouts = managed::Timeouts::new();
-            timeouts.wait = Some(Duration::from_millis(HEALTH_CHECK_POOL_TIMEOUT_MS));
-
-            for _ in 0..check_count {
-                if let Ok(mut conn_obj) = pool.timeout_get(&timeouts).await {
-                    checked += 1;
-
-                    // Perform DATE health check
-                    if let Err(e) = check_date_response(&mut *conn_obj).await {
-                        failed += 1;
-                        warn!(
-                            pool = %name,
-                            error = %e,
-                            "Health check failed, discarding connection"
-                        );
-                        // Shut down the raw TCP socket so recycle reliably detects it as dead
-                        let _ = socket2::SockRef::from(conn_obj.underlying_tcp_stream())
-                            .shutdown(std::net::Shutdown::Both);
-                    }
-                    // Return to pool normally — deadpool drops it before creating a replacement
-                    drop(conn_obj);
-                } else {
-                    break;
-                }
-            }
-
-            if checked > 0 {
-                // Record metrics (lock-free)
-                metrics.record_cycle(checked, failed);
-
-                debug!(
-                    pool = %name,
-                    checked = checked,
-                    failed = failed,
-                    "Health check cycle complete"
-                );
-            }
+            Self::run_health_check_cycle(&pool, &name, &metrics).await;
         }
 
         info!(pool = %name, "Periodic health check task terminated");
+    }
+
+    async fn run_health_check_cycle(pool: &Pool, name: &str, metrics: &HealthCheckMetrics) {
+        use crate::constants::pool::{
+            HEALTH_CHECK_POOL_TIMEOUT_MS, MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE,
+        };
+        use tokio::time::Duration;
+
+        let status = pool.status();
+        if status.available == 0 {
+            return;
+        }
+
+        debug!(
+            pool = %name,
+            available = status.available,
+            max_check = MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE,
+            "Running health check cycle"
+        );
+
+        // Check up to MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE idle connections per cycle
+        let check_count = std::cmp::min(status.available, MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE);
+        let mut checked = 0;
+        let mut failed = 0;
+
+        let mut timeouts = managed::Timeouts::new();
+        timeouts.wait = Some(Duration::from_millis(HEALTH_CHECK_POOL_TIMEOUT_MS));
+
+        for _ in 0..check_count {
+            if let Ok(mut conn_obj) = pool.timeout_get(&timeouts).await {
+                checked += 1;
+
+                // Perform DATE health check
+                if let Err(e) = check_date_response(&mut *conn_obj).await {
+                    failed += 1;
+                    warn!(
+                        pool = %name,
+                        error = %e,
+                        "Health check failed, discarding connection"
+                    );
+                    // Shut down the raw TCP socket so recycle reliably detects it as dead
+                    let _ = socket2::SockRef::from(conn_obj.underlying_tcp_stream())
+                        .shutdown(std::net::Shutdown::Both);
+                }
+                // Return to pool normally — deadpool drops it before creating a replacement
+                drop(conn_obj);
+            } else {
+                break;
+            }
+        }
+
+        if checked > 0 {
+            // Record metrics (lock-free)
+            metrics.record_cycle(checked, failed);
+
+            debug!(
+                pool = %name,
+                checked = checked,
+                failed = failed,
+                "Health check cycle complete"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    async fn run_health_check_cycle_for_test(&self) {
+        Self::run_health_check_cycle(&self.pool, self.name(), &self.health_check_metrics).await;
     }
 
     /// Gracefully shutdown the pool
@@ -2149,7 +2233,11 @@ mod tests {
             stat_missing: StatMissingPolicy::Disabled,
             shutdown_tx: None,
             health_check_metrics: Arc::new(crate::pool::health_check::HealthCheckMetrics::new()),
-            resize_state: Arc::new(PoolResizeState::new(max_size, slot_tracker)),
+            resize_state: Arc::new(PoolResizeState::new(
+                max_size,
+                slot_tracker,
+                std::time::Duration::ZERO,
+            )),
             replacement_cooldown: cooldown,
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stateful_loans: Arc::new(StatefulLoanRegistry::default()),
@@ -2953,6 +3041,302 @@ mod tests {
                     Ok(())
                 })?;
             }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum IdleEvictionOp {
+        PrewarmOne,
+        ExchangePooled,
+        HoldCheckedOut,
+        ReturnCheckedOut(usize),
+        ParkStateful,
+        HealthCheck,
+        AdvanceSecs(u64),
+        SetActiveClients(usize),
+        EvictIdle,
+    }
+
+    fn idle_eviction_op_strategy() -> impl proptest::strategy::Strategy<Value = IdleEvictionOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            3 => Just(IdleEvictionOp::PrewarmOne),
+            4 => Just(IdleEvictionOp::ExchangePooled),
+            2 => Just(IdleEvictionOp::HoldCheckedOut),
+            2 => (0usize..4).prop_map(IdleEvictionOp::ReturnCheckedOut),
+            1 => Just(IdleEvictionOp::ParkStateful),
+            3 => Just(IdleEvictionOp::HealthCheck),
+            4 => (1u64..=6).prop_map(IdleEvictionOp::AdvanceSecs),
+            2 => (0usize..=4).prop_map(IdleEvictionOp::SetActiveClients),
+            4 => Just(IdleEvictionOp::EvictIdle),
+        ]
+    }
+
+    async fn spawn_nntp_exchange_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    if write_half.write_all(b"200 ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut reader = tokio::io::BufReader::new(read_half);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let cmd = line.trim();
+                                if cmd.eq_ignore_ascii_case("DATE") {
+                                    if write_half
+                                        .write_all(b"111 20260101000000\r\n")
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                } else if cmd.eq_ignore_ascii_case("MODE READER") {
+                                    if write_half.write_all(b"200 mode reader\r\n").await.is_err() {
+                                        break;
+                                    }
+                                } else if cmd.eq_ignore_ascii_case("COMPRESS DEFLATE") {
+                                    if write_half
+                                        .write_all(b"503 not supported\r\n")
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                } else if cmd.eq_ignore_ascii_case("QUIT") {
+                                    let _ = write_half.write_all(b"205 bye\r\n").await;
+                                    break;
+                                } else if write_half
+                                    .write_all(b"223 0 <msg@test>\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    async fn run_stat_exchange(guard: &mut crate::pool::ConnectionGuard) {
+        let stream = guard.stream_mut();
+        stream.write_all(b"STAT <msg@test>\r\n").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        guard.mark_response_complete();
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn prop_idle_backend_eviction_vs_exchanges_health_checks_and_zero_timeouts(
+            timeout_secs in proptest::prop_oneof![proptest::strategy::Just(0u64), 3u64..=10],
+            initial_active_clients in 0usize..=4,
+            ops in proptest::collection::vec(idle_eviction_op_strategy(), 4..18),
+        ) {
+            use proptest::prelude::*;
+            use std::collections::VecDeque;
+            use std::sync::atomic::AtomicUsize;
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async move {
+                let (port, server_handle) = spawn_nntp_exchange_server().await;
+                let max_size = 5usize;
+                let timeout = std::time::Duration::from_secs(timeout_secs);
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .name("idle-evict-prop")
+                    .max_connections(max_size)
+                    .backend_idle_timeout(timeout)
+                    .build()
+                    .unwrap();
+
+                tokio::time::pause();
+
+                let mut pooled_last_exchange: VecDeque<tokio::time::Instant> = VecDeque::new();
+                let mut held: Vec<crate::pool::ConnectionGuard> = Vec::new();
+                let mut parked_sessions: Vec<
+                    crate::pool::stateful_loan::StatefulConnectionSession,
+                > = Vec::new();
+                let active_clients = AtomicUsize::new(initial_active_clients);
+
+                for (step, op) in ops.into_iter().enumerate() {
+                    match op {
+                        IdleEvictionOp::PrewarmOne => {
+                            if provider.slot_accounting().live < max_size {
+                                tokio::time::resume();
+                                let existing_count = pooled_last_exchange.len();
+                                let mut existing = Vec::with_capacity(existing_count);
+                                for _ in 0..existing_count {
+                                    existing.push(provider.get_pooled_connection().await.unwrap());
+                                }
+                                let fresh = provider.get_pooled_connection().await.unwrap();
+                                tokio::time::pause();
+                                let created_at = tokio::time::Instant::now();
+                                drop(existing);
+                                drop(fresh);
+                                pooled_last_exchange.push_back(created_at);
+                            }
+                        }
+                        IdleEvictionOp::ExchangePooled => {
+                            if !pooled_last_exchange.is_empty()
+                                || provider.slot_accounting().live < max_size
+                            {
+                                tokio::time::resume();
+                                let idle = provider
+                                    .try_checkout_connection_guard()
+                                    .await
+                                    .unwrap();
+                                let mut guard = idle.activate();
+                                run_stat_exchange(&mut guard).await;
+                                tokio::time::pause();
+                                let now = tokio::time::Instant::now();
+                                let _ = pooled_last_exchange.pop_front();
+                                guard.complete_success();
+                                pooled_last_exchange.push_back(now);
+                            }
+                        }
+                        IdleEvictionOp::HoldCheckedOut => {
+                            if !pooled_last_exchange.is_empty()
+                                || provider.slot_accounting().live < max_size
+                            {
+                                tokio::time::resume();
+                                let idle = provider
+                                    .try_checkout_connection_guard()
+                                    .await
+                                    .unwrap();
+                                tokio::time::pause();
+                                let _ = pooled_last_exchange.pop_front();
+                                held.push(idle.activate());
+                            }
+                        }
+                        IdleEvictionOp::ReturnCheckedOut(idx) => {
+                            if !held.is_empty() {
+                                let i = idx % held.len();
+                                let mut guard = held.remove(i);
+                                tokio::time::resume();
+                                run_stat_exchange(&mut guard).await;
+                                tokio::time::pause();
+                                let now = tokio::time::Instant::now();
+                                guard.complete_success();
+                                pooled_last_exchange.push_back(now);
+                            }
+                        }
+                        IdleEvictionOp::ParkStateful => {
+                            if !pooled_last_exchange.is_empty()
+                                || provider.slot_accounting().live < max_size
+                            {
+                                tokio::time::resume();
+                                let idle = provider
+                                    .try_checkout_connection_guard()
+                                    .await
+                                    .unwrap();
+                                let mut guard = idle.activate();
+                                run_stat_exchange(&mut guard).await;
+                                tokio::time::pause();
+                                let _ = pooled_last_exchange.pop_front();
+                                let mut session =
+                                    crate::pool::stateful_loan::StatefulConnectionSession::new(
+                                        guard,
+                                    );
+                                session.park();
+                                parked_sessions.push(session);
+                            }
+                        }
+                        IdleEvictionOp::HealthCheck => {
+                            let check_count = std::cmp::min(
+                                pooled_last_exchange.len(),
+                                crate::constants::pool::MAX_CONNECTIONS_PER_HEALTH_CHECK_CYCLE,
+                            );
+                            tokio::time::resume();
+                            provider.run_health_check_cycle_for_test().await;
+                            tokio::time::pause();
+                            // DATE health check must NOT advance/reset last_exchange_at;
+                            // FIFO queue rotates by `check_count`.
+                            for _ in 0..check_count {
+                                if let Some(ts) = pooled_last_exchange.pop_front() {
+                                    pooled_last_exchange.push_back(ts);
+                                }
+                            }
+                        }
+                        IdleEvictionOp::AdvanceSecs(secs) => {
+                            tokio::time::advance(std::time::Duration::from_secs(secs)).await;
+                        }
+                        IdleEvictionOp::SetActiveClients(count) => {
+                            active_clients.store(count, Ordering::Relaxed);
+                        }
+                        IdleEvictionOp::EvictIdle => {
+                            let now = tokio::time::Instant::now();
+                            let before_available = pooled_last_exchange.len();
+                            let clients_now = active_clients.load(Ordering::Relaxed);
+
+                            let evicted = provider.evict_idle_connections();
+
+                            if timeout.is_zero() {
+                                prop_assert_eq!(
+                                    evicted,
+                                    0,
+                                    "zero backend_idle_timeout must never evict at step {} (clients={})",
+                                    step,
+                                    clients_now
+                                );
+                            } else {
+                                pooled_last_exchange.retain(|ts| {
+                                    now.saturating_duration_since(*ts) <= timeout
+                                });
+                                let expected_evicted = before_available - pooled_last_exchange.len();
+                                prop_assert_eq!(
+                                    evicted,
+                                    expected_evicted,
+                                    "idle eviction mismatch at step {} (timeout={:?}, clients={}, before={})",
+                                    step,
+                                    timeout,
+                                    clients_now,
+                                    before_available
+                                );
+                            }
+                        }
+                    }
+
+                    let status = provider.status_counts();
+                    let acct = provider.slot_accounting();
+                    prop_assert_eq!(
+                        status.available,
+                        pooled_last_exchange.len(),
+                        "pooled available mismatch"
+                    );
+                    prop_assert_eq!(
+                        acct.live,
+                        pooled_last_exchange.len() + held.len() + parked_sessions.len(),
+                        "checked-out or parked stateful loans were improperly evicted"
+                    );
+                }
+
+                drop(held);
+                drop(parked_sessions);
+                provider.shutdown();
+                server_handle.abort();
+                Ok(())
+            })?;
         }
     }
 }

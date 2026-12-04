@@ -108,7 +108,8 @@ impl NntpProxy {
 
         let mut stale_backends = Vec::new();
         for (server, provider) in self.servers.iter().zip(&self.connection_providers) {
-            if idle_duration > server.backend_idle_timeout {
+            if !server.backend_idle_timeout.is_zero() && idle_duration > server.backend_idle_timeout
+            {
                 provider.clear_idle_connections();
                 stale_backends.push((
                     server.name.as_ref().to_string(),

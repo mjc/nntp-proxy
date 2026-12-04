@@ -52,6 +52,7 @@ impl SlotTrackerState {
 pub(crate) struct PoolSlotTracker {
     state: std::sync::Mutex<SlotTrackerState>,
     notify: tokio::sync::Notify,
+    epoch: tokio::time::Instant,
 }
 
 impl PoolSlotTracker {
@@ -65,6 +66,7 @@ impl PoolSlotTracker {
                 live: 0,
             }),
             notify: tokio::sync::Notify::new(),
+            epoch: tokio::time::Instant::now(),
         }
     }
 
@@ -216,15 +218,35 @@ impl Drop for InSetupGuard {
 #[derive(Debug)]
 pub struct ReadyBackendConnection {
     stream: ConnectionStream,
-    _live_guard: LiveConnectionGuard,
+    live_guard: LiveConnectionGuard,
+    last_exchange_nanos: u64,
 }
 
 impl ReadyBackendConnection {
+    fn offset_nanos_at(now: tokio::time::Instant, epoch: tokio::time::Instant) -> u64 {
+        let nanos = now.saturating_duration_since(epoch).as_nanos();
+        u64::try_from(nanos).unwrap_or(u64::MAX)
+    }
+
     fn new(stream: ConnectionStream, live_guard: LiveConnectionGuard) -> Self {
+        let last_exchange_nanos =
+            Self::offset_nanos_at(tokio::time::Instant::now(), live_guard.0.epoch);
         Self {
             stream,
-            _live_guard: live_guard,
+            live_guard,
+            last_exchange_nanos,
         }
+    }
+
+    pub(crate) fn mark_exchange_activity(&mut self) {
+        self.last_exchange_nanos =
+            Self::offset_nanos_at(tokio::time::Instant::now(), self.live_guard.0.epoch);
+    }
+
+    #[must_use]
+    pub(crate) fn idle_elapsed_at(&self, now: tokio::time::Instant) -> std::time::Duration {
+        let now_nanos = Self::offset_nanos_at(now, self.live_guard.0.epoch);
+        std::time::Duration::from_nanos(now_nanos.saturating_sub(self.last_exchange_nanos))
     }
 }
 

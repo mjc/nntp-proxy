@@ -163,7 +163,7 @@ impl ConnectionGuard {
     /// # Panics
     ///
     /// Panics if the guard has already been consumed (double-release).
-    pub(crate) fn complete_success(self) {
+    pub(crate) fn complete_success(mut self) {
         assert_eq!(
             self.phase,
             ConnectionPhase::Complete,
@@ -174,6 +174,9 @@ impl ConnectionGuard {
             0,
             "complete_success() requires no queued backend response bytes"
         );
+        if let Some(state) = self.state.as_mut() {
+            state.as_mut().mark_exchange_activity();
+        }
         self.return_clean("ConnectionGuard::complete_success()");
     }
 
@@ -270,10 +273,13 @@ impl ConnectionGuard {
     /// Panics if the guard has already been consumed.
     pub(crate) fn get_mut(&mut self) -> &mut PooledConnection {
         self.phase = ConnectionPhase::InFlight;
-        self.state
+        let conn = self
+            .state
             .as_mut()
             .expect("ConnectionGuard already consumed")
-            .as_mut()
+            .as_mut();
+        conn.mark_exchange_activity();
+        conn
     }
     /// Get mutable access to the protocol stream without exposing the pool object.
     pub(crate) fn stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {
