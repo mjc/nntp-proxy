@@ -55,11 +55,24 @@ impl SlotTrackerState {
 
 /// Live, setup, cooldown, and target-capacity accounting shared between
 /// `TcpManager` and `DeadpoolConnectionProvider`.
-#[derive(Debug)]
 pub(crate) struct PoolSlotTracker {
     state: std::sync::Mutex<SlotTrackerState>,
+    /// Serializes return/retirement decisions with deadpool's internal queue so a
+    /// concurrent normal return cannot be discarded before a claimed retirement calls `Object::take`.
+    return_lock: std::sync::Mutex<()>,
     notify: tokio::sync::Notify,
     epoch: tokio::time::Instant,
+    #[cfg(test)]
+    after_claim_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for PoolSlotTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolSlotTracker")
+            .field("state", &self.state)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
 }
 
 impl PoolSlotTracker {
@@ -74,9 +87,34 @@ impl PoolSlotTracker {
                 retiring: 0,
                 notify_revision: 0,
             }),
+            return_lock: std::sync::Mutex::new(()),
             notify: tokio::sync::Notify::new(),
             epoch: tokio::time::Instant::now(),
+            #[cfg(test)]
+            after_claim_hook: std::sync::Mutex::new(None),
         }
+    }
+
+    fn lock_return(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.return_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_claim_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_claim_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn take_after_claim_hook(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.after_claim_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SlotTrackerState> {
@@ -649,21 +687,34 @@ impl std::ops::DerefMut for PooledConnection {
 
 impl Drop for PooledConnection {
     fn drop(&mut self) {
+        let mut detached_to_retire = None;
         if let Some(inner) = self.inner.take() {
+            let _return_guard = self.lease.as_ref().map(|lease| lease.0.lock_return());
             let retirement = self
                 .lease
                 .as_ref()
                 .and_then(|lease| lease.0.try_claim_retirement());
             if let Some(retirement) = retirement {
-                let _ = socket2::SockRef::from(inner.underlying_tcp_stream())
-                    .shutdown(std::net::Shutdown::Both);
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .lease
+                    .as_ref()
+                    .and_then(|lease| lease.0.take_after_claim_hook())
+                {
+                    hook();
+                }
                 let detached = managed::Object::take(inner);
                 detached.mark_retired_on_drop();
                 retirement.disarm();
-                drop(detached);
+                detached_to_retire = Some(detached);
             } else {
                 drop(inner);
             }
+        }
+        if let Some(detached) = detached_to_retire {
+            let _ = socket2::SockRef::from(detached.underlying_tcp_stream())
+                .shutdown(std::net::Shutdown::Both);
+            drop(detached);
         }
         drop(self.lease.take());
     }
@@ -705,7 +756,6 @@ enum CacheKind {
 
 static DNS_RESOLVER: Mutex<Option<CachedResolver>> = Mutex::new(None);
 static NEXT_ADDR_START: AtomicUsize = AtomicUsize::new(0);
-static NEXT_IPV4_ROTATION: AtomicUsize = AtomicUsize::new(0);
 
 const RESOLV_CONF_RETRY: Duration = Duration::from_secs(5 * 60);
 
@@ -992,23 +1042,6 @@ impl TcpManager {
             return Err(ConnectionError::DnsNoAddresses {
                 address: format!("{}:{}", self.host, self.port),
             });
-        }
-
-        let ipv4_positions: SmallVec<[usize; 4]> = addrs
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, addr)| addr.is_ipv4().then_some(idx))
-            .collect();
-        if ipv4_positions.len() > 1 {
-            let shift = NEXT_IPV4_ROTATION.fetch_add(1, Ordering::Relaxed) % ipv4_positions.len();
-            if shift != 0 {
-                let mut rotated_ipv4: SmallVec<[SocketAddr; 4]> =
-                    ipv4_positions.iter().map(|&idx| addrs[idx]).collect();
-                rotated_ipv4.rotate_left(shift);
-                for (idx, addr) in ipv4_positions.into_iter().zip(rotated_ipv4) {
-                    addrs[idx] = addr;
-                }
-            }
         }
 
         Ok(addrs)
@@ -2412,6 +2445,7 @@ mod tests {
         let addr_a = listener_a.local_addr().unwrap();
         let addr_b = listener_b.local_addr().unwrap();
 
+        let (auth_seen_tx, auth_seen_rx) = tokio::sync::oneshot::channel();
         let server_a = tokio::spawn(async move {
             // Connection 1: sends greeting then rejects AUTHINFO USER with 481.
             let (mut s1, _) = listener_a.accept().await.unwrap();
@@ -2420,9 +2454,13 @@ mod tests {
             let _ = s1.read(&mut buf).await;
             s1.write_all(b"481 auth rejected\r\n").await.unwrap();
 
-            // Connection 2: sends greeting then stalls so caller cancels future.
+            // Connection 2: sends greeting, waits for AUTHINFO USER, signals caller, then stalls.
             if let Ok((mut s2, _)) = listener_a.accept().await {
                 let _ = s2.write_all(b"200 ready\r\n").await;
+                let mut req = [0u8; 64];
+                if s2.read(&mut req).await.is_ok_and(|n| n > 0) {
+                    let _ = auth_seen_tx.send(());
+                }
                 std::future::pending::<()>().await;
             }
         });
@@ -2502,24 +2540,26 @@ mod tests {
         assert_eq!(manager.address_balancer.addr_load(addr_b).live, 1);
         assert_eq!(manager.address_balancer.addr_load(addr_b).in_flight, 0);
 
-        // Phase 3: Cancelling in-progress auth on addr_a decrements in_flight cleanly.
-        let (tcp2, guard2) = manager
-            .try_resolved_socket_addrs_tracked(&[addr_a])
-            .await
-            .unwrap();
-        let mut stream2 = ConnectionStream::plain(tcp2);
-        manager
-            .consume_greeting(&mut stream2, &mut buf)
-            .await
-            .unwrap();
-        assert_eq!(manager.address_balancer.addr_load(addr_a).in_flight, 1);
+        // Phase 3: Advance past Phase 1 cooldown, cancel real Manager::create() after AUTHINFO USER,
+        // and confirm cancellation creates a fresh future cooldown with zero leaked in_flight.
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_ADDR_COOLDOWN + Duration::from_secs(1)).await;
+        let phase3_start = tokio::time::Instant::now();
+        assert!(
+            !manager
+                .address_balancer
+                .addr_load(addr_a)
+                .is_cooling_at(phase3_start)
+        );
         {
-            let _timed = tokio::time::timeout(
-                Duration::from_millis(20),
-                manager.negotiate_auth(&mut stream2, &mut buf),
-            )
-            .await;
-            drop(guard2);
+            let create_fut = <TcpManager as managed::Manager>::create(&manager);
+            tokio::pin!(create_fut);
+            tokio::select! {
+                _ = &mut create_fut => panic!("stalled auth must not complete before cancellation"),
+                seen = auth_seen_rx => {
+                    seen.expect("server_a should observe AUTHINFO USER before cancellation");
+                }
+            }
         }
         assert_eq!(manager.address_balancer.addr_load(addr_a).in_flight, 0);
         assert!(
@@ -2527,7 +2567,8 @@ mod tests {
                 .address_balancer
                 .addr_load(addr_a)
                 .cooldown_until
-                .is_some()
+                .is_some_and(|until| until > phase3_start),
+            "cancelling Manager::create after AUTHINFO USER must set a fresh future cooldown"
         );
 
         drop(live_b);

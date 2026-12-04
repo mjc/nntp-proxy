@@ -662,9 +662,13 @@ pub struct Server {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress_level: Option<u32>,
 
-    /// Duration of proxy-wide inactivity after which this backend's idle connections are cleared.
-    /// Prevents stale connections from accumulating during overnight idle periods.
-    /// Default: 600 seconds (10 minutes). Set to 0 to disable.
+    /// Timeout for idle backend connections.
+    ///
+    /// Governs both whole-proxy idle clearing (`check_and_clear_stale_pools`
+    /// when zero clients are connected) and periodic per-connection idle eviction
+    /// (`evict_idle_backend_connections`, which closes pooled connections idle
+    /// longer than this threshold even while other clients remain active).
+    /// Default: 600 seconds (10 minutes). Set to 0 to disable both cleanup paths.
     #[serde(
         with = "duration_serde",
         default = "super::defaults::backend_idle_timeout"

@@ -951,8 +951,11 @@ impl DeadpoolConnectionProvider {
 
     #[must_use]
     pub fn slot_accounting(&self) -> PoolSlotAccounting {
-        let (live, in_setup, cooling, target_max_size, effective_max_size) =
+        let (live, in_setup, cooling, target_max_size, mut effective_max_size) =
             self.resize_state.slot_tracker.snapshot();
+        if self.pool.is_closed() {
+            effective_max_size = 0;
+        }
         PoolSlotAccounting {
             live,
             in_setup,
@@ -1512,6 +1515,7 @@ impl DeadpoolConnectionProvider {
         {
             let _resize_guard = self.resize_state.lock();
             self.pool.close();
+            self.resize_state.slot_tracker.set_target_max_size(0);
             self.resize_state
                 .current_max_size
                 .store(0, Ordering::Release);
@@ -2965,19 +2969,25 @@ mod tests {
                             PoolOp::AcquireZeroWait => {
                                 stall.store(false, Ordering::Release);
                                 let acct_before = provider.slot_accounting();
+                                let expect_admitted = acct_before.live + acct_before.in_setup
+                                    <= acct_before.effective_max_size
+                                    && held.len() + acct_before.in_setup
+                                        < acct_before.effective_max_size;
+                                let wait_budget = if expect_admitted {
+                                    crate::constants::timeout::CONNECTION
+                                } else {
+                                    std::time::Duration::from_millis(200)
+                                };
                                 let res = tokio::time::timeout(
-                                    std::time::Duration::from_millis(50),
+                                    wait_budget,
                                     provider.try_checkout_connection_guard(),
                                 )
                                 .await
-                                .expect("zero-wait checkout must never block");
+                                .expect("zero-wait checkout must not hang beyond setup deadline");
                                 match res {
                                     Ok(idle) => {
                                         prop_assert!(
-                                            acct_before.live + acct_before.in_setup
-                                                <= acct_before.effective_max_size
-                                                && held.len() + acct_before.in_setup
-                                                    < acct_before.effective_max_size,
+                                            expect_admitted,
                                             "zero-wait checkout succeeded when saturated/cooling/shrunk: before={:?}, held={}, target_max={}",
                                             acct_before,
                                             held.len(),
@@ -2985,7 +2995,15 @@ mod tests {
                                         );
                                         held.push_back(idle.activate());
                                     }
-                                    Err(crate::connection_error::ConnectionError::PoolExhausted { .. }) => {}
+                                    Err(crate::connection_error::ConnectionError::PoolExhausted { .. }) => {
+                                        prop_assert!(
+                                            !expect_admitted,
+                                            "zero-wait checkout unexpectedly rejected when capacity available: before={:?}, held={}, target_max={}",
+                                            acct_before,
+                                            held.len(),
+                                            target_max
+                                        );
+                                    }
                                     Err(other) => {
                                         prop_assert!(false, "unexpected zero-wait checkout error: {}", other);
                                     }
@@ -3483,6 +3501,55 @@ mod tests {
             provider.slot_accounting().live,
             2,
             "exactly 1 excess connection must retire, keeping 2 healthy idle sockets"
+        );
+        assert_eq!(provider.status_counts().available, 2);
+
+        provider.graceful_shutdown().await;
+        let after_close = provider.slot_accounting();
+        assert_eq!(after_close.effective_max_size, 0);
+        assert_eq!(after_close.live, 0);
+        server_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paused_retirement_claim_does_not_cause_deadpool_to_discard_concurrent_return() {
+        let (port, server_handle) = spawn_nntp_exchange_server().await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .name("paused-retire")
+            .max_connections(3)
+            .build()
+            .unwrap();
+
+        let c1 = provider.get_pooled_connection().await.unwrap();
+        let c2 = provider.get_pooled_connection().await.unwrap();
+        let c3 = provider.get_pooled_connection().await.unwrap();
+        provider.shrink_target(2);
+
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        provider
+            .resize_state
+            .slot_tracker
+            .set_after_claim_hook(move || {
+                let _ = claimed_tx.send(());
+                let _ = resume_rx.recv();
+            });
+
+        let t1 = std::thread::spawn(move || drop(c1));
+        claimed_rx.recv().unwrap();
+
+        // While t1 is paused right after claiming the sole retirement, t2 attempts a concurrent return.
+        let t2 = std::thread::spawn(move || drop(c2));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        resume_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        drop(c3);
+
+        assert_eq!(
+            provider.slot_accounting().live,
+            2,
+            "concurrent normal return must not also be discarded while claimed retirement pauses"
         );
         assert_eq!(provider.status_counts().available, 2);
 
