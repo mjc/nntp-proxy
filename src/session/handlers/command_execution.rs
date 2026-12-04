@@ -1601,6 +1601,7 @@ impl ClientSession {
 pub(super) enum PipelineReusePolicy {
     SingleInFlight,
     MultipleInFlight,
+    RetireSessionFatal,
 }
 
 pub(super) struct AlreadySentRequestContext<'a> {
@@ -1667,7 +1668,10 @@ impl ClientSession {
         reuse_policy: PipelineReusePolicy,
     ) -> SessionError {
         match error {
-            ResponseTransferError::ClientDisconnect(io_err) if !conn.response_is_complete() => {
+            ResponseTransferError::ClientDisconnect(io_err)
+                if !conn.response_is_complete()
+                    && !matches!(reuse_policy, PipelineReusePolicy::RetireSessionFatal) =>
+            {
                 debug!(
                     client = %self.client_addr,
                     backend = backend_id.as_index(),
@@ -1744,16 +1748,36 @@ impl ClientSession {
                 let ResponseConnectionReuse::QueuedBytes { len } = reuse else {
                     unreachable!("dirty backend fate requires queued bytes");
                 };
-                warn!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    queued_bytes = len,
-                    "Response write left queued backend bytes; retiring connection"
-                );
-                conn.fail_client();
+                if matches!(reuse_policy, PipelineReusePolicy::RetireSessionFatal) {
+                    warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        queued_bytes = len,
+                        "Response write error in session-fatal batch left queued bytes; retiring connection"
+                    );
+                    conn.fail_backend();
+                } else {
+                    warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        queued_bytes = len,
+                        "Response write left queued backend bytes; retiring connection"
+                    );
+                    conn.fail_client();
+                }
             }
             BackendConnectionOutcome::Healthy => match reuse_policy {
+                PipelineReusePolicy::RetireSessionFatal => {
+                    warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        "Response write error in session-fatal batch; retiring connection"
+                    );
+                    conn.fail_backend();
+                }
                 PipelineReusePolicy::MultipleInFlight => {
                     debug!(
                         client = %self.client_addr,
@@ -2426,11 +2450,7 @@ impl ClientSession {
 
         match outcome {
             backend::PackedWindowReadOutcome::SingleExchange(exchange) => {
-                let reuse_policy = if in_flight > 1 {
-                    PipelineReusePolicy::MultipleInFlight
-                } else {
-                    PipelineReusePolicy::SingleInFlight
-                };
+                let reuse_policy = Self::window_reuse_policy(batch, in_flight, 1);
                 let next_conn = self
                     .complete_already_sent_exchange(
                         exchange,
@@ -2462,11 +2482,7 @@ impl ClientSession {
                     }
                     Err(err) => Err(match err {
                         backend::PackedWindowWriteError::ClientWrite { conn, error, count } => {
-                            let reuse_policy = if in_flight > count {
-                                PipelineReusePolicy::MultipleInFlight
-                            } else {
-                                PipelineReusePolicy::SingleInFlight
-                            };
+                            let reuse_policy = Self::window_reuse_policy(batch, in_flight, count);
                             self.already_sent_transfer_error(
                                 *conn,
                                 backend_id,
@@ -4878,6 +4894,59 @@ mod tests {
         assert!(matches!(session_err, SessionError::ClientDisconnect(_)));
 
         // MultipleInFlight leaves pipelined responses unread, so it must still retire the slot.
+        assert_eq!(
+            stateful_session.reclaim().await.err(),
+            Some(ReclaimError::Retired)
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_session_fatal_client_disconnect_retires_borrowed_stateful_connection() {
+        use super::PipelineReusePolicy;
+        use crate::pool::{ReclaimError, StatefulConnectionSession};
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let (port, _accept_count) = spawn_greeting_server().await;
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let owner_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut stateful_session = StatefulConnectionSession::new(owner_guard);
+        stateful_session.park();
+
+        let request = request_context(b"ARTICLE <test@example.com>\r\n");
+        let mut borrowed = provider
+            .checkout_connection_guard_for_request(&request)
+            .await
+            .unwrap()
+            .activate();
+        assert!(borrowed.is_borrowed_stateful());
+
+        let _ = borrowed.stream_mut();
+        borrowed.mark_response_complete();
+        let err = ResponseTransferError::ClientDisconnect(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "client disconnected",
+        ));
+
+        let session_err = session.handle_response_transfer_error_with_policy(
+            borrowed,
+            BackendId::from_index(0),
+            &request,
+            err,
+            PipelineReusePolicy::RetireSessionFatal,
+        );
+        assert!(matches!(session_err, SessionError::ClientDisconnect(_)));
+
+        // Earlier session-fatal status in the same batch must still retire the socket even when
+        // the trailing response itself looks clean.
         assert_eq!(
             stateful_session.reclaim().await.err(),
             Some(ReclaimError::Retired)

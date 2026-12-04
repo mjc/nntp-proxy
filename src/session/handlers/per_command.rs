@@ -1539,7 +1539,9 @@ impl ClientSession {
         .await
     }
 
-    fn batch_has_session_fatal(batch: &crate::session::handlers::pipeline::RequestBatch) -> bool {
+    pub(super) fn batch_has_session_fatal(
+        batch: &crate::session::handlers::pipeline::RequestBatch,
+    ) -> bool {
         (0..batch.len()).any(|idx| {
             batch
                 .context(idx)
@@ -1547,6 +1549,20 @@ impl ClientSession {
                 .response_metadata()
                 .is_some_and(|meta| meta.status().is_session_fatal())
         })
+    }
+
+    pub(super) fn window_reuse_policy(
+        batch: &crate::session::handlers::pipeline::RequestBatch,
+        in_flight: usize,
+        completing_count: usize,
+    ) -> crate::session::handlers::command_execution::PipelineReusePolicy {
+        if Self::batch_has_session_fatal(batch) {
+            crate::session::handlers::command_execution::PipelineReusePolicy::RetireSessionFatal
+        } else if in_flight > completing_count {
+            crate::session::handlers::command_execution::PipelineReusePolicy::MultipleInFlight
+        } else {
+            crate::session::handlers::command_execution::PipelineReusePolicy::SingleInFlight
+        }
     }
 
     async fn forward_sent_article_window_responses(
@@ -1818,11 +1834,7 @@ impl ClientSession {
                             }
                         }
                     } else {
-                        let reuse_policy = if in_flight > 1 {
-                            crate::session::handlers::command_execution::PipelineReusePolicy::MultipleInFlight
-                        } else {
-                            crate::session::handlers::command_execution::PipelineReusePolicy::SingleInFlight
-                        };
+                        let reuse_policy = Self::window_reuse_policy(params.batch, in_flight, 1);
                         let ArticleWindowRequest::SendUpstream {
                             backend,
                             availability,
@@ -1978,20 +1990,24 @@ impl ClientSession {
             i += step;
         }
         #[cfg(target_os = "linux")]
-        if let Some(cursor) = splice_cursor.take() {
+        let cursor_dirty = if let Some(cursor) = splice_cursor.take() {
             if cursor.is_empty() {
                 cursor.release_or_drop(&self.buffer_pool);
+                false
             } else {
                 drop(cursor);
-                if let Some(live_conn) = conn.take() {
-                    live_conn.fail_client();
-                }
+                true
             }
-        }
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let cursor_dirty = false;
         if let Some(mut conn) = conn {
             if Self::batch_has_session_fatal(params.batch) {
                 conn.fail_backend();
-            } else if conn.has_pending_bytes() || conn.has_tls_buffered_plaintext() {
+            } else if cursor_dirty || conn.has_pending_bytes() || conn.has_tls_buffered_plaintext()
+            {
                 conn.fail_client();
             } else if conn.is_borrowed_stateful() {
                 conn.complete_success();
