@@ -17,11 +17,19 @@ use crate::cache::ttl::CacheTier;
 use crate::command::CommandHandler;
 use crate::metrics::MetricsCollector;
 use crate::pool::{BufferPool, ConnectionGuard, DeadpoolConnectionProvider};
+#[cfg(target_os = "linux")]
+use crate::protocol::RequestKind;
 use crate::router::backend_queue::{BackendQueue, InFlightCounterGuard, QueuedPipelineRequest};
 use crate::session::backend::BackendResponseExchange;
+use crate::session::handlers::PassthroughTransferMode;
 use crate::session::handlers::cache_operations::{CacheActionTarget, apply_article_cache_action};
 use crate::session::handlers::record_backend_response_metrics;
 use crate::session::multiline_framing::take_queued_input_or_acquire_empty;
+#[cfg(target_os = "linux")]
+use crate::session::multiline_framing::{
+    SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
+    forward_spliced_passthrough_response,
+};
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
 use crate::types::BackendId;
@@ -77,13 +85,22 @@ pub(crate) fn spawn_backend_pipeline_worker(ctx: PipelineWorkerContext) {
     handle.spawn(backend_pipeline_worker(ctx));
 }
 
+struct WorkerScratch {
+    in_flight: VecDeque<InFlightPipelineRequest>,
+    write_buf: SmallVec<[u8; 512]>,
+    transfer_mode: PassthroughTransferMode,
+}
+
 async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
     let _slot_guard = WorkerSlotGuard {
         queue: Arc::clone(&ctx.queue),
     };
     let max_batch_size = ctx.queue.max_batch_size();
-    let mut in_flight: VecDeque<InFlightPipelineRequest> = VecDeque::with_capacity(max_batch_size);
-    let mut write_buf: SmallVec<[u8; 512]> = SmallVec::new();
+    let mut scratch = WorkerScratch {
+        in_flight: VecDeque::with_capacity(max_batch_size),
+        write_buf: SmallVec::new(),
+        transfer_mode: PassthroughTransferMode::default(),
+    };
 
     debug!(
         backend = ctx.backend_id.as_index(),
@@ -124,15 +141,8 @@ async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
             max_batch_size
         };
 
-        if let Some(clean_conn) = run_active_burst(
-            &ctx,
-            conn,
-            first_req,
-            effective_max_window,
-            &mut in_flight,
-            &mut write_buf,
-        )
-        .await
+        if let Some(clean_conn) =
+            run_active_burst(&ctx, conn, first_req, effective_max_window, &mut scratch).await
         {
             if clean_conn.pending_bytes_len() > 0 {
                 warn!(
@@ -157,6 +167,9 @@ struct ActiveBurstState<'a> {
     effective_max_window: usize,
     in_flight: &'a mut VecDeque<InFlightPipelineRequest>,
     write_buf: &'a mut SmallVec<[u8; 512]>,
+    transfer_mode: &'a mut PassthroughTransferMode,
+    #[cfg(target_os = "linux")]
+    splice_cursor: Option<SplicedBackendCursor>,
     in_flight_counter: InFlightCounterGuard<'a>,
     burst_pipelined_responses: u64,
     saw_multi_in_flight: bool,
@@ -180,6 +193,18 @@ impl ActiveBurstState<'_> {
                 .fail_backend_retryable(item.sent_wire_len, reason);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn release_empty_splice_cursor(&mut self) {
+        if let Some(cursor) = self.splice_cursor.take() {
+            cursor.release_or_drop(&self.ctx.buffer_pool);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const fn is_splice_article_or_body(kind: RequestKind) -> bool {
+    kind as u8 == RequestKind::Article as u8 || kind as u8 == RequestKind::Body as u8
 }
 
 async fn run_active_burst(
@@ -187,15 +212,17 @@ async fn run_active_burst(
     mut conn: ConnectionGuard,
     first_req: QueuedPipelineRequest,
     effective_max_window: usize,
-    in_flight: &mut VecDeque<InFlightPipelineRequest>,
-    write_buf: &mut SmallVec<[u8; 512]>,
+    scratch: &mut WorkerScratch,
 ) -> Option<ConnectionGuard> {
-    in_flight.clear();
+    scratch.in_flight.clear();
     let mut state = ActiveBurstState {
         ctx,
         effective_max_window,
-        in_flight,
-        write_buf,
+        in_flight: &mut scratch.in_flight,
+        write_buf: &mut scratch.write_buf,
+        transfer_mode: &mut scratch.transfer_mode,
+        #[cfg(target_os = "linux")]
+        splice_cursor: None,
         in_flight_counter: InFlightCounterGuard::new(&ctx.queue),
         burst_pipelined_responses: 0,
         saw_multi_in_flight: false,
@@ -216,6 +243,8 @@ async fn run_active_burst(
             && let Some(extra) = ctx.queue.try_pop_for_busy_worker(worker_in_flight)
             && matches_write_failed(write_queued_request(&mut state, &mut conn, extra).await)
         {
+            #[cfg(target_os = "linux")]
+            state.release_empty_splice_cursor();
             state.in_flight_counter.resolve(1);
             front.queued.fail_backend_retryable(
                 front.sent_wire_len,
@@ -225,46 +254,61 @@ async fn run_active_burst(
             return None;
         }
 
-        let buffer = match read_first_bytes_or_refill(&mut state, &mut conn).await {
-            FirstReadOutcome::Ready(buffer) => buffer,
-            FirstReadOutcome::Failed(reason) => {
-                state.in_flight_counter.resolve(1);
-                front
-                    .queued
-                    .fail_backend_retryable(front.sent_wire_len, reason);
-                state.fail_all_in_flight(reason);
-                return None;
+        #[cfg(target_os = "linux")]
+        let next_conn = {
+            let splice_eligible = *state.transfer_mode
+                == PassthroughTransferMode::SpliceLargeBodies
+                && !ctx.cache.stores_payload_responses()
+                && front.queued.is_client_waiting()
+                && is_splice_article_or_body(front.queued.request.kind())
+                && conn.get().as_tcp_stream().is_some()
+                && conn.pending_bytes_len() == 0;
+
+            if splice_eligible {
+                let maybe_cursor = state.splice_cursor.take().or_else(|| {
+                    ctx.buffer_pool
+                        .acquire_splice_pipe()
+                        .map(|pipe| SplicedBackendCursor::new(pipe, ctx.buffer_pool.acquire()))
+                });
+                if let Some(cursor) = maybe_cursor {
+                    complete_spliced_in_flight_response(&mut state, conn, front, cursor).await
+                } else {
+                    complete_buffered_in_flight_response(&mut state, conn, front).await
+                }
+            } else {
+                if let Some(cursor) = state.splice_cursor.take() {
+                    if cursor.is_empty() {
+                        cursor.release_or_drop(&ctx.buffer_pool);
+                    } else if let Err(error) =
+                        cursor.drain_into_pending(conn.stream_mut(), &ctx.buffer_pool)
+                    {
+                        debug!(
+                            backend = ctx.backend_id.as_index(),
+                            error = %error,
+                            "Failed to drain splice cursor before buffered pipeline response"
+                        );
+                        conn.fail_backend();
+                        state.in_flight_counter.resolve(1);
+                        front.queued.fail_backend_retryable(
+                            front.sent_wire_len,
+                            "backend splice cursor drain failed",
+                        );
+                        state.fail_all_in_flight("backend splice cursor drain failed");
+                        return None;
+                    }
+                }
+                complete_buffered_in_flight_response(&mut state, conn, front).await
             }
         };
 
-        let exchange = match BackendResponseExchange::read(
-            conn,
-            &front.queued.request,
-            buffer,
-            &ctx.buffer_pool,
-            ctx.backend_id,
-        )
-        .await
-        {
-            Ok(exchange) => exchange,
-            Err(error) => {
-                debug!(
-                    backend = ctx.backend_id.as_index(),
-                    error = %error,
-                    "Backend pipeline response framing failed"
-                );
-                state.in_flight_counter.resolve(1);
-                front
-                    .queued
-                    .fail_backend_retryable(front.sent_wire_len, "backend pipeline read failed");
-                state.fail_all_in_flight("backend pipeline read failed");
-                return None;
-            }
-        };
+        #[cfg(not(target_os = "linux"))]
+        let next_conn = complete_buffered_in_flight_response(&mut state, conn, front).await;
 
-        conn = match complete_in_flight_response(&mut state, front, exchange).await {
+        conn = match next_conn {
             Some(next_conn) => next_conn,
             None => {
+                #[cfg(target_os = "linux")]
+                state.release_empty_splice_cursor();
                 state.fail_all_in_flight("backend connection lost mid-pipeline");
                 return None;
             }
@@ -279,14 +323,211 @@ async fn run_active_burst(
         {
             state.record_batch_if_pipelined();
             if matches_write_failed(write_initial_requests(&mut state, &mut conn, next_req).await) {
+                #[cfg(target_os = "linux")]
+                state.release_empty_splice_cursor();
                 state.fail_all_in_flight("backend pipeline continuation write failed");
                 return None;
             }
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(cursor) = state.splice_cursor.take() {
+        if cursor.is_empty() {
+            cursor.release_or_drop(&ctx.buffer_pool);
+        } else {
+            warn!(
+                backend = ctx.backend_id.as_index(),
+                "Backend pipeline burst ended with trailing splice cursor bytes; retiring connection"
+            );
+            drop(cursor);
+            conn.fail_backend();
+            state.record_batch_if_pipelined();
+            return None;
+        }
+    }
+
     state.record_batch_if_pipelined();
     Some(conn)
+}
+
+async fn complete_buffered_in_flight_response(
+    state: &mut ActiveBurstState<'_>,
+    mut conn: ConnectionGuard,
+    front: InFlightPipelineRequest,
+) -> Option<ConnectionGuard> {
+    let buffer = match read_first_bytes_or_refill(state, &mut conn).await {
+        FirstReadOutcome::Ready(buffer) => buffer,
+        FirstReadOutcome::Failed(reason) => {
+            state.in_flight_counter.resolve(1);
+            front
+                .queued
+                .fail_backend_retryable(front.sent_wire_len, reason);
+            return None;
+        }
+    };
+
+    let exchange = match BackendResponseExchange::read(
+        conn,
+        &front.queued.request,
+        buffer,
+        &state.ctx.buffer_pool,
+        state.ctx.backend_id,
+    )
+    .await
+    {
+        Ok(exchange) => exchange,
+        Err(error) => {
+            debug!(
+                backend = state.ctx.backend_id.as_index(),
+                error = %error,
+                "Backend pipeline response framing failed"
+            );
+            state.in_flight_counter.resolve(1);
+            front
+                .queued
+                .fail_backend_retryable(front.sent_wire_len, "backend pipeline read failed");
+            return None;
+        }
+    };
+
+    complete_in_flight_response(state, front, exchange).await
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_readable_or_refill_tcp(
+    state: &mut ActiveBurstState<'_>,
+    conn: &mut ConnectionGuard,
+) -> Result<(), &'static str> {
+    loop {
+        let worker_in_flight = state.in_flight_counter.current();
+        let can_refill_more = worker_in_flight < state.effective_max_window
+            && !state.ctx.queue.is_shutdown()
+            && state.ctx.queue.can_accept_depth(worker_in_flight);
+
+        if can_refill_more {
+            let notified = state.ctx.queue.pipeline_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(worker_in_flight) {
+                if matches_write_failed(write_queued_request(state, conn, extra).await) {
+                    return Err("backend pipeline refill write failed");
+                }
+                continue;
+            }
+
+            let Some(tcp) = conn.get().as_tcp_stream() else {
+                return Ok(());
+            };
+            tokio::select! {
+                biased;
+                ready = tcp.readable() => {
+                    return ready.map_err(|_| "backend read readiness failed");
+                }
+                () = notified => {}
+            }
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn complete_spliced_in_flight_response(
+    state: &mut ActiveBurstState<'_>,
+    mut conn: ConnectionGuard,
+    front: InFlightPipelineRequest,
+    cursor: SplicedBackendCursor,
+) -> Option<ConnectionGuard> {
+    if cursor.is_empty()
+        && let Err(reason) = wait_readable_or_refill_tcp(state, &mut conn).await
+    {
+        cursor.release_or_drop(&state.ctx.buffer_pool);
+        conn.fail_backend();
+        state.in_flight_counter.resolve(1);
+        front
+            .queued
+            .fail_backend_retryable(front.sent_wire_len, reason);
+        return None;
+    }
+
+    let backend_id = state.ctx.backend_id;
+    let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+        conn,
+        client_tcp: front.queued.client_writer.as_tcp_stream(),
+        request: &front.queued.request,
+        pool: &state.ctx.buffer_pool,
+        backend_id,
+        cursor,
+        sample_timing: false,
+    })
+    .await;
+
+    match outcome {
+        Ok(SplicedForwardOutcome::Forwarded {
+            conn: next_conn,
+            cursor,
+            status_code,
+            bytes_written,
+            ..
+        }) => {
+            state.splice_cursor = Some(cursor);
+            let article_request = CommandHandler::article_lookup_request(&front.queued.request);
+            let cache_action = determine_cache_action_for_request(
+                article_request,
+                status_code,
+                state.ctx.cache.payload_policy(),
+            );
+            apply_article_cache_action(
+                CacheActionTarget {
+                    cache: &state.ctx.cache,
+                    backend_id,
+                    tier: state.ctx.tier,
+                },
+                cache_action,
+                &front.queued.request,
+                article_request,
+                status_code,
+                None,
+            );
+            finish_delivered_response(state, front, status_code, bytes_written);
+            Some(next_conn)
+        }
+        Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {
+            complete_in_flight_response(state, front, exchange).await
+        }
+        Err(err) => match *err {
+            SplicedForwardError::BeforeClientDelivery { conn, error } => {
+                debug!(
+                    backend = backend_id.as_index(),
+                    error = %error,
+                    "Backend pipeline spliced forward failed before client delivery"
+                );
+                if let Some(conn) = conn {
+                    conn.fail_backend();
+                }
+                state.in_flight_counter.resolve(1);
+                front.queued.fail_backend_retryable(
+                    front.sent_wire_len,
+                    "backend pipeline spliced read failed",
+                );
+                None
+            }
+            SplicedForwardError::AfterClientDelivery { conn, error } => {
+                if error.is_client_write_error() {
+                    conn.fail_client();
+                } else {
+                    conn.fail_backend();
+                }
+                state.in_flight_counter.resolve(1);
+                front
+                    .queued
+                    .complete_transfer_error(error, front.sent_wire_len);
+                None
+            }
+        },
+    }
 }
 
 fn matches_write_failed(outcome: WriteRequestsOutcome) -> bool {
@@ -598,9 +839,25 @@ async fn complete_in_flight_response(
         return Some(next_conn);
     }
 
+    finish_delivered_response(state, front, status_code, bytes_written);
+    Some(next_conn)
+}
+
+fn finish_delivered_response(
+    state: &mut ActiveBurstState<'_>,
+    front: InFlightPipelineRequest,
+    status_code: crate::protocol::StatusCode,
+    bytes_written: u64,
+) {
+    state.transfer_mode.observe_passthrough_response(
+        &front.queued.request,
+        status_code,
+        bytes_written,
+        state.ctx.cache.stores_payload_responses(),
+    );
     record_backend_response_metrics(
         &state.ctx.metrics,
-        backend_id,
+        state.ctx.backend_id,
         &front.queued.request,
         status_code,
         front.sent_wire_len,
@@ -609,12 +866,9 @@ async fn complete_in_flight_response(
     state.in_flight_counter.resolve(1);
     state.ctx.metrics.record_pipeline_complete();
     state.burst_pipelined_responses += 1;
-
     front.queued.complete_success(
         status_code,
         usize::try_from(bytes_written).unwrap_or(usize::MAX),
         front.sent_wire_len,
     );
-
-    Some(next_conn)
 }

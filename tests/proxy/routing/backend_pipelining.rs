@@ -701,3 +701,134 @@ async fn cross_client_pipelining_caches_payload_when_enabled() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn cross_client_pipelining_splices_large_768k_bodies_with_exact_payloads() -> Result<()> {
+    fn large_body_for(msg_id: &str) -> Vec<u8> {
+        let seed = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+        let fill = b'A'.wrapping_add(seed % 26);
+        let mut out = format!("222 0 {msg_id} body follows\r\n").into_bytes();
+        let line = [fill; 126];
+        for _ in 0..(768 * 1024 / 128) {
+            out.extend_from_slice(&line);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b".\r\n");
+        out
+    }
+
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
+    let backend_port = listener.local_addr()?.port();
+    let _backend_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if stream
+                    .write_all(b"200 MockLargePipe Ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    let upper = trimmed.to_ascii_uppercase();
+                    let writer = reader.get_mut();
+                    if upper == "COMPRESS DEFLATE" {
+                        if writer.write_all(b"500 Not supported\r\n").await.is_err() {
+                            break;
+                        }
+                    } else if upper == "MODE READER" {
+                        if writer.write_all(b"200 Posting allowed\r\n").await.is_err() {
+                            break;
+                        }
+                    } else if upper == "DATE" {
+                        if writer.write_all(b"111 20261203000000\r\n").await.is_err() {
+                            break;
+                        }
+                    } else if upper == "QUIT" {
+                        let _ = writer.write_all(b"205 Goodbye\r\n").await;
+                        break;
+                    } else if upper.starts_with("BODY ")
+                        && let Some(msg_id) = trimmed.split_whitespace().nth(1)
+                    {
+                        let body = large_body_for(msg_id);
+                        if writer.write_all(&body).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                    } else if writer.write_all(b"500 Unknown\r\n").await.is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+
+    let config = Config {
+        servers: vec![pipeline_server(
+            "LargeSpliceBackend",
+            &independent_provider_host(0),
+            backend_port,
+            1,
+            0,
+        )],
+        cache: Some(Cache {
+            adaptive_precheck: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let metrics = proxy.metrics().clone();
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+
+    // 4 non-pipelining clients over 1 backend connection, 3 rounds each of 768 KiB bodies:
+    // round 0 warms up into SpliceLargeBodies, rounds 1-2 exercise spliced cross-client pipelining.
+    let mut clients = Vec::with_capacity(4);
+    for _ in 0..4 {
+        clients.push(connect_and_read_greeting(proxy_port).await?);
+    }
+
+    let mut handles = Vec::with_capacity(4);
+    for (idx, mut client) in clients.into_iter().enumerate() {
+        handles.push(tokio::spawn(async move {
+            let mut reader = TestResponseReader::new();
+            for round in 0..3 {
+                let msg_id = format!("<large-c{idx}-r{round}@example.com>");
+                let cmd = format!("BODY {msg_id}\r\n");
+                client.write_all(cmd.as_bytes()).await?;
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    reader.read_response(&mut client, RequestKind::Body),
+                )
+                .await??;
+                let expected = large_body_for(&msg_id);
+                assert_eq!(parse_status(&resp), StatusCode::new(222));
+                assert_eq!(
+                    resp.as_bytes(),
+                    expected.as_slice(),
+                    "large spliced pipelined body mismatch for {msg_id}"
+                );
+            }
+            Result::<()>::Ok(())
+        }));
+    }
+
+    for handle in handles {
+        handle.await??;
+    }
+
+    let snap = metrics.snapshot(None);
+    assert!(snap.pipeline_requests_queued.get() >= 12);
+    assert_eq!(
+        snap.pipeline_requests_completed.get(),
+        snap.pipeline_requests_queued.get()
+    );
+
+    Ok(())
+}

@@ -38,6 +38,20 @@ pub(crate) enum ResponseTransferError {
     Io(anyhow::Error),
 }
 
+impl ResponseTransferError {
+    /// Whether this transfer failed due to a client-side disconnect or write error.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_client_write_error(&self) -> bool {
+        match self {
+            Self::ClientDisconnect(_) | Self::ClientWrite(_) | Self::ClientWriteUnpreserved(_) => {
+                true
+            }
+            Self::DeliveredPrefix(_) | Self::BackendEof { .. } | Self::Io(_) => false,
+        }
+    }
+}
+
 /// Fate of a backend connection after a response transfer.
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
