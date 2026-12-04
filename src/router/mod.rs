@@ -53,7 +53,7 @@ use crate::pool::provider::DeadpoolStatusCounts;
 use crate::types::{BackendId, ClientId, ServerName};
 use strategies::{LeastLoaded, WeightedRoundRobin};
 
-use backend_info::{BackendInfo, ExactLoadRatio};
+use backend_info::{BackendInfo, ExactLoadRatio, ServiceTimeEwma, ServiceWeightedLoadScore};
 pub use backend_info::{LoadRatio, PendingCount, StatefulCount};
 
 mod route_mode {
@@ -74,6 +74,27 @@ pub enum ArticleRouteDecision {
     BackpressureDelay(Duration),
 }
 
+/// Result of article dispatch supporting late-binding wait when a multi-backend
+/// tier is completely occupied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArticleDispatchDecision {
+    /// A backend was selected and its pending command count was reserved.
+    Selected(ArticleBackend),
+    /// Every eligible backend in a multi-backend least-loaded tier already has
+    /// `pending >= max_size`; caller should wait on [`BackendSelector::slot_available_notified`]
+    /// so whichever backend finishes first serves this request.
+    WaitForTierSlot,
+    /// Every eligible backend in the active tier exceeds hard queue depth.
+    BackpressureDelay(Duration),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TierSaturationPolicy {
+    AllowOversubscription,
+    DelayIfAllOverHard,
+    WaitIfTierFullOrDelayIfOverHard,
+}
+
 struct TierCandidateSnapshot<'a> {
     backend: &'a BackendInfo,
     pending: usize,
@@ -81,6 +102,7 @@ struct TierCandidateSnapshot<'a> {
 }
 
 enum RouteOrDelayError {
+    WaitForTierSlot,
     BackpressureDelay(Duration),
     NoBackend(anyhow::Error),
 }
@@ -509,6 +531,8 @@ pub struct BackendSelector {
     queue_backpressure_limits: QueuePressureLimits,
     /// Delay to apply when all eligible backends in a tier are hard-saturated.
     queue_backpressure_all_busy_sleep_ms: u64,
+    /// Signaled whenever any backend completes a command and frees a pending slot.
+    slot_available_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Default for BackendSelector {
@@ -671,6 +695,7 @@ impl BackendSelector {
             queue_backpressure_limits: QueuePressureLimits::default(),
             queue_backpressure_all_busy_sleep_ms:
                 Self::DEFAULT_QUEUE_BACKPRESSURE_ALL_BUSY_SLEEP_MS,
+            slot_available_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -766,6 +791,7 @@ impl BackendSelector {
             stateful_count: StatefulCount::new(),
             tier,
             pipeline_queue,
+            service_time: ServiceTimeEwma::new(),
         });
         self.availability_mask.insert(availability_slot);
 
@@ -792,8 +818,8 @@ impl BackendSelector {
         availability: Option<&ArticleAvailability>,
         suppressed_backends: &SuppressedBackends,
         mut after_hard_depth_snapshot: impl FnMut(u8),
-        delay_if_all_over_hard: bool,
-    ) -> Result<Option<SelectedBackend<'_>>, Duration> {
+        saturation_policy: TierSaturationPolicy,
+    ) -> Result<Option<SelectedBackend<'_>>, RouteOrDelayError> {
         if self.backends.is_empty() {
             return Ok(None);
         }
@@ -842,15 +868,15 @@ impl BackendSelector {
                     tracing::debug!(tier = tier, "No available backends in tier, trying next");
                     continue;
                 }
-                if delay_if_all_over_hard
+                if saturation_policy != TierSaturationPolicy::AllowOversubscription
                     && self.queue_backpressure_enabled
                     && self.queue_backpressure_all_busy_sleep_ms > 0
                 {
                     let (over_hard, _) = self.snapshot_backend_hard_depth(backend, false);
                     if over_hard {
-                        return Err(Duration::from_millis(
+                        return Err(RouteOrDelayError::BackpressureDelay(Duration::from_millis(
                             self.queue_backpressure_all_busy_sleep_ms,
-                        ));
+                        )));
                     }
                 }
                 after_hard_depth_snapshot(tier);
@@ -906,14 +932,26 @@ impl BackendSelector {
                 });
             }
 
-            if delay_if_all_over_hard
+            if saturation_policy == TierSaturationPolicy::WaitIfTierFullOrDelayIfOverHard
+                && needs_least_loaded
+                && snapshots.iter().all(|candidate| {
+                    candidate.status.is_some_and(|status| {
+                        status.max_size > 0 && candidate.pending >= status.max_size
+                    })
+                })
+            {
+                after_hard_depth_snapshot(tier);
+                return Err(RouteOrDelayError::WaitForTierSlot);
+            }
+
+            if saturation_policy != TierSaturationPolicy::AllowOversubscription
                 && self.queue_backpressure_enabled
                 && self.queue_backpressure_all_busy_sleep_ms > 0
                 && non_over_hard_mask == 0
             {
-                return Err(Duration::from_millis(
+                return Err(RouteOrDelayError::BackpressureDelay(Duration::from_millis(
                     self.queue_backpressure_all_busy_sleep_ms,
-                ));
+                )));
             }
 
             after_hard_depth_snapshot(tier);
@@ -1285,8 +1323,15 @@ impl BackendSelector {
         let SelectionStrategy::LeastLoaded(least_loaded) = &self.strategy else {
             unreachable!("select_least_loaded_from_snapshots called for non-LeastLoaded strategy");
         };
+
+        let all_measured = snapshots
+            .iter()
+            .filter(|candidate| (eligible_mask & candidate.backend.id.availability_bit()) != 0)
+            .all(|candidate| candidate.backend.service_time.get().is_some());
+
         let mut selected: Option<SelectedBackend<'a>> = None;
-        let mut selected_load: Option<ExactLoadRatio> = None;
+        let mut selected_unweighted: Option<ExactLoadRatio> = None;
+        let mut selected_weighted: Option<ServiceWeightedLoadScore> = None;
         let mut ties = 0usize;
 
         for candidate in snapshots {
@@ -1296,24 +1341,58 @@ impl BackendSelector {
             let status = candidate
                 .status
                 .expect("LeastLoaded candidate snapshot includes pool status");
-            let Some(load) = self.exact_load_ratio_from_status_counts(
-                candidate.backend,
-                status,
-                candidate.pending,
-            ) else {
-                continue;
+
+            let ordering = if all_measured {
+                let Some(capacity) = std::num::NonZeroUsize::new(status.max_size) else {
+                    continue;
+                };
+                let Some(service_us) = candidate.backend.service_time.get() else {
+                    continue;
+                };
+                let checked_out = status.size.saturating_sub(status.available);
+                let queue_penalty = self.queue_soft_pressure_penalty_for_backend(
+                    candidate.backend,
+                    candidate.pending,
+                    checked_out,
+                    status.waiting,
+                    capacity.get(),
+                );
+                let waiting_for_score = status.waiting.saturating_add(queue_penalty);
+                let active =
+                    Self::active_for_score(candidate.pending, checked_out, waiting_for_score);
+                let score = ServiceWeightedLoadScore::new(active, capacity, service_us);
+                let ord = match selected_weighted {
+                    Some(best) => score.cmp(&best),
+                    None => std::cmp::Ordering::Less,
+                };
+                if ord == std::cmp::Ordering::Less {
+                    selected_weighted = Some(score);
+                }
+                ord
+            } else {
+                let Some(load) = self.exact_load_ratio_from_status_counts(
+                    candidate.backend,
+                    status,
+                    candidate.pending,
+                ) else {
+                    continue;
+                };
+                let ord = match selected_unweighted {
+                    Some(best) => load.cmp(&best),
+                    None => std::cmp::Ordering::Less,
+                };
+                if ord == std::cmp::Ordering::Less {
+                    selected_unweighted = Some(load);
+                }
+                ord
             };
-            let ordering = match selected_load {
-                Some(best) => load.cmp(&best),
-                None => std::cmp::Ordering::Less,
-            };
+
             match ordering {
                 std::cmp::Ordering::Less => {
                     selected = Some(SelectedBackend {
                         backend: candidate.backend,
                         pending_snapshot: Some(candidate.pending),
                     });
-                    selected_load = Some(load);
                     ties = 1;
                 }
                 std::cmp::Ordering::Equal => {
@@ -1411,12 +1490,59 @@ impl BackendSelector {
                 .map(ArticleRouteDecision::Selected);
         }
 
-        match self.route_selected_backend_with_delay(request, |_| {}, true) {
+        match self.route_selected_backend_with_policy(
+            request,
+            |_| {},
+            TierSaturationPolicy::DelayIfAllOverHard,
+        ) {
             Ok(backend) => Ok(ArticleRouteDecision::Selected(backend)),
             Err(RouteOrDelayError::BackpressureDelay(delay)) => {
                 Ok(ArticleRouteDecision::BackpressureDelay(delay))
             }
+            Err(RouteOrDelayError::WaitForTierSlot) => {
+                unreachable!("DelayIfAllOverHard never returns WaitForTierSlot")
+            }
             Err(RouteOrDelayError::NoBackend(err)) => Err(err),
+        }
+    }
+
+    /// Route an article request, asking callers to late-bind wait when every
+    /// eligible backend in a multi-backend least-loaded tier already has
+    /// `pending >= max_size`.
+    ///
+    /// # Errors
+    /// Returns an error when no backend remains eligible.
+    pub fn route_article_or_wait(
+        &self,
+        request: &RouteRequest<'_, ArticleRoute<'_>>,
+    ) -> Result<ArticleDispatchDecision> {
+        match self.route_selected_backend_with_policy(
+            request,
+            |_| {},
+            TierSaturationPolicy::WaitIfTierFullOrDelayIfOverHard,
+        ) {
+            Ok(backend) => Ok(ArticleDispatchDecision::Selected(backend)),
+            Err(RouteOrDelayError::WaitForTierSlot) => Ok(ArticleDispatchDecision::WaitForTierSlot),
+            Err(RouteOrDelayError::BackpressureDelay(delay)) => {
+                Ok(ArticleDispatchDecision::BackpressureDelay(delay))
+            }
+            Err(RouteOrDelayError::NoBackend(err)) => Err(err),
+        }
+    }
+
+    /// Return a future notified whenever any backend finishes a command and
+    /// releases a pending tier slot.
+    #[inline]
+    pub fn slot_available_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.slot_available_notify.notified()
+    }
+
+    /// Record a successful article/body delivery duration for least-loaded
+    /// service-time weighting.
+    #[inline]
+    pub fn record_backend_service_time(&self, backend_id: BackendId, duration: Duration) {
+        if let Some(backend) = self.find_backend(backend_id) {
+            backend.service_time.record(duration);
         }
     }
 
@@ -1425,20 +1551,24 @@ impl BackendSelector {
         request: &RouteRequest<'_, Mode>,
         after_hard_depth_snapshot: impl FnMut(u8),
     ) -> Result<Mode::Output> {
-        match self.route_selected_backend_with_delay(request, after_hard_depth_snapshot, false) {
+        match self.route_selected_backend_with_policy(
+            request,
+            after_hard_depth_snapshot,
+            TierSaturationPolicy::AllowOversubscription,
+        ) {
             Ok(output) => Ok(output),
-            Err(RouteOrDelayError::BackpressureDelay(_)) => {
-                unreachable!("delay_if_all_over_hard is false")
+            Err(RouteOrDelayError::BackpressureDelay(_) | RouteOrDelayError::WaitForTierSlot) => {
+                unreachable!("AllowOversubscription never returns delay or wait")
             }
             Err(RouteOrDelayError::NoBackend(err)) => Err(err),
         }
     }
 
-    fn route_selected_backend_with_delay<Mode: RouteMode>(
+    fn route_selected_backend_with_policy<Mode: RouteMode>(
         &self,
         request: &RouteRequest<'_, Mode>,
         mut after_hard_depth_snapshot: impl FnMut(u8),
-        delay_if_all_over_hard: bool,
+        saturation_policy: TierSaturationPolicy,
     ) -> std::result::Result<Mode::Output, RouteOrDelayError> {
         loop {
             let availability = Mode::availability(request);
@@ -1446,7 +1576,7 @@ impl BackendSelector {
                 availability,
                 &request.suppressed_backends,
                 &mut after_hard_depth_snapshot,
-                delay_if_all_over_hard,
+                saturation_policy,
             ) {
                 Ok(Some(selected)) => selected,
                 Ok(None) => {
@@ -1455,7 +1585,7 @@ impl BackendSelector {
                         self.backends.len()
                     )));
                 }
-                Err(delay) => return Err(RouteOrDelayError::BackpressureDelay(delay)),
+                Err(err) => return Err(err),
             };
             let backend = selected.backend;
             let output = Mode::output(request, backend).map_err(RouteOrDelayError::NoBackend)?;
@@ -1483,6 +1613,7 @@ impl BackendSelector {
     pub fn complete_command(&self, backend_id: BackendId) {
         if let Some(backend) = self.find_backend(backend_id) {
             backend.pending_count.decrement();
+            self.slot_available_notify.notify_one();
         }
     }
 
@@ -2211,5 +2342,103 @@ mod tests {
             1,
         );
         assert!(selector.has_non_primary_tiers());
+    }
+
+    #[test]
+    fn least_loaded_uses_service_time_ewma_to_fill_faster_backend_first_then_spills() {
+        let mut selector = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded)
+            .with_queue_backpressure(false, QueuePressureLimits::default(), 0);
+        let fast_id = selector.add_backend(
+            ServerName::try_new("fast".to_string()).unwrap(),
+            crate::pool::DeadpoolConnectionProvider::new(
+                "localhost".to_string(),
+                119,
+                "fast".to_string(),
+                4,
+                None,
+                None,
+            ),
+            0,
+        );
+        let slow_id = selector.add_backend(
+            ServerName::try_new("slow".to_string()).unwrap(),
+            crate::pool::DeadpoolConnectionProvider::new(
+                "localhost".to_string(),
+                119,
+                "slow".to_string(),
+                4,
+                None,
+                None,
+            ),
+            0,
+        );
+
+        selector.record_backend_service_time(fast_id, Duration::from_millis(100));
+        selector.record_backend_service_time(slow_id, Duration::from_millis(500));
+
+        let availability = ArticleAvailability::new();
+        let request = RouteRequest::new(ClientId::new()).with_availability(&availability);
+
+        // First 4 dispatches fill the 5x faster backend to capacity before spilling to slow.
+        for _ in 0..4 {
+            let decision = selector.route_article_or_wait(&request).unwrap();
+            assert!(matches!(
+                decision,
+                ArticleDispatchDecision::Selected(b) if b.backend_id() == fast_id
+            ));
+        }
+
+        // Fast is now at 4/4 (saturated); next 4 dispatches take free slots on slow.
+        for _ in 0..4 {
+            let decision = selector.route_article_or_wait(&request).unwrap();
+            assert!(matches!(
+                decision,
+                ArticleDispatchDecision::Selected(b) if b.backend_id() == slow_id
+            ));
+        }
+
+        // Both tier-0 backends now have pending == max_size: late-binding wait engages.
+        assert_eq!(
+            selector.route_article_or_wait(&request).unwrap(),
+            ArticleDispatchDecision::WaitForTierSlot
+        );
+
+        // Completing one request on fast immediately makes fast selectable again.
+        selector.complete_command(fast_id);
+        let decision = selector.route_article_or_wait(&request).unwrap();
+        assert!(matches!(
+            decision,
+            ArticleDispatchDecision::Selected(b) if b.backend_id() == fast_id
+        ));
+    }
+
+    #[test]
+    fn route_article_or_wait_never_waits_for_single_eligible_backend_in_tier() {
+        let mut selector = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded)
+            .with_queue_backpressure(false, QueuePressureLimits::default(), 0);
+        let only_id = selector.add_backend(
+            ServerName::try_new("only".to_string()).unwrap(),
+            crate::pool::DeadpoolConnectionProvider::new(
+                "localhost".to_string(),
+                119,
+                "only".to_string(),
+                2,
+                None,
+                None,
+            ),
+            0,
+        );
+
+        for _ in 0..2 {
+            selector.mark_backend_pending(only_id);
+        }
+
+        let availability = ArticleAvailability::new();
+        let request = RouteRequest::new(ClientId::new()).with_availability(&availability);
+        let decision = selector.route_article_or_wait(&request).unwrap();
+        assert!(matches!(
+            decision,
+            ArticleDispatchDecision::Selected(b) if b.backend_id() == only_id
+        ));
     }
 }

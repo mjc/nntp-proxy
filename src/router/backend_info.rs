@@ -5,9 +5,10 @@
 
 use derive_more::{AsRef, Deref, Display, From};
 use std::cmp::Ordering as CmpOrdering;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use crate::cache::AvailabilitySlot;
 use crate::pool::DeadpoolConnectionProvider;
@@ -103,6 +104,103 @@ impl Ord for ExactLoadRatio {
         let lhs = (self.active as u128) * (other.capacity.get() as u128);
         let rhs = (other.active as u128) * (self.capacity.get() as u128);
         lhs.cmp(&rhs)
+    }
+}
+
+/// Service-time-weighted load score for integer least-loaded routing.
+///
+/// Ranks unsaturated backends (`active < capacity`) strictly ahead of saturated
+/// ones so requests never queue behind a full pool while another eligible backend
+/// in the same tier still has a free slot. Within each group, compares exact
+/// expected service work `((active + 1) * service_us) / capacity` via `u128`
+/// cross-multiplication.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ServiceWeightedLoadScore {
+    saturated: bool,
+    weighted_numerator: u128,
+    capacity: NonZeroUsize,
+}
+
+impl ServiceWeightedLoadScore {
+    #[inline]
+    #[must_use]
+    pub(super) const fn new(active: usize, capacity: NonZeroUsize, service_us: NonZeroU64) -> Self {
+        let saturated = active >= capacity.get();
+        let weighted_numerator = ((active as u128) + 1) * (service_us.get() as u128);
+        Self {
+            saturated,
+            weighted_numerator,
+            capacity,
+        }
+    }
+}
+
+impl PartialEq for ServiceWeightedLoadScore {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == CmpOrdering::Equal
+    }
+}
+
+impl Eq for ServiceWeightedLoadScore {}
+
+impl PartialOrd for ServiceWeightedLoadScore {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ServiceWeightedLoadScore {
+    #[inline]
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.saturated.cmp(&other.saturated).then_with(|| {
+            let lhs = self.weighted_numerator * (other.capacity.get() as u128);
+            let rhs = other.weighted_numerator * (self.capacity.get() as u128);
+            lhs.cmp(&rhs)
+        })
+    }
+}
+
+/// Lock-free EWMA of successful article/body delivery duration in microseconds.
+///
+/// Starts at `0` (unmeasured) so backends are probed using unweighted load ratios
+/// until every eligible backend in the tier has at least one observation. Clamped
+/// to a 1 ms floor so sub-millisecond loopback jitter does not skew equal pools.
+#[derive(Debug, Clone)]
+pub(super) struct ServiceTimeEwma(Arc<AtomicU64>);
+
+impl ServiceTimeEwma {
+    const MIN_SERVICE_US: u64 = 1_000;
+    const MAX_SERVICE_US: u64 = 60_000_000;
+
+    #[must_use]
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn get(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.0.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(super) fn record(&self, duration: Duration) {
+        let sample = u64::try_from(duration.as_micros())
+            .unwrap_or(Self::MAX_SERVICE_US)
+            .clamp(Self::MIN_SERVICE_US, Self::MAX_SERVICE_US);
+        let prev = self.0.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            sample
+        } else {
+            // Alpha = 1/8 reacts quickly to both stalls and recoveries.
+            prev.saturating_sub(prev >> 3).saturating_add(sample >> 3)
+        };
+        self.0.store(
+            next.clamp(Self::MIN_SERVICE_US, Self::MAX_SERVICE_US),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -270,6 +368,8 @@ pub struct BackendInfo {
     pub(super) tier: u8,
     /// Optional lock-free request queue for cross-client backend pipelining.
     pub(super) pipeline_queue: Option<Arc<BackendQueue>>,
+    /// EWMA of successful article/body delivery duration for least-loaded routing.
+    pub(super) service_time: ServiceTimeEwma,
 }
 
 impl BackendInfo {
@@ -324,5 +424,38 @@ mod tests {
         assert_eq!(LoadRatio::from_counts(0, 0), LoadRatio::MAX);
         assert_eq!(LoadRatio::from_counts(5, 0), LoadRatio::MAX);
         assert!((LoadRatio::from_counts(3, 8).get() - 0.375).abs() < 1e-12);
+    }
+
+    #[test]
+    fn service_weighted_load_score_prefers_unsaturated_and_faster_backends() {
+        use super::{ServiceTimeEwma, ServiceWeightedLoadScore};
+        use std::num::NonZeroU64;
+        use std::time::Duration;
+
+        let cap_fast = NonZeroUsize::new(40).unwrap();
+        let cap_slow = NonZeroUsize::new(50).unwrap();
+        let fast_us = NonZeroU64::new(300_000).unwrap();
+        let slow_us = NonZeroU64::new(1_500_000).unwrap();
+
+        // Both unsaturated: faster backend wins even with higher occupancy until its
+        // expected work catches up.
+        let fast_half = ServiceWeightedLoadScore::new(20, cap_fast, fast_us);
+        let slow_low = ServiceWeightedLoadScore::new(6, cap_slow, slow_us);
+        assert!(fast_half < slow_low);
+
+        // Once the fast backend reaches capacity, any unsaturated slower backend must
+        // win so requests use free slots instead of queueing behind a full pool.
+        let fast_full = ServiceWeightedLoadScore::new(40, cap_fast, fast_us);
+        let slow_almost_full = ServiceWeightedLoadScore::new(49, cap_slow, slow_us);
+        assert!(slow_almost_full < fast_full);
+
+        // EWMA clamps sub-millisecond loopback timings to 1ms so local pools tie cleanly.
+        let ewma = ServiceTimeEwma::new();
+        assert_eq!(ewma.get(), None);
+        ewma.record(Duration::from_micros(120));
+        assert_eq!(ewma.get(), NonZeroU64::new(1_000));
+        ewma.record(Duration::from_millis(800));
+        let updated = ewma.get().unwrap().get();
+        assert!(updated > 90_000 && updated < 120_000);
     }
 }

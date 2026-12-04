@@ -350,9 +350,65 @@ impl ClientSession {
         let route_request = crate::router::RouteRequest::new(self.client_id)
             .with_availability(state.availability)
             .suppressing_backends(*state.unavailable_backends);
-        let backend = match router.route_article_or_delay(&route_request) {
-            Ok(crate::router::ArticleRouteDecision::Selected(backend)) => backend,
-            Ok(crate::router::ArticleRouteDecision::BackpressureDelay(delay)) => {
+        let backend = match router.route_article_or_wait(&route_request) {
+            Ok(crate::router::ArticleDispatchDecision::Selected(backend)) => backend,
+            Ok(crate::router::ArticleDispatchDecision::WaitForTierSlot) => {
+                release_backend_lease(state.backend_connection);
+                let wait_deadline =
+                    tokio::time::Instant::now() + crate::constants::timeout::CONNECTION;
+                loop {
+                    let notified = router.slot_available_notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    match router.route_article_or_wait(&route_request) {
+                        Ok(crate::router::ArticleDispatchDecision::Selected(backend)) => {
+                            break backend;
+                        }
+                        Ok(crate::router::ArticleDispatchDecision::WaitForTierSlot) => {
+                            let now = tokio::time::Instant::now();
+                            if now >= wait_deadline {
+                                match router.route(route_request.clone()) {
+                                    Ok(backend) => break backend,
+                                    Err(err) => {
+                                        debug!(
+                                            client = %self.client_addr,
+                                            error = %err,
+                                            "No eligible backend available for article retry"
+                                        );
+                                        return Ok(BackendAttemptResult::NoRetryableBackend);
+                                    }
+                                }
+                            }
+                            let slice =
+                                (wait_deadline - now).min(std::time::Duration::from_millis(25));
+                            let _ = tokio::time::timeout(slice, notified).await;
+                        }
+                        Ok(crate::router::ArticleDispatchDecision::BackpressureDelay(delay)) => {
+                            tokio::time::sleep(delay).await;
+                            match router.route(route_request.clone()) {
+                                Ok(backend) => break backend,
+                                Err(err) => {
+                                    debug!(
+                                        client = %self.client_addr,
+                                        error = %err,
+                                        "No eligible backend available for article retry"
+                                    );
+                                    return Ok(BackendAttemptResult::NoRetryableBackend);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            debug!(
+                                client = %self.client_addr,
+                                error = %err,
+                                "No eligible backend available for article retry"
+                            );
+                            return Ok(BackendAttemptResult::NoRetryableBackend);
+                        }
+                    }
+                }
+            }
+            Ok(crate::router::ArticleDispatchDecision::BackpressureDelay(delay)) => {
                 release_backend_lease(state.backend_connection);
                 tokio::time::sleep(delay).await;
                 match router.route(route_request) {
@@ -386,6 +442,7 @@ impl ClientSession {
             "Article retry selected backend for direct attempt"
         );
         let guard = BackendSelector::guard_for_routed_backend(router.clone(), backend_id);
+        let attempt_start = std::time::Instant::now();
         let Some(provider) =
             self.retry_backend_provider(router, &backend, request, RetryAttemptKind::Direct)
         else {
@@ -447,6 +504,9 @@ impl ClientSession {
 
         let attempt = match passthrough_outcome {
             Some(PassthroughDirectOutcome::AlreadyForwarded(response)) => {
+                if is_article_or_body {
+                    router.record_backend_service_time(backend_id, attempt_start.elapsed());
+                }
                 guard.complete();
                 request.record_backend_response(backend_id, response);
                 return Ok(BackendAttemptResult::Success);
@@ -518,6 +578,9 @@ impl ClientSession {
                 return Err(e);
             }
         };
+        if is_article_or_body && status_code.is_success() {
+            router.record_backend_service_time(backend_id, attempt_start.elapsed());
+        }
         guard.complete();
         request.record_backend_response(backend_id, response);
         Ok(BackendAttemptResult::Success)
