@@ -44,7 +44,10 @@ pub(super) struct RequestExecutionIo<'a> {
 /// Outcome of attempting one request through cross-client backend pipelining.
 enum PipelineAttemptDecision {
     Completed,
-    RetryNext { confirmed_430: bool },
+    RetryNext {
+        confirmed_430: bool,
+        recorded_command: bool,
+    },
     NoRetryableBackend,
     FallbackDirect,
 }
@@ -341,8 +344,13 @@ impl ClientSession {
                     .await?
                 {
                     PipelineAttemptDecision::Completed => return Ok(()),
-                    PipelineAttemptDecision::RetryNext { confirmed_430 } => {
-                        recorded_user_command = true;
+                    PipelineAttemptDecision::RetryNext {
+                        confirmed_430,
+                        recorded_command,
+                    } => {
+                        if recorded_command {
+                            recorded_user_command = true;
+                        }
                         if confirmed_430 {
                             has_confirmed_430 = true;
                         }
@@ -497,6 +505,7 @@ impl ClientSession {
                 tokio::time::sleep(delay).await;
                 return Ok(PipelineAttemptDecision::RetryNext {
                     confirmed_430: false,
+                    recorded_command: false,
                 });
             }
             Err(_) => return Ok(PipelineAttemptDecision::NoRetryableBackend),
@@ -597,7 +606,10 @@ impl ClientSession {
                 } else {
                     false
                 };
-                Ok(PipelineAttemptDecision::RetryNext { confirmed_430 })
+                Ok(PipelineAttemptDecision::RetryNext {
+                    confirmed_430,
+                    recorded_command: true,
+                })
             }
             Ok(PipelineRequestOutcome::BackendRetryable {
                 request: returned_req,
@@ -621,6 +633,7 @@ impl ClientSession {
                 unavailable_backends.suppress(backend_id);
                 Ok(PipelineAttemptDecision::RetryNext {
                     confirmed_430: false,
+                    recorded_command: false,
                 })
             }
             Ok(PipelineRequestOutcome::TransferError {
@@ -650,6 +663,7 @@ impl ClientSession {
                         unavailable_backends.suppress(backend_id);
                         Ok(PipelineAttemptDecision::RetryNext {
                             confirmed_430: false,
+                            recorded_command: false,
                         })
                     }
                 }

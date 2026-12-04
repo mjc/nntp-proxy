@@ -1539,6 +1539,16 @@ impl ClientSession {
         .await
     }
 
+    fn batch_has_session_fatal(batch: &crate::session::handlers::pipeline::RequestBatch) -> bool {
+        (0..batch.len()).any(|idx| {
+            batch
+                .context(idx)
+                .request()
+                .response_metadata()
+                .is_some_and(|meta| meta.status().is_session_fatal())
+        })
+    }
+
     async fn forward_sent_article_window_responses(
         &self,
         sent: SentArticleWindow,
@@ -1561,7 +1571,7 @@ impl ClientSession {
             let (step, was_upstream) = match &requests[i] {
                 ArticleWindowRequest::KnownMissing => {
                     if in_flight == 0
-                        && let Some(finished_conn) = conn.take()
+                        && let Some(mut finished_conn) = conn.take()
                     {
                         #[cfg(target_os = "linux")]
                         let cursor_dirty = if let Some(cursor) = splice_cursor.take() {
@@ -1577,7 +1587,12 @@ impl ClientSession {
                         };
                         #[cfg(not(target_os = "linux"))]
                         let cursor_dirty = false;
-                        if cursor_dirty || finished_conn.has_pending_bytes() {
+                        if Self::batch_has_session_fatal(params.batch) {
+                            finished_conn.fail_backend();
+                        } else if cursor_dirty
+                            || finished_conn.has_pending_bytes()
+                            || finished_conn.has_tls_buffered_plaintext()
+                        {
                             finished_conn.fail_client();
                         } else {
                             finished_conn.complete_success();
@@ -1593,6 +1608,26 @@ impl ClientSession {
                 }
                 ArticleWindowRequest::SendUpstream { sent, .. } => {
                     if !*sent {
+                        if Self::batch_has_session_fatal(params.batch) {
+                            let error = std::io::Error::other(
+                                "earlier batched response ended backend session",
+                            );
+                            return self
+                                .retry_window_sequentially_from(
+                                    WindowSequentialRetry {
+                                        backend_id,
+                                        start_index: i,
+                                        conn: conn.take(),
+                                        #[cfg(target_os = "linux")]
+                                        splice_cursor: splice_cursor.take(),
+                                        requests,
+                                        reason: "Session-fatal reply ended batched connection; retrying remaining requests sequentially",
+                                        error: &error,
+                                    },
+                                    params,
+                                )
+                                .await;
+                        }
                         let request = params.batch.context(i).request();
                         self.metrics.record_command(backend_id);
                         self.record_user_command();
@@ -1901,6 +1936,7 @@ impl ClientSession {
             };
 
             if was_upstream
+                && !Self::batch_has_session_fatal(params.batch)
                 && in_flight < MAX_UPSTREAM_ARTICLE_WINDOW
                 && requests[i + step..]
                     .iter()
@@ -1952,18 +1988,10 @@ impl ClientSession {
                 }
             }
         }
-        if let Some(conn) = conn {
-            let session_fatal = (0..params.batch.len()).any(|idx| {
-                params
-                    .batch
-                    .context(idx)
-                    .request()
-                    .response_metadata()
-                    .is_some_and(|meta| meta.status().is_session_fatal())
-            });
-            if session_fatal {
+        if let Some(mut conn) = conn {
+            if Self::batch_has_session_fatal(params.batch) {
                 conn.fail_backend();
-            } else if conn.has_pending_bytes() {
+            } else if conn.has_pending_bytes() || conn.has_tls_buffered_plaintext() {
                 conn.fail_client();
             } else if conn.is_borrowed_stateful() {
                 conn.complete_success();
@@ -2761,5 +2789,137 @@ mod tests {
             .find(|u| u.username == "alice")
             .expect("authenticated user stats present");
         assert_eq!(alice.total_commands.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn batched_window_ending_with_known_missing_retires_session_fatal_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = backend_listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    if w.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
+                            Some(crate::protocol::RequestKind::Quit) => {
+                                let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                break;
+                            }
+                            Some(crate::protocol::RequestKind::Body) => {
+                                let _ = w.write_all(b"480 Auth required\r\n").await;
+                            }
+                            _ => {
+                                let _ = w.write_all(b"200 OK\r\n").await;
+                            }
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let cache = Arc::new(crate::cache::UnifiedCache::memory(
+            1_000_000,
+            std::time::Duration::from_secs(60),
+        ));
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", backend_port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut router = crate::router::BackendSelector::with_strategy(
+            crate::config::BackendSelectionStrategy::WeightedRoundRobin,
+        );
+        router.add_backend_with_slot(
+            crate::types::ServerName::try_new("b0".to_string()).unwrap(),
+            provider.clone(),
+            0,
+            crate::cache::AvailabilitySlot::new(0).unwrap(),
+        );
+        let router = Arc::new(router);
+
+        let missing_id =
+            crate::types::MessageId::new("<known-miss@example.com>".to_string()).unwrap();
+        cache
+            .record_availability_missing(
+                missing_id,
+                crate::cache::AvailabilitySlot::new(0).unwrap(),
+            )
+            .await;
+        cache.sync().await;
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_port = client_listener.local_addr().unwrap().port();
+        let client_stream = tokio::net::TcpStream::connect(("127.0.0.1", client_port))
+            .await
+            .unwrap();
+        let (proxy_side, _) = client_listener.accept().await.unwrap();
+        let (_pr, pw) = proxy_side.into_split();
+        let (cr, _cw) = client_stream.into_split();
+        let mut client_writer = crate::session::ClientWriter::new(pw);
+
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:9999".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 8),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .with_cache(Arc::clone(&cache))
+        .build();
+
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        batch.push_for_test(
+            crate::protocol::RequestContext::parse(b"BODY <fatal0@example.com>\r\n").unwrap(),
+        );
+        batch.push_for_test(
+            crate::protocol::RequestContext::parse(b"BODY <known-miss@example.com>\r\n").unwrap(),
+        );
+
+        let mut state =
+            super::PerCommandLoopState::new(super::AuthenticationAccess::from_auth_enabled(false));
+        let mut backend_connection = super::BatchBackendConnection::default();
+        session
+            .execute_pipelineable_batch(
+                &router,
+                &mut client_writer,
+                &mut state,
+                &mut batch,
+                &mut backend_connection,
+            )
+            .await
+            .unwrap();
+        backend_connection.complete_success();
+
+        assert_eq!(
+            provider.status_counts().size,
+            0,
+            "session-fatal 480 before KnownMissing in batch must retire backend connection"
+        );
+        drop(client_writer);
+        let mut reader = BufReader::new(cr);
+        let mut l1 = String::new();
+        let mut l2 = String::new();
+        reader.read_line(&mut l1).await.unwrap();
+        reader.read_line(&mut l2).await.unwrap();
+        assert_eq!(
+            crate::protocol::StatusCode::parse(l1.as_bytes())
+                .unwrap()
+                .as_u16(),
+            480
+        );
+        assert_eq!(
+            crate::protocol::StatusCode::parse(l2.as_bytes())
+                .unwrap()
+                .as_u16(),
+            430
+        );
     }
 }
