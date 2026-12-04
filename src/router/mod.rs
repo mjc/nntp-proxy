@@ -1303,6 +1303,7 @@ impl BackendSelector {
     ) -> Option<ExactLoadRatio> {
         let capacity = std::num::NonZeroUsize::new(status.max_size)?;
         let checked_out = status.size.saturating_sub(status.available);
+        let raw_active = Self::active_for_score(pending, checked_out, status.waiting);
         let queue_penalty = self.queue_soft_pressure_penalty_for_backend(
             backend,
             pending,
@@ -1312,7 +1313,11 @@ impl BackendSelector {
         );
         let waiting_for_score = status.waiting.saturating_add(queue_penalty);
         let active = Self::active_for_score(pending, checked_out, waiting_for_score);
-        Some(ExactLoadRatio::new(active, capacity))
+        Some(ExactLoadRatio::with_saturation(
+            raw_active >= capacity.get(),
+            active,
+            capacity,
+        ))
     }
 
     fn select_least_loaded_from_snapshots<'a>(
@@ -1350,6 +1355,8 @@ impl BackendSelector {
                     continue;
                 };
                 let checked_out = status.size.saturating_sub(status.available);
+                let raw_active =
+                    Self::active_for_score(candidate.pending, checked_out, status.waiting);
                 let queue_penalty = self.queue_soft_pressure_penalty_for_backend(
                     candidate.backend,
                     candidate.pending,
@@ -1360,7 +1367,12 @@ impl BackendSelector {
                 let waiting_for_score = status.waiting.saturating_add(queue_penalty);
                 let active =
                     Self::active_for_score(candidate.pending, checked_out, waiting_for_score);
-                let score = ServiceWeightedLoadScore::new(active, capacity, service_us);
+                let score = ServiceWeightedLoadScore::with_saturation(
+                    raw_active >= capacity.get(),
+                    active,
+                    capacity,
+                    service_us,
+                );
                 let ord = match selected_weighted {
                     Some(best) => score.cmp(&best),
                     None => std::cmp::Ordering::Less,
@@ -2440,5 +2452,310 @@ mod tests {
             decision,
             ArticleDispatchDecision::Selected(b) if b.backend_id() == only_id
         ));
+    }
+
+    mod prop_tests {
+        use super::*;
+        use crate::pool::provider::DeadpoolStatusCounts;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        struct BackendSpec {
+            max_connections: usize,
+            pending: usize,
+            checked_out: usize,
+            waiting: usize,
+            service_us: Option<u64>,
+            missing: bool,
+            suppressed: bool,
+        }
+
+        fn backend_spec_strategy() -> impl Strategy<Value = BackendSpec> {
+            (1usize..=24)
+                .prop_flat_map(|max_conn| {
+                    (
+                        Just(max_conn),
+                        0usize..=(max_conn * 2),
+                        0usize..=max_conn,
+                        0usize..=max_conn,
+                        prop_oneof![Just(None), (1_000u64..=60_000_000u64).prop_map(Some),],
+                        any::<bool>(),
+                        any::<bool>(),
+                    )
+                })
+                .prop_map(
+                    |(
+                        max_connections,
+                        pending,
+                        checked_out,
+                        waiting,
+                        service_us,
+                        missing,
+                        suppressed,
+                    )| BackendSpec {
+                        max_connections,
+                        pending,
+                        checked_out,
+                        waiting,
+                        service_us,
+                        missing,
+                        suppressed,
+                    },
+                )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_within_tier_free_slots_beat_saturated_under_arbitrary_load_ewma_and_misses(
+                specs in prop::collection::vec(backend_spec_strategy(), 2..=6),
+                soft_pct in 1u8..=50u8,
+                hard_pct in 50u8..=100u8,
+            ) {
+                let hard_pct = hard_pct.max(soft_pct);
+                let limits = QueuePressureLimits::try_new(
+                    u16::from(soft_pct),
+                    u16::from(hard_pct),
+                )
+                .unwrap();
+
+                // Part A: Full BackendSelector::route with queue backpressure disabled
+                // (so all eligible backends in tier 0 compete purely on score).
+                let mut selector = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded)
+                    .with_queue_backpressure(false, limits, 0);
+                let mut availability = ArticleAvailability::new();
+                let mut suppressed = SuppressedBackends::empty();
+
+                for (idx, spec) in specs.iter().enumerate() {
+                    let id = selector.add_backend(
+                        ServerName::try_new(format!("b-{idx}")).unwrap(),
+                        DeadpoolConnectionProvider::new(
+                            "localhost".to_string(),
+                            119,
+                            format!("b-{idx}"),
+                            spec.max_connections,
+                            None,
+                            None,
+                        ),
+                        0,
+                    );
+                    for _ in 0..spec.pending {
+                        selector.mark_backend_pending(id);
+                    }
+                    if let Some(us) = spec.service_us {
+                        selector.record_backend_service_time(id, Duration::from_micros(us));
+                    }
+                    if spec.missing {
+                        availability.record_missing_slot(AvailabilitySlot::new(idx).unwrap());
+                    }
+                    if spec.suppressed {
+                        suppressed.suppress(id);
+                    }
+                }
+
+                let any_eligible_has_free_slot = specs.iter().any(|spec| {
+                    !spec.missing && !spec.suppressed && spec.pending < spec.max_connections
+                });
+
+                if let Ok(selected) = selector.route(
+                    RouteRequest::new(ClientId::new())
+                        .with_availability(&availability)
+                        .suppressing_backends(suppressed),
+                ) {
+                    let chosen = &specs[selected.as_index()];
+                    prop_assert!(!chosen.missing && !chosen.suppressed);
+                    if any_eligible_has_free_slot {
+                        prop_assert!(
+                            chosen.pending < chosen.max_connections,
+                            "selected saturated backend {:?} despite eligible backend with free slot",
+                            selected
+                        );
+                    }
+                }
+
+                // Part B: Direct snapshot scoring with arbitrary checked_out/waiting and soft queue penalty.
+                let mut snap_selector = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded)
+                    .with_queue_backpressure(true, limits, 1);
+                for (idx, spec) in specs.iter().enumerate() {
+                    let id = snap_selector.add_backend(
+                        ServerName::try_new(format!("s-{idx}")).unwrap(),
+                        DeadpoolConnectionProvider::new(
+                            "localhost".to_string(),
+                            119,
+                            format!("s-{idx}"),
+                            spec.max_connections,
+                            None,
+                            None,
+                        ),
+                        0,
+                    );
+                    if let Some(us) = spec.service_us {
+                        snap_selector.record_backend_service_time(id, Duration::from_micros(us));
+                    }
+                }
+
+                let mut eligible_mask = 0usize;
+                let mut snapshots = Vec::new();
+                for (idx, spec) in specs.iter().enumerate() {
+                    let backend = &snap_selector.backends[idx];
+                    if !spec.missing && !spec.suppressed {
+                        eligible_mask |= backend.id.availability_bit();
+                    }
+                    snapshots.push(TierCandidateSnapshot {
+                        backend,
+                        pending: spec.pending,
+                        status: Some(DeadpoolStatusCounts {
+                            available: spec.max_connections.saturating_sub(spec.checked_out),
+                            size: spec.max_connections,
+                            max_size: spec.max_connections,
+                            waiting: spec.waiting,
+                        }),
+                    });
+                }
+
+                if eligible_mask != 0 {
+                    let any_snap_has_free_slot = specs.iter().any(|spec| {
+                        !spec.missing
+                            && !spec.suppressed
+                            && BackendSelector::active_for_score(
+                                spec.pending,
+                                spec.checked_out,
+                                spec.waiting,
+                            ) < spec.max_connections
+                    });
+
+                    let chosen = snap_selector
+                        .select_least_loaded_from_snapshots(&snapshots, eligible_mask)
+                        .expect("non-empty eligible mask must select a backend");
+                    let chosen_spec = &specs[chosen.backend.id.as_index()];
+                    let chosen_raw_active = BackendSelector::active_for_score(
+                        chosen_spec.pending,
+                        chosen_spec.checked_out,
+                        chosen_spec.waiting,
+                    );
+                    if any_snap_has_free_slot {
+                        prop_assert!(
+                            chosen_raw_active < chosen_spec.max_connections,
+                            "snapshot scoring picked saturated backend {} (raw_active={}, cap={}) over peer with free slot",
+                            chosen.backend.id.as_index(),
+                            chosen_raw_active,
+                            chosen_spec.max_connections,
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn prop_single_backend_and_unmeasured_tiers_deterministic_without_starvation(
+                max_conn in 1usize..=16,
+                pending in 0usize..=32,
+                service_us in prop_oneof![Just(None), (1_000u64..=60_000_000u64).prop_map(Some)],
+                use_wrr in any::<bool>(),
+                peer_caps in prop::collection::vec(1usize..=16, 2..=5),
+                peer_service_us in prop::collection::vec(1_000u64..=60_000_000u64, 2..=5),
+            ) {
+                // Single-backend tier is always deterministic across strategies and load.
+                let strategy = if use_wrr {
+                    BackendSelectionStrategy::WeightedRoundRobin
+                } else {
+                    BackendSelectionStrategy::LeastLoaded
+                };
+                let mut single = BackendSelector::with_strategy(strategy)
+                    .with_queue_backpressure(false, QueuePressureLimits::default(), 0);
+                let only_id = single.add_backend(
+                    ServerName::try_new("only".to_string()).unwrap(),
+                    DeadpoolConnectionProvider::new(
+                        "localhost".to_string(),
+                        119,
+                        "only".to_string(),
+                        max_conn,
+                        None,
+                        None,
+                    ),
+                    0,
+                );
+                for _ in 0..pending {
+                    single.mark_backend_pending(only_id);
+                }
+                if let Some(us) = service_us {
+                    single.record_backend_service_time(only_id, Duration::from_micros(us));
+                }
+
+                let availability = ArticleAvailability::new();
+                for _ in 0..4 {
+                    let decision = single
+                        .route_article_or_wait(
+                            &RouteRequest::new(ClientId::new()).with_availability(&availability),
+                        )
+                        .unwrap();
+                    prop_assert!(matches!(
+                        decision,
+                        ArticleDispatchDecision::Selected(b) if b.backend_id() == only_id
+                    ));
+                    single.complete_command(only_id);
+                }
+
+                // Unmeasured tier: leaving backend 0 unmeasured forces unweighted ExactLoadRatio
+                // so an unmeasured backend with lower load wins regardless of measured peers' EWMA,
+                // and tied unmeasured/measured peers all receive selections without starvation.
+                let mut tier = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded)
+                    .with_queue_backpressure(false, QueuePressureLimits::default(), 0);
+                let count = peer_caps.len().min(peer_service_us.len());
+                for idx in 0..count {
+                    let id = tier.add_backend(
+                        ServerName::try_new(format!("peer-{idx}")).unwrap(),
+                        DeadpoolConnectionProvider::new(
+                            "localhost".to_string(),
+                            119,
+                            format!("peer-{idx}"),
+                            peer_caps[idx],
+                            None,
+                            None,
+                        ),
+                        0,
+                    );
+                    if idx > 0 {
+                        tier.record_backend_service_time(
+                            id,
+                            Duration::from_micros(peer_service_us[idx]),
+                        );
+                    }
+                }
+
+                // Equal zero load: repeated selections must visit every backend without starvation.
+                let mut seen = vec![false; count];
+                let mut avail = ArticleAvailability::new();
+                for _ in 0..(count * 16) {
+                    let selected = tier
+                        .route(RouteRequest::new(ClientId::new()).with_availability(&avail))
+                        .unwrap();
+                    seen[selected.as_index()] = true;
+                    tier.complete_command(selected.backend_id());
+                }
+                prop_assert!(
+                    seen.iter().all(|&visited| visited),
+                    "equal-load unmeasured tier starved at least one backend: {seen:?}"
+                );
+
+                // If measured peers have 1 active command and unmeasured backend 0 has 0,
+                // backend 0 must always be selected next.
+                for idx in 1..count {
+                    tier.mark_backend_pending(BackendId::from_index(idx));
+                }
+                let picked = tier
+                    .route(RouteRequest::new(ClientId::new()).with_availability(&avail))
+                    .unwrap();
+                prop_assert_eq!(picked.backend_id(), BackendId::from_index(0));
+                tier.complete_command(picked.backend_id());
+
+                // Mark backend 0 missing; remaining backends must still be selectable.
+                avail.record_missing_slot(AvailabilitySlot::new(0).unwrap());
+                let next_picked = tier
+                    .route(RouteRequest::new(ClientId::new()).with_availability(&avail))
+                    .unwrap();
+                prop_assert_ne!(next_picked.backend_id(), BackendId::from_index(0));
+            }
+        }
     }
 }

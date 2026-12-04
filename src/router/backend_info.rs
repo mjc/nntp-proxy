@@ -70,15 +70,31 @@ impl PartialOrd for LoadRatio {
 /// floating-point conversion, division, and `NaN`/rounding edge cases.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ExactLoadRatio {
+    saturated: bool,
     active: usize,
     capacity: NonZeroUsize,
 }
 
 impl ExactLoadRatio {
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(super) const fn new(active: usize, capacity: NonZeroUsize) -> Self {
-        Self { active, capacity }
+        Self::with_saturation(active >= capacity.get(), active, capacity)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn with_saturation(
+        saturated: bool,
+        active: usize,
+        capacity: NonZeroUsize,
+    ) -> Self {
+        Self {
+            saturated,
+            active,
+            capacity,
+        }
     }
 }
 
@@ -101,10 +117,31 @@ impl PartialOrd for ExactLoadRatio {
 impl Ord for ExactLoadRatio {
     #[inline]
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        let lhs = (self.active as u128) * (other.capacity.get() as u128);
-        let rhs = (other.active as u128) * (self.capacity.get() as u128);
-        lhs.cmp(&rhs)
+        self.saturated.cmp(&other.saturated).then_with(|| {
+            let lhs = (self.active as u128) * (other.capacity.get() as u128);
+            let rhs = (other.active as u128) * (self.capacity.get() as u128);
+            lhs.cmp(&rhs)
+        })
     }
+}
+
+#[inline]
+const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let lo_mask = u64::MAX as u128;
+    let a_lo = a & lo_mask;
+    let a_hi = a >> 64;
+    let b_lo = b & lo_mask;
+    let b_hi = b >> 64;
+
+    let lo_lo = a_lo * b_lo;
+    let lo_hi = a_lo * b_hi;
+    let hi_lo = a_hi * b_lo;
+    let hi_hi = a_hi * b_hi;
+
+    let mid = (lo_lo >> 64) + (lo_hi & lo_mask) + (hi_lo & lo_mask);
+    let lo = (lo_lo & lo_mask) | ((mid & lo_mask) << 64);
+    let hi = hi_hi + (lo_hi >> 64) + (hi_lo >> 64) + (mid >> 64);
+    (hi, lo)
 }
 
 /// Service-time-weighted load score for integer least-loaded routing.
@@ -112,8 +149,8 @@ impl Ord for ExactLoadRatio {
 /// Ranks unsaturated backends (`active < capacity`) strictly ahead of saturated
 /// ones so requests never queue behind a full pool while another eligible backend
 /// in the same tier still has a free slot. Within each group, compares exact
-/// expected service work `((active + 1) * service_us) / capacity` via `u128`
-/// cross-multiplication.
+/// expected service work `((active + 1) * service_us) / capacity` via exact
+/// overflow-free cross-multiplication.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ServiceWeightedLoadScore {
     saturated: bool,
@@ -122,10 +159,21 @@ pub(super) struct ServiceWeightedLoadScore {
 }
 
 impl ServiceWeightedLoadScore {
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(super) const fn new(active: usize, capacity: NonZeroUsize, service_us: NonZeroU64) -> Self {
-        let saturated = active >= capacity.get();
+        Self::with_saturation(active >= capacity.get(), active, capacity, service_us)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn with_saturation(
+        saturated: bool,
+        active: usize,
+        capacity: NonZeroUsize,
+        service_us: NonZeroU64,
+    ) -> Self {
         let weighted_numerator = ((active as u128) + 1) * (service_us.get() as u128);
         Self {
             saturated,
@@ -155,8 +203,8 @@ impl Ord for ServiceWeightedLoadScore {
     #[inline]
     fn cmp(&self, other: &Self) -> CmpOrdering {
         self.saturated.cmp(&other.saturated).then_with(|| {
-            let lhs = self.weighted_numerator * (other.capacity.get() as u128);
-            let rhs = other.weighted_numerator * (self.capacity.get() as u128);
+            let lhs = mul_u128_wide(self.weighted_numerator, other.capacity.get() as u128);
+            let rhs = mul_u128_wide(other.weighted_numerator, self.capacity.get() as u128);
             lhs.cmp(&rhs)
         })
     }
@@ -457,5 +505,136 @@ mod tests {
         ewma.record(Duration::from_millis(800));
         let updated = ewma.get().unwrap().get();
         assert!(updated > 90_000 && updated < 120_000);
+    }
+
+    mod prop_tests {
+        use super::super::{ExactLoadRatio, ServiceTimeEwma, ServiceWeightedLoadScore};
+        use proptest::prelude::*;
+        use std::cmp::Ordering;
+        use std::num::{NonZeroU64, NonZeroUsize};
+        use std::time::Duration;
+
+        fn extreme_usize() -> impl Strategy<Value = usize> {
+            prop_oneof![0usize..=64, (usize::MAX - 32)..=usize::MAX, any::<usize>(),]
+        }
+
+        fn extreme_nonzero_usize() -> impl Strategy<Value = NonZeroUsize> {
+            prop_oneof![
+                1usize..=64,
+                (usize::MAX - 32)..=usize::MAX,
+                1usize..=usize::MAX,
+            ]
+            .prop_map(|v| NonZeroUsize::new(v).unwrap())
+        }
+
+        fn extreme_nonzero_u64() -> impl Strategy<Value = NonZeroU64> {
+            prop_oneof![
+                1u64..=10_000,
+                1_000u64..=60_000_000,
+                (u64::MAX - 32)..=u64::MAX,
+                1u64..=u64::MAX,
+            ]
+            .prop_map(|v| NonZeroU64::new(v).unwrap())
+        }
+
+        proptest! {
+            #[test]
+            fn prop_service_weighted_load_score_prefers_free_slots_and_never_overflows(
+                cap_free in extreme_nonzero_usize(),
+                free_active_frac in 0.0f64..1.0f64,
+                cap_sat in extreme_nonzero_usize(),
+                sat_extra in 0usize..=100,
+                service_free in extreme_nonzero_u64(),
+                service_sat in extreme_nonzero_u64(),
+            ) {
+                // Guarantee active_free < cap_free (at least one free slot).
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+                let active_free = ((cap_free.get() - 1) as f64 * free_active_frac) as usize;
+                let active_free = active_free.min(cap_free.get() - 1);
+                let active_sat = cap_sat.get().saturating_add(sat_extra);
+
+                let free_score = ServiceWeightedLoadScore::new(active_free, cap_free, service_free);
+                let sat_score = ServiceWeightedLoadScore::new(active_sat, cap_sat, service_sat);
+
+                prop_assert_eq!(free_score.cmp(&sat_score), Ordering::Less);
+                prop_assert_eq!(sat_score.cmp(&free_score), Ordering::Greater);
+                prop_assert_eq!(free_score.cmp(&free_score), Ordering::Equal);
+                prop_assert_eq!(sat_score.cmp(&sat_score), Ordering::Equal);
+            }
+
+            #[test]
+            fn prop_service_weighted_load_score_total_order_overflow_free(
+                a_active in extreme_usize(),
+                a_cap in extreme_nonzero_usize(),
+                a_svc in extreme_nonzero_u64(),
+                b_active in extreme_usize(),
+                b_cap in extreme_nonzero_usize(),
+                b_svc in extreme_nonzero_u64(),
+                c_active in extreme_usize(),
+                c_cap in extreme_nonzero_usize(),
+                c_svc in extreme_nonzero_u64(),
+            ) {
+                let a = ServiceWeightedLoadScore::new(a_active, a_cap, a_svc);
+                let b = ServiceWeightedLoadScore::new(b_active, b_cap, b_svc);
+                let c = ServiceWeightedLoadScore::new(c_active, c_cap, c_svc);
+
+                prop_assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+                prop_assert_eq!(b.cmp(&c), c.cmp(&b).reverse());
+                prop_assert_eq!(a.cmp(&c), c.cmp(&a).reverse());
+
+                if a <= b && b <= c {
+                    prop_assert!(a <= c);
+                }
+                if a >= b && b >= c {
+                    prop_assert!(a >= c);
+                }
+            }
+
+            #[test]
+            fn prop_exact_load_ratio_overflow_free_and_free_slots_beat_saturated(
+                cap_free in extreme_nonzero_usize(),
+                free_active_frac in 0.0f64..1.0f64,
+                cap_sat in extreme_nonzero_usize(),
+                sat_extra in 0usize..=100,
+            ) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+                let active_free = ((cap_free.get() - 1) as f64 * free_active_frac) as usize;
+                let active_free = active_free.min(cap_free.get() - 1);
+                let active_sat = cap_sat.get().saturating_add(sat_extra);
+
+                let free_ratio = ExactLoadRatio::new(active_free, cap_free);
+                let sat_ratio = ExactLoadRatio::new(active_sat, cap_sat);
+
+                prop_assert!(free_ratio < sat_ratio);
+                prop_assert_eq!(free_ratio.cmp(&free_ratio), Ordering::Equal);
+                prop_assert_eq!(sat_ratio.cmp(&sat_ratio), Ordering::Equal);
+            }
+
+            #[test]
+            fn prop_service_time_ewma_stays_bounded(
+                durations_ns in prop::collection::vec(
+                    prop_oneof![
+                        0u64..=10_000_000,
+                        1_000_000u64..=120_000_000_000,
+                        Just(u64::MAX),
+                    ],
+                    1..=32,
+                )
+            ) {
+                let ewma = ServiceTimeEwma::new();
+                prop_assert_eq!(ewma.get(), None);
+
+                for ns in durations_ns {
+                    let duration = if ns == u64::MAX {
+                        Duration::MAX
+                    } else {
+                        Duration::from_nanos(ns)
+                    };
+                    ewma.record(duration);
+                    let value = ewma.get().expect("EWMA must be Some after any record");
+                    prop_assert!(value.get() >= 1_000 && value.get() <= 60_000_000);
+                }
+            }
+        }
     }
 }
