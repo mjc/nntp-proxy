@@ -197,10 +197,10 @@ impl ServiceTimeEwma {
             // Alpha = 1/8 reacts quickly to both stalls and recoveries.
             prev.saturating_sub(prev >> 3).saturating_add(sample >> 3)
         };
-        self.0.store(
-            next.clamp(Self::MIN_SERVICE_US, Self::MAX_SERVICE_US),
-            Ordering::Relaxed,
-        );
+        let clamped = next.clamp(Self::MIN_SERVICE_US, Self::MAX_SERVICE_US);
+        if clamped != prev {
+            self.0.store(clamped, Ordering::Relaxed);
+        }
     }
 }
 

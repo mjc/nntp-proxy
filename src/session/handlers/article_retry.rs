@@ -527,6 +527,7 @@ impl ClientSession {
 
         if needs_worker_spawn {
             spawn_backend_pipeline_worker(PipelineWorkerContext {
+                router: Arc::clone(router),
                 backend_id,
                 tier: self.tier_for_backend(backend_id),
                 queue,

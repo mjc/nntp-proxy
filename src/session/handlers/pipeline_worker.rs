@@ -17,8 +17,8 @@ use crate::cache::ttl::CacheTier;
 use crate::command::CommandHandler;
 use crate::metrics::MetricsCollector;
 use crate::pool::{BufferPool, ConnectionGuard, DeadpoolConnectionProvider};
-#[cfg(target_os = "linux")]
 use crate::protocol::RequestKind;
+use crate::router::BackendSelector;
 use crate::router::backend_queue::{BackendQueue, InFlightCounterGuard, QueuedPipelineRequest};
 use crate::session::backend::BackendResponseExchange;
 use crate::session::handlers::PassthroughTransferMode;
@@ -40,6 +40,7 @@ use crate::types::BackendId;
 /// Shared dependencies for one backend's cross-client pipeline workers.
 #[derive(Clone)]
 pub(crate) struct PipelineWorkerContext {
+    pub(crate) router: Arc<BackendSelector>,
     pub(crate) backend_id: BackendId,
     pub(crate) tier: CacheTier,
     pub(crate) queue: Arc<BackendQueue>,
@@ -176,6 +177,10 @@ struct ActiveBurstState<'a> {
     in_flight_counter: InFlightCounterGuard<'a>,
     burst_pipelined_responses: u64,
     saw_multi_in_flight: bool,
+    /// Timestamp of the last burst start or response completion on this
+    /// connection, used to measure per-article marginal service time without
+    /// counting upstream queue wait or earlier pipelined transfers.
+    last_activity_at: std::time::Instant,
 }
 
 impl ActiveBurstState<'_> {
@@ -229,6 +234,7 @@ async fn run_active_burst(
         in_flight_counter: InFlightCounterGuard::new(&ctx.queue),
         burst_pipelined_responses: 0,
         saw_multi_in_flight: false,
+        last_activity_at: std::time::Instant::now(),
     };
 
     if matches_write_failed(write_initial_requests(&mut state, &mut conn, first_req).await) {
@@ -522,6 +528,19 @@ async fn complete_tls_in_flight_response(
             finalize_passthrough_forwarded_response(state, front, status_code, bytes_written);
             Some(next_conn)
         }
+        Ok(TlsForwardOutcome::ArticleNotFound {
+            conn: next_conn,
+            status_code,
+        }) => {
+            state.last_activity_at = std::time::Instant::now();
+            state.in_flight_counter.resolve(1);
+            state.ctx.metrics.record_pipeline_complete();
+            state.burst_pipelined_responses += 1;
+            front
+                .queued
+                .complete_article_not_found(status_code, front.sent_wire_len);
+            Some(next_conn)
+        }
         Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
             complete_in_flight_response(state, front, exchange).await
         }
@@ -672,6 +691,7 @@ async fn write_initial_requests(
     conn: &mut ConnectionGuard,
     first_req: QueuedPipelineRequest,
 ) -> WriteRequestsOutcome {
+    state.last_activity_at = std::time::Instant::now();
     let mut pending_batch: SmallVec<[QueuedPipelineRequest; 2]> = SmallVec::new();
     pending_batch.push(first_req);
 
@@ -842,6 +862,7 @@ async fn complete_in_flight_response(
             return None;
         }
         let next_conn = exchange.into_connection();
+        state.last_activity_at = std::time::Instant::now();
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;
@@ -866,6 +887,7 @@ async fn complete_in_flight_response(
             return None;
         }
         let next_conn = exchange.into_connection();
+        state.last_activity_at = std::time::Instant::now();
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;
@@ -970,6 +992,19 @@ fn finish_delivered_response(
     status_code: crate::protocol::StatusCode,
     bytes_written: u64,
 ) {
+    let now = std::time::Instant::now();
+    let elapsed = now.saturating_duration_since(state.last_activity_at);
+    state.last_activity_at = now;
+    if matches!(
+        front.queued.request.kind(),
+        RequestKind::Article | RequestKind::Body
+    ) && status_code.is_success()
+    {
+        state
+            .ctx
+            .router
+            .record_backend_service_time(state.ctx.backend_id, elapsed);
+    }
     state.transfer_mode.observe_passthrough_response(
         &front.queued.request,
         status_code,

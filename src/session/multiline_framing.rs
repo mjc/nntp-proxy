@@ -5251,7 +5251,13 @@ pub(crate) enum TlsForwardOutcome<'pool> {
         bytes_written: u64,
         first_read_at: Option<std::time::Instant>,
     },
-    /// Status line was incomplete, invalid, non-2xx (e.g. 430), single-line, or required
+    /// Authoritative single-line 430 article-not-found response consumed directly
+    /// from TLS without allocating a fallback buffer or writing to the client.
+    ArticleNotFound {
+        conn: crate::pool::ConnectionGuard,
+        status_code: crate::protocol::StatusCode,
+    },
+    /// Status line was incomplete, invalid, other non-2xx, single-line, or required
     /// borrowed-stateful rewriting; caller should continue with the standard buffered exchange.
     FallbackExchange(BackendResponseExchange<'pool>),
 }
@@ -5535,6 +5541,11 @@ enum TlsRecordAction {
     Complete {
         leftover_start: Option<usize>,
     },
+    ArticleNotFound {
+        status_code: crate::protocol::StatusCode,
+        end: usize,
+        leftover_start: Option<usize>,
+    },
     NeedFallback,
     ClientWriteError {
         error: std::io::Error,
@@ -5557,6 +5568,17 @@ async fn process_tls_plaintext_slice<W: AsyncWrite + Unpin>(
         let Some(status_code) = parse_response_status(slice).status_code else {
             return TlsRecordAction::NeedFallback;
         };
+        if !ctx.borrowed_stateful
+            && status_code.as_u16() == crate::protocol::codes::NO_SUCH_ARTICLE_ID
+            && !ctx.request.has_response_body(status_code)
+        {
+            let leftover_start = (status_line_end < slice.len()).then_some(status_line_end);
+            return TlsRecordAction::ArticleNotFound {
+                status_code,
+                end: status_line_end,
+                leftover_start,
+            };
+        }
         if ctx.borrowed_stateful
             || !status_code.is_success()
             || !ctx.request.has_response_body(status_code)
@@ -5684,6 +5706,9 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     let consumed = leftover_start.unwrap_or(len);
                     tls.consume_plaintext(consumed);
                 }
+                TlsRecordAction::ArticleNotFound { end, .. } => {
+                    tls.consume_plaintext(*end);
+                }
                 TlsRecordAction::NeedFallback => {}
                 TlsRecordAction::ClientWriteError { leftover_start, .. } => {
                     let consumed = leftover_start.unwrap_or(len);
@@ -5707,6 +5732,10 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     bytes_written: progress.write_stats.bytes_written_u64(),
                     first_read_at: progress.first_read_at,
                 });
+            }
+            TlsRecordAction::ArticleNotFound { status_code, .. } => {
+                conn.mark_response_complete();
+                return Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code });
             }
             TlsRecordAction::NeedFallback => {
                 return fallback_from_tls_initial(conn, request, pool, backend_id).await;
@@ -5781,6 +5810,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
             let mut need_flush = false;
             let mut batch_done = false;
             let mut response_complete = false;
+            let mut article_not_found: Option<crate::protocol::StatusCode> = None;
             let mut need_fallback = false;
             let mut trailing_plaintext: SmallVec<[Vec<u8>; 2]> = SmallVec::new();
             let mut client_write_err: Option<(std::io::Error, bool)> = None;
@@ -5812,7 +5842,11 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                             if rec.payload.is_empty() {
                                 continue;
                             }
-                            if response_complete || need_fallback || client_write_err.is_some() {
+                            if response_complete
+                                || article_not_found.is_some()
+                                || need_fallback
+                                || client_write_err.is_some()
+                            {
                                 trailing_plaintext.push(rec.payload.to_vec());
                                 continue;
                             }
@@ -5831,6 +5865,16 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                                         trailing_plaintext.push(rec.payload[start..].to_vec());
                                     }
                                     response_complete = true;
+                                }
+                                TlsRecordAction::ArticleNotFound {
+                                    status_code,
+                                    leftover_start,
+                                    ..
+                                } => {
+                                    if let Some(start) = leftover_start {
+                                        trailing_plaintext.push(rec.payload[start..].to_vec());
+                                    }
+                                    article_not_found = Some(status_code);
                                 }
                                 TlsRecordAction::NeedFallback => {
                                     trailing_plaintext.push(rec.payload.to_vec());
@@ -5954,6 +5998,20 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                         ),
                     ));
                 }
+            }
+            if let Some(status_code) = article_not_found {
+                {
+                    let tls = conn
+                        .stream_mut()
+                        .as_tls_stream_mut()
+                        .expect("verified uncompressed TLS stream");
+                    tls.stash_wire_batch(
+                        batch,
+                        crate::stream::WireBatchRemainder::MayContainCompleteRecord,
+                    );
+                }
+                conn.mark_response_complete();
+                return Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code });
             }
             if need_fallback {
                 let tls = conn
@@ -11620,11 +11678,11 @@ mod tests {
             .expect("430 should fall back cleanly");
 
             assert!(client_out.is_empty(), "430 must not write to client");
-            let TlsForwardOutcome::FallbackExchange(exchange) = outcome else {
-                panic!("expected FallbackExchange for 430");
+            let TlsForwardOutcome::ArticleNotFound { conn, status_code } = outcome else {
+                panic!("expected direct ArticleNotFound for 430");
             };
-            assert_eq!(exchange.status_code(), Some(StatusCode::new(430)));
-            let conn = exchange.observe_and_reuse().await.unwrap();
+            assert_eq!(status_code, StatusCode::new(430));
+            assert!(conn.response_is_complete());
             conn.complete_success();
             let _server = send_task.await.unwrap();
         }
@@ -11680,7 +11738,7 @@ mod tests {
 
             let req2 = RequestContext::parse(b"BODY <two@example>\r\n").unwrap();
             let mut out2 = Vec::new();
-            let TlsForwardOutcome::FallbackExchange(exchange2) = tokio::time::timeout(
+            let TlsForwardOutcome::ArticleNotFound { conn, status_code } = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 forward_tls_passthrough_response(TlsForwardRequest {
                     conn,
@@ -11693,16 +11751,18 @@ mod tests {
             )
             .await
             .expect("second pipelined short TLS record in rx_partial must not deadlock")
-            .expect("second pipelined 430 should fall back cleanly") else {
-                panic!("expected FallbackExchange for second response (430)");
+            .expect("second pipelined 430 should complete directly") else {
+                panic!("expected direct ArticleNotFound for second response (430)");
             };
             assert!(out2.is_empty());
-            assert_eq!(exchange2.status_code(), Some(StatusCode::new(430)));
-            let conn = exchange2.observe_and_reuse().await.unwrap();
+            assert_eq!(status_code, StatusCode::new(430));
 
             let req3 = RequestContext::parse(b"BODY <three@example>\r\n").unwrap();
             let mut out3 = Vec::new();
-            let TlsForwardOutcome::FallbackExchange(exchange3) = tokio::time::timeout(
+            let TlsForwardOutcome::ArticleNotFound {
+                mut conn,
+                status_code,
+            } = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 forward_tls_passthrough_response(TlsForwardRequest {
                     conn,
@@ -11715,12 +11775,12 @@ mod tests {
             )
             .await
             .expect("third pipelined short TLS record in rx_partial must not deadlock")
-            .expect("third pipelined 430 should fall back cleanly") else {
-                panic!("expected FallbackExchange for third response (430)");
+            .expect("third pipelined 430 should complete directly")
+            else {
+                panic!("expected direct ArticleNotFound for third response (430)");
             };
             assert!(out3.is_empty());
-            assert_eq!(exchange3.status_code(), Some(StatusCode::new(430)));
-            let mut conn = exchange3.observe_and_reuse().await.unwrap();
+            assert_eq!(status_code, StatusCode::new(430));
             assert!(!conn.has_tls_buffered_plaintext());
             conn.complete_success();
             drop(server);

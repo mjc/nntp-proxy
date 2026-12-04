@@ -153,6 +153,7 @@ struct InvalidBackendResponseContext<'a> {
 pub(super) struct PreparedBackendAttempt<'pool> {
     exchange: crate::session::backend::BackendResponseExchange<'pool>,
     timings: Option<BackendTimings>,
+    service_start: std::time::Instant,
 }
 
 impl PreparedBackendAttempt<'_> {
@@ -182,18 +183,27 @@ impl PreparedBackendAttempt<'_> {
                 conn, response, pool, backend_id,
             ),
             timings: None,
+            service_start: std::time::Instant::now(),
         }
     }
 }
 
 enum PassthroughDirectOutcome<'pool> {
-    AlreadyForwarded(RequestResponseMetadata),
+    AlreadyForwarded {
+        response: RequestResponseMetadata,
+        service_duration: std::time::Duration,
+    },
+    ArticleNotFound(StatusCode),
     FallbackAttempt(Box<PreparedBackendAttempt<'pool>>),
     BackendUnavailable,
 }
 
 enum PassthroughAttemptResult<'pool> {
-    Forwarded(RequestResponseMetadata),
+    Forwarded {
+        response: RequestResponseMetadata,
+        service_duration: std::time::Duration,
+    },
+    ArticleNotFound(StatusCode),
     FallbackAttempt(Box<PreparedBackendAttempt<'pool>>),
 }
 
@@ -442,7 +452,6 @@ impl ClientSession {
             "Article retry selected backend for direct attempt"
         );
         let guard = BackendSelector::guard_for_routed_backend(router.clone(), backend_id);
-        let attempt_start = std::time::Instant::now();
         let Some(provider) =
             self.retry_backend_provider(router, &backend, request, RetryAttemptKind::Direct)
         else {
@@ -503,13 +512,34 @@ impl ClientSession {
         };
 
         let attempt = match passthrough_outcome {
-            Some(PassthroughDirectOutcome::AlreadyForwarded(response)) => {
+            Some(PassthroughDirectOutcome::AlreadyForwarded {
+                response,
+                service_duration,
+            }) => {
                 if is_article_or_body {
-                    router.record_backend_service_time(backend_id, attempt_start.elapsed());
+                    router.record_backend_service_time(backend_id, service_duration);
                 }
                 guard.complete();
                 request.record_backend_response(backend_id, response);
                 return Ok(BackendAttemptResult::Success);
+            }
+            Some(PassthroughDirectOutcome::ArticleNotFound(status_code)) => {
+                let missing = AuthoritativeArticleMissing::from_status_code(backend, status_code)
+                    .expect("TLS passthrough ArticleNotFound only returns status 430");
+                trace!(
+                    client = %self.client_addr,
+                    backend = backend_id.as_index(),
+                    command_verb = ?request.verb(),
+                    msg_id = ?request.message_id_value(),
+                    "Direct backend attempt returned 430 before writing response"
+                );
+                self.record_authoritative_missing_for_request(
+                    &missing,
+                    request,
+                    state.availability,
+                )
+                .await;
+                return Ok(BackendAttemptResult::ArticleNotFound { missing });
             }
             Some(PassthroughDirectOutcome::FallbackAttempt(attempt)) => {
                 let Some(attempt) = self.finalize_prepared_backend_attempt(
@@ -555,6 +585,7 @@ impl ClientSession {
             return Ok(BackendAttemptResult::ArticleNotFound { missing });
         }
 
+        let service_start = attempt.service_start;
         let response = match self
             .write_successful_retry_response(
                 attempt,
@@ -579,7 +610,7 @@ impl ClientSession {
             }
         };
         if is_article_or_body && status_code.is_success() {
-            router.record_backend_service_time(backend_id, attempt_start.elapsed());
+            router.record_backend_service_time(backend_id, service_start.elapsed());
         }
         guard.complete();
         request.record_backend_response(backend_id, response);
@@ -838,8 +869,15 @@ impl ClientSession {
             .client_to_backend_bytes
             .add(request.request_wire_len().get());
         match outcome {
-            Ok(PassthroughAttemptResult::Forwarded(response)) => {
-                Ok(PassthroughDirectOutcome::AlreadyForwarded(response))
+            Ok(PassthroughAttemptResult::Forwarded {
+                response,
+                service_duration,
+            }) => Ok(PassthroughDirectOutcome::AlreadyForwarded {
+                response,
+                service_duration,
+            }),
+            Ok(PassthroughAttemptResult::ArticleNotFound(status_code)) => {
+                Ok(PassthroughDirectOutcome::ArticleNotFound(status_code))
             }
             Ok(PassthroughAttemptResult::FallbackAttempt(attempt)) => {
                 Ok(PassthroughDirectOutcome::FallbackAttempt(attempt))
@@ -914,8 +952,9 @@ impl ClientSession {
             ))));
         }
 
+        let service_start = std::time::Instant::now();
         let sample_timing = should_sample_backend_timing();
-        let start = sample_timing.then(std::time::Instant::now);
+        let start = sample_timing.then_some(service_start);
         self.metrics.record_command(backend_id);
         self.record_user_command();
 
@@ -970,14 +1009,35 @@ impl ClientSession {
                     Some(backend_connection),
                 );
 
-                Ok(Ok(PassthroughAttemptResult::Forwarded(metadata)))
+                Ok(Ok(PassthroughAttemptResult::Forwarded {
+                    response: metadata,
+                    service_duration: service_start.elapsed(),
+                }))
+            }
+            Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code }) => {
+                if let (Some(start), Some(after_send)) = (start, after_send) {
+                    let (ttfb, send, recv) =
+                        compute_timings(start, after_send, std::time::Instant::now());
+                    self.record_timing_metrics(backend_id, ttfb, send, recv);
+                }
+                self.release_or_reuse_connection(
+                    conn,
+                    backend_id,
+                    request,
+                    Some(backend_connection),
+                );
+                Ok(Ok(PassthroughAttemptResult::ArticleNotFound(status_code)))
             }
             Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
                 let timings = start.zip(after_send).map(|(start, after_send)| {
                     compute_timings(start, after_send, std::time::Instant::now())
                 });
                 Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
-                    PreparedBackendAttempt { exchange, timings },
+                    PreparedBackendAttempt {
+                        exchange,
+                        timings,
+                        service_start,
+                    },
                 ))))
             }
             Err(err) => match *err {
@@ -1059,8 +1119,9 @@ impl ClientSession {
             ))));
         };
 
+        let service_start = std::time::Instant::now();
         let sample_timing = should_sample_backend_timing();
-        let start = sample_timing.then(std::time::Instant::now);
+        let start = sample_timing.then_some(service_start);
         self.metrics.record_command(backend_id);
         self.record_user_command();
 
@@ -1125,14 +1186,21 @@ impl ClientSession {
                     conn.fail_client();
                 }
 
-                Ok(Ok(PassthroughAttemptResult::Forwarded(metadata)))
+                Ok(Ok(PassthroughAttemptResult::Forwarded {
+                    response: metadata,
+                    service_duration: service_start.elapsed(),
+                }))
             }
             Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {
                 let timings = start.zip(after_send).map(|(start, after_send)| {
                     compute_timings(start, after_send, std::time::Instant::now())
                 });
                 Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
-                    PreparedBackendAttempt { exchange, timings },
+                    PreparedBackendAttempt {
+                        exchange,
+                        timings,
+                        service_start,
+                    },
                 ))))
             }
             Err(err) => match *err {
@@ -2012,6 +2080,7 @@ impl ClientSession {
         request: &RequestContext,
     ) -> Result<PreparedBackendAttempt<'_>, BackendReadAttemptError> {
         let backend_id = backend.backend_id();
+        let service_start = std::time::Instant::now();
         self.metrics.record_command(backend_id);
         self.record_user_command();
 
@@ -2048,7 +2117,11 @@ impl ClientSession {
         );
 
         let (exchange, timings) = result;
-        Ok(PreparedBackendAttempt { exchange, timings })
+        Ok(PreparedBackendAttempt {
+            exchange,
+            timings,
+            service_start,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -2171,6 +2244,35 @@ impl ClientSession {
                         bytes_written,
                         context.backend_to_client_bytes,
                     );
+                    Ok(conn)
+                }
+                Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code }) => {
+                    if let Ok(missing) =
+                        AuthoritativeArticleMissing::from_status_code(*context.backend, status_code)
+                    {
+                        self.record_authoritative_missing_for_request(
+                            &missing,
+                            context.request,
+                            context.availability,
+                        )
+                        .await;
+                    }
+                    let write_result = match self
+                        .send_430_to_client(client_write, context.backend_to_client_bytes)
+                        .await
+                    {
+                        Ok(()) => client_write.flush().await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = write_result {
+                        return Err(self.already_sent_transfer_error(
+                            conn,
+                            backend_id,
+                            context.request,
+                            ResponseTransferError::from_client_write(error),
+                            reuse_policy,
+                        ));
+                    }
                     Ok(conn)
                 }
                 Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
