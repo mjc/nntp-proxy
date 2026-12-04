@@ -1401,6 +1401,23 @@ impl ChunkedResponse {
         self.chunks.first().map(ResponseChunk::as_slice)
     }
 
+    /// Total backing capacity retained across all chunks in bytes.
+    #[cfg(test)]
+    #[must_use]
+    pub fn total_capacity(&self) -> usize {
+        self.chunks.iter().map(ResponseChunk::capacity).sum()
+    }
+
+    /// Starting data pointers for each retained chunk (zero-copy verification).
+    #[cfg(test)]
+    #[must_use]
+    pub fn chunk_ptrs(&self) -> Vec<usize> {
+        self.chunks
+            .iter()
+            .map(|chunk| chunk.as_slice().as_ptr() as usize)
+            .collect()
+    }
+
     /// Iterate buffered chunks without flattening.
     pub fn iter_chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.chunks.iter().map(ResponseChunk::as_slice)
@@ -1580,6 +1597,22 @@ impl BufferPool {
         self.regular
             .allocated()
             .saturating_sub(self.available_buffers())
+    }
+
+    /// Get the current number of available capture buffers in the pool.
+    #[cfg(test)]
+    #[must_use]
+    pub fn capture_available_buffers(&self) -> usize {
+        self.capture.available()
+    }
+
+    /// Get the number of capture buffers currently in use.
+    #[cfg(test)]
+    #[must_use]
+    pub fn capture_buffers_in_use(&self) -> usize {
+        self.capture
+            .allocated()
+            .saturating_sub(self.capture_available_buffers())
     }
 
     /// Get buffer pool statistics (available, in-use, total)

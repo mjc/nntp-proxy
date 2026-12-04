@@ -495,4 +495,239 @@ mod tests {
             .expect("empty write after drain still returns Ok(0)");
         assert_eq!(zero, 0);
     }
+
+    mod properties {
+        use super::*;
+        use flate2::read::DeflateDecoder;
+        use proptest::prelude::*;
+        use std::future::poll_fn;
+        use std::io::Read;
+
+        struct BackpressureWriter {
+            written: Vec<u8>,
+            schedule: Vec<(u8, usize)>,
+            step_idx: usize,
+            pending_writes: u8,
+            pending_flushes: u8,
+            pending_shutdowns: u8,
+        }
+
+        impl BackpressureWriter {
+            fn new(schedule: Vec<(u8, usize)>, pending_flushes: u8, pending_shutdowns: u8) -> Self {
+                let pending_writes = schedule
+                    .first()
+                    .map_or(0, |(pending_before, _)| *pending_before);
+                Self {
+                    written: Vec::new(),
+                    schedule,
+                    step_idx: 0,
+                    pending_writes,
+                    pending_flushes,
+                    pending_shutdowns,
+                }
+            }
+        }
+
+        impl AsyncWrite for BackpressureWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.pending_writes > 0 {
+                    self.pending_writes -= 1;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+
+                let idx = self.step_idx % self.schedule.len();
+                let max_bytes = self.schedule[idx].1.max(1);
+                self.step_idx += 1;
+                let next_idx = self.step_idx % self.schedule.len();
+                self.pending_writes = self.schedule[next_idx].0;
+
+                let n = buf.len().min(max_bytes);
+                self.written.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if self.pending_flushes > 0 {
+                    self.pending_flushes -= 1;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pending_shutdowns > 0 {
+                    self.pending_shutdowns -= 1;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            let mut state = seed | 1;
+            while out.len() < len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.extend_from_slice(&state.to_le_bytes());
+            }
+            out.truncate(len);
+            out
+        }
+
+        fn drive_stream_roundtrip(
+            original: &[u8],
+            chunk_sizes: &[usize],
+            schedule: Vec<(u8, usize)>,
+            pending_flushes: u8,
+            pending_shutdowns: u8,
+            do_flush: bool,
+            level: u32,
+        ) -> Result<(), TestCaseError> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let inner = BackpressureWriter::new(schedule, pending_flushes, pending_shutdowns);
+                let mut stream = DecompressStream::with_level(inner, level);
+
+                let mut offset = 0usize;
+                let mut chunk_idx = 0usize;
+                while offset < original.len() {
+                    let step = chunk_sizes[chunk_idx % chunk_sizes.len()].max(1);
+                    let end = (offset + step).min(original.len());
+                    chunk_idx += 1;
+
+                    let mut chunk_offset = offset;
+                    while chunk_offset < end {
+                        let before_in = stream.compressor.total_in();
+                        let remaining = &original[chunk_offset..end];
+                        let poll_res = poll_fn(|cx| {
+                            Poll::Ready(Pin::new(&mut stream).poll_write(cx, remaining))
+                        })
+                        .await;
+
+                        match poll_res {
+                            Poll::Pending => {
+                                prop_assert_eq!(
+                                    stream.compressor.total_in(),
+                                    before_in,
+                                    "Pending poll_write must not advance compressor total_in"
+                                );
+                            }
+                            Poll::Ready(Ok(n)) => {
+                                prop_assert!(n > 0, "non-empty poll_write must not return Ok(0)");
+                                prop_assert!(
+                                    n <= remaining.len(),
+                                    "poll_write consumed {n} > remaining {}",
+                                    remaining.len()
+                                );
+                                let actual_consumed = stream.compressor.total_in() - before_in;
+                                prop_assert_eq!(
+                                    n as u64,
+                                    actual_consumed,
+                                    "poll_write return count must equal compressor bytes consumed"
+                                );
+                                chunk_offset += n;
+                            }
+                            Poll::Ready(Err(err)) => {
+                                return Err(TestCaseError::fail(format!(
+                                    "poll_write failed unexpectedly: {err}"
+                                )));
+                            }
+                        }
+                    }
+
+                    offset = end;
+                }
+
+                prop_assert_eq!(
+                    stream.compressor.total_in(),
+                    original.len() as u64,
+                    "total consumed bytes must equal input length"
+                );
+
+                if do_flush {
+                    stream.flush().await.map_err(|err| {
+                        TestCaseError::fail(format!("flush failed unexpectedly: {err}"))
+                    })?;
+                }
+                stream.shutdown().await.map_err(|err| {
+                    TestCaseError::fail(format!("shutdown failed unexpectedly: {err}"))
+                })?;
+
+                let compressed = &stream.get_ref().written;
+                let mut decoder = DeflateDecoder::new(&compressed[..]);
+                let mut inflated = Vec::with_capacity(original.len());
+                decoder
+                    .read_to_end(&mut inflated)
+                    .map_err(|err| TestCaseError::fail(format!("inflate failed: {err}")))?;
+                prop_assert_eq!(inflated.len(), original.len());
+                prop_assert_eq!(inflated, original);
+
+                Ok(())
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn poll_write_roundtrips_arbitrary_payloads_under_backpressure(
+                payload in prop::collection::vec(any::<u8>(), 0..32768),
+                chunk_sizes in prop::collection::vec(1usize..=8192, 1..32),
+                schedule in prop::collection::vec((0u8..=3, 1usize..=4096), 1..32),
+                pending_flushes in 0u8..=3,
+                pending_shutdowns in 0u8..=3,
+                do_flush in any::<bool>(),
+                level in prop::sample::select(vec![0u32, 1, 6, 9]),
+            ) {
+                drive_stream_roundtrip(
+                    &payload,
+                    &chunk_sizes,
+                    schedule,
+                    pending_flushes,
+                    pending_shutdowns,
+                    do_flush,
+                    level,
+                )?;
+            }
+
+            #[test]
+            fn poll_write_roundtrips_large_incompressible_payloads_under_backpressure(
+                seed in any::<u64>(),
+                len in 1_048_576usize..=1_300_000usize,
+                chunk_sizes in prop::collection::vec(1usize..=131_072, 1..32),
+                schedule in prop::collection::vec((0u8..=2, 1usize..=8192), 1..32),
+                pending_flushes in 0u8..=2,
+                pending_shutdowns in 0u8..=2,
+                do_flush in any::<bool>(),
+            ) {
+                let payload = prng_bytes(seed, len);
+                drive_stream_roundtrip(
+                    &payload,
+                    &chunk_sizes,
+                    schedule,
+                    pending_flushes,
+                    pending_shutdowns,
+                    do_flush,
+                    1,
+                )?;
+            }
+        }
+    }
 }

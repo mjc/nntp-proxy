@@ -254,8 +254,16 @@ pub async fn bind_dashboard_listener(listen_addr: SocketAddr) -> anyhow::Result<
 /// # Errors
 /// Returns an error if websocket publishing fails after startup.
 pub async fn run_dashboard_publisher_on_listener(
-    mut app: TuiApp,
+    app: TuiApp,
     listener: TcpListener,
+    shutdown_rx: tokio::sync::mpsc::Receiver<()>,
+) -> anyhow::Result<()> {
+    run_dashboard_publisher_with_acceptor(app, listener, shutdown_rx).await
+}
+
+async fn run_dashboard_publisher_with_acceptor<L: crate::runtime::TcpAcceptSource>(
+    mut app: TuiApp,
+    listener: L,
     mut shutdown_rx: tokio::sync::mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
     let (state_tx, _state_rx) = watch::channel(Arc::new(remote_dashboard_state(&app)));
@@ -277,7 +285,7 @@ pub async fn run_dashboard_publisher_on_listener(
             () = crate::network::wait_optional_backoff(&mut accept_backoff), if accept_backoff.is_some() => {
                 accept_backoff = None;
             }
-            accept_result = listener.accept(), if accept_backoff.is_none() => {
+            accept_result = crate::runtime::TcpAcceptSource::accept(&listener), if accept_backoff.is_none() => {
                 if let Some(delay) = handle_dashboard_accept_result(
                     accept_result,
                     &state_tx,
@@ -1266,5 +1274,82 @@ mod tests {
             tailored.log_lines.last().map(String::as_str),
             Some("line 99")
         );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        #[test]
+        fn dashboard_accept_loop_handles_transient_backoff_and_shutdown(
+            tags in crate::runtime::tests::accept_event_strategy(),
+            shutdown_during_backoff in proptest::bool::ANY,
+        ) {
+            use crate::runtime::tests::{
+                ScriptedAcceptOutcome, ScriptedTcpListener, decode_accept_events,
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut events = decode_accept_events(&tags);
+                if shutdown_during_backoff {
+                    events.push(ScriptedAcceptOutcome::ResourceEmfile);
+                    events.push(ScriptedAcceptOutcome::Stream);
+                }
+                let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+                let listener = Arc::new(ScriptedTcpListener::new(events.clone(), None).await);
+                let listener_obs = Arc::clone(&listener);
+                let started = tokio::time::Instant::now();
+
+                let loop_task = tokio::spawn(run_dashboard_publisher_with_acceptor(
+                    build_test_app(),
+                    Arc::clone(&listener),
+                    shutdown_rx,
+                ));
+
+                if shutdown_during_backoff {
+                    let backoff = crate::network::ACCEPT_RETRY_BACKOFF;
+                    let expected_before = tags.iter().filter(|&&t| matches!(t % 9, 7 | 8)).count();
+                    let min_ready = backoff.saturating_mul(expected_before as u32)
+                        + std::time::Duration::from_millis(40);
+                    tokio::time::sleep(min_ready).await;
+                    let before_shutdown_elapsed = started.elapsed();
+                    shutdown_tx.send(()).await.unwrap();
+                    loop_task.await.unwrap().unwrap();
+                    assert!(started.elapsed() < before_shutdown_elapsed + backoff);
+                    assert_eq!(listener_obs.poll_timestamps().len(), tags.len() + 1);
+                } else {
+                    let expected_backoffs = events
+                        .iter()
+                        .filter(|e| matches!(e, ScriptedAcceptOutcome::ResourceEmfile | ScriptedAcceptOutcome::ResourceEnfile))
+                        .count();
+                    tokio::time::sleep(
+                        crate::network::ACCEPT_RETRY_BACKOFF
+                            .saturating_mul(expected_backoffs as u32)
+                            + std::time::Duration::from_millis(20),
+                    )
+                    .await;
+                    let polls = listener_obs.poll_timestamps();
+                    assert_eq!(polls.len(), events.len());
+                    for (i, event) in events.iter().enumerate().take(events.len().saturating_sub(1)) {
+                        let gap = polls[i + 1].saturating_duration_since(polls[i]);
+                        match event {
+                            ScriptedAcceptOutcome::ResourceEmfile
+                            | ScriptedAcceptOutcome::ResourceEnfile => {
+                                assert_eq!(gap, crate::network::ACCEPT_RETRY_BACKOFF);
+                            }
+                            ScriptedAcceptOutcome::Transient(_) => {
+                                assert_eq!(gap, std::time::Duration::ZERO);
+                            }
+                            _ => {}
+                        }
+                    }
+                    shutdown_tx.send(()).await.unwrap();
+                    loop_task.await.unwrap().unwrap();
+                }
+            });
+        }
     }
 }

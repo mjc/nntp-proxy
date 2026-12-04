@@ -68,12 +68,14 @@ pub struct HostName(String);
 )]
 pub struct ServerName(String);
 
-/// Validated username (non-empty, non-whitespace)
+/// Validated username (non-empty, non-whitespace).
+///
+/// Debug output is redacted; callers must use `as_str()` when the cleartext
+/// value is intentionally required.
 #[nutype(
     sanitize(trim),
     validate(not_empty),
     derive(
-        Debug,
         Clone,
         PartialEq,
         Eq,
@@ -87,6 +89,12 @@ pub struct ServerName(String);
     )
 )]
 pub struct Username(String);
+
+impl fmt::Debug for Username {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
 
 /// Validated password (non-empty, non-whitespace).
 ///

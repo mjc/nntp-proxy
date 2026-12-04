@@ -158,18 +158,13 @@ where
 pub(crate) async fn execute_request_exchange<'pool>(
     mut conn: crate::pool::ConnectionGuard,
     request: &RequestContext,
-    mut buffer: PooledBuffer,
+    buffer: PooledBuffer,
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
 ) -> Result<BackendResponseExchange<'pool>> {
     request.send_to(conn.stream_mut()).await?;
 
-    let n = buffer.read_from(conn.stream_mut()).await?;
-    if n == 0 {
-        anyhow::bail!("Backend connection closed unexpectedly");
-    }
-
-    BackendResponseExchange::read(conn, request, buffer, pool, backend_id).await
+    BackendResponseExchange::read_from_stream(conn, request, buffer, pool, backend_id).await
 }
 
 /// Timed variant of [`execute_request_exchange`] used by the direct backend
@@ -177,7 +172,7 @@ pub(crate) async fn execute_request_exchange<'pool>(
 pub(crate) async fn execute_request_exchange_timed<'pool>(
     mut conn: crate::pool::ConnectionGuard,
     request: &RequestContext,
-    mut buffer: PooledBuffer,
+    buffer: PooledBuffer,
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
 ) -> Result<(BackendResponseExchange<'pool>, u64, u64, u64)> {
@@ -187,12 +182,8 @@ pub(crate) async fn execute_request_exchange_timed<'pool>(
     request.send_to(conn.stream_mut()).await?;
     let after_send = Instant::now();
 
-    let n = buffer.read_from(conn.stream_mut()).await?;
-    if n == 0 {
-        anyhow::bail!("Backend connection closed unexpectedly");
-    }
-
-    let exchange = BackendResponseExchange::read(conn, request, buffer, pool, backend_id).await?;
+    let exchange =
+        BackendResponseExchange::read_from_stream(conn, request, buffer, pool, backend_id).await?;
     let after_recv = Instant::now();
     Ok((
         exchange,

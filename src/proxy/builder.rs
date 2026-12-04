@@ -320,7 +320,7 @@ impl NntpProxyBuilder {
             .servers
             .iter()
             .map(|server| server.max_connections.get())
-            .sum::<usize>();
+            .fold(0usize, usize::saturating_add);
         if buffer_count < backend_connection_capacity {
             warn!(
                 buffer_pool_count = buffer_count,

@@ -192,8 +192,7 @@ impl CompleteResponseWindow {
         pool: &crate::pool::BufferPool,
         buffer: &mut crate::pool::PooledBuffer,
     ) {
-        let old = std::mem::replace(buffer, pool.acquire());
-        response.push_buffer_range(old, self.response.clone());
+        push_response_slice_or_move_buffer(self.response.clone(), buffer, response, pool);
     }
 
     fn queue_next_response_input(
@@ -230,14 +229,8 @@ impl CompleteResponseWindow {
         response: &mut crate::pool::ChunkedResponse,
         pool: &crate::pool::BufferPool,
     ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-        let total_len = io_buffer.initialized();
-        let old = std::mem::replace(io_buffer, pool.acquire());
-        if self.next_response_input.start < total_len {
-            conn.queue_pending_bytes_first(&old[self.next_response_input.clone()])
-                .map_err(crate::session::response_transfer::ResponseTransferError::Io)?;
-        }
-
-        response.push_buffer_range(old, self.response.clone());
+        self.queue_next_response_input(io_buffer, conn)?;
+        push_response_slice_or_move_buffer(self.response.clone(), io_buffer, response, pool);
         Ok(())
     }
 
@@ -269,6 +262,37 @@ pub(crate) fn take_queued_input_or_acquire_empty(
     buffer
 }
 
+/// Read mode for status-line deadline reads.
+enum StatusReadMode {
+    Initial,
+    Append,
+}
+
+/// Single status-line deadline across initial reads and partial fragments so
+/// stalled backends fail once without resetting on partial bytes.
+async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
+    conn: &mut C,
+    buffer: &mut crate::pool::PooledBuffer,
+    deadline: &mut Option<tokio::time::Instant>,
+    mode: StatusReadMode,
+) -> anyhow::Result<usize> {
+    let deadline = *deadline.get_or_insert_with(|| {
+        tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ
+    });
+    let read = match mode {
+        StatusReadMode::Initial => tokio::time::timeout_at(deadline, buffer.read_from(conn)).await,
+        StatusReadMode::Append => tokio::time::timeout_at(deadline, buffer.read_more(conn)).await,
+    };
+    match read {
+        Ok(result) => Ok(result?),
+        Err(_) => anyhow::bail!(
+            "Backend timed out reading status line after {:?} ({} bytes)",
+            crate::constants::timeout::BACKEND_READ,
+            buffer.initialized()
+        ),
+    }
+}
+
 /// Receive the next response after its request was already written as part of
 /// a pipeline window, retaining the connection in the same exchange as the
 /// queued input and request-scoped framer.
@@ -278,15 +302,24 @@ pub(crate) async fn read_exchange_for_already_sent_request<'pool>(
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
 ) -> anyhow::Result<BackendResponseExchange<'pool>> {
+    let mut deadline = None;
     let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
     if buffer.initialized() == 0 {
-        let n = buffer.read_from(conn.stream_mut()).await?;
+        let n = read_with_status_deadline(
+            conn.stream_mut(),
+            &mut buffer,
+            &mut deadline,
+            StatusReadMode::Initial,
+        )
+        .await?;
         if n == 0 {
             anyhow::bail!("Backend connection closed unexpectedly");
         }
     }
 
-    let response = ClassifiedResponse::read_for_guard(&mut conn, request, buffer).await?;
+    let response =
+        ClassifiedResponse::read_for_guard_with_deadline(&mut conn, request, buffer, &mut deadline)
+            .await?;
     Ok(BackendResponseExchange::new(
         conn, response, pool, backend_id,
     ))
@@ -452,9 +485,16 @@ pub(crate) async fn read_packed_window_responses<'pool, 'req, F>(
 where
     F: Fn(usize) -> &'req crate::protocol::RequestContext,
 {
+    let mut deadline = None;
     let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
     let mut did_socket_read = if buffer.initialized() == 0 {
-        let n = buffer.read_from(conn.stream_mut()).await?;
+        let n = read_with_status_deadline(
+            conn.stream_mut(),
+            &mut buffer,
+            &mut deadline,
+            StatusReadMode::Initial,
+        )
+        .await?;
         if n == 0 {
             anyhow::bail!("Backend connection closed unexpectedly");
         }
@@ -468,7 +508,13 @@ where
             && !did_socket_read
             && buffer.initialized() < buffer.read_limit()
         {
-            let n = buffer.read_more(conn.stream_mut()).await?;
+            let n = read_with_status_deadline(
+                conn.stream_mut(),
+                &mut buffer,
+                &mut deadline,
+                StatusReadMode::Append,
+            )
+            .await?;
             did_socket_read = true;
             if n == 0 {
                 anyhow::bail!("Backend connection closed unexpectedly");
@@ -628,7 +674,15 @@ where
     }
 
     Ok(PackedWindowReadOutcome::SingleExchange(
-        BackendResponseExchange::read(conn, request_at(0), buffer, pool, backend_id).await?,
+        BackendResponseExchange::read_with_deadline(
+            conn,
+            request_at(0),
+            buffer,
+            pool,
+            backend_id,
+            &mut deadline,
+        )
+        .await?,
     ))
 }
 
@@ -674,8 +728,24 @@ impl IncompleteResponseWindow {
         pool: &crate::pool::BufferPool,
         buffer: &mut crate::pool::PooledBuffer,
     ) {
+        push_response_slice_or_move_buffer(self.response.clone(), buffer, response, pool);
+    }
+}
+
+/// Move dense pooled read buffers zero-copy when at least half of `read_limit()`
+/// holds active response bytes; pack sparse/tiny slices into capture buffers to
+/// bound retained memory relative to logical payload bytes.
+fn push_response_slice_or_move_buffer(
+    range: Range<usize>,
+    buffer: &mut crate::pool::PooledBuffer,
+    response: &mut crate::pool::ChunkedResponse,
+    pool: &crate::pool::BufferPool,
+) {
+    if range.len().saturating_mul(2) >= buffer.read_limit() {
         let old = std::mem::replace(buffer, pool.acquire());
-        response.push_buffer_range(old, self.response.clone());
+        response.push_buffer_range(old, range);
+    } else {
+        response.extend_from_slice(pool, &buffer[range]);
     }
 }
 
@@ -1372,16 +1442,53 @@ impl InvalidBackendResponse {
 }
 
 impl<'pool> BackendResponseExchange<'pool> {
+    /// Read initial bytes from `conn` under the shared status-line deadline
+    /// and bind the resulting response exchange to the same guard and pool.
+    pub(crate) async fn read_from_stream(
+        mut conn: crate::pool::ConnectionGuard,
+        request: &crate::protocol::RequestContext,
+        mut buffer: crate::pool::PooledBuffer,
+        pool: &'pool crate::pool::BufferPool,
+        backend_id: crate::types::BackendId,
+    ) -> anyhow::Result<Self> {
+        let mut deadline = None;
+        let n = read_with_status_deadline(
+            conn.stream_mut(),
+            &mut buffer,
+            &mut deadline,
+            StatusReadMode::Initial,
+        )
+        .await?;
+        if n == 0 {
+            anyhow::bail!("Backend connection closed unexpectedly");
+        }
+        Self::read_with_deadline(conn, request, buffer, pool, backend_id, &mut deadline).await
+    }
+
     /// Read one response and bind it to the connection, pool, and backend
     /// identity that supplied its bytes.
     pub(crate) async fn read(
-        mut conn: crate::pool::ConnectionGuard,
+        conn: crate::pool::ConnectionGuard,
         request: &crate::protocol::RequestContext,
         buffer: crate::pool::PooledBuffer,
         pool: &'pool crate::pool::BufferPool,
         backend_id: crate::types::BackendId,
     ) -> anyhow::Result<Self> {
-        let response = ClassifiedResponse::read_for_guard(&mut conn, request, buffer).await?;
+        let mut deadline = None;
+        Self::read_with_deadline(conn, request, buffer, pool, backend_id, &mut deadline).await
+    }
+
+    async fn read_with_deadline(
+        mut conn: crate::pool::ConnectionGuard,
+        request: &crate::protocol::RequestContext,
+        buffer: crate::pool::PooledBuffer,
+        pool: &'pool crate::pool::BufferPool,
+        backend_id: crate::types::BackendId,
+        deadline: &mut Option<tokio::time::Instant>,
+    ) -> anyhow::Result<Self> {
+        let response =
+            ClassifiedResponse::read_for_guard_with_deadline(&mut conn, request, buffer, deadline)
+                .await?;
         Ok(Self::new(conn, response, pool, backend_id))
     }
 
@@ -1530,16 +1637,23 @@ impl<'pool> BackendResponseExchange<'pool> {
 }
 
 impl ClassifiedResponse {
-    async fn read_unbound<C: tokio::io::AsyncRead + Unpin>(
+    async fn read_unbound_with_deadline<C: tokio::io::AsyncRead + Unpin>(
         conn: &mut C,
         request: &crate::protocol::RequestContext,
         mut buffer: crate::pool::PooledBuffer,
+        deadline: &mut Option<tokio::time::Instant>,
     ) -> anyhow::Result<Self> {
         loop {
             let frame = ResponseFrame::parse(request, &buffer);
             match frame {
                 Err(ResponseReadError::Incomplete) => {
-                    let more = buffer.read_more(conn).await?;
+                    let more = read_with_status_deadline(
+                        conn,
+                        &mut buffer,
+                        deadline,
+                        StatusReadMode::Append,
+                    )
+                    .await?;
                     if more == 0 {
                         if buffer.available_read_capacity() == 0 {
                             anyhow::bail!(
@@ -1570,7 +1684,8 @@ impl ClassifiedResponse {
         request: &crate::protocol::RequestContext,
         buffer: crate::pool::PooledBuffer,
     ) -> anyhow::Result<Self> {
-        Self::read_unbound(conn, request, buffer).await
+        let mut deadline = None;
+        Self::read_unbound_with_deadline(conn, request, buffer, &mut deadline).await
     }
 
     /// Bind the classified response to the same backend exchange that supplied
@@ -1736,13 +1851,15 @@ impl ClassifiedResponse {
         Ok(())
     }
 
-    async fn read_for_guard(
+    async fn read_for_guard_with_deadline(
         conn: &mut crate::pool::ConnectionGuard,
         request: &crate::protocol::RequestContext,
         buffer: crate::pool::PooledBuffer,
+        deadline: &mut Option<tokio::time::Instant>,
     ) -> anyhow::Result<Self> {
         let borrowed_stateful = conn.is_borrowed_stateful();
-        let mut response = Self::read_unbound(conn.stream_mut(), request, buffer).await?;
+        let mut response =
+            Self::read_unbound_with_deadline(conn.stream_mut(), request, buffer, deadline).await?;
         if borrowed_stateful {
             response.finalize_borrowed_stateful(request);
         }
@@ -7113,6 +7230,453 @@ mod tests {
                     }
                 });
             }
+
+            #[test]
+            fn capture_and_write_bounds_retained_capacity_across_chunk_schedules(
+                lines in prop::collection::vec(
+                    prop::collection::vec(prop_oneof![Just(b'.'), b'a'..=b'z'], 0..64),
+                    0..160,
+                ),
+                packed_suffix in any::<bool>(),
+                over_limit in any::<bool>(),
+                schedule_kind in 0u8..4,
+                chunk_seed in prop::collection::vec(1usize..128, 1..12),
+                quotas in prop::collection::vec(1usize..64, 1..8),
+            ) {
+                runtime().block_on(async {
+                    let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 16)
+                        .with_capture_pool(4096, 16);
+                    let status = b"222 0 <cap@example.com>\r\n";
+                    let wire = [status.as_slice(), &body(&lines), b".\r\n"].concat();
+                    let next = framing_pipeline_fixture(1, 5).1;
+                    let full_stream = if packed_suffix {
+                        [wire.clone(), next.clone()].concat()
+                    } else {
+                        wire.clone()
+                    };
+                    let sizes: Vec<usize> = match schedule_kind {
+                        0 => chunk_seed.iter().map(|s| 1 + (s % 29)).collect(),
+                        1 => chunk_seed.iter().map(|s| 16 + (s % 240)).collect(),
+                        2 => vec![3200, 4096, 2600],
+                        _ => vec![13, 3000, 7, 4096, 29, 2400],
+                    };
+                    let retention_limit = if over_limit && wire.len() > 32 {
+                        wire.len() - 1 - (chunk_seed[0] % (wire.len() / 2))
+                    } else {
+                        wire.len() + 512
+                    };
+
+                    let mut conn = crate::stream::ConnectionStream::for_test(
+                        ScriptedBackend::new(&full_stream, &sizes),
+                    );
+                    let mut io_buffer = pool.acquire();
+                    io_buffer.read_from(&mut conn).await.unwrap();
+                    let request =
+                        crate::protocol::RequestContext::parse(b"BODY <cap@example.com>\r\n")
+                            .unwrap();
+                    let mut classified =
+                        ClassifiedResponse::read_for_test(&mut conn, &request, io_buffer)
+                            .await
+                            .unwrap();
+                    let mut captured = crate::pool::ChunkedResponse::default();
+                    let mut writer = QuotaWriter::new(quotas, None);
+                    let (written, retained) = classified
+                        .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                        .unwrap()
+                        .capture_and_write(&mut writer, &mut captured, retention_limit)
+                        .await
+                        .unwrap();
+
+                    assert_eq!(written as usize, wire.len());
+                    assert_eq!(writer.bytes, wire);
+                    assert!(captured.is_empty());
+                    if wire.len() <= retention_limit {
+                        let retained = retained.expect("within retention limit");
+                        assert_eq!(retained.bytes().to_vec(), wire);
+                        assert!(
+                            retained.bytes().total_capacity() <= 2 * wire.len() + 4096,
+                            "schedule_kind={schedule_kind}, wire_len={}, total_cap={}",
+                            wire.len(),
+                            retained.bytes().total_capacity()
+                        );
+                    } else {
+                        assert!(retained.is_none());
+                    }
+
+                    drop(classified);
+                    if packed_suffix {
+                        let remaining = read_following_response(&mut conn, &pool, 1).await;
+                        assert_eq!(remaining, next);
+                    }
+                    assert_backend_eof(&mut conn).await;
+                    drop(conn);
+                    assert_eq!(pool.buffers_in_use(), 0);
+                    assert_eq!(pool.capture_buffers_in_use(), 0);
+                });
+            }
+
+            #[test]
+            fn capture_and_write_moves_dense_buffers_zero_copy(
+                chunk_count in 1usize..4,
+                extra_bytes in 0usize..1500,
+                packed_suffix in any::<bool>(),
+            ) {
+                runtime().block_on(async {
+                    let regular_size = 4096usize;
+                    let pool =
+                        crate::pool::BufferPool::new(BufferSize::try_new(regular_size).unwrap(), 16)
+                            .with_capture_pool(4096, 16);
+                    let per_chunk_target = 2560 + (extra_bytes % 1500);
+                    let target_total = chunk_count * per_chunk_target;
+                    let mut wire = b"222 0 <dense@example.com>\r\n".to_vec();
+                    while wire.len() + b".\r\n".len() < target_total {
+                        let line_len = (target_total - wire.len() - b".\r\n".len()).min(120);
+                        let fill = line_len.saturating_sub(2);
+                        wire.extend(std::iter::repeat_n(b'd', fill));
+                        wire.extend_from_slice(b"\r\n");
+                    }
+                    wire.extend_from_slice(b".\r\n");
+
+                    let mut chunk_sizes = Vec::with_capacity(chunk_count);
+                    let base = wire.len() / chunk_count;
+                    let rem = wire.len() % chunk_count;
+                    for i in 0..chunk_count {
+                        let sz = base + usize::from(i == chunk_count - 1) * rem;
+                        assert!(sz * 2 >= regular_size);
+                        chunk_sizes.push(sz);
+                    }
+
+                    let next = framing_pipeline_fixture(1, 5).1;
+                    let full_stream = if packed_suffix {
+                        [wire.clone(), next.clone()].concat()
+                    } else {
+                        wire.clone()
+                    };
+                    let mut conn = crate::stream::ConnectionStream::for_test(
+                        ScriptedBackend::new(&full_stream, &chunk_sizes),
+                    );
+                    let mut io_buffer = pool.acquire();
+                    let read = io_buffer.read_from(&mut conn).await.unwrap();
+                    assert!(read * 2 >= io_buffer.read_limit());
+                    let initial_ptr = io_buffer.as_ptr() as usize;
+
+                    let request =
+                        crate::protocol::RequestContext::parse(b"BODY <dense@example.com>\r\n")
+                            .unwrap();
+                    let mut classified =
+                        ClassifiedResponse::read_for_test(&mut conn, &request, io_buffer)
+                            .await
+                            .unwrap();
+                    let mut captured = crate::pool::ChunkedResponse::default();
+                    let mut writer = RecordingWriter::default();
+                    let (written, retained) = classified
+                        .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                        .unwrap()
+                        .capture_and_write(&mut writer, &mut captured, wire.len())
+                        .await
+                        .unwrap();
+
+                    assert_eq!(written as usize, wire.len());
+                    assert_eq!(writer.bytes, wire);
+                    let retained = retained.expect("dense response fits retention limit");
+                    assert_eq!(retained.bytes().to_vec(), wire);
+                    assert_eq!(pool.capture_buffers_in_use(), 0);
+                    assert!(pool.buffers_in_use() >= chunk_count);
+                    if chunk_count == 1 && !packed_suffix {
+                        assert_eq!(retained.bytes().chunk_ptrs(), vec![initial_ptr]);
+                    }
+
+                    drop(retained);
+                    drop(classified);
+                    if packed_suffix {
+                        let remaining = read_following_response(&mut conn, &pool, 1).await;
+                        assert_eq!(remaining, next);
+                    }
+                    assert_backend_eof(&mut conn).await;
+                    drop(conn);
+                    assert_eq!(pool.buffers_in_use(), 0);
+                    assert_eq!(pool.capture_buffers_in_use(), 0);
+                });
+            }
+
+            #[test]
+            fn backend_reply_tracker_matches_whole_stream_across_mixed_pipelines(
+                steps in prop::collection::vec((0u8..8, 0u8..5, prop::collection::vec(prop_oneof![Just(b'\r'), Just(b'\n'), Just(b'.'), b'a'..=b'z'], 0..36)), 1..10),
+                split_points in prop::collection::vec(any::<usize>(), 1..32),
+            ) {
+                use crate::protocol::RequestKind;
+
+                let mut kinds = Vec::with_capacity(steps.len());
+                let mut stream = Vec::new();
+                for (kind_idx, reply_kind, raw_body) in &steps {
+                    let kind = match kind_idx % 8 {
+                        0 => RequestKind::Article,
+                        1 => RequestKind::Head,
+                        2 => RequestKind::Body,
+                        3 => RequestKind::Stat,
+                        4 => RequestKind::Group,
+                        5 => RequestKind::ListGroup,
+                        6 => RequestKind::Date,
+                        _ => RequestKind::Over,
+                    };
+                    kinds.push(kind);
+                    let multiline = matches!(
+                        kind,
+                        RequestKind::Article
+                            | RequestKind::Head
+                            | RequestKind::Body
+                            | RequestKind::ListGroup
+                            | RequestKind::Over
+                    );
+                    let sanitized: Vec<u8> = raw_body
+                        .iter()
+                        .copied()
+                        .filter(|b| *b != b'\r' && *b != b'\n')
+                        .collect();
+                    match reply_kind % 5 {
+                        0 => stream.extend_from_slice(b"430 No article\r\n"),
+                        1 => stream.extend_from_slice(b"451 Temporary failure\r\n"),
+                        2 => {
+                            // Valid status line matching request kind
+                            if matches!(kind, RequestKind::Date) {
+                                stream.extend_from_slice(b"111 20260520120000\r\n");
+                            } else if matches!(kind, RequestKind::Group) {
+                                stream.extend_from_slice(b"211 10 1 10 alt.test\r\n");
+                            } else if matches!(kind, RequestKind::ListGroup) {
+                                stream.extend_from_slice(b"211 2 1 2 alt.test\r\n1\r\n2\r\n.\r\n");
+                            } else if multiline {
+                                stream.extend_from_slice(b"220 0 <pipe@test>\r\n");
+                                if !sanitized.is_empty() {
+                                    if sanitized.first() == Some(&b'.') {
+                                        stream.push(b'.');
+                                    }
+                                    stream.extend_from_slice(&sanitized);
+                                    stream.extend_from_slice(b"\r\n");
+                                }
+                                stream.extend_from_slice(b".\r\n");
+                            } else {
+                                stream.extend_from_slice(b"223 0 <pipe@test>\r\n");
+                            }
+                        }
+                        3 => {
+                            // Short malformed status line (no space or non-numeric)
+                            stream.extend_from_slice(b"99Xbadline\r\n");
+                        }
+                        _ => {
+                            // Overlong malformed status line exceeding command buffer limit
+                            stream.extend(std::iter::repeat_n(
+                                b'X',
+                                crate::constants::buffer::COMMAND + 16,
+                            ));
+                            stream.extend_from_slice(b"\r\n");
+                        }
+                    }
+                }
+
+                let run_partition = |cuts: &[usize]| -> (Vec<Vec<u8>>, usize, bool, bool) {
+                    let mut tracker = BackendReplyTracker::default();
+                    for &kind in &kinds {
+                        tracker.push_request(kind);
+                    }
+                    let mut segments = Vec::new();
+                    let mut current = Vec::new();
+                    let mut completed_count = 0usize;
+                    let mut start = 0usize;
+                    for &end in cuts {
+                        let end = end.min(stream.len());
+                        if end <= start {
+                            continue;
+                        }
+                        for piece in tracker.accept_backend_bytes(&stream[start..end]) {
+                            match piece {
+                                BackendReplyBytes::CompletedTrackedReply(bytes) => {
+                                    current.extend_from_slice(bytes);
+                                    segments.push(std::mem::take(&mut current));
+                                    completed_count += 1;
+                                }
+                                BackendReplyBytes::ForwardUntracked(bytes) => {
+                                    current.extend_from_slice(bytes);
+                                }
+                            }
+                        }
+                        start = end;
+                    }
+                    if !current.is_empty() {
+                        segments.push(current);
+                    }
+                    (
+                        segments,
+                        completed_count,
+                        tracker.has_malformed_reply(),
+                        tracker.pending.is_empty(),
+                    )
+                };
+
+                let whole = run_partition(&[stream.len()]);
+                let one_byte: Vec<usize> = (1..=stream.len()).collect();
+                let mut random_cuts: Vec<usize> = split_points
+                    .iter()
+                    .map(|p| *p % stream.len().max(1))
+                    .filter(|&p| p > 0)
+                    .collect();
+                random_cuts.sort_unstable();
+                random_cuts.dedup();
+                random_cuts.push(stream.len());
+
+                let flattened: Vec<u8> = whole.0.iter().flatten().copied().collect();
+                prop_assert_eq!(flattened, stream.clone());
+                prop_assert_eq!(&run_partition(&one_byte), &whole);
+                prop_assert_eq!(&run_partition(&random_cuts), &whole);
+            }
+
+            #[test]
+            fn status_line_deadline_trips_once_without_resetting_on_partial_fragments(
+                fragment_delays_ms in prop::collection::vec(100u64..8000u64, 1..5),
+                complete_before_deadline in any::<bool>(),
+            ) {
+                struct TrickleStatusBackend {
+                    steps: std::collections::VecDeque<(std::time::Duration, Vec<u8>)>,
+                    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+                    stall_forever: bool,
+                }
+
+                impl TrickleStatusBackend {
+                    fn new(
+                        steps: std::collections::VecDeque<(std::time::Duration, Vec<u8>)>,
+                        stall_forever: bool,
+                    ) -> Self {
+                        Self {
+                            steps,
+                            sleep: None,
+                            stall_forever,
+                        }
+                    }
+                }
+
+                impl tokio::io::AsyncRead for TrickleStatusBackend {
+                    fn poll_read(
+                        mut self: Pin<&mut Self>,
+                        cx: &mut Context<'_>,
+                        buf: &mut tokio::io::ReadBuf<'_>,
+                    ) -> Poll<io::Result<()>> {
+                        loop {
+                            if let Some(sleep) = self.sleep.as_mut() {
+                                match sleep.as_mut().poll(cx) {
+                                    Poll::Pending => return Poll::Pending,
+                                    Poll::Ready(()) => self.sleep = None,
+                                }
+                            }
+                            let Some((delay, bytes)) = self.steps.front_mut() else {
+                                return if self.stall_forever {
+                                    Poll::Pending
+                                } else {
+                                    Poll::Ready(Ok(()))
+                                };
+                            };
+                            if !delay.is_zero() {
+                                let d = std::mem::take(delay);
+                                self.sleep = Some(Box::pin(tokio::time::sleep(d)));
+                                continue;
+                            }
+                            let take = bytes.len().min(buf.remaining());
+                            buf.put_slice(&bytes[..take]);
+                            bytes.drain(..take);
+                            if bytes.is_empty() {
+                                self.steps.pop_front();
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                }
+
+                impl AsyncWrite for TrickleStatusBackend {
+                    fn poll_write(
+                        self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                        buf: &[u8],
+                    ) -> Poll<io::Result<usize>> {
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                        Poll::Ready(Ok(()))
+                    }
+                    fn poll_shutdown(
+                        self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                    ) -> Poll<io::Result<()>> {
+                        Poll::Ready(Ok(()))
+                    }
+                }
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(true)
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let deadline_dur = crate::constants::timeout::BACKEND_READ;
+                    let max_total_ms = (deadline_dur.as_millis() as u64).saturating_sub(2_000);
+                    let mut remaining_ms = max_total_ms / 2;
+                    let full_line = b"223 0 <test@host>\r\n";
+                    let partial_prefix = &full_line[..full_line.len() - 2];
+                    let mut steps = std::collections::VecDeque::new();
+                    let mut offset = 0usize;
+                    for delay_ms in fragment_delays_ms {
+                        let d = delay_ms.min(remaining_ms);
+                        if d == 0 || offset >= partial_prefix.len() {
+                            break;
+                        }
+                        remaining_ms -= d;
+                        let end = (offset + 3).min(partial_prefix.len());
+                        steps.push_back((
+                            std::time::Duration::from_millis(d),
+                            partial_prefix[offset..end].to_vec(),
+                        ));
+                        offset = end;
+                    }
+                    if complete_before_deadline {
+                        steps.push_back((
+                            std::time::Duration::from_millis(50),
+                            full_line[offset..].to_vec(),
+                        ));
+                    }
+
+                    let pool = pool(512);
+                    let buffer = pool.acquire();
+                    let request =
+                        crate::protocol::RequestContext::parse(b"STAT <test@host>\r\n").unwrap();
+                    let mut conn = crate::stream::ConnectionStream::for_test(
+                        TrickleStatusBackend::new(steps, !complete_before_deadline),
+                    );
+                    let started = tokio::time::Instant::now();
+                    let safety_limit = deadline_dur + std::time::Duration::from_secs(10);
+                    let result = tokio::time::timeout(
+                        safety_limit,
+                        ClassifiedResponse::read_for_test(&mut conn, &request, buffer),
+                    )
+                    .await;
+                    let elapsed = started.elapsed();
+
+                    if complete_before_deadline {
+                        let inner = result.expect("should finish before safety limit").unwrap();
+                        assert_eq!(
+                            inner.status_code(),
+                            Some(crate::protocol::StatusCode::new(223))
+                        );
+                        assert!(elapsed < deadline_dur);
+                    } else {
+                        let inner = result.expect(
+                            "stalled status line must trip at BACKEND_READ without hanging",
+                        );
+                        assert!(inner.is_err(), "stalled partial status line must error");
+                        assert!(
+                            elapsed >= deadline_dur
+                                && elapsed <= deadline_dur + std::time::Duration::from_millis(50),
+                            "status-line deadline must fire once at BACKEND_READ ({deadline_dur:?}), not reset on partial fragments (elapsed={elapsed:?})"
+                        );
+                    }
+                });
+            }
         }
 
         #[tokio::test]
@@ -8016,9 +8580,12 @@ mod tests {
                     .expect("single-line response should capture cleanly");
 
             assert_eq!(captured.to_vec(), b"223 0 <test@example>\r\n");
+            drop(captured);
+            assert!(conn.has_pending_bytes());
+            assert_eq!(pool.stats(), (1, 0, 2));
         }
 
-        assert_eq!(pool.stats(), (2, 0, 2));
+        assert_eq!(pool.stats(), (1, 0, 2));
     }
 
     #[tokio::test]
