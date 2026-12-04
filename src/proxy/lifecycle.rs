@@ -1384,4 +1384,78 @@ mod tests {
                 + crate::protocol::CONNECTION_CLOSING.len()) as u64
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_client_disconnect_never_increments_backend_error_counters(
+            events in proptest::collection::vec(
+                (
+                    proptest::prop_oneof![
+                        proptest::strategy::Just(0u8),
+                        proptest::strategy::Just(1u8),
+                        proptest::strategy::Just(2u8),
+                        proptest::strategy::Just(3u8),
+                    ],
+                    0usize..=1,
+                    proptest::bool::ANY,
+                ),
+                1..=30,
+            )
+        ) {
+            let mut config = create_test_config();
+            if config.servers.len() < 2 {
+                let mut extra = config.servers[0].clone();
+                extra.name = crate::types::ServerName::try_new("test-server-extra").unwrap();
+                config.servers.push(extra);
+            }
+            let proxy = NntpProxy::new_sync(config, RoutingMode::Stateful).unwrap();
+            let addr: std::net::SocketAddr = "127.0.0.1:41000".parse().unwrap();
+            let session = proxy.create_session(ClientAddress::from(addr), None);
+
+            let mut expected_errors = [0u64; 2];
+
+            for (outcome_kind, backend_idx, stateful_mode) in events {
+                let backend_id = crate::types::BackendId::from_index(backend_idx);
+                let res: Result<TransferMetrics, SessionError> = match outcome_kind {
+                    0 => Ok(TransferMetrics::zero()),
+                    1 => Err(SessionError::ClientDisconnect(std::io::Error::from(
+                        std::io::ErrorKind::BrokenPipe,
+                    ))),
+                    2 => Err(SessionError::ClientDisconnect(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionReset,
+                    ))),
+                    _ => Err(SessionError::Backend(anyhow::anyhow!("upstream failure"))),
+                };
+
+                if stateful_mode {
+                    if matches!(outcome_kind, 3) {
+                        expected_errors[backend_idx] += 1;
+                    }
+                    let recorded = proxy.finalize_stateful_session(
+                        res,
+                        ClientAddress::from(addr),
+                        "test-session",
+                        &session,
+                        backend_id,
+                    );
+                    proptest::prop_assert_eq!(recorded.is_ok(), outcome_kind == 0);
+                } else {
+                    let recorded = proxy.finalize_per_command_session(
+                        res,
+                        ClientAddress::from(addr),
+                        "test-session",
+                        &session,
+                    );
+                    proptest::prop_assert_eq!(recorded.is_ok(), outcome_kind == 0);
+                }
+            }
+
+            let snapshot = proxy.metrics().snapshot(None);
+            for idx in 0..2 {
+                proptest::prop_assert_eq!(snapshot.backend_stats[idx].errors.get(), expected_errors[idx]);
+                proptest::prop_assert_eq!(snapshot.backend_stats[idx].errors_4xx.get(), 0);
+                proptest::prop_assert_eq!(snapshot.backend_stats[idx].errors_5xx.get(), 0);
+            }
+        }
+    }
 }

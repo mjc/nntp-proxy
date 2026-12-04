@@ -1029,6 +1029,7 @@ impl MetricsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use tempfile::TempDir;
 
     #[test]
@@ -1623,5 +1624,99 @@ mod tests {
             .fetch_add(1, Ordering::Relaxed);
         assert_eq!(store.pipeline_batches(), 1);
         assert_eq!(store.pipeline_commands(), 0);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_backend_and_user_store_counter_conservation(
+            ops in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just((0u8, 1u64, 0u64)),
+                    (0u64..=10).prop_map(|c| (1u8, c, 0u64)),
+                    (0u64..=65535, 0u64..=65535).prop_map(|(s, r)| (2u8, s, r)),
+                    (0u64..=4096, 0u64..=65535).prop_map(|(s, r)| (3u8, s, r)),
+                    proptest::strategy::Just((4u8, 0u64, 0u64)),
+                    proptest::strategy::Just((5u8, 0u64, 0u64)),
+                    proptest::strategy::Just((6u8, 0u64, 0u64)),
+                    (0u64..=10, 0u64..=4096).prop_map(|(c, b)| (7u8, c, b)),
+                ],
+                1..=50,
+            )
+        ) {
+            let backend = BackendStore::default();
+            let user = UserMetrics::new("prop-user".to_string());
+
+            let mut expected_backend_cmds = 0u64;
+            let mut expected_backend_sent = 0u64;
+            let mut expected_backend_recv = 0u64;
+            let mut expected_plain_errors = 0u64;
+            let mut expected_4xx = 0u64;
+            let mut expected_5xx = 0u64;
+            let mut expected_user_cmds = 0u64;
+            let mut expected_user_sent = 0u64;
+            let mut expected_user_recv = 0u64;
+            let mut expected_user_errors = 0u64;
+
+            for (kind, a, b) in ops {
+                match kind {
+                    0 => {
+                        backend.record_command();
+                        expected_backend_cmds += 1;
+                    }
+                    1 => {
+                        backend.record_commands(a);
+                        expected_backend_cmds += a;
+                    }
+                    2 => {
+                        backend.record_transfer_bytes(a, b);
+                        expected_backend_sent += a;
+                        expected_backend_recv += b;
+                    }
+                    3 => {
+                        backend.record_command_execution(a, b);
+                        expected_backend_cmds += 1;
+                        expected_backend_sent += a;
+                        expected_backend_recv += b;
+                    }
+                    4 => {
+                        backend.record_error();
+                        expected_plain_errors += 1;
+                    }
+                    5 => {
+                        backend.record_error_4xx();
+                        expected_4xx += 1;
+                    }
+                    6 => {
+                        backend.record_error_5xx();
+                        expected_5xx += 1;
+                    }
+                    _ => {
+                        user.record_commands(a);
+                        user.record_bytes_transferred(b, b * 2);
+                        user.record_error();
+                        expected_user_cmds += a;
+                        expected_user_sent += b;
+                        expected_user_recv += b * 2;
+                        expected_user_errors += 1;
+                    }
+                }
+            }
+
+            proptest::prop_assert_eq!(backend.total_commands(), expected_backend_cmds);
+            proptest::prop_assert_eq!(backend.bytes_sent(), expected_backend_sent);
+            proptest::prop_assert_eq!(backend.bytes_received(), expected_backend_recv);
+            proptest::prop_assert_eq!(backend.errors_4xx(), expected_4xx);
+            proptest::prop_assert_eq!(backend.errors_5xx(), expected_5xx);
+            proptest::prop_assert_eq!(
+                backend.errors(),
+                expected_plain_errors + expected_4xx + expected_5xx
+            );
+
+            let user_stats = user.to_user_stats();
+            proptest::prop_assert_eq!(user_stats.total_commands.get(), expected_user_cmds);
+            proptest::prop_assert_eq!(user_stats.bytes_sent.as_u64(), expected_user_sent);
+            proptest::prop_assert_eq!(user_stats.bytes_received.as_u64(), expected_user_recv);
+            proptest::prop_assert_eq!(user_stats.errors.get(), expected_user_errors);
+        }
     }
 }

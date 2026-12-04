@@ -263,4 +263,43 @@ mod tests {
         assert!(msg.contains("dns-backend"));
         assert!(err.source().is_some());
     }
+
+    proptest::proptest! {
+        #[test]
+        fn disconnect_and_connection_error_classification_invariants(idx in 0usize..24) {
+            let candidates = [
+                ErrorKind::BrokenPipe,
+                ErrorKind::ConnectionReset,
+                ErrorKind::ConnectionAborted,
+                ErrorKind::UnexpectedEof,
+                ErrorKind::ConnectionRefused,
+                ErrorKind::TimedOut,
+                ErrorKind::Interrupted,
+                ErrorKind::WouldBlock,
+                ErrorKind::OutOfMemory,
+                ErrorKind::NotFound,
+                ErrorKind::PermissionDenied,
+                ErrorKind::AddrInUse,
+                ErrorKind::Other,
+            ];
+            let kind = candidates[idx % candidates.len()];
+            if is_disconnect_kind(kind) {
+                proptest::prop_assert!(
+                    is_connection_error_kind(kind),
+                    "every disconnect ErrorKind ({kind:?}) must classify as broken connection"
+                );
+            }
+            if matches!(
+                kind,
+                ErrorKind::WouldBlock
+                    | ErrorKind::Interrupted
+                    | ErrorKind::TimedOut
+                    | ErrorKind::OutOfMemory
+                    | ErrorKind::ConnectionRefused
+            ) {
+                proptest::prop_assert!(!is_disconnect_kind(kind));
+                proptest::prop_assert!(!is_connection_error_kind(kind));
+            }
+        }
+    }
 }

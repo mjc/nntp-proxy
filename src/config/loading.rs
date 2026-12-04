@@ -22,13 +22,23 @@ struct CredentialsOverlay {
     client_auth: ClientAuthCredentialsOverlay,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct ServerCredentialsOverlay {
     name: String,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
     password: Option<String>,
+}
+
+impl std::fmt::Debug for ServerCredentialsOverlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerCredentialsOverlay")
+            .field("name", &self.name)
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -61,15 +71,30 @@ fn apply_credentials_overlay(config: &mut Config, overlay_path: &str) -> Result<
     let overlay: CredentialsOverlay = toml::from_str(&overlay_content)
         .with_context(|| format!("Failed to parse credentials overlay file '{overlay_path}'"))?;
 
+    let mut seen_servers = std::collections::HashSet::with_capacity(overlay.servers.len());
     for server_overlay in overlay.servers {
+        let server_name =
+            crate::types::ServerName::try_new(server_overlay.name).map_err(|err| {
+                anyhow::anyhow!(
+                    "Invalid server name in credentials overlay '{overlay_path}': {err}"
+                )
+            })?;
+        if !seen_servers.insert(server_name.clone()) {
+            anyhow::bail!(
+                "Credentials overlay '{}' contains duplicate server name '{}'",
+                overlay_path,
+                server_name.as_str()
+            );
+        }
         let server = config
             .servers
             .iter_mut()
-            .find(|server| server.name.as_str() == server_overlay.name)
+            .find(|server| server.name == server_name)
             .with_context(|| {
                 format!(
                     "Credentials overlay '{}' references unknown server '{}'",
-                    overlay_path, server_overlay.name
+                    overlay_path,
+                    server_name.as_str()
                 )
             })?;
 
@@ -274,105 +299,135 @@ impl EnvProvider for StdEnvProvider {
     }
 }
 
+fn env_non_empty<E: EnvProvider>(env: &E, key: &str) -> Option<String> {
+    env.get(key).and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn parse_env_bool<E: EnvProvider>(env: &E, key: &str, default: bool) -> Result<bool> {
+    let Some(value) = env_non_empty(env, key) else {
+        return Ok(default);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => anyhow::bail!(
+            "Invalid boolean in {key}: '{value}' (expected true/false, 1/0, yes/no, or on/off)"
+        ),
+    }
+}
+
+fn parse_env_value<T, E>(env: &E, key: &str, default: T) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+    E: EnvProvider,
+{
+    let Some(value) = env_non_empty(env, key) else {
+        return Ok(default);
+    };
+    value
+        .parse::<T>()
+        .map_err(|err| anyhow::anyhow!("Invalid value in {key}: '{value}' ({err})"))
+}
+
 /// Parse server configuration from environment variables (pure function, easily testable)
 ///
 /// # Arguments
 /// * `index` - Server index (0, 1, 2, ...)
 /// * `env` - Environment variable provider
 ///
+/// # Errors
+/// Returns an error if `NNTP_SERVER_<index>_HOST` or any non-empty server field
+/// contains an invalid value or violates bounds.
+///
 /// # Returns
-/// Some(Server) if HOST variable exists, None otherwise
-pub fn parse_server_from_env<E: EnvProvider>(index: usize, env: &E) -> Option<Server> {
+/// `Ok(Some(Server))` if `HOST` variable is set and valid, `Ok(None)` if unset.
+pub fn parse_server_from_env<E: EnvProvider>(index: usize, env: &E) -> Result<Option<Server>> {
     // Check if this server index exists by looking for HOST
     let host_key = format!("NNTP_SERVER_{index}_HOST");
-    let host = env.get(&host_key)?;
+    let Some(raw_host) = env.get(&host_key) else {
+        return Ok(None);
+    };
+    let host = crate::types::HostName::try_new(raw_host.clone())
+        .with_context(|| format!("Invalid hostname in {host_key}: '{raw_host}'"))?;
 
-    // Parse port (required)
+    // Parse port
     let port_key = format!("NNTP_SERVER_{index}_PORT");
-    let port = env
-        .get(&port_key)
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(119); // Default NNTP port
+    let port_num = parse_env_value(env, &port_key, 119u16)?;
+    let port = crate::types::Port::try_new(port_num)
+        .with_context(|| format!("Invalid port in {port_key}: {port_num}"))?;
 
-    // Get name (required, use host as fallback)
+    // Get name (use default if unset or empty)
     let name_key = format!("NNTP_SERVER_{index}_NAME");
-    let name = env
-        .get(&name_key)
-        .unwrap_or_else(|| format!("Server {index}"));
+    let name_str = env_non_empty(env, &name_key).unwrap_or_else(|| format!("Server {index}"));
+    let name = crate::types::ServerName::try_new(name_str.clone())
+        .with_context(|| format!("Invalid server name in {name_key}: '{name_str}'"))?;
 
-    // Optional fields
+    // Optional fields (preserve password edge whitespace verbatim so exact backend secrets work)
     let username_key = format!("NNTP_SERVER_{index}_USERNAME");
-    let username = env.get(&username_key);
+    let username = env_non_empty(env, &username_key);
 
     let password_key = format!("NNTP_SERVER_{index}_PASSWORD");
-    let password = env.get(&password_key);
+    let password = env.get(&password_key).filter(|value| !value.is_empty());
 
     let max_conn_key = format!("NNTP_SERVER_{index}_MAX_CONNECTIONS");
-    let max_connections = env
-        .get(&max_conn_key)
-        .and_then(|m| m.parse::<usize>().ok())
-        .and_then(|m| crate::types::MaxConnections::try_new(m).ok())
-        .unwrap_or_else(defaults::max_connections);
+    let max_conn_raw = parse_env_value(env, &max_conn_key, defaults::max_connections().get())?;
+    let max_connections = crate::types::MaxConnections::try_new(max_conn_raw)
+        .with_context(|| format!("Invalid max connections in {max_conn_key}: {max_conn_raw}"))?;
 
     // TLS configuration
     let use_tls_key = format!("NNTP_SERVER_{index}_USE_TLS");
-    let use_tls = env
-        .get(&use_tls_key)
-        .and_then(|v| v.parse::<bool>().ok())
-        .unwrap_or(false);
+    let use_tls = parse_env_bool(env, &use_tls_key, false)?;
 
     let tls_verify_key = format!("NNTP_SERVER_{index}_TLS_VERIFY_CERT");
-    let tls_verify_cert = env
-        .get(&tls_verify_key)
-        .and_then(|v| v.parse::<bool>().ok())
-        .unwrap_or_else(defaults::tls_verify_cert);
+    let tls_verify_cert = parse_env_bool(env, &tls_verify_key, defaults::tls_verify_cert())?;
 
     let tls_cert_path_key = format!("NNTP_SERVER_{index}_TLS_CERT_PATH");
-    let tls_cert_path = env.get(&tls_cert_path_key);
+    let tls_cert_path = env_non_empty(env, &tls_cert_path_key);
 
     // Connection keepalive (in seconds)
     let keepalive_key = format!("NNTP_SERVER_{index}_CONNECTION_KEEPALIVE");
-    let connection_keepalive = env
-        .get(&keepalive_key)
-        .and_then(|k| k.parse::<u64>().ok())
-        .map(std::time::Duration::from_secs);
+    let connection_keepalive = match env_non_empty(env, &keepalive_key) {
+        None => None,
+        Some(value) => {
+            let secs = value.parse::<u64>().map_err(|err| {
+                anyhow::anyhow!("Invalid keepalive in {keepalive_key}: '{value}' ({err})")
+            })?;
+            Some(std::time::Duration::from_secs(secs))
+        }
+    };
 
     // Health check configuration
     let health_max_key = format!("NNTP_SERVER_{index}_HEALTH_CHECK_MAX_PER_CYCLE");
-    let health_check_max_per_cycle = env
-        .get(&health_max_key)
-        .and_then(|h| h.parse::<usize>().ok())
-        .unwrap_or_else(defaults::health_check_max_per_cycle);
+    let health_check_max_per_cycle =
+        parse_env_value(env, &health_max_key, defaults::health_check_max_per_cycle())?;
 
     let health_timeout_key = format!("NNTP_SERVER_{index}_HEALTH_CHECK_POOL_TIMEOUT");
-    let health_check_pool_timeout = env
-        .get(&health_timeout_key)
-        .and_then(|h| h.parse::<u64>().ok())
-        .map_or_else(
-            defaults::health_check_pool_timeout,
-            std::time::Duration::from_secs,
-        );
+    let health_check_pool_timeout = match env_non_empty(env, &health_timeout_key) {
+        None => defaults::health_check_pool_timeout(),
+        Some(value) => {
+            let secs = value.parse::<u64>().map_err(|err| {
+                anyhow::anyhow!(
+                    "Invalid health check pool timeout in {health_timeout_key}: '{value}' ({err})"
+                )
+            })?;
+            std::time::Duration::from_secs(secs)
+        }
+    };
 
     let tier_key = format!("NNTP_SERVER_{index}_TIER");
-    let tier = env.get(&tier_key).map_or(0, |tier_str| {
-        tier_str
-            .parse::<u8>()
-            .unwrap_or_else(|_| panic!("Invalid tier in {tier_key}: '{tier_str}' (must be 0-255)"))
-    });
+    let tier = parse_env_value(env, &tier_key, 0u8)?;
 
     let stat_missing_key = format!("NNTP_SERVER_{index}_STAT_MISSING");
-    let stat_missing = env
-        .get(&stat_missing_key)
-        .and_then(|value| value.parse::<u8>().ok())
-        .unwrap_or_else(defaults::stat_missing);
+    let stat_missing = parse_env_value(env, &stat_missing_key, defaults::stat_missing())?;
 
-    Some(Server {
-        host: crate::types::HostName::try_new(host.clone())
-            .unwrap_or_else(|_| panic!("Invalid hostname in {host_key}: '{host}'")),
-        port: crate::types::Port::try_new(port)
-            .unwrap_or_else(|_| panic!("Invalid port in {port_key}: {port}")),
-        name: crate::types::ServerName::try_new(name.clone())
-            .unwrap_or_else(|_| panic!("Invalid server name in {name_key}: '{name}'")),
+    Ok(Some(Server {
+        host,
+        port,
+        name,
         username,
         password,
         max_connections,
@@ -391,19 +446,27 @@ pub fn parse_server_from_env<E: EnvProvider>(index: usize, env: &E) -> Option<Se
         backend_pipelining: crate::config::defaults::enable_pipelining(),
         pipeline_queue_depth: crate::config::defaults::pipeline_queue_depth(),
         pipeline_batch_size: crate::config::defaults::pipeline_batch_size(),
-    })
+    }))
 }
 
 /// Load servers using a custom environment provider (testable version)
-pub fn load_servers_from_env_provider<E: EnvProvider>(env: &E) -> Option<Vec<Server>> {
-    let servers: Vec<Server> = (0..)
-        .map_while(|index| parse_server_from_env(index, env))
-        .collect();
+///
+/// # Errors
+/// Returns an error if any indexed `NNTP_SERVER_<index>_*` entry in the
+/// contiguous prefix starting at index `0` is invalid.
+pub fn load_servers_from_env_provider<E: EnvProvider>(env: &E) -> Result<Option<Vec<Server>>> {
+    let mut servers = Vec::new();
+    for index in 0.. {
+        match parse_server_from_env(index, env)? {
+            Some(server) => servers.push(server),
+            None => break,
+        }
+    }
 
     if servers.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(servers)
+        Ok(Some(servers))
     }
 }
 
@@ -429,7 +492,7 @@ pub fn load_config_from_env() -> Result<Config> {
 fn load_config_from_env_provider<E: EnvProvider>(env: &E) -> Result<Config> {
     use anyhow::Context;
 
-    let servers = load_servers_from_env_provider(env)
+    let servers = load_servers_from_env_provider(env)?
         .context("No backend servers configured via environment variables. Set NNTP_SERVER_0_HOST, NNTP_SERVER_0_PORT, etc.")?;
 
     let mut config = Config {
@@ -476,26 +539,16 @@ fn load_config_with_env_provider<E: EnvProvider>(config_path: &str, env: &E) -> 
         .with_context(|| format!("Failed to parse config file '{config_path}'"))?;
 
     let mut file_config = config.clone();
-    let migrated = migrate_legacy_config(&mut file_config, &raw_config);
-
-    if migrated {
-        tracing::info!(
-            "Migrating legacy configuration schema in '{}' to the new routing/cache/memory/client-auth layout",
-            config_path
-        );
-        config = file_config;
-        if let Err(error) = write_canonical_config(config_path, &config) {
-            tracing::warn!(
-                "Failed to write migrated config schema for '{}': {:#}. Continuing with migrated in-memory config.",
-                config_path,
-                error
-            );
-        }
-    }
+    let migrated_file_config = if migrate_legacy_config(&mut file_config, &raw_config) {
+        config = file_config.clone();
+        Some(file_config)
+    } else {
+        None
+    };
 
     // Check for environment variable server overrides after migration so
     // canonical file rewrites never discard container-provided backends.
-    if let Some(env_servers) = load_servers_from_env_provider(env) {
+    if let Some(env_servers) = load_servers_from_env_provider(env)? {
         tracing::info!(
             "Using {} backend server(s) from environment variables (overriding config file)",
             env_servers.len()
@@ -505,8 +558,22 @@ fn load_config_with_env_provider<E: EnvProvider>(config_path: &str, env: &E) -> 
 
     apply_credentials_overlay_from_env(&mut config, env)?;
 
-    // Validate the loaded configuration
+    // Validate the loaded configuration before persisting any migrated schema.
     config.validate()?;
+
+    if let Some(migrated_config) = migrated_file_config {
+        tracing::info!(
+            "Migrating legacy configuration schema in '{}' to the new routing/cache/memory/client-auth layout",
+            config_path
+        );
+        if let Err(error) = write_canonical_config(config_path, &migrated_config) {
+            tracing::warn!(
+                "Failed to write migrated config schema for '{}': {:#}. Continuing with migrated in-memory config.",
+                config_path,
+                error
+            );
+        }
+    }
 
     Ok(config)
 }
@@ -685,7 +752,7 @@ mod tests {
         let mut env = MockEnv::new();
         env.set("NNTP_SERVER_0_HOST", "news.example.com");
 
-        let server = parse_server_from_env(0, &env);
+        let server = parse_server_from_env(0, &env).unwrap();
         assert!(server.is_some());
 
         let server = server.unwrap();
@@ -708,7 +775,7 @@ mod tests {
             .set("NNTP_SERVER_0_USE_TLS", "true")
             .set("NNTP_SERVER_0_TLS_VERIFY_CERT", "false");
 
-        let server = parse_server_from_env(0, &env).unwrap();
+        let server = parse_server_from_env(0, &env).unwrap().unwrap();
         assert_eq!(server.host.as_str(), "secure.example.com");
         assert_eq!(server.port.get(), 563);
         assert_eq!(server.name.as_str(), "Secure News");
@@ -722,7 +789,7 @@ mod tests {
     #[test]
     fn test_parse_server_from_env_no_host() {
         let env = MockEnv::new();
-        let server = parse_server_from_env(0, &env);
+        let server = parse_server_from_env(0, &env).unwrap();
         assert!(server.is_none());
     }
 
@@ -732,8 +799,8 @@ mod tests {
         env.set("NNTP_SERVER_0_HOST", "news.example.com")
             .set("NNTP_SERVER_0_PORT", "invalid");
 
-        let server = parse_server_from_env(0, &env).unwrap();
-        assert_eq!(server.port.get(), 119); // Falls back to default
+        let err = parse_server_from_env(0, &env).unwrap_err();
+        assert!(err.to_string().contains("NNTP_SERVER_0_PORT"));
     }
 
     #[test]
@@ -742,8 +809,8 @@ mod tests {
         env.set("NNTP_SERVER_0_HOST", "news.example.com")
             .set("NNTP_SERVER_0_MAX_CONNECTIONS", "not_a_number");
 
-        let server = parse_server_from_env(0, &env).unwrap();
-        assert_eq!(server.max_connections.get(), 10); // Default
+        let err = parse_server_from_env(0, &env).unwrap_err();
+        assert!(err.to_string().contains("NNTP_SERVER_0_MAX_CONNECTIONS"));
     }
 
     #[test]
@@ -752,8 +819,8 @@ mod tests {
         env.set("NNTP_SERVER_0_HOST", "news.example.com")
             .set("NNTP_SERVER_0_MAX_CONNECTIONS", "0");
 
-        let server = parse_server_from_env(0, &env).unwrap();
-        assert_eq!(server.max_connections.get(), 10); // Falls back to default (NonZero rejects 0)
+        let err = parse_server_from_env(0, &env).unwrap_err();
+        assert!(err.to_string().contains("NNTP_SERVER_0_MAX_CONNECTIONS"));
     }
 
     #[test]
@@ -762,7 +829,7 @@ mod tests {
         env.set("NNTP_SERVER_0_HOST", "news.example.com")
             .set("NNTP_SERVER_0_CONNECTION_KEEPALIVE", "300");
 
-        let server = parse_server_from_env(0, &env).unwrap();
+        let server = parse_server_from_env(0, &env).unwrap().unwrap();
         assert_eq!(
             server.connection_keepalive,
             Some(std::time::Duration::from_secs(300))
@@ -776,7 +843,7 @@ mod tests {
             .set("NNTP_SERVER_0_HEALTH_CHECK_MAX_PER_CYCLE", "5")
             .set("NNTP_SERVER_0_HEALTH_CHECK_POOL_TIMEOUT", "15");
 
-        let server = parse_server_from_env(0, &env).unwrap();
+        let server = parse_server_from_env(0, &env).unwrap().unwrap();
         assert_eq!(server.health_check_max_per_cycle, 5);
         assert_eq!(
             server.health_check_pool_timeout,
@@ -791,7 +858,7 @@ mod tests {
             .set("NNTP_SERVER_0_USE_TLS", "true")
             .set("NNTP_SERVER_0_TLS_CERT_PATH", "/path/to/ca.pem");
 
-        let server = parse_server_from_env(0, &env).unwrap();
+        let server = parse_server_from_env(0, &env).unwrap().unwrap();
         assert!(server.use_tls);
         assert_eq!(server.tls_cert_path, Some("/path/to/ca.pem".to_string()));
     }
@@ -799,7 +866,7 @@ mod tests {
     #[test]
     fn test_load_servers_from_env_provider_empty() {
         let env = MockEnv::new();
-        let servers = load_servers_from_env_provider(&env);
+        let servers = load_servers_from_env_provider(&env).unwrap();
         assert!(servers.is_none());
     }
 
@@ -808,7 +875,7 @@ mod tests {
         let mut env = MockEnv::new();
         env.set("NNTP_SERVER_0_HOST", "news1.example.com");
 
-        let servers = load_servers_from_env_provider(&env);
+        let servers = load_servers_from_env_provider(&env).unwrap();
         assert!(servers.is_some());
 
         let servers = servers.unwrap();
@@ -826,7 +893,7 @@ mod tests {
             .set("NNTP_SERVER_1_USE_TLS", "true")
             .set("NNTP_SERVER_2_HOST", "news3.example.com");
 
-        let servers = load_servers_from_env_provider(&env);
+        let servers = load_servers_from_env_provider(&env).unwrap();
         assert!(servers.is_some());
 
         let servers = servers.unwrap();
@@ -845,7 +912,7 @@ mod tests {
         env.set("NNTP_SERVER_0_HOST", "news1.example.com")
             .set("NNTP_SERVER_2_HOST", "news3.example.com");
 
-        let servers = load_servers_from_env_provider(&env);
+        let servers = load_servers_from_env_provider(&env).unwrap();
         assert!(servers.is_some());
 
         let servers = servers.unwrap();
@@ -861,11 +928,9 @@ mod tests {
             .set("NNTP_SERVER_0_USE_TLS", "True")
             .set("NNTP_SERVER_0_TLS_VERIFY_CERT", "FALSE");
 
-        let server = parse_server_from_env(0, &env).unwrap();
-        // Rust's parse::<bool>() requires exact "true"/"false" lowercase
-        // So these should fail to parse and use defaults
-        assert!(!server.use_tls); // Defaults to false
-        assert!(server.tls_verify_cert); // Defaults to true
+        let server = parse_server_from_env(0, &env).unwrap().unwrap();
+        assert!(server.use_tls);
+        assert!(!server.tls_verify_cert);
     }
 
     #[test]
@@ -875,7 +940,7 @@ mod tests {
             .set("NNTP_SERVER_0_USE_TLS", "true")
             .set("NNTP_SERVER_0_TLS_VERIFY_CERT", "false");
 
-        let server = parse_server_from_env(0, &env).unwrap();
+        let server = parse_server_from_env(0, &env).unwrap().unwrap();
         assert!(server.use_tls);
         assert!(!server.tls_verify_cert);
     }
@@ -886,7 +951,7 @@ mod tests {
         env.set("NNTP_SERVER_0_HOST", "news.example.com")
             .set("NNTP_SERVER_0_STAT_MISSING", "3");
 
-        let server = parse_server_from_env(0, &env).unwrap();
+        let server = parse_server_from_env(0, &env).unwrap().unwrap();
         assert_eq!(server.stat_missing, 3);
     }
 
@@ -896,8 +961,8 @@ mod tests {
         env.set("NNTP_SERVER_0_HOST", "news.example.com")
             .set("NNTP_SERVER_0_STAT_MISSING", "not_a_number");
 
-        let server = parse_server_from_env(0, &env).unwrap();
-        assert_eq!(server.stat_missing, defaults::stat_missing());
+        let err = parse_server_from_env(0, &env).unwrap_err();
+        assert!(err.to_string().contains("NNTP_SERVER_0_STAT_MISSING"));
     }
 
     #[test]
@@ -1377,5 +1442,322 @@ backend_selection = "least-loaded"
         assert_eq!(config.servers.len(), 1);
         assert_eq!(config.servers[0].host.as_str(), "legacy.example.com");
         assert!(backup_path.is_dir());
+    }
+
+    mod property_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn ws_pad() -> impl Strategy<Value = String> {
+            prop::collection::vec(prop_oneof![Just(' '), Just('\t')], 0..=3)
+                .prop_map(|v| v.into_iter().collect())
+        }
+
+        fn bool_variant_strategy() -> impl Strategy<Value = (String, bool)> {
+            prop_oneof![
+                Just(("true", true)),
+                Just(("false", false)),
+                Just(("1", true)),
+                Just(("0", false)),
+                Just(("yes", true)),
+                Just(("no", false)),
+                Just(("on", true)),
+                Just(("off", false)),
+            ]
+            .prop_flat_map(|(lit, expected)| {
+                (any::<u64>(), ws_pad(), ws_pad(), Just(lit), Just(expected)).prop_map(
+                    |(mask, l, r, lit, expected)| {
+                        let cased: String = lit
+                            .char_indices()
+                            .map(|(i, c)| {
+                                if c.is_ascii_alphabetic() && ((mask >> i) & 1) == 1 {
+                                    c.to_ascii_uppercase()
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
+                        (format!("{l}{cased}{r}"), expected)
+                    },
+                )
+            })
+        }
+
+        fn invalid_non_empty_token() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just("abc".to_string()),
+                Just("-1".to_string()),
+                Just("maybe".to_string()),
+                Just("99999999999999999999999".to_string()),
+                "[a-zA-Z]{4,10}".prop_filter("not a valid boolean spelling", |s| {
+                    !matches!(s.to_ascii_lowercase().as_str(), "true" | "false")
+                }),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn prop_env_bool_spellings_and_whitespace_consistent(
+                (use_tls_str, use_tls_expected) in bool_variant_strategy(),
+                (verify_str, verify_expected) in bool_variant_strategy(),
+                pad_l in ws_pad(),
+                pad_r in ws_pad(),
+                port in 1u16..=65535,
+                max_conn in 1usize..=64,
+                tier in 0u8..=255,
+                stat_missing in 0u8..=255,
+            ) {
+                let mut env = MockEnv::new();
+                env.set("NNTP_SERVER_0_HOST", format!("{pad_l}news.example.com{pad_r}"))
+                    .set("NNTP_SERVER_0_PORT", format!("{pad_l}{port}{pad_r}"))
+                    .set("NNTP_SERVER_0_NAME", format!("{pad_l}Primary{pad_r}"))
+                    .set("NNTP_SERVER_0_MAX_CONNECTIONS", format!("{pad_l}{max_conn}{pad_r}"))
+                    .set("NNTP_SERVER_0_USE_TLS", use_tls_str)
+                    .set("NNTP_SERVER_0_TLS_VERIFY_CERT", verify_str)
+                    .set("NNTP_SERVER_0_TIER", format!("{pad_l}{tier}{pad_r}"))
+                    .set("NNTP_SERVER_0_STAT_MISSING", format!("{pad_l}{stat_missing}{pad_r}"));
+
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    load_config_from_env_provider(&env)
+                }));
+                prop_assert!(res.is_ok(), "env parsing must not panic");
+                let config = res.unwrap().expect("valid env config must parse");
+                let server = &config.servers[0];
+                prop_assert_eq!(server.host.as_str(), "news.example.com");
+                prop_assert_eq!(server.port.get(), port);
+                prop_assert_eq!(server.name.as_str(), "Primary");
+                prop_assert_eq!(server.max_connections.get(), max_conn);
+                prop_assert_eq!(server.use_tls, use_tls_expected);
+                prop_assert_eq!(server.tls_verify_cert, verify_expected);
+                prop_assert_eq!(server.tier, tier);
+                prop_assert_eq!(server.stat_missing, stat_missing);
+            }
+
+            #[test]
+            fn prop_env_empty_optional_values_keep_defaults(
+                empty_ws in ws_pad(),
+            ) {
+                let mut env = MockEnv::new();
+                env.set("NNTP_SERVER_0_HOST", "news.example.com")
+                    .set("NNTP_SERVER_0_PORT", empty_ws.clone())
+                    .set("NNTP_SERVER_0_NAME", empty_ws.clone())
+                    .set("NNTP_SERVER_0_MAX_CONNECTIONS", empty_ws.clone())
+                    .set("NNTP_SERVER_0_USE_TLS", empty_ws.clone())
+                    .set("NNTP_SERVER_0_TLS_VERIFY_CERT", empty_ws.clone())
+                    .set("NNTP_SERVER_0_CONNECTION_KEEPALIVE", empty_ws.clone())
+                    .set("NNTP_SERVER_0_HEALTH_CHECK_MAX_PER_CYCLE", empty_ws.clone())
+                    .set("NNTP_SERVER_0_HEALTH_CHECK_POOL_TIMEOUT", empty_ws.clone())
+                    .set("NNTP_SERVER_0_TIER", empty_ws.clone())
+                    .set("NNTP_SERVER_0_STAT_MISSING", empty_ws);
+
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    load_config_from_env_provider(&env)
+                }));
+                prop_assert!(res.is_ok(), "empty optional env values must not panic");
+                let config = res.unwrap().expect("empty optional env values should keep defaults");
+                let server = &config.servers[0];
+                prop_assert_eq!(server.port.get(), 119);
+                prop_assert_eq!(server.name.as_str(), "Server 0");
+                prop_assert_eq!(server.max_connections, defaults::max_connections());
+                prop_assert!(!server.use_tls);
+                prop_assert_eq!(server.tls_verify_cert, defaults::tls_verify_cert());
+                prop_assert_eq!(server.connection_keepalive, None);
+                prop_assert_eq!(server.health_check_max_per_cycle, defaults::health_check_max_per_cycle());
+                prop_assert_eq!(server.health_check_pool_timeout, defaults::health_check_pool_timeout());
+                prop_assert_eq!(server.tier, 0);
+                prop_assert_eq!(server.stat_missing, defaults::stat_missing());
+            }
+
+            #[test]
+            fn prop_env_invalid_non_empty_values_fail_without_panic_or_fallback(
+                field in prop_oneof![
+                    Just("PORT"),
+                    Just("MAX_CONNECTIONS"),
+                    Just("USE_TLS"),
+                    Just("TLS_VERIFY_CERT"),
+                    Just("CONNECTION_KEEPALIVE"),
+                    Just("HEALTH_CHECK_MAX_PER_CYCLE"),
+                    Just("HEALTH_CHECK_POOL_TIMEOUT"),
+                    Just("TIER"),
+                    Just("STAT_MISSING"),
+                ],
+                bad in invalid_non_empty_token(),
+                zero_bounds in any::<bool>(),
+            ) {
+                let bad_val = if zero_bounds && matches!(field, "PORT" | "MAX_CONNECTIONS") {
+                    "0".to_string()
+                } else {
+                    bad
+                };
+                let mut env = MockEnv::new();
+                env.set("NNTP_SERVER_0_HOST", "news.example.com")
+                    .set(format!("NNTP_SERVER_0_{field}"), bad_val.clone());
+
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    load_config_from_env_provider(&env)
+                }));
+                prop_assert!(res.is_ok(), "invalid NNTP_SERVER_0_{field}={bad_val:?} panicked");
+                prop_assert!(
+                    res.unwrap().is_err(),
+                    "invalid NNTP_SERVER_0_{field}={bad_val:?} must not silently fall back to defaults"
+                );
+            }
+
+            #[test]
+            fn prop_duplicate_server_names_fail_across_toml_env_and_overlay(
+                name in "[a-zA-Z0-9_-]{1,12}",
+                pad_l in ws_pad(),
+                pad_r in ws_pad(),
+            ) {
+                let dup_name = format!("{pad_l}{name}{pad_r}");
+
+                // 1. Env duplicate names
+                let mut env = MockEnv::new();
+                env.set("NNTP_SERVER_0_HOST", "news1.example.com")
+                    .set("NNTP_SERVER_0_NAME", name.clone())
+                    .set("NNTP_SERVER_1_HOST", "news2.example.com")
+                    .set("NNTP_SERVER_1_NAME", dup_name.clone());
+                let env_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    load_config_from_env_provider(&env)
+                }));
+                prop_assert!(env_res.is_ok(), "duplicate env server names must not panic");
+                let env_err = env_res.unwrap().unwrap_err();
+                prop_assert!(
+                    env_err.to_string().contains("Duplicate backend server name"),
+                    "expected duplicate server name error, got: {env_err:#}"
+                );
+
+                // 2. TOML duplicate names
+                let mut cfg_file = NamedTempFile::new().unwrap();
+                writeln!(
+                    cfg_file,
+                    "[[servers]]\nhost = \"a.example.com\"\nport = 119\nname = \"{name}\"\n\
+                     [[servers]]\nhost = \"b.example.com\"\nport = 119\nname = \"{dup_name}\""
+                )
+                .unwrap();
+                cfg_file.flush().unwrap();
+                let toml_err = load_config_with_env_provider(
+                    cfg_file.path().to_str().unwrap(),
+                    &MockEnv::new(),
+                )
+                .unwrap_err();
+                prop_assert!(
+                    toml_err.to_string().contains("Duplicate backend server name"),
+                    "expected duplicate server name error, got: {toml_err:#}"
+                );
+
+                // 3. Overlay duplicate server entries
+                let mut base_file = NamedTempFile::new().unwrap();
+                writeln!(
+                    base_file,
+                    "[[servers]]\nhost = \"a.example.com\"\nport = 119\nname = \"{name}\""
+                )
+                .unwrap();
+                base_file.flush().unwrap();
+                let mut overlay_file = NamedTempFile::new().unwrap();
+                writeln!(
+                    overlay_file,
+                    "[[servers]]\nname = \"{name}\"\nusername = \"u1\"\npassword = \"p1\"\n\
+                     [[servers]]\nname = \"{dup_name}\"\nusername = \"u2\"\npassword = \"p2\""
+                )
+                .unwrap();
+                overlay_file.flush().unwrap();
+                let mut overlay_env = MockEnv::new();
+                overlay_env.set(CREDENTIALS_FILE_ENV, overlay_file.path().to_str().unwrap());
+                let overlay_err = load_config_with_env_provider(
+                    base_file.path().to_str().unwrap(),
+                    &overlay_env,
+                )
+                .unwrap_err();
+                prop_assert!(
+                    overlay_err.to_string().contains("duplicate server name"),
+                    "expected duplicate overlay server name error, got: {overlay_err:#}"
+                );
+            }
+
+            #[test]
+            fn prop_overlay_credentials_redacted_in_debug(
+                username in "[A-Za-z0-9!#$%&*+?^_~-]{8,20}",
+                password in "[A-Za-z0-9!#$%&*+?^_~-]{8,20}",
+            ) {
+                prop_assume!(username != password);
+                prop_assume!(!username.to_ascii_lowercase().contains("redacted"));
+                prop_assume!(!password.to_ascii_lowercase().contains("redacted"));
+
+                let overlay = CredentialsOverlay {
+                    servers: vec![ServerCredentialsOverlay {
+                        name: "primary".to_string(),
+                        username: Some(username.clone()),
+                        password: Some(password.clone()),
+                    }],
+                    client_auth: ClientAuthCredentialsOverlay {
+                        users: vec![UserCredentials {
+                            username: username.clone(),
+                            password: password.clone(),
+                        }],
+                    },
+                };
+
+                let compact = format!("{overlay:?}");
+                let pretty = format!("{overlay:#?}");
+                for rendered in [compact, pretty] {
+                    prop_assert!(
+                        !rendered.contains(&username),
+                        "CredentialsOverlay leaked username: {rendered}"
+                    );
+                    prop_assert!(
+                        !rendered.contains(&password),
+                        "CredentialsOverlay leaked password: {rendered}"
+                    );
+                }
+
+                // Inline overlay with an invalid empty server name and same-line secret must
+                // fail ServerName validation without surfacing the TOML line / password.
+                let mut base_file = NamedTempFile::new().unwrap();
+                writeln!(
+                    base_file,
+                    "[[servers]]\nhost = \"a.example.com\"\nport = 119\nname = \"primary\""
+                )
+                .unwrap();
+                base_file.flush().unwrap();
+                let mut overlay_file = NamedTempFile::new().unwrap();
+                writeln!(
+                    overlay_file,
+                    "servers = [{{ name = \"   \", username = \"{username}\", password = \"{password}\" }}]"
+                )
+                .unwrap();
+                overlay_file.flush().unwrap();
+                let mut env = MockEnv::new();
+                env.set(CREDENTIALS_FILE_ENV, overlay_file.path().to_str().unwrap());
+                let err = load_config_with_env_provider(base_file.path().to_str().unwrap(), &env)
+                    .unwrap_err();
+                let rendered_err = format!("{err:#}");
+                prop_assert!(
+                    !rendered_err.contains(&password),
+                    "invalid overlay server name leaked inline password: {rendered_err}"
+                );
+            }
+        }
+
+        #[test]
+        fn env_max_connections_above_semaphore_limit_returns_error_without_panic() {
+            for raw in [
+                tokio::sync::Semaphore::MAX_PERMITS.to_string(),
+                usize::MAX.to_string(),
+            ] {
+                let mut env = MockEnv::new();
+                env.set("NNTP_SERVER_0_HOST", "news.example.com");
+                env.set("NNTP_SERVER_0_MAX_CONNECTIONS", raw);
+                let mut empty_file = NamedTempFile::new().unwrap();
+                writeln!(empty_file, "servers = []").unwrap();
+                empty_file.flush().unwrap();
+                let err = load_config_with_env_provider(empty_file.path().to_str().unwrap(), &env)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("maximum supported pool size"),
+                    "unexpected error for extreme max_connections: {err}"
+                );
+            }
+        }
     }
 }

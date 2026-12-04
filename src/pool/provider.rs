@@ -265,13 +265,13 @@ impl Builder {
             },
         )?;
 
-        Ok(DeadpoolConnectionProvider::from_manager_with_idle_timeout(
+        DeadpoolConnectionProvider::try_from_manager_with_idle_timeout(
             manager,
             name,
             self.max_size,
             self.stat_missing,
             self.backend_idle_timeout,
-        ))
+        )
     }
 }
 
@@ -460,11 +460,39 @@ impl DeadpoolConnectionProvider {
                 ..TcpManagerOptions::default()
             },
         )?;
-        Ok(Self::from_manager(
+        Self::try_from_manager(manager, name, max_size, StatMissingPolicy::Disabled)
+    }
+
+    /// Construct a provider from a pre-built `TcpManager`, rejecting pool sizes above Tokio's limit.
+    fn try_from_manager(
+        manager: TcpManager,
+        name: String,
+        max_size: usize,
+        stat_missing: StatMissingPolicy,
+    ) -> Result<Self> {
+        Self::try_from_manager_with_idle_timeout(
             manager,
             name,
             max_size,
-            StatMissingPolicy::Disabled,
+            stat_missing,
+            std::time::Duration::ZERO,
+        )
+    }
+
+    fn try_from_manager_with_idle_timeout(
+        manager: TcpManager,
+        name: String,
+        max_size: usize,
+        stat_missing: StatMissingPolicy,
+        backend_idle_timeout: std::time::Duration,
+    ) -> Result<Self> {
+        let pool = super::deadpool_connection::try_configured_pool(manager, max_size)?;
+        Ok(Self::with_pool(
+            pool,
+            name,
+            max_size,
+            stat_missing,
+            backend_idle_timeout,
         ))
     }
 
@@ -492,8 +520,17 @@ impl DeadpoolConnectionProvider {
         backend_idle_timeout: std::time::Duration,
     ) -> Self {
         let pool = super::deadpool_connection::configured_pool(manager, max_size);
-        let slot_tracker = Arc::clone(&pool.manager().slot_tracker);
+        Self::with_pool(pool, name, max_size, stat_missing, backend_idle_timeout)
+    }
 
+    fn with_pool(
+        pool: Pool,
+        name: String,
+        max_size: usize,
+        stat_missing: StatMissingPolicy,
+        backend_idle_timeout: std::time::Duration,
+    ) -> Self {
+        let slot_tracker = Arc::clone(&pool.manager().slot_tracker);
         Self {
             pool,
             name: Arc::from(name),
@@ -556,7 +593,7 @@ impl DeadpoolConnectionProvider {
             },
         )?;
         let max_size = server.max_connections.get();
-        let pool = super::deadpool_connection::configured_pool(manager, max_size);
+        let pool = super::deadpool_connection::try_configured_pool(manager, max_size)?;
         let slot_tracker = Arc::clone(&pool.manager().slot_tracker);
 
         let keepalive_interval = server.connection_keepalive;

@@ -1360,11 +1360,29 @@ impl ClientSession {
         backend_to_client_bytes: &mut BackendToClientBytes,
         request_count: usize,
     ) -> Result<(), SessionError> {
+        self.write_known_missing_responses_to_writer(
+            client_writer.get_mut(),
+            backend_to_client_bytes,
+            request_count,
+        )
+        .await
+    }
+
+    async fn write_known_missing_responses_to_writer<W>(
+        &self,
+        client_write: &mut W,
+        backend_to_client_bytes: &mut BackendToClientBytes,
+        request_count: usize,
+    ) -> Result<(), SessionError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         for _ in 0..request_count {
-            self.send_430_to_client(client_writer.get_mut(), backend_to_client_bytes)
+            self.send_430_to_client(client_write, backend_to_client_bytes)
                 .await?;
+            self.record_user_command();
         }
-        client_writer.get_mut().flush().await?;
+        client_write.flush().await?;
         Ok(())
     }
 
@@ -1414,13 +1432,13 @@ impl ClientSession {
         let routed = match routing {
             ArticleWindowRouting::AllKnownMissing { request_count } => {
                 backend_connection.complete_success();
+                Self::record_article_window_request_bytes(state, batch);
                 self.write_known_missing_responses_for_entire_window(
                     client_writer,
                     &mut state.backend_to_client_bytes,
                     request_count,
                 )
                 .await?;
-                Self::record_article_window_request_bytes(state, batch);
                 return Ok(ArticleWindowExecution::ForwardedAllResponses);
             }
             ArticleWindowRouting::SendUpstream(routed) => routed,
@@ -1588,14 +1606,13 @@ impl ClientSession {
                         &mut params.state.backend_to_client_bytes,
                     )
                     .await?;
+                    self.record_user_command();
                     has_unflushed_known_missing = true;
                     (1usize, false)
                 }
                 ArticleWindowRequest::SendUpstream { sent, .. } => {
                     if !*sent {
                         let request = params.batch.context(i).request();
-                        self.metrics.record_command(backend_id);
-                        self.record_user_command();
                         let write_result = {
                             let connection = conn.as_mut().expect("backend connection is live");
                             match request.write_wire_to(connection.stream_mut()).await {
@@ -1620,6 +1637,8 @@ impl ClientSession {
                                 )
                                 .await;
                         }
+                        self.metrics.record_command(backend_id);
+                        self.record_user_command();
                         if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
                             *sent = true;
                         }
@@ -2751,5 +2770,222 @@ mod tests {
             .find(|u| u.username == "alice")
             .expect("authenticated user stats present");
         assert_eq!(alice.total_commands.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn pipelined_known_missing_and_mixed_window_conserve_user_and_backend_commands() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if trimmed.eq_ignore_ascii_case("COMPRESS DEFLATE") {
+                                    let _ = write_half.write_all(b"500 Not supported\r\n").await;
+                                } else if trimmed.eq_ignore_ascii_case("MODE READER") {
+                                    let _ = write_half.write_all(b"200 Posting allowed\r\n").await;
+                                } else if trimmed.eq_ignore_ascii_case("QUIT") {
+                                    let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                } else {
+                                    let _ = write_half
+                                        .write_all(b"222 0 <hit@example.com> body\r\nbody\r\n.\r\n")
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut router = crate::router::BackendSelector::new();
+        let backend_id = router.add_backend(
+            crate::types::ServerName::try_new("primary").unwrap(),
+            make_provider(backend_port),
+            0,
+        );
+        let slot = router.availability_slot(backend_id).unwrap();
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_port = client_listener.local_addr().unwrap().port();
+        let mut session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:42000".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .with_router(Arc::new(router))
+        .with_routing_mode(crate::config::RoutingMode::PerCommand)
+        .build();
+        let metrics = session.metrics.clone();
+
+        for missing_id in ["<miss0@example.com>", "<miss1@example.com>"] {
+            session
+                .cache
+                .record_availability_missing(
+                    crate::types::MessageId::from_borrowed(missing_id).unwrap(),
+                    slot,
+                )
+                .await;
+        }
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", client_port))
+            .await
+            .unwrap();
+        let (server_stream, _) = client_listener.accept().await.unwrap();
+        let session_task =
+            tokio::spawn(async move { session.handle_per_command_routing(server_stream).await });
+
+        // Pipeline 1: AllKnownMissing (2 local 430s, 0 backend commands)
+        // Pipeline 2: Mixed [KnownMissing, SendUpstream] (1 local 430, 1 backend command)
+        let req_hit = b"BODY <hit@example.com>\r\n";
+        let resp_hit = b"222 0 <hit@example.com> body\r\nbody\r\n.\r\n";
+        client
+            .write_all(b"BODY <miss0@example.com>\r\nBODY <miss1@example.com>\r\n")
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(&mut client);
+        for _ in 0..2 {
+            let mut reply = Vec::new();
+            reader.read_until(b'\n', &mut reply).await.unwrap();
+            assert_eq!(reply, crate::protocol::NO_SUCH_ARTICLE);
+        }
+
+        reader
+            .get_mut()
+            .write_all(b"BODY <miss0@example.com>\r\nBODY <hit@example.com>\r\nQUIT\r\n")
+            .await
+            .unwrap();
+        let mut mixed_miss = Vec::new();
+        reader.read_until(b'\n', &mut mixed_miss).await.unwrap();
+        assert_eq!(mixed_miss, crate::protocol::NO_SUCH_ARTICLE);
+        let mut got_hit = vec![0u8; resp_hit.len()];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut got_hit)
+            .await
+            .unwrap();
+        assert_eq!(got_hit, resp_hit);
+        let mut quit_reply = Vec::new();
+        reader.read_until(b'\n', &mut quit_reply).await.unwrap();
+        assert_eq!(quit_reply, crate::protocol::CONNECTION_CLOSING);
+        drop(reader);
+        drop(client);
+
+        session_task.await.unwrap().unwrap();
+        backend_task.abort();
+
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].total_commands.get(), 1);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_sent.as_u64(),
+            req_hit.len() as u64
+        );
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            resp_hit.len() as u64
+        );
+        assert_eq!(snapshot.backend_stats[0].errors.get(), 0);
+
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        // 4 client article commands total (2 AllKnownMissing + 1 KnownMissing + 1 SendUpstream)
+        assert_eq!(anon.total_commands.get(), 4);
+    }
+
+    #[tokio::test]
+    async fn all_known_missing_window_write_failure_records_each_sent_reply() {
+        struct FailAfterBytesWriter {
+            allow_bytes: usize,
+            written: usize,
+        }
+
+        impl tokio::io::AsyncWrite for FailAfterBytesWriter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if self.written >= self.allow_bytes {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "client disconnected on second reply",
+                    )));
+                }
+                let take = (self.allow_bytes - self.written).min(buf.len());
+                self.written += take;
+                std::task::Poll::Ready(Ok(take))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let metrics = crate::metrics::MetricsCollector::new(1);
+        let client_addr: std::net::SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(client_addr),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            metrics.clone(),
+        )
+        .build();
+
+        let mut writer = FailAfterBytesWriter {
+            allow_bytes: crate::protocol::NO_SUCH_ARTICLE.len(),
+            written: 0,
+        };
+        let mut backend_to_client_bytes = super::BackendToClientBytes::zero();
+
+        let err = session
+            .write_known_missing_responses_to_writer(&mut writer, &mut backend_to_client_bytes, 2)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::session::SessionError::ClientDisconnect(_)
+        ));
+        assert_eq!(
+            backend_to_client_bytes.as_u64(),
+            crate::protocol::NO_SUCH_ARTICLE.len() as u64
+        );
+
+        let snapshot = metrics.snapshot(None);
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(
+            anon.total_commands.get(),
+            1,
+            "first 430 written before disconnect on second 430 must count 1 command"
+        );
     }
 }

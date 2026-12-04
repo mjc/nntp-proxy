@@ -163,6 +163,21 @@ pub mod pool {
     /// Default maximum connections per backend pool
     pub const DEFAULT_MAX_CONNECTIONS: usize = 10;
 
+    /// Upper bound on connections per backend pool so Deadpool's eager slot queue
+    /// preallocation and Tokio's semaphore permit ceiling cannot overflow or panic.
+    pub const MAX_POOL_SIZE: usize = 65_536;
+
+    /// Shared effective cap for per-backend pool capacity.
+    #[must_use]
+    pub const fn max_pool_connections_limit() -> usize {
+        let sem_limit = tokio::sync::Semaphore::MAX_PERMITS;
+        if MAX_POOL_SIZE < sem_limit {
+            MAX_POOL_SIZE
+        } else {
+            sem_limit
+        }
+    }
+
     /// Default minimum idle connections to maintain
     pub const DEFAULT_MIN_IDLE: usize = 2;
 

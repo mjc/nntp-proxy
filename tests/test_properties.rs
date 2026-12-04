@@ -716,3 +716,651 @@ proptest! {
         }
     }
 }
+
+// =============================================================================
+// 12. Command classification & AUTHINFO state transitions across whitespace and modes
+// =============================================================================
+
+fn ws_sep_strategy() -> impl Strategy<Value = String> {
+    prop::collection::vec(prop_oneof![Just(' '), Just('\t')], 1..=4)
+        .prop_map(|chars| chars.into_iter().collect())
+}
+
+fn opt_ws_strategy() -> impl Strategy<Value = String> {
+    prop::collection::vec(prop_oneof![Just(' '), Just('\t')], 0..=4)
+        .prop_map(|chars| chars.into_iter().collect())
+}
+
+fn mix_case(s: &str, mask: u64) -> String {
+    s.char_indices()
+        .map(|(i, c)| {
+            if c.is_ascii_alphabetic() {
+                let bit = (mask >> (i % 64)) & 1;
+                if bit == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn routing_mode_strategy() -> impl Strategy<Value = nntp_proxy::RoutingMode> {
+    prop_oneof![
+        Just(nntp_proxy::RoutingMode::PerCommand),
+        Just(nntp_proxy::RoutingMode::Hybrid),
+        Just(nntp_proxy::RoutingMode::Stateful),
+    ]
+}
+
+fn auth_access_strategy() -> impl Strategy<Value = nntp_proxy::command::AuthenticationAccess> {
+    prop_oneof![
+        Just(nntp_proxy::command::AuthenticationAccess::Required),
+        Just(nntp_proxy::command::AuthenticationAccess::Authenticated),
+        Just(nntp_proxy::command::AuthenticationAccess::Unrestricted),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn prop_whitespace_and_case_command_classification(
+        sep1 in ws_sep_strategy(),
+        sep2 in ws_sep_strategy(),
+        sep3 in ws_sep_strategy(),
+        trail in opt_ws_strategy(),
+        line_end in prop_oneof![Just("\r\n"), Just("\n"), Just("")],
+        case_mask in any::<u64>(),
+        mode in routing_mode_strategy(),
+        use_terminator in any::<bool>(),
+        over_arg in prop_oneof![Just(""), Just("1-10"), Just("<msg@example.com>")],
+        hdr_arg in prop_oneof![Just(""), Just("Subject"), Just("Subject 1-10")],
+    ) {
+        use nntp_proxy::command::{AuthenticationAccess, CommandHandler, CommandPlan};
+        use nntp_proxy::config::RoutingMode;
+        use nntp_proxy::protocol::RequestKind;
+
+        // 1. XFEATURE COMPRESS GZIP [TERMINATOR] must parse as Reject and route to Reject in every mode.
+        let mut xfeature_line = format!(
+            "{}{sep1}{}{sep2}{}",
+            mix_case("XFEATURE", case_mask),
+            mix_case("COMPRESS", case_mask.rotate_left(3)),
+            mix_case("GZIP", case_mask.rotate_left(7)),
+        );
+        if use_terminator {
+            xfeature_line.push_str(&sep3);
+            xfeature_line.push_str(&mix_case("TERMINATOR", case_mask.rotate_left(11)));
+        }
+        xfeature_line.push_str(&trail);
+        xfeature_line.push_str(line_end);
+
+        let xfeature_req = RequestContext::parse(xfeature_line.as_bytes())
+            .expect("XFEATURE COMPRESS GZIP line should parse");
+        prop_assert_eq!(
+            xfeature_req.route_class(),
+            RequestRouteClass::Reject,
+            "XFEATURE COMPRESS GZIP must have Reject route_class: {:?}",
+            xfeature_line
+        );
+        for access in [
+            AuthenticationAccess::Authenticated,
+            AuthenticationAccess::Unrestricted,
+        ] {
+            let plan = CommandHandler::classify_request(&xfeature_req, access, mode);
+            prop_assert!(
+                matches!(plan, CommandPlan::Reject(resp) if resp.status().as_u16() == 503),
+                "XFEATURE COMPRESS GZIP must route to 503 Reject in {mode:?}: got {plan:?}"
+            );
+        }
+
+        // Unrelated XFEATURE commands remain unknown stateful extensions.
+        let xfeature_other = format!(
+            "{}{sep1}{}{trail}{line_end}",
+            mix_case("XFEATURE", case_mask),
+            mix_case("TEST", case_mask.rotate_left(5)),
+        );
+        let other_req = RequestContext::parse(xfeature_other.as_bytes()).unwrap();
+        prop_assert_eq!(other_req.kind(), RequestKind::Unknown);
+        prop_assert_eq!(other_req.route_class(), RequestRouteClass::Stateful);
+
+        // 2. OVER and HDR with arbitrary separators, casing, and empty/missing arguments.
+        for (verb, arg, expected_kind) in [
+            ("OVER", over_arg, RequestKind::Over),
+            ("HDR", hdr_arg, RequestKind::Hdr),
+        ] {
+            let line = if arg.is_empty() {
+                format!("{}{trail}{line_end}", mix_case(verb, case_mask))
+            } else {
+                format!("{}{sep1}{arg}{trail}{line_end}", mix_case(verb, case_mask))
+            };
+            let req = RequestContext::parse(line.as_bytes()).unwrap();
+            prop_assert_eq!(req.kind(), expected_kind);
+            prop_assert_eq!(req.route_class(), RequestRouteClass::Stateful);
+
+            let plan = CommandHandler::classify_request(
+                &req,
+                AuthenticationAccess::Authenticated,
+                mode,
+            );
+            match mode {
+                RoutingMode::PerCommand => {
+                    prop_assert!(matches!(plan, CommandPlan::Reject(_)));
+                }
+                RoutingMode::Hybrid => {
+                    prop_assert!(matches!(plan, CommandPlan::SwitchToStateful(_)));
+                }
+                RoutingMode::Stateful => {
+                    // Stateful session handler forwards RequestRouteClass::Stateful directly.
+                    prop_assert_eq!(req.route_class(), RequestRouteClass::Stateful);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_authinfo_missing_username_maps_to_non_fatal_501_without_state_mutation(
+        sep in ws_sep_strategy(),
+        trail in opt_ws_strategy(),
+        line_end in prop_oneof![Just("\r\n"), Just("\n"), Just("")],
+        case_mask in any::<u64>(),
+        mode in routing_mode_strategy(),
+        access in auth_access_strategy(),
+        existing_user in "[a-zA-Z0-9._-]{1,16}",
+        prior_state_kind in 0u8..3,
+    ) {
+        use nntp_proxy::auth::AuthHandler;
+        use nntp_proxy::command::{AuthAction, CommandHandler, CommandPlan};
+        use nntp_proxy::session::{AuthReducerResult, ClientAuthEvent, ClientAuthState};
+        use nntp_proxy::types::Username;
+
+        let line = format!(
+            "{}{sep}{}{trail}{line_end}",
+            mix_case("AUTHINFO", case_mask),
+            mix_case("USER", case_mask.rotate_left(4)),
+        );
+        let req = RequestContext::parse(line.as_bytes()).unwrap();
+        let plan = CommandHandler::classify_request(&req, access, mode);
+        prop_assert!(
+            matches!(plan, CommandPlan::InterceptAuth(AuthAction::UnknownSubcommand)),
+            "AUTHINFO USER with no username must map to UnknownSubcommand (501), got {plan:?} for {line:?}"
+        );
+
+        let CommandPlan::InterceptAuth(auth_action) = plan else {
+            unreachable!();
+        };
+        let auth_handler = AuthHandler::new(Some(existing_user.clone()), Some("secret".to_string())).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut out = Vec::new();
+        let (written, auth_ok) = runtime
+            .block_on(auth_handler.handle_auth_command(auth_action, &mut out, Some(&existing_user)))
+            .unwrap();
+        prop_assert!(!auth_ok);
+        prop_assert_eq!(written, out.len());
+        prop_assert_eq!(StatusCode::parse(&out).map(|s| s.as_u16()), Some(501));
+
+        let uname = Username::try_new(existing_user).unwrap();
+        let initial_state = match prior_state_kind {
+            0 => ClientAuthState::anonymous(),
+            1 => ClientAuthState::AwaitingPassword(uname),
+            _ => ClientAuthState::Authenticated(uname),
+        };
+        let (next_state, result) = initial_state.clone().reduce(ClientAuthEvent::Unknown, true);
+        prop_assert_eq!(next_state, initial_state);
+        match prior_state_kind {
+            2 => prop_assert_eq!(result, AuthReducerResult::AlreadyAuthenticated),
+            _ => prop_assert_eq!(result, AuthReducerResult::Unknown),
+        }
+    }
+
+    #[test]
+    fn prop_authinfo_valid_user_preserves_username_across_separators_and_case(
+        sep1 in ws_sep_strategy(),
+        sep2 in ws_sep_strategy(),
+        trail in opt_ws_strategy(),
+        case_mask in any::<u64>(),
+        username in "[a-zA-Z0-9._@-]{1,20}",
+        mode in routing_mode_strategy(),
+        access in auth_access_strategy(),
+    ) {
+        use nntp_proxy::command::{AuthAction, CommandHandler, CommandPlan};
+        use nntp_proxy::session::{AuthReducerResult, ClientAuthEvent, ClientAuthState};
+        use nntp_proxy::types::Username;
+
+        let line = format!(
+            "{}{sep1}{}{sep2}{username}{trail}\r\n",
+            mix_case("AUTHINFO", case_mask),
+            mix_case("USER", case_mask.rotate_left(2)),
+        );
+        let req = RequestContext::parse(line.as_bytes()).unwrap();
+        let plan = CommandHandler::classify_request(&req, access, mode);
+        prop_assert!(
+            matches!(plan, CommandPlan::InterceptAuth(AuthAction::RequestPassword(u)) if u == username),
+            "expected RequestPassword({username:?}), got {plan:?} for {line:?}"
+        );
+
+        let typed_user = Username::try_new(username.clone()).unwrap();
+        let (next, res) = ClientAuthState::anonymous().reduce(ClientAuthEvent::User(typed_user), false);
+        prop_assert_eq!(res, AuthReducerResult::PasswordRequired);
+        prop_assert_eq!(next.username(), Some(username.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_modes() {
+    use nntp_proxy::NntpProxy;
+    use nntp_proxy::config::{ClientAuth, Config, RoutingMode, Server, UserCredentials};
+    use nntp_proxy::protocol::{RequestKind, StatusCode};
+    use nntp_proxy::session::TestResponseReader;
+    use nntp_proxy::types::Port;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn assert_status(reply: &str, expected: u16, context: &str) {
+        let code = StatusCode::parse(reply.as_bytes())
+            .unwrap_or_else(|| panic!("invalid status line in {context}: {reply:?}"))
+            .as_u16();
+        assert_eq!(code, expected, "{context}: got {reply:?}");
+    }
+
+    for mode in [
+        RoutingMode::PerCommand,
+        RoutingMode::Hybrid,
+        RoutingMode::Stateful,
+    ] {
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = backend_listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    if w.write_all(b"200 Backend Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let upper = line.trim().to_ascii_uppercase();
+                                assert!(
+                                    !upper.starts_with("XFEATURE COMPRESS"),
+                                    "XFEATURE COMPRESS must never reach backend: {line:?}"
+                                );
+                                let reply: &[u8] = if upper == "COMPRESS DEFLATE" {
+                                    b"500 Compression not supported\r\n"
+                                } else if upper.starts_with("MODE READER") {
+                                    b"200 Reader mode ready\r\n"
+                                } else if upper.starts_with("GROUP") {
+                                    b"211 1 1 1 alt.test\r\n"
+                                } else if upper.starts_with("OVER") {
+                                    b"224 Overview follows\r\n.\r\n"
+                                } else if upper.starts_with("HDR") {
+                                    b"225 Headers follow\r\n.\r\n"
+                                } else if upper.starts_with("LIST") {
+                                    b"215 List follows\r\n.\r\n"
+                                } else if upper.starts_with("QUIT") {
+                                    b"205 Goodbye\r\n"
+                                } else {
+                                    b"200 OK\r\n"
+                                };
+                                if w.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                                if upper.starts_with("QUIT") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let server = Server::builder("127.0.0.1", Port::try_new(backend_port).unwrap())
+            .name("test-backend")
+            .build()
+            .unwrap();
+        let config = Config {
+            servers: vec![server],
+            client_auth: ClientAuth {
+                greeting: None,
+                users: vec![UserCredentials {
+                    username: "alice".to_string(),
+                    password: "wonderland".to_string(),
+                }],
+            },
+            ..Default::default()
+        };
+        let proxy = std::sync::Arc::new(NntpProxy::new(config, mode).await.unwrap());
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn({
+            let proxy = std::sync::Arc::clone(&proxy);
+            async move {
+                let (stream, addr) = proxy_listener.accept().await.unwrap();
+                match mode {
+                    RoutingMode::Stateful => {
+                        let _ = proxy.handle_client(stream, addr.into()).await;
+                    }
+                    RoutingMode::PerCommand | RoutingMode::Hybrid => {
+                        let _ = proxy
+                            .handle_client_per_command_routing(stream, addr.into())
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let (mut cr, mut cw) = client.into_split();
+        let mut reader = TestResponseReader::new();
+        let greeting = reader
+            .read_response(&mut cr, RequestKind::Date)
+            .await
+            .unwrap();
+        let greeting_code = StatusCode::parse(greeting.as_bytes()).unwrap().as_u16();
+        assert!(
+            matches!(greeting_code, 200 | 201),
+            "unexpected greeting: {greeting:?}"
+        );
+
+        // AUTHINFO USER with no username returns 501 and keeps session alive and unauthenticated.
+        cw.write_all(b"AUTHINFO\tUSER  \r\n").await.unwrap();
+        let err_501 = reader
+            .read_response(&mut cr, RequestKind::AuthInfo)
+            .await
+            .unwrap();
+        assert_status(
+            &err_501,
+            501,
+            &format!("missing AUTHINFO USER arg in {mode:?}"),
+        );
+
+        // Auth state was not mutated: commands still require auth.
+        cw.write_all(b"LIST\r\n").await.unwrap();
+        let err_480 = reader
+            .read_response(&mut cr, RequestKind::List)
+            .await
+            .unwrap();
+        assert_status(&err_480, 480, &format!("unauthenticated LIST in {mode:?}"));
+
+        // Capabilities before auth includes AUTHINFO USER PASS, excludes unsupported transport/posting.
+        cw.write_all(b"CAPABILITIES\r\n").await.unwrap();
+        let caps_before = reader
+            .read_response(&mut cr, RequestKind::Capabilities)
+            .await
+            .unwrap();
+        assert!(caps_before.contains("AUTHINFO USER PASS\r\n"));
+        assert!(!caps_before.contains("COMPRESS"));
+        assert!(!caps_before.contains("STARTTLS"));
+        assert!(!caps_before.contains("POST"));
+        assert!(!caps_before.contains("IHAVE"));
+
+        // Complete valid authentication on the same session.
+        cw.write_all(b"AUTHINFO USER alice\r\n").await.unwrap();
+        let auth_381 = reader
+            .read_response(&mut cr, RequestKind::AuthInfo)
+            .await
+            .unwrap();
+        assert_status(&auth_381, 381, "AUTHINFO USER alice");
+        cw.write_all(b"AUTHINFO PASS wonderland\r\n").await.unwrap();
+        let auth_281 = reader
+            .read_response(&mut cr, RequestKind::AuthInfo)
+            .await
+            .unwrap();
+        assert_status(&auth_281, 281, "AUTHINFO PASS wonderland");
+
+        // Capabilities after auth omits AUTHINFO.
+        cw.write_all(b"CAPABILITIES\r\n").await.unwrap();
+        let caps_after = reader
+            .read_response(&mut cr, RequestKind::Capabilities)
+            .await
+            .unwrap();
+        assert!(!caps_after.contains("AUTHINFO"));
+
+        // XFEATURE COMPRESS GZIP [TERMINATOR] is rejected with 503 in every mode.
+        cw.write_all(b"XFEATURE\tCOMPRESS  GZIP TERMINATOR\r\n")
+            .await
+            .unwrap();
+        let xfeature_reply = reader
+            .read_response(&mut cr, RequestKind::Unknown)
+            .await
+            .unwrap();
+        assert_status(
+            &xfeature_reply,
+            503,
+            &format!("XFEATURE COMPRESS GZIP in {mode:?}"),
+        );
+
+        // Advertised OVER/HDR/READER extensions match mode acceptance in Hybrid and Stateful.
+        match mode {
+            RoutingMode::PerCommand => {
+                cw.write_all(b"OVER 1-2\r\n").await.unwrap();
+                let over_503 = reader
+                    .read_response(&mut cr, RequestKind::Over)
+                    .await
+                    .unwrap();
+                assert_status(&over_503, 503, "PerCommand OVER");
+                cw.write_all(b"HDR Subject 1-2\r\n").await.unwrap();
+                let hdr_503 = reader
+                    .read_response(&mut cr, RequestKind::Hdr)
+                    .await
+                    .unwrap();
+                assert_status(&hdr_503, 503, "PerCommand HDR");
+            }
+            RoutingMode::Hybrid | RoutingMode::Stateful => {
+                assert!(caps_after.contains("READER\r\n"));
+                assert!(caps_after.contains("OVER\r\n"));
+                assert!(caps_after.contains("HDR\r\n"));
+                cw.write_all(b"GROUP alt.test\r\n").await.unwrap();
+                let group_211 = reader
+                    .read_response(&mut cr, RequestKind::Group)
+                    .await
+                    .unwrap();
+                assert_status(&group_211, 211, "GROUP alt.test");
+                cw.write_all(b"OVER\r\n").await.unwrap();
+                let over_224 = reader
+                    .read_response(&mut cr, RequestKind::Over)
+                    .await
+                    .unwrap();
+                assert_status(&over_224, 224, "OVER");
+                cw.write_all(b"HDR Subject 1-2\r\n").await.unwrap();
+                let hdr_225 = reader
+                    .read_response(&mut cr, RequestKind::Hdr)
+                    .await
+                    .unwrap();
+                assert_status(&hdr_225, 225, "HDR");
+            }
+        }
+
+        cw.write_all(b"QUIT\r\n").await.unwrap();
+        let quit_205 = reader
+            .read_response(&mut cr, RequestKind::Quit)
+            .await
+            .unwrap();
+        assert_status(&quit_205, 205, "QUIT");
+        let mut eof = [0u8; 1];
+        assert_eq!(cr.read(&mut eof).await.unwrap(), 0);
+        drop(cw);
+        drop(cr);
+        proxy_task.await.unwrap();
+        backend_task.abort();
+    }
+}
+
+// =============================================================================
+// 13. Credential redaction in Debug output
+// =============================================================================
+
+fn secret_token_strategy() -> impl Strategy<Value = String> {
+    proptest::string::string_regex("[A-Za-z0-9!#$%&*+?^_~-]{8,20}")
+        .unwrap()
+        .prop_filter("avoid matching fixed struct/field/redaction tokens", |s| {
+            let lower = s.to_ascii_lowercase();
+            ![
+                "redacted",
+                "username",
+                "password",
+                "credentials",
+                "authenticated",
+                "awaiting",
+                "deadpool",
+                "manager",
+                "provider",
+                "compress",
+                "localhost",
+                "example",
+                "backend",
+                "routing",
+                "cache",
+                "health",
+                "pipeline",
+                "keepalive",
+                "replacement",
+                "default",
+                "anonymous",
+                "upstream",
+                "proxy",
+            ]
+            .iter()
+            .any(|tok| lower.contains(tok) || tok.contains(&lower))
+        })
+}
+
+fn assert_redacted_debug(
+    value: &impl std::fmt::Debug,
+    label: &str,
+    username: &str,
+    password: &str,
+) {
+    let compact = format!("{value:?}");
+    let pretty = format!("{value:#?}");
+    for (mode, rendered) in [("compact", &compact), ("pretty", &pretty)] {
+        assert!(
+            !rendered.contains(username),
+            "{label} ({mode} Debug) leaked raw username {username:?}: {rendered}"
+        );
+        assert!(
+            !rendered.contains(password),
+            "{label} ({mode} Debug) leaked raw password {password:?}: {rendered}"
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn prop_debug_redacts_credentials_across_all_types(
+        username in secret_token_strategy(),
+        password in secret_token_strategy(),
+    ) {
+        use nntp_proxy::command::{AuthAction, AuthenticationAccess, CommandHandler};
+        use nntp_proxy::config::{ClientAuth, Config, RoutingMode, Server, UserCredentials};
+        use nntp_proxy::pool::DeadpoolConnectionProvider;
+        use nntp_proxy::session::{AuthState, ClientAuthEvent, ClientAuthState};
+        use nntp_proxy::types::{Password, Port, Username};
+
+        prop_assume!(username != password);
+
+        let typed_user = Username::try_new(username.as_str()).unwrap();
+        let typed_pass = Password::try_new(password.as_str()).unwrap();
+        assert_redacted_debug(&typed_user, "Username", &username, &password);
+        assert_redacted_debug(&typed_pass, "Password", &username, &password);
+
+        let user_creds = UserCredentials {
+            username: username.clone(),
+            password: password.clone(),
+        };
+        assert_redacted_debug(&user_creds, "UserCredentials", &username, &password);
+
+        let client_auth = ClientAuth {
+            greeting: Some("200 proxy".to_string()),
+            users: vec![user_creds],
+        };
+        assert_redacted_debug(&client_auth, "ClientAuth", &username, &password);
+
+        let server = Server::builder("127.0.0.1", Port::try_new(119).unwrap())
+            .name("upstream")
+            .username(username.clone())
+            .password(password.clone())
+            .build()
+            .unwrap();
+        assert_redacted_debug(&server, "Server", &username, &password);
+
+        let config = Config {
+            servers: vec![server],
+            client_auth,
+            ..Default::default()
+        };
+        assert_redacted_debug(&config, "Config", &username, &password);
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .name("upstream")
+            .username(username.clone())
+            .password(password.clone())
+            .build()
+            .unwrap();
+        assert_redacted_debug(&provider, "DeadpoolConnectionProvider", &username, &password);
+
+        let user_line = format!("AUTHINFO USER {username}\r\n");
+        let user_ctx = RequestContext::parse(user_line.as_bytes()).unwrap();
+        assert_redacted_debug(&user_ctx, "RequestContext(User)", &username, &password);
+        let user_plan = CommandHandler::classify_request(
+            &user_ctx,
+            AuthenticationAccess::from_auth_enabled(true),
+            RoutingMode::PerCommand,
+        );
+        let user_action = AuthAction::RequestPassword(&username);
+        assert_redacted_debug(&user_plan, "CommandPlan(User)", &username, &password);
+        assert_redacted_debug(&user_action, "AuthAction::RequestPassword", &username, &password);
+
+        let pass_line = format!("AUTHINFO PASS {password}\r\n");
+        let pass_ctx = RequestContext::parse(pass_line.as_bytes()).unwrap();
+        assert_redacted_debug(&pass_ctx, "RequestContext(Pass)", &username, &password);
+        let pass_ctx_dbg = format!("{pass_ctx:?}");
+        let pass_ctx_pretty = format!("{pass_ctx:#?}");
+        let pass_bytes_dbg = format!("{:?}", password.as_bytes());
+        prop_assert!(
+            !pass_ctx_dbg.contains(&pass_bytes_dbg) && !pass_ctx_pretty.contains(&pass_bytes_dbg),
+            "RequestContext(Pass) leaked raw password byte slice"
+        );
+        let pass_plan = CommandHandler::classify_request(
+            &pass_ctx,
+            AuthenticationAccess::from_auth_enabled(true),
+            RoutingMode::PerCommand,
+        );
+        let pass_action = AuthAction::ValidateAndRespond { password: &password };
+        assert_redacted_debug(&pass_plan, "CommandPlan(Pass)", &username, &password);
+        assert_redacted_debug(&pass_action, "AuthAction::ValidateAndRespond", &username, &password);
+
+        let event_user = ClientAuthEvent::User(typed_user.clone());
+        let event_pass = ClientAuthEvent::Password {
+            bytes: password.as_bytes().to_vec(),
+        };
+        assert_redacted_debug(&event_user, "ClientAuthEvent::User", &username, &password);
+        assert_redacted_debug(&event_pass, "ClientAuthEvent::Password", &username, &password);
+
+        // Also ensure password bytes aren't printed verbatim as a decimal array
+        let pass_bytes_dbg = format!("{:?}", password.as_bytes());
+        let event_pass_compact = format!("{event_pass:?}");
+        let event_pass_pretty = format!("{event_pass:#?}");
+        prop_assert!(
+            !event_pass_compact.contains(&pass_bytes_dbg) && !event_pass_pretty.contains(&pass_bytes_dbg),
+            "ClientAuthEvent::Password leaked raw password byte slice"
+        );
+
+        let awaiting = ClientAuthState::AwaitingPassword(typed_user.clone());
+        let authed = ClientAuthState::Authenticated(typed_user);
+        let decision = ClientAuthState::anonymous().decide(event_user, false);
+        assert_redacted_debug(&awaiting, "ClientAuthState::AwaitingPassword", &username, &password);
+        assert_redacted_debug(&authed, "ClientAuthState::Authenticated", &username, &password);
+        assert_redacted_debug(&decision, "AuthDecision", &username, &password);
+
+        let auth_state = AuthState::new();
+        let _ = auth_state.mark_authenticated(username.as_str());
+        assert_redacted_debug(&auth_state, "AuthState", &username, &password);
+    }
+}

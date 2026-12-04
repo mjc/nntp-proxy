@@ -725,7 +725,14 @@ impl Drop for PooledConnection {
 /// Deadpool reports those deadlines as distinct timeout kinds. Callers can tell
 /// a full pool from a setup timeout instead of treating every failure as an
 /// empty pool.
-pub(crate) fn configured_pool(mut manager: TcpManager, max_size: usize) -> Pool {
+pub(crate) fn try_configured_pool(
+    mut manager: TcpManager,
+    max_size: usize,
+) -> anyhow::Result<Pool> {
+    let max_limit = crate::constants::pool::max_pool_connections_limit();
+    if max_size > max_limit {
+        anyhow::bail!("pool max_size {max_size} exceeds maximum supported pool size ({max_limit})");
+    }
     manager.slot_tracker = Arc::new(PoolSlotTracker::new(max_size));
     let limit = crate::constants::timeout::CONNECTION;
     Pool::builder(manager)
@@ -737,7 +744,11 @@ pub(crate) fn configured_pool(mut manager: TcpManager, max_size: usize) -> Pool 
         })
         .runtime(deadpool::Runtime::Tokio1)
         .build()
-        .expect("Failed to create connection pool")
+        .map_err(|e| anyhow::anyhow!("Failed to create connection pool: {e}"))
+}
+
+pub(crate) fn configured_pool(manager: TcpManager, max_size: usize) -> Pool {
+    try_configured_pool(manager, max_size).expect("Failed to create connection pool")
 }
 
 /// Shared DNS resolver. The hosts-file fallback is tried against
@@ -936,7 +947,7 @@ pub struct TcpManagerOptions {
 impl std::fmt::Debug for TcpManagerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TcpManagerOptions")
-            .field("username", &self.username)
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
             .field("password", &self.password.as_ref().map(|_| "[redacted]"))
             .field("tls_config", &self.tls_config)
             .field("recv_buffer_size", &self.recv_buffer_size)
@@ -990,10 +1001,10 @@ impl std::fmt::Debug for TcpManager {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("name", &self.name)
-            .field("username", &self.username)
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
             .field("password", &self.password.as_ref().map(|_| "[redacted]"))
             .field("tls_policy", &self.tls_policy)
-            .field("tls_manager", &self.tls_manager)
+            .field("tls_manager", &self.tls_manager.is_some())
             .field("recv_buffer_size", &self.recv_buffer_size)
             .field("send_buffer_size", &self.send_buffer_size)
             .field("compression", &self.compression)

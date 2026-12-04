@@ -1108,6 +1108,34 @@ pub(crate) async fn wait_for_watch_true(rx: &mut tokio::sync::watch::Receiver<bo
     }
 }
 
+pub(crate) trait TcpAcceptSource: Send + Sync {
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<
+        Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>,
+    > + Send;
+}
+
+impl TcpAcceptSource for tokio::net::TcpListener {
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<
+        Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>,
+    > + Send {
+        Self::accept(self)
+    }
+}
+
+impl<T: TcpAcceptSource + ?Sized> TcpAcceptSource for std::sync::Arc<T> {
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<
+        Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>,
+    > + Send {
+        (**self).accept()
+    }
+}
+
 pub(crate) enum ConnectionIngress {
     Listener {
         listener: tokio::net::TcpListener,
@@ -1116,6 +1144,11 @@ pub(crate) enum ConnectionIngress {
     Dispatched(tokio::sync::mpsc::UnboundedReceiver<sharded::DispatchedConnection>),
     #[cfg(test)]
     Test(tokio::sync::mpsc::UnboundedReceiver<Result<Option<IngressConnection>>>),
+    #[cfg(test)]
+    ScriptedListener {
+        listener: std::sync::Arc<tests::ScriptedTcpListener>,
+        accept_monitor: crate::network::AcceptErrorMonitor,
+    },
 }
 
 type IngressConnection = (
@@ -1127,7 +1160,21 @@ type IngressConnection = (
 enum IngressStep {
     Connection(IngressConnection),
     Closed,
+    TransientError,
     AcceptBackoff(std::time::Duration),
+}
+
+async fn accept_listener_step<L: TcpAcceptSource>(
+    listener: &L,
+    accept_monitor: &mut crate::network::AcceptErrorMonitor,
+) -> IngressStep {
+    match listener.accept().await {
+        Ok((stream, addr)) => IngressStep::Connection((stream, addr, None)),
+        Err(err) => match accept_monitor.on_error("client listener", &err) {
+            Some(delay) => IngressStep::AcceptBackoff(delay),
+            None => IngressStep::TransientError,
+        },
+    }
 }
 
 impl ConnectionIngress {
@@ -1136,18 +1183,12 @@ impl ConnectionIngress {
             Self::Listener {
                 listener,
                 accept_monitor,
-            } => loop {
-                match listener.accept().await {
-                    Ok((stream, addr)) => {
-                        return Ok(IngressStep::Connection((stream, addr, None)));
-                    }
-                    Err(err) => {
-                        if let Some(delay) = accept_monitor.on_error("client listener", &err) {
-                            return Ok(IngressStep::AcceptBackoff(delay));
-                        }
-                    }
-                }
-            },
+            } => Ok(accept_listener_step(listener, accept_monitor).await),
+            #[cfg(test)]
+            Self::ScriptedListener {
+                listener,
+                accept_monitor,
+            } => Ok(accept_listener_step(&**listener, accept_monitor).await),
             Self::Dispatched(rx) => {
                 while let Some(dispatched) = rx.recv().await {
                     match tokio::net::TcpStream::from_std(dispatched.stream) {
@@ -1242,6 +1283,7 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
             accept_result = ingress.next(), if accept_backoff.is_none() => {
                 let (stream, addr, guard) = match accept_result {
                     Ok(IngressStep::Connection(conn)) => conn,
+                    Ok(IngressStep::TransientError) => continue,
                     Ok(IngressStep::AcceptBackoff(delay)) => {
                         accept_backoff = Some(Box::pin(tokio::time::sleep(delay)));
                         continue;
@@ -1554,7 +1596,7 @@ pub fn spawn_idle_connection_clearer(proxy: &std::sync::Arc<crate::NntpProxy>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::Port;
 
@@ -2319,5 +2361,296 @@ mod tests {
             .expect("configured path should be used");
 
         assert_eq!(result, cache.availability_index_path.unwrap());
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) enum ScriptedAcceptOutcome {
+        Stream,
+        Transient(std::io::ErrorKind),
+        ResourceEmfile,
+        ResourceEnfile,
+        TriggerShutdownThenTransient { burst_after: usize },
+    }
+
+    impl ScriptedAcceptOutcome {
+        fn is_resource_error(&self) -> bool {
+            matches!(self, Self::ResourceEmfile | Self::ResourceEnfile)
+        }
+
+        fn into_io_error(self) -> std::io::Error {
+            match self {
+                Self::Transient(kind) => std::io::Error::new(kind, "scripted transient error"),
+                Self::ResourceEmfile => {
+                    #[cfg(unix)]
+                    {
+                        std::io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error())
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::io::Error::new(
+                            std::io::ErrorKind::OutOfMemory,
+                            "scripted EMFILE resource exhaustion",
+                        )
+                    }
+                }
+                Self::ResourceEnfile => {
+                    #[cfg(unix)]
+                    {
+                        std::io::Error::from_raw_os_error(rustix::io::Errno::NFILE.raw_os_error())
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::io::Error::new(
+                            std::io::ErrorKind::OutOfMemory,
+                            "scripted ENFILE resource exhaustion",
+                        )
+                    }
+                }
+                Self::TriggerShutdownThenTransient { .. } => {
+                    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "shutdown burst")
+                }
+                Self::Stream => unreachable!("stream outcome has no io error"),
+            }
+        }
+    }
+
+    pub(crate) struct ScriptedTcpListener {
+        events: std::sync::Mutex<std::collections::VecDeque<ScriptedAcceptOutcome>>,
+        preconnected: std::sync::Mutex<
+            std::collections::VecDeque<(tokio::net::TcpStream, std::net::SocketAddr)>,
+        >,
+        shutdown: Option<Box<dyn Fn() + Send + Sync>>,
+        polls: std::sync::Mutex<Vec<tokio::time::Instant>>,
+        _accepted_clients: Vec<tokio::net::TcpStream>,
+        shutdown_at_poll: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedTcpListener {
+        pub(crate) async fn new(
+            events: impl IntoIterator<Item = ScriptedAcceptOutcome>,
+            shutdown: Option<Box<dyn Fn() + Send + Sync>>,
+        ) -> Self {
+            let events: std::collections::VecDeque<_> = events.into_iter().collect();
+            let stream_count = events
+                .iter()
+                .filter(|event| matches!(event, ScriptedAcceptOutcome::Stream))
+                .count();
+            let helper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let helper_addr = helper.local_addr().unwrap();
+            let mut preconnected = std::collections::VecDeque::with_capacity(stream_count);
+            let mut accepted_clients = Vec::with_capacity(stream_count);
+            for _ in 0..stream_count {
+                let (client, accepted) =
+                    tokio::join!(tokio::net::TcpStream::connect(helper_addr), helper.accept(),);
+                accepted_clients.push(client.unwrap());
+                preconnected.push_back(accepted.unwrap());
+            }
+            Self {
+                events: std::sync::Mutex::new(events),
+                preconnected: std::sync::Mutex::new(preconnected),
+                shutdown,
+                polls: std::sync::Mutex::new(Vec::new()),
+                _accepted_clients: accepted_clients,
+                shutdown_at_poll: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            }
+        }
+
+        pub(crate) fn poll_timestamps(&self) -> Vec<tokio::time::Instant> {
+            self.polls.lock().unwrap().clone()
+        }
+
+        pub(crate) fn shutdown_trigger_index(&self) -> usize {
+            self.shutdown_at_poll
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    impl TcpAcceptSource for ScriptedTcpListener {
+        async fn accept(&self) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+            let next = {
+                let mut guard = self.events.lock().unwrap();
+                guard.pop_front()
+            };
+            let Some(event) = next else {
+                return std::future::pending().await;
+            };
+            let poll_idx = {
+                let mut polls = self.polls.lock().unwrap();
+                polls.push(tokio::time::Instant::now());
+                polls.len() - 1
+            };
+            match event {
+                ScriptedAcceptOutcome::Stream => Ok(self
+                    .preconnected
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("preconnected stream for every ScriptedAcceptOutcome::Stream")),
+                ScriptedAcceptOutcome::TriggerShutdownThenTransient { burst_after } => {
+                    let _ = self.shutdown_at_poll.compare_exchange(
+                        usize::MAX,
+                        poll_idx,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    );
+                    if let Some(cb) = &self.shutdown {
+                        cb();
+                    }
+                    let mut guard = self.events.lock().unwrap();
+                    for _ in 0..burst_after {
+                        guard.push_front(ScriptedAcceptOutcome::Transient(
+                            std::io::ErrorKind::ConnectionAborted,
+                        ));
+                    }
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "scripted transient with shutdown",
+                    ))
+                }
+                err_event => Err(err_event.into_io_error()),
+            }
+        }
+    }
+
+    pub(crate) fn accept_event_strategy() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        proptest::collection::vec(0u8..9, 1..16)
+    }
+
+    pub(crate) fn decode_accept_events(tags: &[u8]) -> Vec<ScriptedAcceptOutcome> {
+        tags.iter()
+            .map(|tag| match tag % 9 {
+                0 => ScriptedAcceptOutcome::Stream,
+                1 => ScriptedAcceptOutcome::Transient(std::io::ErrorKind::ConnectionAborted),
+                2 => ScriptedAcceptOutcome::Transient(std::io::ErrorKind::ConnectionReset),
+                3 => ScriptedAcceptOutcome::Transient(std::io::ErrorKind::ConnectionRefused),
+                4 => ScriptedAcceptOutcome::Transient(std::io::ErrorKind::Interrupted),
+                5 => ScriptedAcceptOutcome::Transient(std::io::ErrorKind::WouldBlock),
+                6 => ScriptedAcceptOutcome::Transient(std::io::ErrorKind::TimedOut),
+                7 => ScriptedAcceptOutcome::ResourceEmfile,
+                _ => ScriptedAcceptOutcome::ResourceEnfile,
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        #[test]
+        fn ingress_accept_loop_handles_transient_backoff_and_shutdown(
+            tags in accept_event_strategy(),
+            shutdown_during_backoff in proptest::bool::ANY,
+            burst_on_shutdown in proptest::bool::ANY,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                use std::sync::Arc;
+
+                let proxy = Arc::new(
+                    crate::NntpProxy::new_sync(
+                        crate::create_default_config(),
+                        crate::RoutingMode::PerCommand,
+                    )
+                    .unwrap(),
+                );
+                let mut events = decode_accept_events(&tags);
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+                if shutdown_during_backoff {
+                    events.push(ScriptedAcceptOutcome::ResourceEmfile);
+                    events.push(ScriptedAcceptOutcome::Stream);
+                } else if burst_on_shutdown {
+                    let trigger = events.len().min(3);
+                    events.insert(
+                        trigger,
+                        ScriptedAcceptOutcome::TriggerShutdownThenTransient { burst_after: 5 },
+                    );
+                }
+
+                let tx_for_cb = shutdown_tx.clone();
+                let listener = Arc::new(
+                    ScriptedTcpListener::new(
+                        events.clone(),
+                        Some(Box::new(move || {
+                            let _ = tx_for_cb.send(true);
+                        })),
+                    )
+                    .await,
+                );
+                let listener_obs = Arc::clone(&listener);
+                let started = tokio::time::Instant::now();
+
+                let loop_task = tokio::spawn(run_ingress_loop_with_shutdown(
+                    proxy,
+                    ConnectionIngress::ScriptedListener {
+                        listener,
+                        accept_monitor: crate::network::AcceptErrorMonitor::default(),
+                    },
+                    AcceptShutdown::Watch(shutdown_rx),
+                    crate::RoutingMode::PerCommand,
+                    AcceptPoolShutdown::PoolsOnly,
+                ));
+
+                if shutdown_during_backoff {
+                    // Drive until trailing ResourceEmfile enters its 100ms backoff,
+                    // then signal shutdown at +40ms mid-backoff.
+                    let backoff = crate::network::ACCEPT_RETRY_BACKOFF;
+                    let expected_before = tags
+                        .iter()
+                        .filter(|&&t| matches!(t % 9, 7 | 8))
+                        .count();
+                    let min_ready =
+                        backoff.saturating_mul(expected_before as u32) + std::time::Duration::from_millis(40);
+                    tokio::time::sleep(min_ready).await;
+                    let before_shutdown_elapsed = started.elapsed();
+                    let _ = shutdown_tx.send(true);
+                    loop_task.await.unwrap().unwrap();
+                    let finish_elapsed = started.elapsed();
+                    assert!(
+                        finish_elapsed < before_shutdown_elapsed + backoff,
+                        "shutdown mid-backoff must exit promptly (finish={finish_elapsed:?}, before={before_shutdown_elapsed:?})"
+                    );
+                    assert_eq!(listener_obs.poll_timestamps().len(), tags.len() + 1);
+                } else if burst_on_shutdown {
+                    tokio::time::timeout(std::time::Duration::from_secs(1), loop_task)
+                        .await
+                        .expect("transient burst after shutdown must not stall")
+                        .unwrap()
+                        .unwrap();
+                    let trigger_idx = listener_obs.shutdown_trigger_index();
+                    assert_ne!(trigger_idx, usize::MAX);
+                    assert_eq!(
+                        listener_obs.poll_timestamps().len(),
+                        trigger_idx + 1,
+                        "biased shutdown must preempt consecutive transient accept errors immediately"
+                    );
+                } else {
+                    let expected_backoffs = events
+                        .iter()
+                        .filter(|e| e.is_resource_error())
+                        .count();
+                    tokio::time::sleep(
+                        crate::network::ACCEPT_RETRY_BACKOFF
+                            .saturating_mul(expected_backoffs as u32)
+                            + std::time::Duration::from_millis(20),
+                    )
+                    .await;
+                    let polls = listener_obs.poll_timestamps();
+                    assert_eq!(polls.len(), events.len());
+                    for (i, event) in events.iter().enumerate().take(events.len().saturating_sub(1)) {
+                        let gap = polls[i + 1].saturating_duration_since(polls[i]);
+                        if event.is_resource_error() {
+                            assert_eq!(gap, crate::network::ACCEPT_RETRY_BACKOFF);
+                        } else if matches!(event, ScriptedAcceptOutcome::Transient(_)) {
+                            assert_eq!(gap, std::time::Duration::ZERO);
+                        }
+                    }
+                    let _ = shutdown_tx.send(true);
+                    loop_task.await.unwrap().unwrap();
+                }
+            });
+        }
     }
 }

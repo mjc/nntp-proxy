@@ -193,8 +193,11 @@ async fn query_backend(
         return QueryResult::Error;
     };
 
-    // Track pending count for load balancing
-    deps.router.mark_backend_pending(backend_id);
+    // Track pending count with RAII drop guard so cancellation cannot leak load
+    let pending_guard = crate::router::BackendSelector::guard_for_manual_backend(
+        Arc::clone(&deps.router),
+        backend_id,
+    );
 
     // Retry once on backend error (fresh connection on second attempt)
     let query_result = crate::session::retry::retry_once!(
@@ -203,8 +206,7 @@ async fn query_backend(
     )
     .unwrap_or(QueryAttemptResult::Error);
 
-    // Always decrement pending count when done
-    deps.router.complete_command(backend_id);
+    pending_guard.complete();
 
     match query_result {
         QueryAttemptResult::Found(hit) => QueryResult::Found(backend_id, *hit),
@@ -1215,5 +1217,118 @@ mod tests {
             2,
             "340 precheck reply must retire the backend connection"
         );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        #[test]
+        fn query_backend_returns_pending_count_to_zero_across_completion_and_cancellation(
+            ops in proptest::collection::vec((proptest::bool::ANY, proptest::bool::ANY), 1..10),
+        ) {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::TcpListener;
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+
+                let server_task = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let mut reader = BufReader::new(stream);
+                            if reader.get_mut().write_all(b"200 mock\r\n").await.is_err() {
+                                return;
+                            }
+                            let mut command = Vec::new();
+                            loop {
+                                command.clear();
+                                match reader.read_until(b'\n', &mut command).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        let kind = RequestContext::parse(&command)
+                                            .map(|request| request.kind());
+                                        let target = std::str::from_utf8(&command)
+                                            .ok()
+                                            .and_then(|line| line.split_whitespace().nth(1))
+                                            .unwrap_or("");
+                                        let response = match kind {
+                                            Some(crate::protocol::RequestKind::Stat) => {
+                                                if target.contains("slow") {
+                                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                                    b"430 Missing after delay\r\n".as_slice()
+                                                } else if target.contains("found") {
+                                                    b"223 0 <found@example.com>\r\n".as_slice()
+                                                } else {
+                                                    b"430 Missing\r\n".as_slice()
+                                                }
+                                            }
+                                            Some(crate::protocol::RequestKind::Date) => {
+                                                b"111 20260526120000\r\n".as_slice()
+                                            }
+                                            _ => b"200 mock setup complete\r\n".as_slice(),
+                                        };
+                                        if reader.get_mut().write_all(response).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let (selector, backend_id) = selector_with_backend(addr, 8);
+                let deps = OwnedDeps {
+                    router: Arc::new(selector),
+                    cache: Arc::new(UnifiedCache::memory(100, Duration::from_secs(60))),
+                    buffer_pool: BufferPool::new(BufferSize::try_new(4096).unwrap(), 16),
+                    metrics: MetricsCollector::new(1),
+                };
+
+                let mut handles = Vec::with_capacity(ops.len());
+                for (idx, (found, cancel_midflight)) in ops.into_iter().enumerate() {
+                    let deps_cloned = OwnedDeps {
+                        router: Arc::clone(&deps.router),
+                        cache: Arc::clone(&deps.cache),
+                        buffer_pool: deps.buffer_pool.clone(),
+                        metrics: deps.metrics.clone(),
+                    };
+                    let tag = if cancel_midflight {
+                        "slow"
+                    } else if found {
+                        "found"
+                    } else {
+                        "miss"
+                    };
+                    let cmd = format!("STAT <{tag}-{idx}@example.com>\r\n");
+                    let req = RequestContext::parse(cmd.as_bytes()).unwrap();
+                    let handle = tokio::spawn(async move {
+                        query_backend(&deps_cloned, eligible(backend_id), &req).await
+                    });
+                    handles.push((cancel_midflight, handle));
+                }
+
+                // Wait briefly so slow queries enter execute_backend_query with PendingCount active.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                for (cancel_midflight, handle) in handles {
+                    if cancel_midflight {
+                        handle.abort();
+                    }
+                    let _ = handle.await;
+                }
+
+                assert_eq!(
+                    deps.router.backend_load(backend_id).unwrap().get(),
+                    0,
+                    "PendingCount must return to 0 after completing or cancelling queries"
+                );
+                server_task.abort();
+            });
+        }
     }
 }

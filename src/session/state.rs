@@ -17,7 +17,7 @@ pub enum StatefulReadMode {
 }
 
 /// Deferred local `AUTHINFO` outcome waiting for its queued reply to write and flush.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub(in crate::session) enum PendingAuthPublication {
     /// No local `AUTHINFO` transition is awaiting client delivery.
     #[default]
@@ -29,6 +29,26 @@ pub(in crate::session) enum PendingAuthPublication {
         next_state: Option<ClientAuthState>,
         username: Option<String>,
     },
+}
+
+impl std::fmt::Debug for PendingAuthPublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::StateTransition { next_state } => f
+                .debug_struct("StateTransition")
+                .field("next_state", next_state)
+                .finish(),
+            Self::Authenticated {
+                next_state,
+                username,
+            } => f
+                .debug_struct("Authenticated")
+                .field("next_state", next_state)
+                .field("username", &username.as_ref().map(|_| "[redacted]"))
+                .finish(),
+        }
+    }
 }
 
 /// Session loop state for tracking bytes, auth, and metrics
@@ -318,6 +338,7 @@ impl SessionLoopState {
 mod tests {
     use super::*;
     use crate::session::common::AuthHandlerResult;
+    use proptest::prelude::*;
 
     fn drain_backend_bytes(state: &mut SessionLoopState, bytes: &[u8]) -> Vec<Vec<u8>> {
         state
@@ -638,6 +659,13 @@ mod tests {
         );
 
         let authenticated = ClientAuthState::Authenticated(alice);
+        let pub_event = PendingAuthPublication::Authenticated {
+            next_state: Some(authenticated.clone()),
+            username: Some("alice".to_string()),
+        };
+        let pub_dbg = format!("{pub_event:?}");
+        let pub_pretty = format!("{pub_event:#?}");
+        assert!(!pub_dbg.contains("alice") && !pub_pretty.contains("alice"));
         state.defer_auth_publication(Some(authenticated.clone()), true);
         assert_eq!(
             state.take_pending_auth_publication(),
@@ -650,5 +678,63 @@ mod tests {
             state.take_pending_auth_publication(),
             PendingAuthPublication::None
         );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_flush_byte_deltas_conserves_exact_totals(
+            ops in proptest::collection::vec(
+                proptest::prop_oneof![
+                    (1u64..=65535).prop_map(|n| (0u8, n)),
+                    (1u64..=65535).prop_map(|n| (1u8, n)),
+                    (1u64..=512).prop_map(|n| (2u8, n)),
+                    proptest::strategy::Just((3u8, 0u64)),
+                ],
+                1..=40,
+            )
+        ) {
+            let mut state = SessionLoopState::new(true);
+            let metrics = crate::metrics::MetricsCollector::new(1);
+            let backend_id = crate::types::BackendId::from_index(0);
+            let mut expected_c2b = 0u64;
+            let mut expected_b2c = 0u64;
+
+            for (kind, amount) in ops {
+                match kind {
+                    0 => {
+                        state.add_client_to_backend(usize::try_from(amount).unwrap());
+                        expected_c2b += amount;
+                    }
+                    1 => {
+                        state.add_backend_to_client(amount);
+                        expected_b2c += amount;
+                    }
+                    2 => {
+                        let auth_res = AuthHandlerResult::NotAuthenticated {
+                            bytes_written: amount,
+                        };
+                        let local = state.apply_auth_result(&auth_res);
+                        proptest::prop_assert_eq!(local, amount);
+                    }
+                    _ => {
+                        state.flush_byte_deltas(&metrics, backend_id, None);
+                    }
+                }
+            }
+
+            // Final flush plus a duplicate flush at exit must not double-count.
+            state.flush_byte_deltas(&metrics, backend_id, None);
+            state.flush_byte_deltas(&metrics, backend_id, None);
+
+            let snapshot = metrics.snapshot(None);
+            proptest::prop_assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), expected_c2b);
+            proptest::prop_assert_eq!(
+                snapshot.backend_stats[0].bytes_received.as_u64(),
+                expected_b2c
+            );
+            let final_metrics = state.into_metrics();
+            proptest::prop_assert_eq!(final_metrics.client_to_backend.as_u64(), expected_c2b);
+            proptest::prop_assert_eq!(final_metrics.backend_to_client.as_u64(), expected_b2c);
+        }
     }
 }
