@@ -262,21 +262,26 @@ pub(crate) fn take_queued_input_or_acquire_empty(
     buffer
 }
 
-/// Receive the next response after its request was already written as part of
-/// a pipeline window, retaining the connection in the same exchange as the
-/// queued input and request-scoped framer.
+/// Read mode for status-line deadline reads.
+enum StatusReadMode {
+    Initial,
+    Append,
+}
+
 /// Single status-line deadline across initial reads and partial fragments so
 /// stalled backends fail once without resetting on partial bytes.
 async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
     conn: &mut C,
     buffer: &mut crate::pool::PooledBuffer,
-    deadline: tokio::time::Instant,
-    read_more: bool,
+    deadline: &mut Option<tokio::time::Instant>,
+    mode: StatusReadMode,
 ) -> anyhow::Result<usize> {
-    let read = if read_more {
-        tokio::time::timeout_at(deadline, buffer.read_more(conn)).await
-    } else {
-        tokio::time::timeout_at(deadline, buffer.read_from(conn)).await
+    let deadline = *deadline.get_or_insert_with(|| {
+        tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ
+    });
+    let read = match mode {
+        StatusReadMode::Initial => tokio::time::timeout_at(deadline, buffer.read_from(conn)).await,
+        StatusReadMode::Append => tokio::time::timeout_at(deadline, buffer.read_more(conn)).await,
     };
     match read {
         Ok(result) => Ok(result?),
@@ -288,23 +293,32 @@ async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Receive the next response after its request was already written as part of
+/// a pipeline window, retaining the connection in the same exchange as the
+/// queued input and request-scoped framer.
 pub(crate) async fn read_exchange_for_already_sent_request<'pool>(
     mut conn: crate::pool::ConnectionGuard,
     request: &crate::protocol::RequestContext,
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
 ) -> anyhow::Result<BackendResponseExchange<'pool>> {
-    let deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+    let mut deadline = None;
     let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
     if buffer.initialized() == 0 {
-        let n = read_with_status_deadline(conn.stream_mut(), &mut buffer, deadline, false).await?;
+        let n = read_with_status_deadline(
+            conn.stream_mut(),
+            &mut buffer,
+            &mut deadline,
+            StatusReadMode::Initial,
+        )
+        .await?;
         if n == 0 {
             anyhow::bail!("Backend connection closed unexpectedly");
         }
     }
 
     let response =
-        ClassifiedResponse::read_for_guard_with_deadline(&mut conn, request, buffer, deadline)
+        ClassifiedResponse::read_for_guard_with_deadline(&mut conn, request, buffer, &mut deadline)
             .await?;
     Ok(BackendResponseExchange::new(
         conn, response, pool, backend_id,
@@ -471,10 +485,16 @@ pub(crate) async fn read_packed_window_responses<'pool, 'req, F>(
 where
     F: Fn(usize) -> &'req crate::protocol::RequestContext,
 {
-    let deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+    let mut deadline = None;
     let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
     let mut did_socket_read = if buffer.initialized() == 0 {
-        let n = read_with_status_deadline(conn.stream_mut(), &mut buffer, deadline, false).await?;
+        let n = read_with_status_deadline(
+            conn.stream_mut(),
+            &mut buffer,
+            &mut deadline,
+            StatusReadMode::Initial,
+        )
+        .await?;
         if n == 0 {
             anyhow::bail!("Backend connection closed unexpectedly");
         }
@@ -488,8 +508,13 @@ where
             && !did_socket_read
             && buffer.initialized() < buffer.read_limit()
         {
-            let n =
-                read_with_status_deadline(conn.stream_mut(), &mut buffer, deadline, true).await?;
+            let n = read_with_status_deadline(
+                conn.stream_mut(),
+                &mut buffer,
+                &mut deadline,
+                StatusReadMode::Append,
+            )
+            .await?;
             did_socket_read = true;
             if n == 0 {
                 anyhow::bail!("Backend connection closed unexpectedly");
@@ -655,7 +680,7 @@ where
             buffer,
             pool,
             backend_id,
-            deadline,
+            &mut deadline,
         )
         .await?,
     ))
@@ -1417,6 +1442,29 @@ impl InvalidBackendResponse {
 }
 
 impl<'pool> BackendResponseExchange<'pool> {
+    /// Read initial bytes from `conn` under the shared status-line deadline
+    /// and bind the resulting response exchange to the same guard and pool.
+    pub(crate) async fn read_from_stream(
+        mut conn: crate::pool::ConnectionGuard,
+        request: &crate::protocol::RequestContext,
+        mut buffer: crate::pool::PooledBuffer,
+        pool: &'pool crate::pool::BufferPool,
+        backend_id: crate::types::BackendId,
+    ) -> anyhow::Result<Self> {
+        let mut deadline = None;
+        let n = read_with_status_deadline(
+            conn.stream_mut(),
+            &mut buffer,
+            &mut deadline,
+            StatusReadMode::Initial,
+        )
+        .await?;
+        if n == 0 {
+            anyhow::bail!("Backend connection closed unexpectedly");
+        }
+        Self::read_with_deadline(conn, request, buffer, pool, backend_id, &mut deadline).await
+    }
+
     /// Read one response and bind it to the connection, pool, and backend
     /// identity that supplied its bytes.
     pub(crate) async fn read(
@@ -1426,8 +1474,8 @@ impl<'pool> BackendResponseExchange<'pool> {
         pool: &'pool crate::pool::BufferPool,
         backend_id: crate::types::BackendId,
     ) -> anyhow::Result<Self> {
-        let deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
-        Self::read_with_deadline(conn, request, buffer, pool, backend_id, deadline).await
+        let mut deadline = None;
+        Self::read_with_deadline(conn, request, buffer, pool, backend_id, &mut deadline).await
     }
 
     async fn read_with_deadline(
@@ -1436,7 +1484,7 @@ impl<'pool> BackendResponseExchange<'pool> {
         buffer: crate::pool::PooledBuffer,
         pool: &'pool crate::pool::BufferPool,
         backend_id: crate::types::BackendId,
-        deadline: tokio::time::Instant,
+        deadline: &mut Option<tokio::time::Instant>,
     ) -> anyhow::Result<Self> {
         let response =
             ClassifiedResponse::read_for_guard_with_deadline(&mut conn, request, buffer, deadline)
@@ -1589,27 +1637,23 @@ impl<'pool> BackendResponseExchange<'pool> {
 }
 
 impl ClassifiedResponse {
-    #[cfg(test)]
-    async fn read_unbound<C: tokio::io::AsyncRead + Unpin>(
-        conn: &mut C,
-        request: &crate::protocol::RequestContext,
-        buffer: crate::pool::PooledBuffer,
-    ) -> anyhow::Result<Self> {
-        let deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
-        Self::read_unbound_with_deadline(conn, request, buffer, deadline).await
-    }
-
     async fn read_unbound_with_deadline<C: tokio::io::AsyncRead + Unpin>(
         conn: &mut C,
         request: &crate::protocol::RequestContext,
         mut buffer: crate::pool::PooledBuffer,
-        deadline: tokio::time::Instant,
+        deadline: &mut Option<tokio::time::Instant>,
     ) -> anyhow::Result<Self> {
         loop {
             let frame = ResponseFrame::parse(request, &buffer);
             match frame {
                 Err(ResponseReadError::Incomplete) => {
-                    let more = read_with_status_deadline(conn, &mut buffer, deadline, true).await?;
+                    let more = read_with_status_deadline(
+                        conn,
+                        &mut buffer,
+                        deadline,
+                        StatusReadMode::Append,
+                    )
+                    .await?;
                     if more == 0 {
                         if buffer.available_read_capacity() == 0 {
                             anyhow::bail!(
@@ -1640,7 +1684,8 @@ impl ClassifiedResponse {
         request: &crate::protocol::RequestContext,
         buffer: crate::pool::PooledBuffer,
     ) -> anyhow::Result<Self> {
-        Self::read_unbound(conn, request, buffer).await
+        let mut deadline = None;
+        Self::read_unbound_with_deadline(conn, request, buffer, &mut deadline).await
     }
 
     /// Bind the classified response to the same backend exchange that supplied
@@ -1810,7 +1855,7 @@ impl ClassifiedResponse {
         conn: &mut crate::pool::ConnectionGuard,
         request: &crate::protocol::RequestContext,
         buffer: crate::pool::PooledBuffer,
-        deadline: tokio::time::Instant,
+        deadline: &mut Option<tokio::time::Instant>,
     ) -> anyhow::Result<Self> {
         let borrowed_stateful = conn.is_borrowed_stateful();
         let mut response =

@@ -2414,12 +2414,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct ScriptedTcpListener {
-        helper: tokio::net::TcpListener,
-        helper_addr: std::net::SocketAddr,
         events: std::sync::Mutex<std::collections::VecDeque<ScriptedAcceptOutcome>>,
+        preconnected: std::sync::Mutex<
+            std::collections::VecDeque<(tokio::net::TcpStream, std::net::SocketAddr)>,
+        >,
         shutdown: Option<Box<dyn Fn() + Send + Sync>>,
         polls: std::sync::Mutex<Vec<tokio::time::Instant>>,
-        accepted_clients: std::sync::Mutex<Vec<tokio::net::TcpStream>>,
+        _accepted_clients: Vec<tokio::net::TcpStream>,
         shutdown_at_poll: std::sync::atomic::AtomicUsize,
     }
 
@@ -2428,15 +2429,27 @@ pub(crate) mod tests {
             events: impl IntoIterator<Item = ScriptedAcceptOutcome>,
             shutdown: Option<Box<dyn Fn() + Send + Sync>>,
         ) -> Self {
+            let events: std::collections::VecDeque<_> = events.into_iter().collect();
+            let stream_count = events
+                .iter()
+                .filter(|event| matches!(event, ScriptedAcceptOutcome::Stream))
+                .count();
             let helper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let helper_addr = helper.local_addr().unwrap();
+            let mut preconnected = std::collections::VecDeque::with_capacity(stream_count);
+            let mut accepted_clients = Vec::with_capacity(stream_count);
+            for _ in 0..stream_count {
+                let (client, accepted) =
+                    tokio::join!(tokio::net::TcpStream::connect(helper_addr), helper.accept(),);
+                accepted_clients.push(client.unwrap());
+                preconnected.push_back(accepted.unwrap());
+            }
             Self {
-                helper,
-                helper_addr,
-                events: std::sync::Mutex::new(events.into_iter().collect()),
+                events: std::sync::Mutex::new(events),
+                preconnected: std::sync::Mutex::new(preconnected),
                 shutdown,
                 polls: std::sync::Mutex::new(Vec::new()),
-                accepted_clients: std::sync::Mutex::new(Vec::new()),
+                _accepted_clients: accepted_clients,
                 shutdown_at_poll: std::sync::atomic::AtomicUsize::new(usize::MAX),
             }
         }
@@ -2466,14 +2479,12 @@ pub(crate) mod tests {
                 polls.len() - 1
             };
             match event {
-                ScriptedAcceptOutcome::Stream => {
-                    let (client, accepted) = tokio::join!(
-                        tokio::net::TcpStream::connect(self.helper_addr),
-                        self.helper.accept(),
-                    );
-                    self.accepted_clients.lock().unwrap().push(client.unwrap());
-                    accepted
-                }
+                ScriptedAcceptOutcome::Stream => Ok(self
+                    .preconnected
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("preconnected stream for every ScriptedAcceptOutcome::Stream")),
                 ScriptedAcceptOutcome::TriggerShutdownThenTransient { burst_after } => {
                     let _ = self.shutdown_at_poll.compare_exchange(
                         usize::MAX,
