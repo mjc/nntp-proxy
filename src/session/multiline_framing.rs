@@ -923,6 +923,7 @@ impl OrderedClientWrite<'_> {
         }
     }
 
+    #[cfg(any(test, feature = "framing-bench"))]
     #[must_use]
     pub(crate) const fn len(&self) -> usize {
         self.as_bytes().len()

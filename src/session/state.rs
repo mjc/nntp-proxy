@@ -207,12 +207,12 @@ impl SessionLoopState {
         self.auth_access = self.auth_access.after_success();
     }
 
-    /// Update state based on auth handler result
+    /// Update state based on auth handler result.
     ///
-    /// Returns the bytes written for convenience in chaining.
+    /// Returns the local reply bytes written to the client without adding them
+    /// to upstream backend counters.
     pub fn apply_auth_result(&mut self, result: &super::common::AuthHandlerResult) -> u64 {
         let bytes = result.bytes_written();
-        self.add_backend_to_client(bytes);
         if result.should_skip_further_checks() {
             self.mark_authenticated();
         }
@@ -561,12 +561,12 @@ mod tests {
         assert_eq!(state.auth_access, AuthenticationAccess::Required);
         assert_eq!(state.backend_to_client.as_u64(), 0);
 
-        // Authenticated result should update bytes and grant access.
+        // Authenticated result should advance auth state without billing local reply bytes to backend counters.
         let result = AuthHandlerResult::Authenticated { bytes_written: 100 };
         let bytes = state.apply_auth_result(&result);
 
         assert_eq!(bytes, 100);
-        assert_eq!(state.backend_to_client.as_u64(), 100);
+        assert_eq!(state.backend_to_client.as_u64(), 0);
         assert_eq!(state.auth_access, AuthenticationAccess::Authenticated);
     }
 
@@ -575,9 +575,10 @@ mod tests {
         let mut state = SessionLoopState::new(true);
 
         let result = AuthHandlerResult::NotAuthenticated { bytes_written: 50 };
-        state.apply_auth_result(&result);
+        let bytes = state.apply_auth_result(&result);
 
-        assert_eq!(state.backend_to_client.as_u64(), 50);
+        assert_eq!(bytes, 50);
+        assert_eq!(state.backend_to_client.as_u64(), 0);
         assert_eq!(state.auth_access, AuthenticationAccess::Required);
     }
 

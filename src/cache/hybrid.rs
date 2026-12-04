@@ -643,10 +643,13 @@ impl HybridArticleCache {
     /// Get cache statistics
     pub fn stats(&self) -> HybridCacheStats {
         let foyer_stats = self.cache.statistics();
+        let memory = self.cache.memory();
         HybridCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
+            memory_entries: memory.entries() as u64,
+            memory_used: memory.usage() as u64,
             memory_capacity: self.config.memory_capacity,
             disk_capacity: self.config.disk_capacity,
             disk_write_bytes: foyer_stats.disk_write_bytes() as u64,
@@ -674,6 +677,8 @@ pub struct HybridCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub disk_hits: u64,
+    pub memory_entries: u64,
+    pub memory_used: u64,
     pub memory_capacity: u64,
     pub disk_capacity: u64,
     /// Bytes written to disk (from foyer Statistics)
@@ -1316,6 +1321,39 @@ mod tests {
         );
         assert!(!entry.should_try_slot(AvailabilitySlot::new(0).unwrap()));
         assert!(entry.should_try_slot(AvailabilitySlot::new(1).unwrap()));
+
+        cache.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn display_stats_reports_live_memory_usage_instead_of_capacity() {
+        use super::super::CacheStatsProvider;
+
+        let capacity = 1024 * 1024;
+        let cache = HybridArticleCache::new_memory_only(capacity).await.unwrap();
+
+        let empty_display = cache.display_stats();
+        assert_eq!(empty_display.entry_count, 0);
+        assert_eq!(empty_display.size_bytes, 0);
+
+        let msg_id = MessageId::from_borrowed("<hybrid-display-usage@example.com>").unwrap();
+        let buffer =
+            b"220 0 <hybrid-display-usage@example.com>\r\nSubject: Test\r\n\r\nBody\r\n.\r\n"
+                .to_vec();
+        cache
+            .upsert_unframed_ingest(msg_id, buffer, BackendId::from_index(0), 0.into())
+            .await;
+
+        let populated_stats = cache.stats();
+        let populated_display = cache.display_stats();
+        assert_eq!(
+            populated_display.entry_count,
+            populated_stats.memory_entries
+        );
+        assert_eq!(populated_display.size_bytes, populated_stats.memory_used);
+        assert!(populated_display.entry_count >= 1);
+        assert!(populated_display.size_bytes > 0);
+        assert!(populated_display.size_bytes < capacity);
 
         cache.close().await.unwrap();
     }

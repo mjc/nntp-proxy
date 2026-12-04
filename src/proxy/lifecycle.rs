@@ -324,22 +324,14 @@ impl NntpProxy {
         match metrics {
             Ok(m) => {
                 self.log_session_completion(client_addr, session_id, session, &m);
-
-                if let Some(bid) = backend_id {
-                    self.metrics
-                        .record_client_to_backend_bytes_for(bid, m.client_to_backend.as_u64());
-                    self.metrics
-                        .record_backend_to_client_bytes_for(bid, m.backend_to_client.as_u64());
-                }
                 Ok(())
             }
             Err(e) => {
-                if let Some(bid) = backend_id {
-                    self.metrics.record_error(bid);
-                }
-
-                // Only log backend errors — client disconnects are normal operation
+                // Only log and count backend errors — client disconnects are normal operation
                 if let SessionError::Backend(ref inner) = e {
+                    if let Some(bid) = backend_id {
+                        self.metrics.record_error(bid);
+                    }
                     warn!("Session error for client {}: {:?}", client_addr, inner);
                 }
                 Err(e)
@@ -676,22 +668,41 @@ mod tests {
         );
 
         assert!(result.is_ok());
+        let snapshot = proxy.metrics().snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), 0);
+        assert_eq!(snapshot.backend_stats[0].bytes_received.as_u64(), 0);
     }
 
     #[test]
     fn test_record_session_metrics_error() {
         let config = create_test_config();
         let proxy = Arc::new(NntpProxy::new_sync(config, RoutingMode::Stateful).unwrap());
+        let client_addr =
+            ClientAddress::from("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap());
 
-        let session = proxy.create_session(
-            ClientAddress::from("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap()),
-            None,
-        );
+        let session = proxy.create_session(client_addr, None);
         let session_id = NntpProxy::generate_session_id(&session);
+
+        let disconnect_result = proxy.record_session_metrics(
+            Err(SessionError::ClientDisconnect(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "peer reset",
+            ))),
+            client_addr,
+            &session_id,
+            &session,
+            Some(crate::types::BackendId::from_index(0)),
+        );
+        assert!(disconnect_result.is_err());
+        assert_eq!(
+            proxy.metrics().snapshot(None).backend_stats[0].errors.get(),
+            0,
+            "client disconnects must not increment backend error counters"
+        );
 
         let result = proxy.record_session_metrics(
             Err(SessionError::Backend(anyhow::anyhow!("test error"))),
-            ClientAddress::from("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap()),
+            client_addr,
             &session_id,
             &session,
             Some(crate::types::BackendId::from_index(0)),
@@ -699,6 +710,10 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().to_string(), "test error");
+        assert_eq!(
+            proxy.metrics().snapshot(None).backend_stats[0].errors.get(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1167,6 +1182,110 @@ mod tests {
         assert!(
             cleared,
             "Should return true when at least one backend exceeded its timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn stateful_session_flushes_backend_bytes_once_and_keeps_local_traffic_separate() {
+        use crate::config::{Config, Server};
+        use crate::types::{MaxConnections, Port};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let backend_addr = spawn_mock_backend().await;
+        let config = Config {
+            servers: vec![
+                Server::builder(
+                    backend_addr.ip().to_string(),
+                    Port::try_new(backend_addr.port()).unwrap(),
+                )
+                .name("Test Backend")
+                .max_connections(MaxConnections::try_new(2).unwrap())
+                .build()
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let proxy = Arc::new(NntpProxy::new(config, RoutingMode::Stateful).await.unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_connect = TcpStream::connect(listener.local_addr().unwrap());
+        let proxy_accept = listener.accept();
+        let (client_res, accept_res) = tokio::join!(client_connect, proxy_accept);
+        let mut client = client_res.unwrap();
+        let (proxy_stream, client_addr) = accept_res.unwrap();
+
+        let proxy_clone = Arc::clone(&proxy);
+        let session_task = tokio::spawn(async move {
+            proxy_clone
+                .handle_client(proxy_stream, client_addr.into())
+                .await
+        });
+
+        let mut reader = BufReader::new(&mut client);
+        let mut greeting = String::new();
+        reader.read_line(&mut greeting).await.unwrap();
+        assert_eq!(
+            crate::protocol::StatusCode::parse(greeting.as_bytes()),
+            Some(crate::protocol::StatusCode::new(201))
+        );
+
+        reader.get_mut().write_all(b"DATE\r\n").await.unwrap();
+        reader.get_mut().flush().await.unwrap();
+        let mut date_reply = String::new();
+        reader.read_line(&mut date_reply).await.unwrap();
+        assert_eq!(date_reply, "111 20260101000000\r\n");
+
+        reader
+            .get_mut()
+            .write_all(b"CAPABILITIES\r\n")
+            .await
+            .unwrap();
+        reader.get_mut().flush().await.unwrap();
+        let expected_caps = crate::session::backend::capabilities_without_authinfo_response();
+        let mut caps_buf = vec![0u8; expected_caps.len()];
+        reader.read_exact(&mut caps_buf).await.unwrap();
+        assert_eq!(caps_buf, expected_caps);
+        let caps_bytes = caps_buf.len();
+
+        reader.get_mut().write_all(b"QUIT\r\n").await.unwrap();
+        reader.get_mut().flush().await.unwrap();
+        let mut quit_reply = Vec::new();
+        reader.read_until(b'\n', &mut quit_reply).await.unwrap();
+        assert_eq!(quit_reply, crate::protocol::CONNECTION_CLOSING);
+        let mut eof = [0u8; 1];
+        assert_eq!(reader.read(&mut eof).await.unwrap(), 0);
+        drop(reader);
+        drop(client);
+
+        session_task.await.unwrap().unwrap();
+
+        let snapshot = proxy.metrics().snapshot(None);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_sent.as_u64(),
+            b"DATE\r\n".len() as u64,
+            "stateful backend bytes_sent must flush exactly once and exclude local commands"
+        );
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            b"111 20260101000000\r\n".len() as u64,
+            "stateful backend bytes_received must flush exactly once and exclude local replies"
+        );
+        assert_eq!(snapshot.backend_stats[0].errors.get(), 0);
+
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(
+            anon.bytes_sent.as_u64(),
+            (b"DATE\r\n".len() + b"CAPABILITIES\r\n".len() + b"QUIT\r\n".len()) as u64
+        );
+        assert_eq!(
+            anon.bytes_received.as_u64(),
+            (b"111 20260101000000\r\n".len()
+                + caps_bytes
+                + crate::protocol::CONNECTION_CLOSING.len()) as u64
         );
     }
 }

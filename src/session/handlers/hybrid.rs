@@ -94,13 +94,6 @@ impl Drop for StatefulSessionGuard<'_> {
     }
 }
 
-fn stateful_initial_client_bytes(
-    carried_client_to_backend_bytes: u64,
-    initial_request: &crate::command::StatefulHandoff,
-) -> u64 {
-    carried_client_to_backend_bytes + initial_request.request().request_wire_len().as_u64()
-}
-
 impl ClientSession {
     /// Switch from per-command routing to stateful mode
     ///
@@ -155,14 +148,14 @@ impl ClientSession {
             return Err(crate::session::SessionError::from(error));
         }
 
-        // Build initial state with carried-over byte counts
-        let initial_bytes =
-            stateful_initial_client_bytes(client_to_backend_bytes, &initial_request);
+        // Carry forward already-accounted pre-handoff totals without masking
+        // the newly sent handoff request from the stateful delta watermarks.
         let mut state = crate::session::state::SessionLoopState::from_initial_bytes(
-            initial_bytes,
+            client_to_backend_bytes,
             backend_to_client_bytes,
             self.auth_handler.is_enabled(),
         );
+        state.add_client_to_backend(initial_request.request().request_wire_len().get());
         state.mark_backend_request_sent(initial_request.request().kind());
 
         match self.mode_state.switch_to_stateful() {
@@ -176,6 +169,8 @@ impl ClientSession {
         }
 
         let (conn_guard, backend_id, _pending_command) = backend.into_parts();
+        self.metrics.record_command(backend_id);
+        self.record_user_command();
 
         // Delegate to stateful loop (handles all remaining commands + responses)
         self.run_stateful_proxy_loop_with_guard(
@@ -288,19 +283,141 @@ mod tests {
         assert!(BACKEND_NOT_FOUND.contains("Backend"));
     }
 
-    #[test]
-    fn stateful_initial_client_bytes_uses_typed_wire_len() {
-        let request = RequestContext::parse(b"group alt.test\r\n").expect("valid request line");
-        let handoff = CommandHandler::prepare_stateful_handoff(
-            request,
-            crate::command::AuthenticationAccess::Unrestricted,
-            RoutingMode::Hybrid,
-        )
-        .expect("GROUP must prepare a stateful handoff");
+    #[tokio::test]
+    async fn hybrid_handoff_counts_triggering_command_once_in_session_backend_and_user_metrics() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = backend_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (read, mut write) = tokio::io::split(stream);
+                    if write
+                        .write_all(b"200 test backend ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut reader = BufReader::new(read);
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply: &[u8] = match line.as_slice() {
+                                    b"MODE READER\r\n" => b"200 reader mode\r\n",
+                                    b"COMPRESS DEFLATE\r\n" => b"500 compression unavailable\r\n",
+                                    b"DATE\r\n" => b"111 20260520120000\r\n",
+                                    b"GROUP alt.test\r\n" => b"211 10 1 10 alt.test\r\n",
+                                    _ => b"500 unexpected\r\n",
+                                };
+                                if write.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                                let _ = write.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let router = test_router(backend_port, 2);
+        let mut session = test_hybrid_session(router);
+        let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let client_connect = tokio::net::TcpStream::connect(client_addr);
+        let server_accept = client_listener.accept();
+        let (client_res, accept_res) = tokio::join!(client_connect, server_accept);
+        let mut client_stream = client_res.unwrap();
+        let (proxy_stream, _) = accept_res.unwrap();
+
+        let metrics_collector = session.metrics.clone();
+        let proxy_task =
+            tokio::spawn(async move { session.handle_per_command_routing(proxy_stream).await });
+
+        client_stream.write_all(b"DATE\r\n").await.unwrap();
+        client_stream.flush().await.unwrap();
+        let mut client_reader = BufReader::new(client_stream);
+        let mut date_reply = String::new();
+        client_reader.read_line(&mut date_reply).await.unwrap();
+        assert_eq!(date_reply, "111 20260520120000\r\n");
+
+        client_reader
+            .get_mut()
+            .write_all(b"GROUP alt.test\r\n")
+            .await
+            .unwrap();
+        client_reader.get_mut().flush().await.unwrap();
+        let mut group_reply = String::new();
+        client_reader.read_line(&mut group_reply).await.unwrap();
+        assert_eq!(group_reply, "211 10 1 10 alt.test\r\n");
+
+        client_reader
+            .get_mut()
+            .write_all(b"QUIT\r\n")
+            .await
+            .unwrap();
+        client_reader.get_mut().flush().await.unwrap();
+        let mut quit_reply = Vec::new();
+        client_reader
+            .read_until(b'\n', &mut quit_reply)
+            .await
+            .unwrap();
+        assert_eq!(quit_reply, crate::protocol::CONNECTION_CLOSING);
+        let mut eof = [0u8; 1];
+        assert_eq!(client_reader.read(&mut eof).await.unwrap(), 0);
+        drop(client_reader);
+
+        let transfer = proxy_task.await.unwrap().unwrap();
+        backend.abort();
+
+        let date_req_len = b"DATE\r\n".len() as u64;
+        let group_req_len = b"GROUP alt.test\r\n".len() as u64;
+        let quit_req_len = b"QUIT\r\n".len() as u64;
+        let date_resp_len = b"111 20260520120000\r\n".len() as u64;
+        let group_resp_len = b"211 10 1 10 alt.test\r\n".len() as u64;
+        let quit_resp_len = crate::protocol::CONNECTION_CLOSING.len() as u64;
 
         assert_eq!(
-            super::stateful_initial_client_bytes(10, &handoff),
-            10 + "group alt.test\r\n".len() as u64
+            transfer.client_to_backend.as_u64(),
+            date_req_len + group_req_len
+        );
+        assert_eq!(
+            transfer.backend_to_client.as_u64(),
+            date_resp_len + group_resp_len
+        );
+
+        let snapshot = metrics_collector.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].total_commands.get(), 2);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_sent.as_u64(),
+            date_req_len + group_req_len
+        );
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            date_resp_len + group_resp_len
+        );
+
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(anon.total_commands.get(), 2);
+        assert_eq!(
+            anon.bytes_sent.as_u64(),
+            date_req_len + group_req_len + quit_req_len
+        );
+        assert_eq!(
+            anon.bytes_received.as_u64(),
+            date_resp_len + group_resp_len + quit_resp_len
         );
     }
 

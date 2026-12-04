@@ -163,14 +163,14 @@ impl StatefulSessionExit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineAccumulation {
     Buffering { len: usize },
-    DrainingOversized,
+    DrainingOversized { len: usize },
 }
 
 #[allow(clippy::large_enum_variant)] // Avoid boxing RequestContext on the per-command path.
 enum StatefulClientLine {
     Eof,
-    Oversized,
-    Invalid,
+    Oversized { wire_len: usize },
+    Invalid { wire_len: usize },
     Ready(RequestContext),
 }
 
@@ -231,7 +231,7 @@ impl StatefulCommandReader {
         self.accumulation = LineAccumulation::Buffering { len: 0 };
         match RequestContext::parse(&self.line_buf[..len]) {
             Some(request) => StatefulClientLine::Ready(request),
-            None => StatefulClientLine::Invalid,
+            None => StatefulClientLine::Invalid { wire_len: len },
         }
     }
 
@@ -240,26 +240,34 @@ impl StatefulCommandReader {
         let take = newline.map_or(available.len(), |pos| pos + 1);
 
         match &mut self.accumulation {
-            LineAccumulation::DrainingOversized => {
+            LineAccumulation::DrainingOversized { len } => {
+                let wire_len = len.saturating_add(take);
                 if newline.is_some() {
                     self.accumulation = LineAccumulation::Buffering { len: 0 };
-                    (take, Some(StatefulClientLine::Oversized))
+                    (take, Some(StatefulClientLine::Oversized { wire_len }))
                 } else {
+                    *len = wire_len;
                     (take, None)
                 }
             }
             LineAccumulation::Buffering { len } => {
-                if *len + take > crate::protocol::MAX_COMMAND_LINE_OCTETS {
+                let total_len = *len + take;
+                if total_len > crate::protocol::MAX_COMMAND_LINE_OCTETS {
                     if newline.is_some() {
                         self.accumulation = LineAccumulation::Buffering { len: 0 };
-                        (take, Some(StatefulClientLine::Oversized))
+                        (
+                            take,
+                            Some(StatefulClientLine::Oversized {
+                                wire_len: total_len,
+                            }),
+                        )
                     } else {
-                        self.accumulation = LineAccumulation::DrainingOversized;
+                        self.accumulation = LineAccumulation::DrainingOversized { len: total_len };
                         (take, None)
                     }
                 } else {
-                    self.line_buf[*len..*len + take].copy_from_slice(&available[..take]);
-                    *len += take;
+                    self.line_buf[*len..total_len].copy_from_slice(&available[..take]);
+                    *len = total_len;
                     if newline.is_some() {
                         let line_len = *len;
                         (take, Some(self.parse_buffered_line(line_len)))
@@ -293,9 +301,9 @@ impl StatefulCommandReader {
             let available = stream.reader.fill_buf().await?;
             if available.is_empty() {
                 return Ok(match self.accumulation {
-                    LineAccumulation::DrainingOversized => {
+                    LineAccumulation::DrainingOversized { len } => {
                         self.accumulation = LineAccumulation::Buffering { len: 0 };
-                        StatefulClientLine::Oversized
+                        StatefulClientLine::Oversized { wire_len: len }
                     }
                     LineAccumulation::Buffering { len: 0 } => StatefulClientLine::Eof,
                     LineAccumulation::Buffering { len } => self.parse_buffered_line(len),
@@ -454,12 +462,18 @@ impl ClientSession {
             Ok(StatefulClientLine::Eof) => Ok(NextStatefulCommand::Exit(
                 StatefulSessionExit::ClientDisconnected,
             )),
-            Ok(line @ (StatefulClientLine::Oversized | StatefulClientLine::Invalid)) => {
+            Ok(
+                ref line @ (StatefulClientLine::Oversized { wire_len }
+                | StatefulClientLine::Invalid { wire_len }),
+            ) => {
                 let reply = match line {
-                    StatefulClientLine::Oversized => crate::protocol::COMMAND_TOO_LONG,
+                    StatefulClientLine::Oversized { .. } => crate::protocol::COMMAND_TOO_LONG,
                     _ => crate::protocol::COMMAND_SYNTAX_ERROR_RESPONSE,
                 };
-                let _ = Self::deliver_local_stateful_reply(reply, client_write, state).await?;
+                self.record_user_bytes_transferred(wire_len as u64, 0);
+                let _ = self
+                    .deliver_local_stateful_reply(reply, client_write, state)
+                    .await?;
                 Ok(NextStatefulCommand::Handled)
             }
             Ok(StatefulClientLine::Ready(request)) => {
@@ -470,26 +484,40 @@ impl ClientSession {
                             Ok(NextStatefulCommand::Forward(request))
                         }
                         AuthenticatedStatefulAction::InterceptAuth(auth_action) => {
+                            self.record_user_bytes_transferred(
+                                request.request_wire_len().as_u64(),
+                                0,
+                            );
                             self.handle_stateful_auth_command(auth_action, client_write, state)
                                 .await?;
                             Ok(NextStatefulCommand::Handled)
                         }
                         AuthenticatedStatefulAction::Local(action) => {
-                            let _ = Self::deliver_local_stateful_reply(
-                                action.response_bytes(),
-                                client_write,
-                                state,
-                            )
-                            .await?;
+                            self.record_user_bytes_transferred(
+                                request.request_wire_len().as_u64(),
+                                0,
+                            );
+                            let _ = self
+                                .deliver_local_stateful_reply(
+                                    action.response_bytes(),
+                                    client_write,
+                                    state,
+                                )
+                                .await?;
                             Ok(NextStatefulCommand::Handled)
                         }
                         AuthenticatedStatefulAction::Quit => {
-                            let _ = Self::deliver_local_stateful_reply(
-                                crate::protocol::CONNECTION_CLOSING,
-                                client_write,
-                                state,
-                            )
-                            .await?;
+                            self.record_user_bytes_transferred(
+                                request.request_wire_len().as_u64(),
+                                0,
+                            );
+                            let _ = self
+                                .deliver_local_stateful_reply(
+                                    crate::protocol::CONNECTION_CLOSING,
+                                    client_write,
+                                    state,
+                                )
+                                .await?;
                             *quit_state = QuitState::Requested;
                             Ok(NextStatefulCommand::Quit)
                         }
@@ -510,6 +538,7 @@ impl ClientSession {
     }
 
     async fn deliver_local_stateful_reply<W>(
+        &self,
         reply: &'static [u8],
         client_write: &mut W,
         state: &mut crate::session::state::SessionLoopState,
@@ -529,7 +558,8 @@ impl ClientSession {
                 .flush()
                 .await
                 .map_err(|error| StatefulLoopError::client(error.into()))?;
-            state.add_backend_to_client(reply.len() as u64);
+            // Proxy-generated replies belong to user/client accounting, never upstream backend bytes.
+            self.record_user_bytes_transferred(0, reply.len() as u64);
             Ok(LocalReplyDelivery::WrittenAndFlushed)
         }
     }
@@ -641,7 +671,10 @@ impl ClientSession {
         )
         .map_err(StatefulLoopError::client)?;
 
-        match Self::deliver_local_stateful_reply(decision.response, client_write, state).await? {
+        match self
+            .deliver_local_stateful_reply(decision.response, client_write, state)
+            .await?
+        {
             LocalReplyDelivery::WrittenAndFlushed => {
                 self.commit_auth_decision(state, decision.next_state, decision.authenticated);
             }
@@ -679,7 +712,8 @@ impl ClientSession {
         )
         .await
         .map_err(StatefulLoopError::client)?;
-        state.apply_auth_result(&auth_result);
+        let reply_bytes = state.apply_auth_result(&auth_result);
+        self.record_user_bytes_transferred(request.request_wire_len().as_u64(), reply_bytes);
         Ok(())
     }
 
@@ -721,17 +755,21 @@ impl ClientSession {
             .await
             .map_err(|error| StatefulLoopError::client(error.into()))?;
         for write in writes {
-            ctx.state.add_backend_to_client(write.len() as u64);
-            if let crate::session::multiline_framing::OrderedClientWrite::Backend {
-                bytes,
-                completed,
-            } = write
-            {
-                ctx.transfer_mode.observe_streaming_chunk(
-                    &mut ctx.current_reply_bytes,
-                    bytes.len() as u64,
+            match write {
+                crate::session::multiline_framing::OrderedClientWrite::Local(bytes) => {
+                    self.record_user_bytes_transferred(0, bytes.len() as u64);
+                }
+                crate::session::multiline_framing::OrderedClientWrite::Backend {
+                    bytes,
                     completed,
-                );
+                } => {
+                    ctx.state.add_backend_to_client(bytes.len() as u64);
+                    ctx.transfer_mode.observe_streaming_chunk(
+                        &mut ctx.current_reply_bytes,
+                        bytes.len() as u64,
+                        completed,
+                    );
+                }
             }
         }
         self.commit_pending_auth_publication(&mut ctx.state);
@@ -985,6 +1023,7 @@ impl ClientSession {
 
         let mut client_splice_denied = false;
         let mut wrote_userspace = false;
+        let mut local_reply_bytes = 0u64;
         while !pipe.is_empty() {
             let teed = match scan_buf.tee_from_pipe(&mut pipe) {
                 Ok(0) => {
@@ -1033,7 +1072,7 @@ impl ClientSession {
                             .write_all(bytes)
                             .await
                             .map_err(|error| StatefulLoopError::client(error.into()))?;
-                        ctx.state.add_backend_to_client(bytes.len() as u64);
+                        local_reply_bytes = local_reply_bytes.saturating_add(bytes.len() as u64);
                     }
                     OrderedClientWrite::Backend {
                         bytes: slice,
@@ -1084,6 +1123,7 @@ impl ClientSession {
                 .flush()
                 .await
                 .map_err(|error| StatefulLoopError::client(error.into()))?;
+            self.record_user_bytes_transferred(0, local_reply_bytes);
         }
         self.buffer_pool.release_splice_pipe(pipe);
         self.commit_pending_auth_publication(&mut ctx.state);
@@ -1223,17 +1263,19 @@ impl ClientSession {
                 ));
             }
             if !replies.is_empty() {
+                let mut deferred_reply_bytes = 0u64;
                 for reply in replies {
                     ctx.client_write
                         .write_all(reply)
                         .await
                         .map_err(|error| StatefulLoopError::client(error.into()))?;
-                    ctx.state.add_backend_to_client(reply.len() as u64);
+                    deferred_reply_bytes = deferred_reply_bytes.saturating_add(reply.len() as u64);
                 }
                 ctx.client_write
                     .flush()
                     .await
                     .map_err(|error| StatefulLoopError::client(error.into()))?;
+                self.record_user_bytes_transferred(0, deferred_reply_bytes);
                 self.commit_pending_auth_publication(&mut ctx.state);
                 if ctx.is_quit_drained() {
                     return Ok(ActiveBurstExit::SessionExit(
@@ -1466,7 +1508,7 @@ mod tests {
                 current_reply_bytes: 0,
             };
 
-            let exit = match self
+            let burst_result = self
                 .run_active_burst(
                     &mut ctx,
                     super::IdleParking::Disabled,
@@ -1474,16 +1516,17 @@ mod tests {
                     &mut backend_write,
                     None,
                 )
-                .await?
-            {
+                .await;
+
+            ctx.state
+                .flush_byte_deltas_for_session(self, ctx.backend_id);
+
+            let exit = match burst_result? {
                 super::ActiveBurstExit::SessionExit(exit) => exit,
                 super::ActiveBurstExit::Idle => {
                     unreachable!("unlendable stateful loop cannot park")
                 }
             };
-
-            ctx.state
-                .flush_byte_deltas_for_session(self, ctx.backend_id);
 
             let disposition = exit.disposition();
             Ok(StatefulLoopResult::new(
@@ -2237,6 +2280,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let session = test_session(); // auth disabled by default (None, None)
+        let metrics = session.metrics.clone();
         let backend_id = BackendId::from_index(0);
         let state = SessionLoopState::new(false); // auth disabled
 
@@ -2270,18 +2314,14 @@ mod tests {
         ]
         .concat();
 
-        let expected_len = expected.len();
-        let client_task = tokio::spawn(async move {
-            client_write
-                .write_all(
-                    b"AUTHINFO PASS anything\r\n\
+        let commands = b"AUTHINFO PASS anything\r\n\
                       AUTHINFO GENERIC plain\r\n\
                       AUTHINFO USER test\r\n\
                       AUTHINFO PASS anything\r\n\
-                      AUTHINFO USER other\r\n",
-                )
-                .await
-                .unwrap();
+                      AUTHINFO USER other\r\n";
+        let expected_len = expected.len();
+        let client_task = tokio::spawn(async move {
+            client_write.write_all(commands).await.unwrap();
             client_write.shutdown().await.unwrap();
 
             let mut client_read = client_read;
@@ -2315,8 +2355,24 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(backend.await.unwrap(), 0);
         assert_eq!(result.client_to_backend.as_u64(), 0);
-        assert_eq!(result.backend_to_client.as_u64(), expected.len() as u64);
+        assert_eq!(result.backend_to_client.as_u64(), 0);
         assert_eq!(session.username(), Some("test"));
+
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), 0);
+        assert_eq!(snapshot.backend_stats[0].bytes_received.as_u64(), 0);
+        let user_sent: u64 = snapshot
+            .user_stats
+            .iter()
+            .map(|u| u.bytes_sent.as_u64())
+            .sum();
+        let user_received: u64 = snapshot
+            .user_stats
+            .iter()
+            .map(|u| u.bytes_received.as_u64())
+            .sum();
+        assert_eq!(user_sent, commands.len() as u64);
+        assert_eq!(user_received, expected.len() as u64);
     }
 
     #[tokio::test]
@@ -2324,6 +2380,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let session = test_session();
+        let metrics = session.metrics.clone();
         let backend_id = BackendId::from_index(0);
         let state = SessionLoopState::new(false);
 
@@ -2366,18 +2423,14 @@ mod tests {
         ]
         .concat();
         let expected_len = expected.len();
-
-        let client_task = tokio::spawn(async move {
-            client_write
-                .write_all(
-                    b"DATE\r\n\
+        let client_input = b"DATE\r\n\
                       AUTHINFO USER test\r\n\
                       AUTHINFO PASS anything\r\n\
                       AUTHINFO USER bob\r\n\
-                      CAPABILITIES\r\n",
-                )
-                .await
-                .unwrap();
+                      CAPABILITIES\r\n";
+
+        let client_task = tokio::spawn(async move {
+            client_write.write_all(client_input).await.unwrap();
             client_write.shutdown().await.unwrap();
 
             let mut actual = vec![0u8; expected_len];
@@ -2410,8 +2463,33 @@ mod tests {
 
         assert_eq!(actual, expected);
         assert_eq!(result.client_to_backend.as_u64(), b"DATE\r\n".len() as u64);
-        assert_eq!(result.backend_to_client.as_u64(), expected.len() as u64);
+        assert_eq!(
+            result.backend_to_client.as_u64(),
+            b"111 20260526101010\r\n".len() as u64
+        );
         assert_eq!(session.username(), Some("test"));
+
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_sent.as_u64(),
+            b"DATE\r\n".len() as u64
+        );
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            b"111 20260526101010\r\n".len() as u64
+        );
+        let user_sent: u64 = snapshot
+            .user_stats
+            .iter()
+            .map(|u| u.bytes_sent.as_u64())
+            .sum();
+        let user_received: u64 = snapshot
+            .user_stats
+            .iter()
+            .map(|u| u.bytes_received.as_u64())
+            .sum();
+        assert_eq!(user_sent, client_input.len() as u64);
+        assert_eq!(user_received, expected.len() as u64);
     }
 
     #[tokio::test]
@@ -2475,7 +2553,7 @@ mod tests {
 
         assert!(matches!(
             command_reader.read_next(&mut reader).await.unwrap(),
-            super::StatefulClientLine::Oversized
+            super::StatefulClientLine::Oversized { .. }
         ));
 
         let line = command_reader.read_next(&mut reader).await.unwrap();
@@ -2502,7 +2580,7 @@ mod tests {
 
         assert!(matches!(
             command_reader.read_next(&mut reader).await.unwrap(),
-            super::StatefulClientLine::Oversized
+            super::StatefulClientLine::Oversized { .. }
         ));
 
         let line = command_reader.read_next(&mut reader).await.unwrap();
@@ -2516,6 +2594,7 @@ mod tests {
     #[tokio::test]
     async fn stateful_loop_rejects_oversized_command_then_handles_next_command() {
         let session = test_session();
+        let metrics = session.metrics.clone();
         let backend_id = BackendId::from_index(0);
         let state = SessionLoopState::new(false);
 
@@ -2579,10 +2658,31 @@ mod tests {
 
         backend.await.unwrap();
         assert_eq!(result.client_to_backend.as_u64(), b"DATE\r\n".len() as u64);
-        assert!(
-            result.backend_to_client.as_u64()
-                >= (crate::protocol::COMMAND_TOO_LONG.len() + "111 20260526101010\r\n".len())
-                    as u64
+        assert_eq!(
+            result.backend_to_client.as_u64(),
+            "111 20260526101010\r\n".len() as u64
+        );
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_sent.as_u64(),
+            b"DATE\r\n".len() as u64
+        );
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            "111 20260526101010\r\n".len() as u64
+        );
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(
+            anon.bytes_sent.as_u64(),
+            (oversized.len() + b"\r\nDATE\r\n".len()) as u64
+        );
+        assert_eq!(
+            anon.bytes_received.as_u64(),
+            (crate::protocol::COMMAND_TOO_LONG.len() + "111 20260526101010\r\n".len()) as u64
         );
     }
 
@@ -2954,6 +3054,7 @@ mod tests {
             .unwrap();
 
         let session = test_session();
+        let metrics = session.metrics.clone();
         let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
         let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
         let proxy = tokio::spawn(async move {
@@ -2974,8 +3075,20 @@ mod tests {
             .expect("stateful loop with pending bytes must not spin when unparkable")
             .expect("stateful proxy task panicked")
             .expect("stateful proxy failed");
-        assert!(
-            result.backend_to_client >= (crate::protocol::CONNECTION_CLOSING.len() as u64).into()
+        assert_eq!(result.client_to_backend.as_u64(), 0);
+        assert_eq!(result.backend_to_client.as_u64(), 0);
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), 0);
+        assert_eq!(snapshot.backend_stats[0].bytes_received.as_u64(), 0);
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(anon.bytes_sent.as_u64(), b"QUIT\r\n".len() as u64);
+        assert_eq!(
+            anon.bytes_received.as_u64(),
+            crate::protocol::CONNECTION_CLOSING.len() as u64
         );
         drop(client_end);
         backend.await.unwrap();
@@ -4204,6 +4317,7 @@ mod tests {
             AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap(),
         );
         let metrics = MetricsCollector::new(1);
+        let metrics_collector = metrics.clone();
         let session = Arc::new(
             ClientSession::builder(
                 ClientAddress::from(addr),
@@ -4342,6 +4456,8 @@ mod tests {
         assert_eq!(downstream_written, expected_client_total);
         assert_eq!(write_calls, 0);
         assert_eq!(vectored_calls, 2);
+        let expected_backend_bytes = (backend_replies_1.len() + backend_reply_2.len()) as u64;
+        let expected_total_bytes = expected_client_total.len() as u64;
         assert_eq!(
             downstream_chunks,
             vec![expected_client_1, expected_client_2]
@@ -4350,10 +4466,27 @@ mod tests {
             result.client_to_backend.as_u64(),
             expected_upstream_total.len() as u64
         );
+        assert_eq!(result.backend_to_client.as_u64(), expected_backend_bytes);
+
+        let snapshot = metrics_collector.snapshot(None);
         assert_eq!(
-            result.backend_to_client.as_u64(),
-            expected_client_total.len() as u64
+            snapshot.backend_stats[0].bytes_sent.as_u64(),
+            expected_upstream_total.len() as u64
         );
+        assert_eq!(
+            snapshot.backend_stats[0].bytes_received.as_u64(),
+            expected_backend_bytes
+        );
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(
+            anon.bytes_sent.as_u64(),
+            (batch1.len() + batch2.len()) as u64
+        );
+        assert_eq!(anon.bytes_received.as_u64(), expected_total_bytes);
 
         let mut leftover = [0u8; 8];
         assert_eq!(backend_write_tx.read(&mut leftover).await.unwrap(), 0);

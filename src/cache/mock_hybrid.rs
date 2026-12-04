@@ -109,6 +109,8 @@ impl MockHybridCache {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
+            memory_entries: 0,
+            memory_used: 0,
             memory_capacity: 0,
             disk_capacity: 0,
             disk_write_bytes: 0,
