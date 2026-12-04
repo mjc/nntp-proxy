@@ -268,7 +268,7 @@ const fn wire_status(wire: &str) -> u16 {
 }
 
 /// Specific authentication action
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum AuthAction<'a> {
     /// Send password required response (username provided)
@@ -277,6 +277,22 @@ pub enum AuthAction<'a> {
     ValidateAndRespond { password: &'a str },
     /// AUTHINFO with an unrecognized subcommand — reject with 501 per RFC 4643 §2.3.1
     UnknownSubcommand,
+}
+
+impl std::fmt::Debug for AuthAction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RequestPassword(_) => f
+                .debug_tuple("RequestPassword")
+                .field(&"[redacted]")
+                .finish(),
+            Self::ValidateAndRespond { .. } => f
+                .debug_struct("ValidateAndRespond")
+                .field("password", &"[redacted]")
+                .finish(),
+            Self::UnknownSubcommand => f.write_str("UnknownSubcommand"),
+        }
+    }
 }
 
 /// Handler for processing commands and determining actions
@@ -392,6 +408,8 @@ fn strip_authinfo_arg<'a>(args: &'a [u8], subcommand: &[u8]) -> Option<&'a str> 
     head.eq_ignore_ascii_case(subcommand)
         .then(|| std::str::from_utf8(tail).ok())
         .flatten()
+        .map(str::trim)
+        .filter(|arg| !arg.is_empty())
 }
 
 fn trim_ascii(bytes: &[u8]) -> &[u8] {
@@ -439,6 +457,25 @@ mod tests {
             action,
             CommandAction::InterceptAuth(AuthAction::ValidateAndRespond { password }) if password == "secret"
         ));
+    }
+
+    #[test]
+    fn test_auth_unicode_and_vertical_tab_only_args_map_to_unknown_subcommand() {
+        for cmd in [
+            "AUTHINFO USER \u{00A0}\r\n",
+            "AUTHINFO USER \x0b\r\n",
+            "AUTHINFO PASS \u{00A0}\r\n",
+            "AUTHINFO PASS \x0b\r\n",
+        ] {
+            let action = classify(cmd);
+            assert!(
+                matches!(
+                    action,
+                    CommandAction::InterceptAuth(AuthAction::UnknownSubcommand)
+                ),
+                "whitespace-only auth arg must map to UnknownSubcommand for {cmd:?}, got {action:?}"
+            );
+        }
     }
 
     #[test]
@@ -701,18 +738,18 @@ mod tests {
 
     #[test]
     fn test_auth_commands_without_arguments() {
-        // AUTHINFO USER without username (still intercept, empty username)
+        // AUTHINFO USER without username must reject with 501 syntax error without mutating state
         let action = classify("AUTHINFO USER");
         assert!(matches!(
             action,
-            CommandAction::InterceptAuth(AuthAction::RequestPassword(username)) if username.is_empty()
+            CommandAction::InterceptAuth(AuthAction::UnknownSubcommand)
         ));
 
-        // AUTHINFO PASS without password (still intercept, empty password)
+        // AUTHINFO PASS without password must reject with 501 syntax error without mutating state
         let action = classify("AUTHINFO PASS");
         assert!(matches!(
             action,
-            CommandAction::InterceptAuth(AuthAction::ValidateAndRespond { password }) if password.is_empty()
+            CommandAction::InterceptAuth(AuthAction::UnknownSubcommand)
         ));
     }
 

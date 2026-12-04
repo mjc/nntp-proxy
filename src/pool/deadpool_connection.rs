@@ -92,7 +92,11 @@ pub(crate) type PooledConnection = managed::Object<TcpManager>;
 /// Deadpool reports those deadlines as distinct timeout kinds. Callers can tell
 /// a full pool from a setup timeout instead of treating every failure as an
 /// empty pool.
-pub(crate) fn configured_pool(manager: TcpManager, max_size: usize) -> Pool {
+pub(crate) fn try_configured_pool(manager: TcpManager, max_size: usize) -> anyhow::Result<Pool> {
+    let max_limit = crate::constants::pool::max_pool_connections_limit();
+    if max_size > max_limit {
+        anyhow::bail!("pool max_size {max_size} exceeds maximum supported pool size ({max_limit})");
+    }
     let limit = crate::constants::timeout::CONNECTION;
     Pool::builder(manager)
         .max_size(max_size)
@@ -103,7 +107,11 @@ pub(crate) fn configured_pool(manager: TcpManager, max_size: usize) -> Pool {
         })
         .runtime(deadpool::Runtime::Tokio1)
         .build()
-        .expect("Failed to create connection pool")
+        .map_err(|e| anyhow::anyhow!("Failed to create connection pool: {e}"))
+}
+
+pub(crate) fn configured_pool(manager: TcpManager, max_size: usize) -> Pool {
+    try_configured_pool(manager, max_size).expect("Failed to create connection pool")
 }
 
 /// Shared DNS resolver. The hosts-file fallback is tried against
@@ -280,7 +288,7 @@ impl CompressionPolicy {
 ///
 /// Groups optional parameters (credentials, TLS, compression) to keep
 /// the `TcpManager::new()` signature concise.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpManagerOptions {
     pub username: Option<String>,
     pub password: Option<String>,
@@ -300,6 +308,21 @@ pub struct TcpManagerOptions {
     pub send_mode_reader: bool,
 }
 
+impl std::fmt::Debug for TcpManagerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpManagerOptions")
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("tls_config", &self.tls_config)
+            .field("recv_buffer_size", &self.recv_buffer_size)
+            .field("send_buffer_size", &self.send_buffer_size)
+            .field("compress", &self.compress)
+            .field("compress_level", &self.compress_level)
+            .field("send_mode_reader", &self.send_mode_reader)
+            .finish()
+    }
+}
+
 impl Default for TcpManagerOptions {
     fn default() -> Self {
         Self {
@@ -316,7 +339,7 @@ impl Default for TcpManagerOptions {
 }
 
 /// TCP connection manager for deadpool with cached TLS config
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpManager {
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -332,6 +355,25 @@ pub struct TcpManager {
     compression_support: Arc<OnceCell<CompressionSupport>>,
     /// Whether to send MODE READER after authentication (RFC 3977 §5.3)
     pub(crate) send_mode_reader: bool,
+}
+
+impl std::fmt::Debug for TcpManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpManager")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("name", &self.name)
+            .field("username", &self.username.as_ref().map(|_| "[redacted]"))
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("tls_policy", &self.tls_policy)
+            .field("tls_manager", &self.tls_manager.is_some())
+            .field("recv_buffer_size", &self.recv_buffer_size)
+            .field("send_buffer_size", &self.send_buffer_size)
+            .field("compression", &self.compression)
+            .field("compression_support", &self.compression_support)
+            .field("send_mode_reader", &self.send_mode_reader)
+            .finish()
+    }
 }
 
 impl TcpManager {
