@@ -4415,18 +4415,15 @@ fn find_spanning_terminator(
     None
 }
 
-/// Reusable splice cursor holding a pipe pair and mirrored scan buffer.
+/// Reusable splice cursor holding only the backend kernel pipe pair.
 ///
-/// The slice `&scan_buf[scan_pos..scan_filled]` mirrors the front
-/// `scan_filled - scan_pos` bytes of `pipe`'s primary pipe `p1`. Any excess
-/// `pipe.buffered() - (scan_filled - scan_pos)` represents unscanned bytes
-/// already in `p1` from a partial `tee(2)` call.
+/// Scanning buffers are acquired transiently from the LIFO [`BufferPool`] for
+/// each synchronous `tee(2)` + framing step and dropped immediately before any
+/// `.await`, keeping only one hot buffer per active worker thread instead of
+/// retaining a full scratch allocation per concurrent backend socket.
 #[cfg(target_os = "linux")]
 pub(crate) struct SplicedBackendCursor {
     pipe: crate::stream::SplicePipePair,
-    scan_buf: crate::pool::PooledBuffer,
-    scan_pos: usize,
-    scan_filled: usize,
     #[cfg(test)]
     injected_initial_refill_error: Option<std::io::Error>,
     #[cfg(test)]
@@ -4435,15 +4432,9 @@ pub(crate) struct SplicedBackendCursor {
 
 #[cfg(target_os = "linux")]
 impl SplicedBackendCursor {
-    pub(crate) const fn new(
-        pipe: crate::stream::SplicePipePair,
-        scan_buf: crate::pool::PooledBuffer,
-    ) -> Self {
+    pub(crate) const fn new(pipe: crate::stream::SplicePipePair) -> Self {
         Self {
             pipe,
-            scan_buf,
-            scan_pos: 0,
-            scan_filled: 0,
             #[cfg(test)]
             injected_initial_refill_error: None,
             #[cfg(test)]
@@ -4453,22 +4444,12 @@ impl SplicedBackendCursor {
 
     #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
-        self.pipe.is_empty() && self.scan_pos == self.scan_filled
+        self.pipe.is_empty()
     }
 
     #[inline]
     pub(crate) const fn remaining_bytes(&self) -> usize {
         self.pipe.buffered()
-    }
-
-    #[inline]
-    const fn mirrored_len(&self) -> usize {
-        self.scan_filled - self.scan_pos
-    }
-
-    #[inline]
-    fn mirrored_slice(&self) -> &[u8] {
-        &self.scan_buf[self.scan_pos..self.scan_filled]
     }
 
     /// Return the pipe pair to `pool` only when empty; otherwise drop it.
@@ -4478,36 +4459,19 @@ impl SplicedBackendCursor {
         }
     }
 
-    async fn refill_if_empty(
+    async fn splice_from_backend_if_empty(
         &mut self,
         backend_tcp: &tokio::net::TcpStream,
+        max_len: usize,
     ) -> std::io::Result<usize> {
         #[cfg(test)]
         if let Some(err) = self.injected_initial_refill_error.take() {
             return Err(err);
         }
-        if self.scan_pos < self.scan_filled {
-            return Ok(self.mirrored_len());
+        if !self.pipe.is_empty() {
+            return Ok(self.pipe.buffered());
         }
-        self.scan_pos = 0;
-        self.scan_filled = 0;
-        if self.pipe.is_empty() {
-            let n = self
-                .pipe
-                .splice_from_tcp(backend_tcp, self.scan_buf.read_limit())
-                .await?;
-            if n == 0 {
-                return Ok(0);
-            }
-        }
-        let t = self.scan_buf.tee_from_pipe(&mut self.pipe)?;
-        if t == 0 {
-            return Err(std::io::Error::other(
-                "tee_from_pipe returned 0 bytes for non-empty splice pipe",
-            ));
-        }
-        self.scan_filled = t;
-        Ok(t)
+        self.pipe.splice_from_tcp(backend_tcp, max_len).await
     }
 
     fn drain_pipe_into_pending_tail(
@@ -4545,44 +4509,28 @@ impl SplicedBackendCursor {
         conn: &mut crate::stream::ConnectionStream,
         pool: &crate::pool::BufferPool,
     ) -> anyhow::Result<crate::pool::PooledBuffer> {
-        let mirrored = self.mirrored_len();
-        let Self {
-            pipe,
-            mut scan_buf,
-            scan_pos,
-            scan_filled,
-            ..
-        } = self;
-        Self::drain_pipe_into_pending_tail(pipe, mirrored, conn, pool)?;
-        if mirrored > 0 {
-            scan_buf.expose_initialized_range_without_copying(scan_pos..scan_filled);
-            Ok(scan_buf)
-        } else {
-            drop(scan_buf);
-            Ok(take_queued_input_or_acquire_empty(conn, pool))
+        let mut pipe = self.pipe;
+        if pipe.is_empty() {
+            pool.release_splice_pipe(pipe);
+            return Ok(take_queued_input_or_acquire_empty(conn, pool));
         }
+        let mut initial = pool.acquire();
+        let n = initial.read_from_splice_pipe(&mut pipe)?;
+        if n == 0 {
+            anyhow::bail!("splice pipe p1 unexpectedly empty while draining");
+        }
+        Self::drain_pipe_into_pending_tail(pipe, 0, conn, pool)?;
+        Ok(initial)
     }
 
-    /// Drain all remaining mirrored and unscanned pipe bytes into `conn`'s
-    /// pending input queue in exact wire order and release the empty pipe.
+    /// Drain all remaining pipe bytes into `conn`'s pending input queue in
+    /// exact wire order and release the empty pipe.
     pub(crate) fn drain_into_pending(
         self,
         conn: &mut crate::stream::ConnectionStream,
         pool: &crate::pool::BufferPool,
     ) -> anyhow::Result<()> {
-        let mirrored = self.mirrored_len();
-        let Self {
-            pipe,
-            scan_buf,
-            scan_pos,
-            scan_filled,
-            ..
-        } = self;
-        Self::drain_pipe_into_pending_tail(pipe, mirrored, conn, pool)?;
-        if mirrored > 0 {
-            conn.queue_pooled_pending_bytes_first(scan_buf, scan_pos..scan_filled)?;
-        }
-        Ok(())
+        Self::drain_pipe_into_pending_tail(self.pipe, 0, conn, pool)
     }
 }
 
@@ -4653,28 +4601,14 @@ async fn write_all_tcp(
 }
 
 #[cfg(target_os = "linux")]
-async fn write_rewritten_status_line(
-    client_tcp: &tokio::net::TcpStream,
-    status_line: &[u8],
-    span: Range<usize>,
-) -> std::io::Result<usize> {
+fn format_rewritten_status_line(status_line: &[u8], span: Range<usize>) -> Box<[u8]> {
     let prefix = &status_line[..span.start];
     let suffix = &status_line[span.end..];
-    let rewritten_len = prefix.len() + 1 + suffix.len();
-    if rewritten_len <= crate::constants::buffer::COMMAND {
-        let mut buf = [0u8; crate::constants::buffer::COMMAND];
-        buf[..prefix.len()].copy_from_slice(prefix);
-        buf[prefix.len()] = b'0';
-        buf[prefix.len() + 1..rewritten_len].copy_from_slice(suffix);
-        write_all_tcp(client_tcp, &buf[..rewritten_len]).await?;
-    } else {
-        let mut buf = Vec::with_capacity(rewritten_len);
-        buf.extend_from_slice(prefix);
-        buf.push(b'0');
-        buf.extend_from_slice(suffix);
-        write_all_tcp(client_tcp, &buf).await?;
-    }
-    Ok(rewritten_len)
+    let mut buf = Vec::with_capacity(prefix.len() + 1 + suffix.len());
+    buf.extend_from_slice(prefix);
+    buf.push(b'0');
+    buf.extend_from_slice(suffix);
+    buf.into_boxed_slice()
 }
 
 #[cfg(target_os = "linux")]
@@ -4704,6 +4638,36 @@ async fn fallback_from_spliced_cursor<'pool>(
 }
 
 #[cfg(target_os = "linux")]
+async fn fallback_from_spliced_cursor_with_initial<'pool>(
+    cursor: SplicedBackendCursor,
+    initial_buf: crate::pool::PooledBuffer,
+    mirrored_len: usize,
+    mut conn: crate::pool::ConnectionGuard,
+    request: &crate::protocol::RequestContext,
+    pool: &'pool crate::pool::BufferPool,
+    backend_id: crate::types::BackendId,
+) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
+    if let Err(error) = SplicedBackendCursor::drain_pipe_into_pending_tail(
+        cursor.pipe,
+        mirrored_len,
+        conn.stream_mut(),
+        pool,
+    ) {
+        return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+            conn: Some(conn),
+            error,
+        }));
+    }
+    match BackendResponseExchange::read(conn, request, initial_buf, pool, backend_id).await {
+        Ok(exchange) => Ok(SplicedForwardOutcome::FallbackExchange(exchange)),
+        Err(error) => Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+            conn: None,
+            error,
+        })),
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct SplicedClientContext<'a, 'pool> {
     client_tcp: &'a tokio::net::TcpStream,
     request: &'a crate::protocol::RequestContext,
@@ -4721,30 +4685,46 @@ enum SplicedClientWriteStep<'pool> {
 }
 
 #[cfg(target_os = "linux")]
-async fn write_mirrored_fallback(
-    cursor: &mut SplicedBackendCursor,
+async fn write_pipe_prefix_fallback(
+    pipe: &mut crate::stream::SplicePipePair,
     client_tcp: &tokio::net::TcpStream,
-    to_send: usize,
+    mut remaining: usize,
+    pool: &crate::pool::BufferPool,
 ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-    if let Err(err) = write_all_tcp(client_tcp, &cursor.mirrored_slice()[..to_send]).await {
-        return Err(
-            crate::session::response_transfer::ResponseTransferError::from_client_write(err),
-        );
-    }
-    if let Err(err) = cursor.pipe.discard_from_p1(to_send) {
-        return Err(
-            crate::session::response_transfer::ResponseTransferError::Io(
-                anyhow::Error::from(err)
-                    .context("failed to discard client-written bytes from splice pipe"),
-            )
-            .after_client_delivery(),
-        );
+    let mut buf = pool.acquire();
+    while remaining > 0 {
+        let n = match buf.read_from_splice_pipe_up_to(pipe, remaining) {
+            Ok(0) => {
+                return Err(
+                    crate::session::response_transfer::ResponseTransferError::Io(anyhow::anyhow!(
+                        "splice pipe p1 unexpectedly empty during client fallback write"
+                    ))
+                    .after_client_delivery(),
+                );
+            }
+            Ok(n) => n,
+            Err(err) => {
+                return Err(
+                    crate::session::response_transfer::ResponseTransferError::Io(
+                        anyhow::Error::from(err)
+                            .context("failed to drain splice pipe during client fallback write"),
+                    )
+                    .after_client_delivery(),
+                );
+            }
+        };
+        if let Err(err) = write_all_tcp(client_tcp, &buf[..n]).await {
+            return Err(
+                crate::session::response_transfer::ResponseTransferError::from_client_write(err),
+            );
+        }
+        remaining -= n;
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-async fn send_mirrored_prefix_to_client<'a, 'pool>(
+async fn send_pipe_prefix_to_client<'a, 'pool>(
     mut cursor: SplicedBackendCursor,
     conn: crate::pool::ConnectionGuard,
     ctx: &SplicedClientContext<'a, 'pool>,
@@ -4753,7 +4733,9 @@ async fn send_mirrored_prefix_to_client<'a, 'pool>(
     client_splice_denied: &mut bool,
 ) -> SplicedClientWriteStep<'pool> {
     if *client_splice_denied {
-        return match write_mirrored_fallback(&mut cursor, ctx.client_tcp, to_send).await {
+        return match write_pipe_prefix_fallback(&mut cursor.pipe, ctx.client_tcp, to_send, ctx.pool)
+            .await
+        {
             Ok(()) => SplicedClientWriteStep::Sent { cursor, conn },
             Err(error) => SplicedClientWriteStep::Return(Err(Box::new(
                 SplicedForwardError::AfterClientDelivery { conn, error },
@@ -4791,7 +4773,14 @@ async fn send_mirrored_prefix_to_client<'a, 'pool>(
                     );
                 }
                 *client_splice_denied = true;
-                return match write_mirrored_fallback(&mut cursor, ctx.client_tcp, to_send).await {
+                return match write_pipe_prefix_fallback(
+                    &mut cursor.pipe,
+                    ctx.client_tcp,
+                    to_send,
+                    ctx.pool,
+                )
+                .await
+                {
                     Ok(()) => SplicedClientWriteStep::Sent { cursor, conn },
                     Err(error) => SplicedClientWriteStep::Return(Err(Box::new(
                         SplicedForwardError::AfterClientDelivery { conn, error },
@@ -4809,6 +4798,23 @@ async fn send_mirrored_prefix_to_client<'a, 'pool>(
             )))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+enum InitialSpliceScan {
+    Forward {
+        status_code: crate::protocol::StatusCode,
+        status_line_end: usize,
+        rewritten_status: Option<Box<[u8]>>,
+        body_to_send: usize,
+        complete: bool,
+    },
+    Fallback {
+        scan_buf: crate::pool::PooledBuffer,
+        teed: usize,
+    },
+    TeeUnsupported,
+    IoError(std::io::Error),
 }
 
 /// Frame and zero-copy splice a pass-through multiline response from backend
@@ -4833,7 +4839,7 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
 
     let _ = conn.stream_mut();
 
-    if cursor.mirrored_len() == 0 {
+    {
         let read = {
             let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
                 cursor.release_or_drop(pool);
@@ -4842,16 +4848,17 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
                     error: anyhow::anyhow!("spliced passthrough requires plain TCP backend stream"),
                 }));
             };
-            match cursor.refill_if_empty(backend_tcp).await {
+            match cursor
+                .splice_from_backend_if_empty(backend_tcp, pool.buffer_size_bytes())
+                .await
+            {
                 Ok(n) => n,
                 Err(error) => {
                     if crate::stream::is_splice_syscall_unsupported(&error) {
                         pool.mark_splice_unsupported();
                         if cursor.pipe.is_empty() {
-                            let SplicedBackendCursor {
-                                pipe, mut scan_buf, ..
-                            } = cursor;
-                            pool.release_splice_pipe(pipe);
+                            pool.release_splice_pipe(cursor.pipe);
+                            let mut scan_buf = pool.acquire();
                             let n = match scan_buf.read_from(conn.stream_mut()).await {
                                 Ok(n) => n,
                                 Err(read_err) => {
@@ -4911,37 +4918,119 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
     }
 
     let borrowed_stateful = conn.is_borrowed_stateful();
-    let (status_code, status_line_end, rewrite_span) = {
-        let initial_slice = cursor.mirrored_slice();
-        let Some(status_line_end) = status_line_len(initial_slice) else {
-            return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
-        };
-        let parsed = parse_response_status(initial_slice);
-        let Some(status_code) = parsed.status_code else {
-            return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
-        };
-        if borrowed_stateful
-            && (status_line_end > crate::constants::buffer::COMMAND
-                || !has_valid_status_line_separator(&initial_slice[..status_line_end]))
-        {
-            return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
+    let mut framer = MultilineFramer::default();
+
+    // Acquire a LIFO-hot scan buffer synchronously for `tee(2)` + status/body
+    // framing and release it immediately before awaiting any socket I/O.
+    let initial_scan = {
+        let mut scan_buf = pool.acquire();
+        match scan_buf.tee_from_pipe(&mut cursor.pipe) {
+            Ok(0) => InitialSpliceScan::IoError(std::io::Error::other(
+                "tee_from_pipe returned 0 bytes for non-empty splice pipe",
+            )),
+            Err(err) if crate::stream::is_splice_syscall_unsupported(&err) => {
+                InitialSpliceScan::TeeUnsupported
+            }
+            Err(err) => InitialSpliceScan::IoError(err),
+            Ok(teed) => {
+                let initial_slice = &scan_buf[..teed];
+                let parsed_header = status_line_len(initial_slice).and_then(|status_line_end| {
+                    let status_code = parse_response_status(initial_slice).status_code?;
+                    if borrowed_stateful
+                        && (status_line_end > crate::constants::buffer::COMMAND
+                            || !has_valid_status_line_separator(&initial_slice[..status_line_end]))
+                    {
+                        return None;
+                    }
+                    if !status_code.is_success() || !request.has_response_body(status_code) {
+                        return None;
+                    }
+                    Some((status_code, status_line_end))
+                });
+
+                if let Some((status_code, status_line_end)) = parsed_header {
+                    let rewritten_status = if borrowed_stateful
+                        && request.route_class()
+                            == crate::protocol::RequestRouteClass::ArticleByMessageId
+                        && (220..=223).contains(&status_code.as_u16())
+                    {
+                        borrowed_nonzero_article_number_span(&initial_slice[..status_line_end]).map(
+                            |span| {
+                                format_rewritten_status_line(
+                                    &initial_slice[..status_line_end],
+                                    span,
+                                )
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    framer.update(&initial_slice[..status_line_end]);
+                    let body_chunk = &initial_slice[status_line_end..];
+                    match framer
+                        .split_chunk(body_chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+                        .expect("pending bytes policy cannot reject trailing bytes")
+                    {
+                        ChunkProgress::Complete(CompleteChunk { consumed }) => {
+                            InitialSpliceScan::Forward {
+                                status_code,
+                                status_line_end,
+                                rewritten_status,
+                                body_to_send: consumed.0,
+                                complete: true,
+                            }
+                        }
+                        ChunkProgress::Incomplete => InitialSpliceScan::Forward {
+                            status_code,
+                            status_line_end,
+                            rewritten_status,
+                            body_to_send: body_chunk.len(),
+                            complete: false,
+                        },
+                    }
+                } else {
+                    InitialSpliceScan::Fallback { scan_buf, teed }
+                }
+            }
         }
-        if !status_code.is_success() || !request.has_response_body(status_code) {
-            return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
-        }
-        let rewrite_span = if borrowed_stateful
-            && request.route_class() == crate::protocol::RequestRouteClass::ArticleByMessageId
-            && (220..=223).contains(&status_code.as_u16())
-        {
-            borrowed_nonzero_article_number_span(&initial_slice[..status_line_end])
-        } else {
-            None
-        };
-        (status_code, status_line_end, rewrite_span)
     };
 
+    let (status_code, status_line_end, rewritten_status, initial_body_to_send, initial_complete) =
+        match initial_scan {
+            InitialSpliceScan::Forward {
+                status_code,
+                status_line_end,
+                rewritten_status,
+                body_to_send,
+                complete,
+            } => (
+                status_code,
+                status_line_end,
+                rewritten_status,
+                body_to_send,
+                complete,
+            ),
+            InitialSpliceScan::Fallback { scan_buf, teed } => {
+                return fallback_from_spliced_cursor_with_initial(
+                    cursor, scan_buf, teed, conn, request, pool, backend_id,
+                )
+                .await;
+            }
+            InitialSpliceScan::TeeUnsupported => {
+                pool.mark_splice_unsupported();
+                return fallback_from_spliced_cursor(cursor, conn, request, pool, backend_id).await;
+            }
+            InitialSpliceScan::IoError(error) => {
+                cursor.release_or_drop(pool);
+                return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+                    conn: Some(conn),
+                    error: anyhow::Error::from(error)
+                        .context("failed to tee initial spliced backend bytes"),
+                }));
+            }
+        };
+
     let first_read_at = sample_timing.then(std::time::Instant::now);
-    let mut framer = MultilineFramer::default();
     let mut write_stats = ResponseWriteStats::default();
     let mut bytes_received: u64 = 0;
     let mut client_splice_denied = false;
@@ -4952,29 +5041,17 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
         backend_id,
     };
 
-    framer.update(&cursor.mirrored_slice()[..status_line_end]);
-
-    let mut body_offset_in_slice = if let Some(span) = rewrite_span {
-        let rewritten_len = match Box::pin(write_rewritten_status_line(
-            client_tcp,
-            &cursor.mirrored_slice()[..status_line_end],
-            span,
-        ))
-        .await
-        {
-            Ok(len) => len,
-            Err(err) => {
-                cursor.release_or_drop(pool);
-                return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                    conn,
-                    error:
-                        crate::session::response_transfer::ResponseTransferError::from_client_write(
-                            err,
-                        ),
-                }));
-            }
-        };
-        write_stats.add_chunk(rewritten_len);
+    let initial_pipe_to_send = if let Some(rewritten_buf) = rewritten_status {
+        if let Err(err) = write_all_tcp(client_tcp, &rewritten_buf).await {
+            cursor.release_or_drop(pool);
+            return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                conn,
+                error: crate::session::response_transfer::ResponseTransferError::from_client_write(
+                    err,
+                ),
+            }));
+        }
+        write_stats.add_chunk(rewritten_buf.len());
         if let Err(err) = cursor.pipe.discard_from_p1(status_line_end) {
             return Err(Box::new(SplicedForwardError::AfterClientDelivery {
                 conn,
@@ -4985,145 +5062,172 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
                 .after_client_delivery(),
             }));
         }
-        cursor.scan_pos += status_line_end;
         bytes_received += status_line_end as u64;
-        0
+        initial_body_to_send
     } else {
-        status_line_end
+        status_line_end + initial_body_to_send
     };
 
+    let mut pending_send = (initial_pipe_to_send, initial_complete);
+
     loop {
-        let progress = {
-            let slice = cursor.mirrored_slice();
-            let body_chunk = &slice[body_offset_in_slice..];
-            framer
-                .split_chunk(body_chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
-                .expect("pending bytes policy cannot reject trailing bytes")
-        };
-
-        match progress {
-            ChunkProgress::Complete(CompleteChunk { consumed }) => {
-                let end_in_slice = body_offset_in_slice + consumed.0;
-                if end_in_slice > 0 {
-                    if cursor.pipe.buffered() == end_in_slice {
-                        // The entire response is already in p1 with no trailing pipelined bytes,
-                        // so a client disconnect during this final splice leaves the backend clean.
-                        conn.mark_response_complete();
-                    }
-                    match send_mirrored_prefix_to_client(
-                        cursor,
-                        conn,
-                        &client_ctx,
-                        end_in_slice,
-                        write_stats.bytes_written,
-                        &mut client_splice_denied,
-                    )
-                    .await
-                    {
-                        SplicedClientWriteStep::Sent {
-                            cursor: next_cursor,
-                            conn: next_conn,
-                        } => {
-                            cursor = next_cursor;
-                            conn = next_conn;
-                        }
-                        SplicedClientWriteStep::Return(outcome) => return outcome,
-                    }
-                    write_stats.add_chunk(end_in_slice);
-                    cursor.scan_pos += end_in_slice;
-                    #[cfg(test)]
-                    {
-                        bytes_received += end_in_slice as u64;
-                    }
+        let (to_send, is_complete) = pending_send;
+        if is_complete {
+            if to_send > 0 {
+                if cursor.pipe.buffered() == to_send {
+                    // The entire response is already in p1 with no trailing pipelined bytes,
+                    // so a client disconnect during this final splice leaves the backend clean.
+                    conn.mark_response_complete();
                 }
-                write_stats.record();
-                conn.mark_response_complete();
-                return Ok(SplicedForwardOutcome::Forwarded {
-                    conn,
+                match send_pipe_prefix_to_client(
                     cursor,
-                    status_code,
-                    bytes_written: write_stats.bytes_written_u64(),
-                    first_read_at,
-                    #[cfg(test)]
-                    bytes_received,
-                });
-            }
-            ChunkProgress::Incomplete => {
-                let chunk_len = cursor.mirrored_len();
-                if chunk_len > 0 {
-                    match send_mirrored_prefix_to_client(
-                        cursor,
-                        conn,
-                        &client_ctx,
-                        chunk_len,
-                        write_stats.bytes_written,
-                        &mut client_splice_denied,
-                    )
-                    .await
-                    {
-                        SplicedClientWriteStep::Sent {
-                            cursor: next_cursor,
-                            conn: next_conn,
-                        } => {
-                            cursor = next_cursor;
-                            conn = next_conn;
-                        }
-                        SplicedClientWriteStep::Return(outcome) => return outcome,
+                    conn,
+                    &client_ctx,
+                    to_send,
+                    write_stats.bytes_written,
+                    &mut client_splice_denied,
+                )
+                .await
+                {
+                    SplicedClientWriteStep::Sent {
+                        cursor: next_cursor,
+                        conn: next_conn,
+                    } => {
+                        cursor = next_cursor;
+                        conn = next_conn;
                     }
-                    write_stats.add_chunk(chunk_len);
-                    bytes_received += chunk_len as u64;
-                    cursor.scan_pos = 0;
-                    cursor.scan_filled = 0;
+                    SplicedClientWriteStep::Return(outcome) => return outcome,
                 }
-                body_offset_in_slice = 0;
+                write_stats.add_chunk(to_send);
+                #[cfg(test)]
+                {
+                    bytes_received += to_send as u64;
+                }
+            }
+            write_stats.record();
+            conn.mark_response_complete();
+            return Ok(SplicedForwardOutcome::Forwarded {
+                conn,
+                cursor,
+                status_code,
+                bytes_written: write_stats.bytes_written_u64(),
+                first_read_at,
+                #[cfg(test)]
+                bytes_received,
+            });
+        }
 
-                let read = {
-                    let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
-                        return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                            conn,
-                            error: crate::session::response_transfer::ResponseTransferError::Io(
-                                anyhow::anyhow!("backend stream ceased to be plain TCP mid-splice"),
-                            )
-                            .after_client_delivery(),
-                        }));
-                    };
-                    match cursor.refill_if_empty(backend_tcp).await {
-                        Ok(n) => n,
-                        Err(err) => {
-                            let error =
-                                crate::session::response_transfer::ResponseTransferError::Io(
-                                    anyhow::Error::from(err).context(
-                                        "failed to read remaining response body via splice",
-                                    ),
-                                );
-                            return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                                conn,
-                                error: if write_stats.bytes_written > 0 {
-                                    error.after_client_delivery()
-                                } else {
-                                    error
-                                },
-                            }));
-                        }
-                    }
-                };
-                if read == 0 {
-                    let error =
-                        crate::session::response_transfer::ResponseTransferError::BackendEof {
-                            backend_id,
-                            bytes_received,
-                        };
+        if to_send > 0 {
+            match send_pipe_prefix_to_client(
+                cursor,
+                conn,
+                &client_ctx,
+                to_send,
+                write_stats.bytes_written,
+                &mut client_splice_denied,
+            )
+            .await
+            {
+                SplicedClientWriteStep::Sent {
+                    cursor: next_cursor,
+                    conn: next_conn,
+                } => {
+                    cursor = next_cursor;
+                    conn = next_conn;
+                }
+                SplicedClientWriteStep::Return(outcome) => return outcome,
+            }
+            write_stats.add_chunk(to_send);
+            bytes_received += to_send as u64;
+        }
+
+        if cursor.pipe.is_empty() {
+            let read = {
+                let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
                     return Err(Box::new(SplicedForwardError::AfterClientDelivery {
                         conn,
-                        error: if write_stats.bytes_written > 0 {
-                            error.after_client_delivery()
-                        } else {
-                            error
-                        },
+                        error: crate::session::response_transfer::ResponseTransferError::Io(
+                            anyhow::anyhow!("backend stream ceased to be plain TCP mid-splice"),
+                        )
+                        .after_client_delivery(),
                     }));
+                };
+                match cursor
+                    .splice_from_backend_if_empty(backend_tcp, pool.buffer_size_bytes())
+                    .await
+                {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let error = crate::session::response_transfer::ResponseTransferError::Io(
+                            anyhow::Error::from(err)
+                                .context("failed to read remaining response body via splice"),
+                        );
+                        return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                            conn,
+                            error: if write_stats.bytes_written > 0 {
+                                error.after_client_delivery()
+                            } else {
+                                error
+                            },
+                        }));
+                    }
                 }
+            };
+            if read == 0 {
+                let error = crate::session::response_transfer::ResponseTransferError::BackendEof {
+                    backend_id,
+                    bytes_received,
+                };
+                return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                    conn,
+                    error: if write_stats.bytes_written > 0 {
+                        error.after_client_delivery()
+                    } else {
+                        error
+                    },
+                }));
             }
         }
+
+        // Acquire a LIFO-hot scan buffer synchronously for `tee(2)` + framing
+        // and drop it before the next `splice_to_tcp(...).await`.
+        let next_step = {
+            let mut scan_buf = pool.acquire();
+            match scan_buf.tee_from_pipe(&mut cursor.pipe) {
+                Ok(0) => Err(std::io::Error::other(
+                    "tee_from_pipe returned 0 bytes for non-empty splice pipe",
+                )),
+                Err(err) => Err(err),
+                Ok(teed) => match framer
+                    .split_chunk(
+                        &scan_buf[..teed],
+                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                    )
+                    .expect("pending bytes policy cannot reject trailing bytes")
+                {
+                    ChunkProgress::Complete(CompleteChunk { consumed }) => Ok((consumed.0, true)),
+                    ChunkProgress::Incomplete => Ok((teed, false)),
+                },
+            }
+        };
+
+        pending_send = match next_step {
+            Ok(step) => step,
+            Err(err) => {
+                let error = crate::session::response_transfer::ResponseTransferError::Io(
+                    anyhow::Error::from(err)
+                        .context("failed to tee remaining response body via splice"),
+                );
+                return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                    conn,
+                    error: if write_stats.bytes_written > 0 {
+                        error.after_client_delivery()
+                    } else {
+                        error
+                    },
+                }));
+            }
+        };
     }
 }
 
@@ -9813,7 +9917,7 @@ mod tests {
                 let Some(pipe) = pool.acquire_splice_pipe() else {
                     return;
                 };
-                let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+                let cursor = SplicedBackendCursor::new(pipe);
 
                 let full_len = full.len();
                 let read_task = tokio::spawn(async move {
@@ -9890,7 +9994,7 @@ mod tests {
                 let Some(pipe) = pool.acquire_splice_pipe() else {
                     return;
                 };
-                let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+                let cursor = SplicedBackendCursor::new(pipe);
 
                 let expected_len = full.len();
                 let read_task = tokio::spawn(async move {
@@ -9970,7 +10074,7 @@ mod tests {
             let Some(pipe) = pool.acquire_splice_pipe() else {
                 return;
             };
-            let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+            let cursor = SplicedBackendCursor::new(pipe);
 
             let expected_len = expected.len();
             let read_task = tokio::spawn(async move {
@@ -10091,7 +10195,7 @@ mod tests {
             let Some(pipe) = pool.acquire_splice_pipe() else {
                 return;
             };
-            let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+            let cursor = SplicedBackendCursor::new(pipe);
 
             let total_art1 = art1.len();
             let total_art2 = art2.len();
@@ -10207,7 +10311,7 @@ mod tests {
             let Some(pipe) = pool.acquire_splice_pipe() else {
                 return;
             };
-            let cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+            let cursor = SplicedBackendCursor::new(pipe);
 
             // Read only a small prefix and immediately close client socket before chunk 2 arrives.
             let killer = tokio::spawn(async move {
@@ -10317,13 +10421,12 @@ mod tests {
                 let backend_tcp = conn.stream_mut().as_tcp_stream().unwrap();
                 pipe.splice_from_tcp(backend_tcp, 64 * 1024).await.unwrap()
             };
-            let scan_buf = small_pool.acquire();
             assert!(
-                spliced > scan_buf.read_limit(),
+                spliced > small_pool.buffer_size_bytes(),
                 "expected single splice ({spliced}) to exceed scan_buf read_limit ({})",
-                scan_buf.read_limit()
+                small_pool.buffer_size_bytes()
             );
-            let cursor = SplicedBackendCursor::new(pipe, scan_buf);
+            let cursor = SplicedBackendCursor::new(pipe);
 
             let full_len = full.len();
             let read_task = tokio::spawn(async move {
@@ -10391,7 +10494,7 @@ mod tests {
                 let Some(pipe) = pool.acquire_splice_pipe() else {
                     return;
                 };
-                let mut cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+                let mut cursor = SplicedBackendCursor::new(pipe);
                 cursor.injected_initial_refill_error =
                     Some(std::io::Error::from(rustix::io::Errno::PERM));
 
@@ -10444,7 +10547,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(spliced > 0);
-                let mut cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+                let mut cursor = SplicedBackendCursor::new(pipe);
                 cursor.injected_initial_refill_error =
                     Some(std::io::Error::from(rustix::io::Errno::INVAL));
 
@@ -10502,7 +10605,7 @@ mod tests {
                 let Some(pipe) = pool.acquire_splice_pipe() else {
                     return;
                 };
-                let mut cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+                let mut cursor = SplicedBackendCursor::new(pipe);
                 cursor.injected_client_splice_error = Some(std::io::Error::from(errno));
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
@@ -10575,7 +10678,7 @@ mod tests {
                 let Some(pipe) = pool.acquire_splice_pipe() else {
                     return;
                 };
-                let mut cursor = SplicedBackendCursor::new(pipe, pool.acquire());
+                let mut cursor = SplicedBackendCursor::new(pipe);
                 cursor.injected_client_splice_error =
                     Some(std::io::Error::from(rustix::io::Errno::PERM));
 
@@ -10626,6 +10729,123 @@ mod tests {
                     "EPERM must permanently disable splice pipe acquisition on this pool"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_releases_scan_buffer_while_awaiting_backend() {
+            // A 1-buffer pool must serve an in-flight spliced transfer without
+            // holding the scan buffer across the backend body await.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let first_chunk = b"220 0 <transient-scan@test>\r\nfirst-half\r\n".to_vec();
+            let second_chunk = b"second-half\r\n.\r\n".to_vec();
+            let mut expected = first_chunk.clone();
+            expected.extend_from_slice(&second_chunk);
+
+            let first_for_server = first_chunk.clone();
+            let second_for_server = second_chunk.clone();
+            let server_task = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (r, mut w) = sock.into_split();
+                w.write_all(b"200 ready\r\n").await.unwrap();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if let Some(parsed) = RequestContext::parse(line.as_bytes()) {
+                        match parsed.kind() {
+                            crate::protocol::RequestKind::Compress => {
+                                w.write_all(b"500 unsupported\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Mode => {
+                                w.write_all(b"200 Posting allowed\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Date => {
+                                w.write_all(b"111 20260520000000\r\n").await.unwrap();
+                            }
+                            crate::protocol::RequestKind::Article => {
+                                w.write_all(&first_for_server).await.unwrap();
+                                let _ = release_rx.await;
+                                w.write_all(&second_for_server).await.unwrap();
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    line.clear();
+                }
+            });
+
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let request = RequestContext::parse(b"ARTICLE <transient-scan@test>\r\n").unwrap();
+            request.send_to(conn.stream_mut()).await.unwrap();
+
+            let (client_proxy, mut client_peer) = loopback_pair().await;
+            let pool = BufferPool::new(BufferSize::try_new(64 * 1024).unwrap(), 1);
+            let Some(pipe) = pool.acquire_splice_pipe() else {
+                return;
+            };
+            let cursor = SplicedBackendCursor::new(pipe);
+
+            let forward_pool = pool.clone();
+            let forward_task = tokio::spawn(async move {
+                let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client_proxy,
+                    request: &request,
+                    pool: &forward_pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor,
+                    sample_timing: false,
+                })
+                .await
+                .unwrap_or_else(|_| panic!("transient scan buffer transfer must succeed"));
+                let SplicedForwardOutcome::Forwarded {
+                    conn,
+                    cursor,
+                    bytes_written,
+                    ..
+                } = outcome
+                else {
+                    panic!("expected Forwarded");
+                };
+                assert!(cursor.is_empty());
+                cursor.release_or_drop(&forward_pool);
+                conn.complete_success();
+                bytes_written
+            });
+
+            // Read the first half so we know the initial splice+tee+write finished
+            // and the forwarder is now parked awaiting the second backend chunk.
+            let mut got_first = vec![0u8; first_chunk.len()];
+            client_peer.read_exact(&mut got_first).await.unwrap();
+            assert_eq!(got_first, first_chunk);
+
+            // While parked on the backend read, the single pooled scan buffer
+            // must already be returned to the pool (not retained by the cursor).
+            assert_eq!(
+                pool.available_buffers(),
+                1,
+                "SplicedBackendCursor must not hold a PooledBuffer across backend awaits"
+            );
+
+            let _ = release_tx.send(());
+            let mut got_second = vec![0u8; second_chunk.len()];
+            client_peer.read_exact(&mut got_second).await.unwrap();
+            assert_eq!(got_second, second_chunk);
+
+            let bytes_written = forward_task.await.unwrap();
+            assert_eq!(bytes_written, expected.len() as u64);
+            server_task.await.unwrap();
+            assert_eq!(pool.available_buffers(), 1);
         }
     }
 

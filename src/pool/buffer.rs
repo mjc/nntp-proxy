@@ -492,6 +492,17 @@ impl PooledBuffer {
             .fill_from_pipe(limit, pipe, SplicePipeReadOp::Drain)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_from_splice_pipe_up_to(
+        &mut self,
+        pipe: &mut crate::stream::SplicePipePair,
+        max_len: usize,
+    ) -> std::io::Result<usize> {
+        let limit = self.read_limit().min(max_len);
+        self.buffer
+            .fill_from_pipe(limit, pipe, SplicePipeReadOp::Drain)
+    }
+
     /// Read from an `AsyncRead` source, automatically tracking initialized bytes
     ///
     /// # Errors
@@ -1586,6 +1597,13 @@ impl BufferPool {
 
     pub fn acquire(&self) -> PooledBuffer {
         self.acquire_now()
+    }
+
+    /// Configured regular buffer read size in bytes.
+    #[must_use]
+    #[inline]
+    pub(crate) fn buffer_size_bytes(&self) -> usize {
+        self.buffer_size.get()
     }
 
     /// Get a regular buffer only if one is already available in the pool.

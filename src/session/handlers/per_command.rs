@@ -1640,12 +1640,9 @@ impl ClientSession {
                             && !response_conn.has_pending_bytes();
                         if splice_eligible {
                             let cursor = splice_cursor.take().or_else(|| {
-                                self.buffer_pool.acquire_splice_pipe().map(|pipe| {
-                                    crate::session::multiline_framing::SplicedBackendCursor::new(
-                                        pipe,
-                                        self.buffer_pool.acquire(),
-                                    )
-                                })
+                                self.buffer_pool.acquire_splice_pipe().map(
+                                    crate::session::multiline_framing::SplicedBackendCursor::new,
+                                )
                             });
                             (response_conn, cursor)
                         } else {

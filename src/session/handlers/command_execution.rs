@@ -1008,7 +1008,7 @@ impl ClientSession {
         }
         let after_send = start.map(|_| std::time::Instant::now());
 
-        let cursor = SplicedBackendCursor::new(pipe, self.buffer_pool.acquire());
+        let cursor = SplicedBackendCursor::new(pipe);
         match forward_spliced_passthrough_response(SplicedForwardRequest {
             conn,
             client_tcp,

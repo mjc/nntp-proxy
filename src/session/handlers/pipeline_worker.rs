@@ -277,7 +277,7 @@ async fn run_active_burst(
                 let maybe_cursor = state.splice_cursor.take().or_else(|| {
                     ctx.buffer_pool
                         .acquire_splice_pipe()
-                        .map(|pipe| SplicedBackendCursor::new(pipe, ctx.buffer_pool.acquire()))
+                        .map(SplicedBackendCursor::new)
                 });
                 if let Some(cursor) = maybe_cursor {
                     complete_spliced_in_flight_response(&mut state, conn, front, cursor).await
