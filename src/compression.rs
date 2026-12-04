@@ -237,39 +237,51 @@ impl<S: AsyncWrite> AsyncWrite for DecompressStream<S> {
     ) -> Poll<io::Result<usize>> {
         let mut this = self.project();
 
-        ready!(poll_drain_buf(
-            this.inner.as_mut(),
-            cx,
-            this.write_buf,
-            this.write_drain,
-        ))?;
+        loop {
+            ready!(poll_drain_buf(
+                this.inner.as_mut(),
+                cx,
+                this.write_buf,
+                this.write_drain,
+            ))?;
 
-        let before_in = this.compressor.total_in();
-        let before_out = this.compressor.total_out();
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
 
-        this.compressor
-            .compress(buf, this.write_buf, flate2::FlushCompress::None)
-            .map_err(io::Error::other)?;
+            let before_in = this.compressor.total_in();
+            let before_out = this.compressor.total_out();
 
-        let consumed = counter_delta_to_usize(before_in, this.compressor.total_in());
-        let produced = counter_delta_to_usize(before_out, this.compressor.total_out());
+            this.compressor
+                .compress(buf, this.write_buf, flate2::FlushCompress::None)
+                .map_err(io::Error::other)?;
 
-        if produced > 0 {
-            *this.write_drain = DrainState::Draining {
-                pos: 0,
-                len: produced,
-            };
-            match poll_drain_buf(this.inner.as_mut(), cx, this.write_buf, this.write_drain) {
-                Poll::Ready(Ok(())) | Poll::Pending => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            let consumed = counter_delta_to_usize(before_in, this.compressor.total_in());
+            let produced = counter_delta_to_usize(before_out, this.compressor.total_out());
+
+            if produced > 0 {
+                *this.write_drain = DrainState::Draining {
+                    pos: 0,
+                    len: produced,
+                };
+            }
+
+            if consumed > 0 {
+                if produced > 0
+                    && let Poll::Ready(Err(err)) =
+                        poll_drain_buf(this.inner.as_mut(), cx, this.write_buf, this.write_drain)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                return Poll::Ready(Ok(consumed));
+            }
+
+            if produced == 0 {
+                return Poll::Ready(Err(io::Error::other(
+                    "deflate compressor stalled with zero input consumed and zero output produced",
+                )));
             }
         }
-
-        Poll::Ready(Ok(if consumed > 0 {
-            consumed
-        } else {
-            buf.len().min(1)
-        }))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -412,5 +424,75 @@ mod tests {
         assert!(debug_str.contains("DecompressStream"));
         assert!(debug_str.contains("compressed_pos"));
         assert!(debug_str.contains("bytes_compressed_in"));
+    }
+
+    #[tokio::test]
+    async fn poll_write_incompressible_data_across_bounded_duplex_matches_input() {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read;
+
+        // Deterministic PRNG (> 1 MiB) so deflate hits 16 KiB output saturation
+        // and emitted-without-consumed states across small duplex backpressure.
+        let total_len = 1_536 * 1024;
+        let mut original = Vec::with_capacity(total_len);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        while original.len() < total_len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            original.extend_from_slice(&state.to_le_bytes());
+        }
+        original.truncate(total_len);
+
+        // Smaller than WRITE_BUF_SIZE so inner poll_write returns Pending mid-drain.
+        let (mut reader, writer_side) = tokio::io::duplex(4096);
+        let read_task = tokio::spawn(async move {
+            let mut compressed = Vec::new();
+            reader.read_to_end(&mut compressed).await.unwrap();
+            compressed
+        });
+
+        let mut stream = DecompressStream::new(writer_side);
+        let mut offset = 0usize;
+        let mut chunk_sizes = [37usize, 4096, 17389, 65537, 131072].into_iter().cycle();
+        while offset < original.len() {
+            let step = chunk_sizes.next().unwrap().min(original.len() - offset);
+            stream
+                .write_all(&original[offset..offset + step])
+                .await
+                .unwrap();
+            offset += step;
+        }
+        stream.flush().await.unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+
+        let compressed = read_task.await.unwrap();
+        let mut decoder = DeflateDecoder::new(&compressed[..]);
+        let mut inflated = Vec::with_capacity(original.len());
+        decoder.read_to_end(&mut inflated).unwrap();
+        assert_eq!(inflated.len(), original.len());
+        assert_eq!(inflated, original);
+    }
+
+    #[tokio::test]
+    async fn poll_write_reports_error_instead_of_fabricating_one_on_stalled_compressor() {
+        use std::future::poll_fn;
+
+        let (_reader, writer_side) = tokio::io::duplex(16384);
+        let mut stream = DecompressStream::new(writer_side);
+        // Shutdown finishes the raw deflate stream so subsequent compress() emits
+        // StreamEnd with 0 input consumed and 0 output produced on non-empty input.
+        stream.shutdown().await.unwrap();
+
+        let err = poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, b"unconsumed"))
+            .await
+            .expect_err("zero consumed and zero produced on non-empty write must fail");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        let zero = poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, b""))
+            .await
+            .expect("empty write after drain still returns Ok(0)");
+        assert_eq!(zero, 0);
     }
 }
