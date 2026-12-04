@@ -52,7 +52,14 @@ impl Config {
             ));
         }
 
+        let mut seen_names = std::collections::HashSet::with_capacity(self.servers.len());
         for server in &self.servers {
+            if !seen_names.insert(server.name.as_str()) {
+                return Err(anyhow::anyhow!(
+                    "Duplicate backend server name '{}' (server names must be unique)",
+                    server.name.as_str()
+                ));
+            }
             validate_server(server)?;
         }
 
@@ -328,5 +335,58 @@ mod tests {
     fn test_validate_server_at_max_boundary() {
         let server = create_test_server("test", Some(MAX_RECOMMENDED_KEEPALIVE));
         assert!(validate_server(&server).is_ok());
+    }
+
+    mod property_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_duplicate_server_names_fail_validation(
+                names in prop::collection::vec("[a-zA-Z0-9_-]{1,12}", 2..=8),
+                pad_left in "[ \t]{0,3}",
+                pad_right in "[ \t]{0,3}",
+                dup_idx_a in 0usize..8,
+                dup_idx_b in 0usize..8,
+                force_dup in any::<bool>(),
+            ) {
+                let mut raw_names = names;
+                if force_dup && raw_names.len() >= 2 {
+                    let a = dup_idx_a % raw_names.len();
+                    let mut b = dup_idx_b % raw_names.len();
+                    if a == b {
+                        b = (a + 1) % raw_names.len();
+                    }
+                    raw_names[b] = format!("{pad_left}{}{pad_right}", raw_names[a]);
+                }
+
+                let trimmed_unique: std::collections::HashSet<&str> =
+                    raw_names.iter().map(|s| s.trim()).collect();
+                let has_duplicate = trimmed_unique.len() != raw_names.len();
+
+                let servers: Vec<Server> = raw_names
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, name)| {
+                        Server::builder("localhost", Port::try_new(119 + (idx as u16)).unwrap())
+                            .name(name.clone())
+                            .build()
+                            .unwrap()
+                    })
+                    .collect();
+
+                let config = Config {
+                    servers,
+                    ..Default::default()
+                };
+                let res = config.validate();
+                if has_duplicate {
+                    prop_assert!(res.is_err(), "duplicate server names must fail validation: {:?}", raw_names);
+                } else {
+                    prop_assert!(res.is_ok(), "unique server names should pass validation: {:?} -> {:?}", raw_names, res);
+                }
+            }
+        }
     }
 }
