@@ -282,7 +282,7 @@ async fn execute_backend_query(
                 }
             };
 
-            if status_code.is_continuation() {
+            if status_code.is_continuation() || status_code.is_session_fatal() {
                 exchange.into_connection_after_failure().fail_backend();
                 return Err(());
             }

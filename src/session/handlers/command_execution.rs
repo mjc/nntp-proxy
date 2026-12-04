@@ -238,7 +238,13 @@ impl From<SessionError> for BackendReadAttemptError {
 enum RetryStatProbeOutcome {
     Missing(BackendId),
     Present,
+    Inconclusive,
     Unavailable(BackendId),
+}
+
+pub(super) enum BackendAttemptOutcome<'pool> {
+    Prepared(Box<PreparedBackendAttempt<'pool>>),
+    StatProbeMissing(AuthoritativeArticleMissing),
 }
 
 /// Classify a client write failure after the backend response is owned.
@@ -553,13 +559,24 @@ impl ClientSession {
                 return Ok(BackendAttemptResult::BackendUnavailable);
             }
             None => {
-                let Some(attempt) = self
+                let Some(outcome) = self
                     .prepare_backend_attempt(provider, &backend, request, state, is_retry_attempt)
                     .await?
                 else {
                     return Ok(BackendAttemptResult::BackendUnavailable);
                 };
-                attempt
+                match outcome {
+                    BackendAttemptOutcome::Prepared(attempt) => *attempt,
+                    BackendAttemptOutcome::StatProbeMissing(missing) => {
+                        self.record_authoritative_missing_for_request(
+                            &missing,
+                            request,
+                            state.availability,
+                        )
+                        .await;
+                        return Ok(BackendAttemptResult::ArticleNotFound { missing });
+                    }
+                }
             }
         };
 
@@ -573,9 +590,15 @@ impl ClientSession {
                 msg_id = ?request.message_id_value(),
                 "Direct backend attempt returned 430 before writing response"
             );
+            let conn = match attempt.observe().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    state.unavailable_backends.suppress(backend_id);
+                    return Err(error);
+                }
+            };
             self.record_authoritative_missing_for_request(&missing, request, state.availability)
                 .await;
-            let conn = attempt.observe().await?;
             self.release_or_reuse_connection(
                 conn,
                 backend_id,
@@ -672,6 +695,9 @@ impl ClientSession {
                     .await
                 {
                     Ok(conn) => conn.activate(),
+                    Err(crate::connection_error::ConnectionError::PoolExhausted { .. }) => {
+                        return RetryStatProbeOutcome::Inconclusive;
+                    }
                     Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
                 };
                 let buffer = self.buffer_pool.acquire();
@@ -716,7 +742,7 @@ impl ClientSession {
                     )
                     .await;
                 }
-                RetryStatProbeOutcome::Present => {}
+                RetryStatProbeOutcome::Present | RetryStatProbeOutcome::Inconclusive => {}
                 RetryStatProbeOutcome::Unavailable(backend_id) => {
                     state.unavailable_backends.suppress(backend_id);
                 }
@@ -981,12 +1007,13 @@ impl ClientSession {
                 first_read_at,
             }) => {
                 if let Err(io_err) = client_write.flush().await {
-                    return Ok(Err(self.handle_passthrough_response_transfer_error(
+                    return Ok(Err(self.handle_response_transfer_error_for_status(
                         conn,
                         backend_id,
                         request,
                         ResponseTransferError::from_client_write(io_err),
                         PipelineReusePolicy::SingleInFlight,
+                        Some(status_code),
                     )));
                 }
                 if let (Some(start), Some(after_send), Some(first_read_at)) =
@@ -1002,10 +1029,11 @@ impl ClientSession {
                     status_code,
                     bytes_written,
                 );
-                self.release_or_reuse_connection(
+                self.release_or_reuse_connection_for_status(
                     conn,
                     backend_id,
                     request,
+                    status_code,
                     Some(backend_connection),
                 );
 
@@ -1020,10 +1048,11 @@ impl ClientSession {
                         compute_timings(start, after_send, std::time::Instant::now());
                     self.record_timing_metrics(backend_id, ttfb, send, recv);
                 }
-                self.release_or_reuse_connection(
+                self.release_or_reuse_connection_for_status(
                     conn,
                     backend_id,
                     request,
+                    status_code,
                     Some(backend_connection),
                 );
                 Ok(Ok(PassthroughAttemptResult::ArticleNotFound(status_code)))
@@ -1167,10 +1196,11 @@ impl ClientSession {
                 );
                 if cursor.is_empty() {
                     cursor.release_or_drop(&self.buffer_pool);
-                    self.release_or_reuse_connection(
+                    self.release_or_reuse_connection_for_status(
                         conn,
                         backend_id,
                         request,
+                        status_code,
                         Some(backend_connection),
                     );
                 } else {
@@ -1345,7 +1375,7 @@ impl ClientSession {
         request: &RequestContext,
         state: &mut ArticleAttemptState<'_>,
         is_retry_attempt: bool,
-    ) -> Result<Option<PreparedBackendAttempt<'_>>, SessionError> {
+    ) -> Result<Option<BackendAttemptOutcome<'_>>, SessionError> {
         let backend_id = backend.backend_id();
         let request_wire_len = request.request_wire_len().get();
         trace!(
@@ -1356,7 +1386,7 @@ impl ClientSession {
             request_wire_len,
             "Preparing direct backend attempt"
         );
-        let attempt = match retry_once!(
+        let outcome = match retry_once!(
             self.execute_backend_attempt(
                 provider,
                 backend,
@@ -1385,7 +1415,12 @@ impl ClientSession {
         };
 
         *state.client_to_backend_bytes = state.client_to_backend_bytes.add(request_wire_len);
-        Ok(self.finalize_prepared_backend_attempt(provider, backend_id, request, state, attempt))
+        match outcome {
+            BackendAttemptOutcome::Prepared(attempt) => Ok(self
+                .finalize_prepared_backend_attempt(provider, backend_id, request, state, *attempt)
+                .map(|attempt| BackendAttemptOutcome::Prepared(Box::new(attempt)))),
+            missing @ BackendAttemptOutcome::StatProbeMissing(_) => Ok(Some(missing)),
+        }
     }
 
     fn finalize_prepared_backend_attempt<'a>(
@@ -1487,6 +1522,7 @@ impl ClientSession {
     {
         let PreparedBackendAttempt { mut exchange, .. } = attempt;
         let backend_id = exchange.backend_id();
+        let observed_status = exchange.status_code();
         let backend_bytes = match exchange.receiving() {
             Ok(receiving) => receiving,
             Err(error) => {
@@ -1499,11 +1535,13 @@ impl ClientSession {
         {
             Ok(result) => result,
             Err(e) => {
-                return Err(self.handle_response_transfer_error(
+                return Err(self.handle_response_transfer_error_for_status(
                     exchange.into_connection_after_failure(),
                     backend_id,
                     context.request,
                     e,
+                    PipelineReusePolicy::SingleInFlight,
+                    observed_status,
                 ));
             }
         };
@@ -1520,11 +1558,13 @@ impl ClientSession {
             "Writing backend response to client"
         );
         if let Err(e) = client_write.flush().await {
-            return Err(self.handle_response_transfer_error(
+            return Err(self.handle_response_transfer_error_for_status(
                 exchange.into_connection(),
                 backend_id,
                 context.request,
                 classify_response_write_err(e),
+                PipelineReusePolicy::SingleInFlight,
+                Some(status_code),
             ));
         }
 
@@ -1542,10 +1582,11 @@ impl ClientSession {
             context.request.request_wire_len().as_u64(),
             bytes_written,
         );
-        self.release_or_reuse_connection(
+        self.release_or_reuse_connection_for_status(
             exchange.into_connection(),
             backend_id,
             context.request,
+            status_code,
             backend_connection,
         );
 
@@ -1560,6 +1601,7 @@ impl ClientSession {
 pub(super) enum PipelineReusePolicy {
     SingleInFlight,
     MultipleInFlight,
+    RetireSessionFatal,
 }
 
 pub(super) struct AlreadySentRequestContext<'a> {
@@ -1584,12 +1626,14 @@ async fn complete_stat_probe(
     exchange: crate::session::backend::BackendResponseExchange<'_>,
 ) -> Option<StatusCode> {
     let status_code = exchange.status_code();
-    let conn = exchange.observe_and_reuse().await.ok()?;
-    let Some(status) = status_code.filter(|status| !status.is_continuation()) else {
+    let mut conn = exchange.observe_and_reuse().await.ok()?;
+    let Some(status) =
+        status_code.filter(|status| !status.is_continuation() && !status.is_session_fatal())
+    else {
         conn.fail_backend();
         return None;
     };
-    if conn.has_pending_bytes() {
+    if conn.has_pending_bytes() || conn.has_tls_buffered_plaintext() {
         conn.fail_backend();
         return None;
     }
@@ -1624,7 +1668,10 @@ impl ClientSession {
         reuse_policy: PipelineReusePolicy,
     ) -> SessionError {
         match error {
-            ResponseTransferError::ClientDisconnect(io_err) if !conn.response_is_complete() => {
+            ResponseTransferError::ClientDisconnect(io_err)
+                if !conn.response_is_complete()
+                    && !matches!(reuse_policy, PipelineReusePolicy::RetireSessionFatal) =>
+            {
                 debug!(
                     client = %self.client_addr,
                     backend = backend_id.as_index(),
@@ -1645,19 +1692,33 @@ impl ClientSession {
         }
     }
 
-    pub(super) fn handle_response_transfer_error(
+    fn handle_response_transfer_error_for_status(
         &self,
         conn: crate::pool::ConnectionGuard,
         backend_id: BackendId,
         request: &RequestContext,
         error: ResponseTransferError,
+        reuse_policy: PipelineReusePolicy,
+        status_code: Option<StatusCode>,
     ) -> SessionError {
+        if status_code.is_some_and(StatusCode::is_session_fatal) {
+            warn!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                status_code = status_code.map(StatusCode::into_inner),
+                error = %error,
+                "Response write error followed session-fatal backend reply; retiring connection"
+            );
+            conn.fail_backend();
+            return SessionError::from(error);
+        }
         self.handle_response_transfer_error_with_policy(
             conn,
             backend_id,
             request,
             error,
-            PipelineReusePolicy::SingleInFlight,
+            reuse_policy,
         )
     }
 
@@ -1687,16 +1748,36 @@ impl ClientSession {
                 let ResponseConnectionReuse::QueuedBytes { len } = reuse else {
                     unreachable!("dirty backend fate requires queued bytes");
                 };
-                warn!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    queued_bytes = len,
-                    "Response write left queued backend bytes; retiring connection"
-                );
-                conn.fail_client();
+                if matches!(reuse_policy, PipelineReusePolicy::RetireSessionFatal) {
+                    warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        queued_bytes = len,
+                        "Response write error in session-fatal batch left queued bytes; retiring connection"
+                    );
+                    conn.fail_backend();
+                } else {
+                    warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        queued_bytes = len,
+                        "Response write left queued backend bytes; retiring connection"
+                    );
+                    conn.fail_client();
+                }
             }
             BackendConnectionOutcome::Healthy => match reuse_policy {
+                PipelineReusePolicy::RetireSessionFatal => {
+                    warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        "Response write error in session-fatal batch; retiring connection"
+                    );
+                    conn.fail_backend();
+                }
                 PipelineReusePolicy::MultipleInFlight => {
                     debug!(
                         client = %self.client_addr,
@@ -1720,6 +1801,28 @@ impl ClientSession {
         }
 
         SessionError::from(error)
+    }
+
+    fn release_or_reuse_connection_for_status(
+        &self,
+        conn: crate::pool::ConnectionGuard,
+        backend_id: BackendId,
+        request: &RequestContext,
+        status_code: StatusCode,
+        backend_connection: Option<&mut Option<BackendLease>>,
+    ) {
+        if status_code.is_session_fatal() {
+            warn!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                status_code = status_code.as_u16(),
+                "Backend returned session-fatal status code; retiring connection"
+            );
+            conn.fail_backend();
+            return;
+        }
+        self.release_or_reuse_connection(conn, backend_id, request, backend_connection);
     }
 
     pub(super) fn release_or_reuse_connection(
@@ -2001,7 +2104,7 @@ impl ClientSession {
         request: &RequestContext,
         backend_connection: &mut Option<BackendLease>,
         stat_probe_retry_only: bool,
-    ) -> Result<PreparedBackendAttempt<'_>> {
+    ) -> Result<BackendAttemptOutcome<'_>> {
         let backend_id = backend.backend_id();
         let guard = self
             .checkout_direct_backend_connection(provider, backend_id, request, backend_connection)
@@ -2030,11 +2133,21 @@ impl ClientSession {
                 .execute_and_read_response(guard, backend, &stat_request)
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
-            if probe
-                .exchange
-                .status_code()
-                .is_some_and(|status| status.as_u16() == 430)
-            {
+            let probe_status = probe.exchange.status_code();
+            let mut guard = probe.observe().await?;
+            if guard.has_pending_bytes() || guard.has_tls_buffered_plaintext() {
+                guard.fail_backend();
+                anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
+            }
+            let Some(status) = probe_status
+                .filter(|status| !status.is_continuation() && !status.is_session_fatal())
+            else {
+                guard.fail_backend();
+                anyhow::bail!(
+                    "STAT miss probe returned unexpected status ({probe_status:?}) before ARTICLE send"
+                );
+            };
+            if let Ok(missing) = AuthoritativeArticleMissing::from_status_code(*backend, status) {
                 debug!(
                     client = %self.client_addr,
                     backend = backend.backend_id().as_index(),
@@ -2042,33 +2155,26 @@ impl ClientSession {
                     msg_id = ?request.message_id_value(),
                     "STAT miss probe returned 430; skipping backend article fetch"
                 );
-                return Ok(probe);
-            }
-
-            let probe_status = probe.exchange.status_code();
-            let guard = probe.observe().await?;
-            if guard.has_pending_bytes() {
-                guard.fail_backend();
-                anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
-            }
-            if probe_status.is_none_or(|status| status.is_continuation()) {
-                guard.fail_backend();
-                anyhow::bail!(
-                    "STAT miss probe returned unexpected status ({probe_status:?}) before ARTICLE send"
+                self.release_or_reuse_connection(
+                    guard,
+                    backend_id,
+                    &stat_request,
+                    Some(backend_connection),
                 );
+                return Ok(BackendAttemptOutcome::StatProbeMissing(missing));
             }
             let attempt = self
                 .execute_and_read_response(guard, backend, request)
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
-            return Ok(attempt);
+            return Ok(BackendAttemptOutcome::Prepared(Box::new(attempt)));
         }
 
         let attempt = self
             .execute_and_read_response(guard, backend, request)
             .await
             .map_err(|BackendReadAttemptError::Backend(e)| e)?;
-        Ok(attempt)
+        Ok(BackendAttemptOutcome::Prepared(Box::new(attempt)))
     }
 
     /// Execute a command and classify its response while retaining the guard
@@ -2344,11 +2450,7 @@ impl ClientSession {
 
         match outcome {
             backend::PackedWindowReadOutcome::SingleExchange(exchange) => {
-                let reuse_policy = if in_flight > 1 {
-                    PipelineReusePolicy::MultipleInFlight
-                } else {
-                    PipelineReusePolicy::SingleInFlight
-                };
+                let reuse_policy = Self::window_reuse_policy(batch, in_flight, 1);
                 let next_conn = self
                     .complete_already_sent_exchange(
                         exchange,
@@ -2380,11 +2482,7 @@ impl ClientSession {
                     }
                     Err(err) => Err(match err {
                         backend::PackedWindowWriteError::ClientWrite { conn, error, count } => {
-                            let reuse_policy = if in_flight > count {
-                                PipelineReusePolicy::MultipleInFlight
-                            } else {
-                                PipelineReusePolicy::SingleInFlight
-                            };
+                            let reuse_policy = Self::window_reuse_policy(batch, in_flight, count);
                             self.already_sent_transfer_error(
                                 *conn,
                                 backend_id,
@@ -2428,8 +2526,6 @@ impl ClientSession {
         };
 
         if let Ok(missing) = AuthoritativeArticleMissing::from_status_code(*backend, status_code) {
-            self.record_authoritative_missing_for_request(&missing, request, availability)
-                .await;
             let response = exchange
                 .receiving()
                 .map_err(AlreadySentResponseError::Read)?;
@@ -2442,6 +2538,8 @@ impl ClientSession {
                     reuse_policy,
                 ));
             }
+            self.record_authoritative_missing_for_request(&missing, request, availability)
+                .await;
             let conn = exchange.into_connection();
             let write_result = match self
                 .send_430_to_client(client_write, backend_to_client_bytes)
@@ -2475,12 +2573,15 @@ impl ClientSession {
         {
             Ok(result) => result,
             Err(error) => {
-                return Err(self.already_sent_transfer_error(
-                    exchange.into_connection_after_failure(),
-                    backend_id,
-                    request,
-                    error,
-                    reuse_policy,
+                return Err(AlreadySentResponseError::Transfer(
+                    self.handle_response_transfer_error_for_status(
+                        exchange.into_connection_after_failure(),
+                        backend_id,
+                        request,
+                        error,
+                        reuse_policy,
+                        Some(status_code),
+                    ),
                 ));
             }
         };
@@ -2490,12 +2591,15 @@ impl ClientSession {
         } = write_result;
         let conn = exchange.into_connection();
         if let Err(error) = client_write.flush().await {
-            return Err(self.already_sent_transfer_error(
-                conn,
-                backend_id,
-                request,
-                classify_response_write_err(error),
-                reuse_policy,
+            return Err(AlreadySentResponseError::Transfer(
+                self.handle_response_transfer_error_for_status(
+                    conn,
+                    backend_id,
+                    request,
+                    classify_response_write_err(error),
+                    reuse_policy,
+                    Some(written_status_code),
+                ),
             ));
         }
         self.record_response_metrics(
@@ -4797,6 +4901,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retire_session_fatal_client_disconnect_retires_borrowed_stateful_connection() {
+        use super::PipelineReusePolicy;
+        use crate::pool::{ReclaimError, StatefulConnectionSession};
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let (port, _accept_count) = spawn_greeting_server().await;
+        let session = test_session();
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let owner_guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut stateful_session = StatefulConnectionSession::new(owner_guard);
+        stateful_session.park();
+
+        let request = request_context(b"ARTICLE <test@example.com>\r\n");
+        let mut borrowed = provider
+            .checkout_connection_guard_for_request(&request)
+            .await
+            .unwrap()
+            .activate();
+        assert!(borrowed.is_borrowed_stateful());
+
+        let _ = borrowed.stream_mut();
+        borrowed.mark_response_complete();
+        let err = ResponseTransferError::ClientDisconnect(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "client disconnected",
+        ));
+
+        let session_err = session.handle_response_transfer_error_with_policy(
+            borrowed,
+            BackendId::from_index(0),
+            &request,
+            err,
+            PipelineReusePolicy::RetireSessionFatal,
+        );
+        assert!(matches!(session_err, SessionError::ClientDisconnect(_)));
+
+        // Earlier session-fatal status in the same batch must still retire the socket even when
+        // the trailing response itself looks clean.
+        assert_eq!(
+            stateful_session.reclaim().await.err(),
+            Some(ReclaimError::Retired)
+        );
+    }
+
+    #[tokio::test]
     async fn complete_stat_probe_reuses_403_and_retires_340() {
         let (port, accept_count) = spawn_greeting_server().await;
         let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
@@ -5461,5 +5618,607 @@ mod tests {
             .expect("anonymous user stats present");
         assert_eq!(anon.bytes_sent.as_u64(), expected_cmd_bytes);
         assert_eq!(anon.bytes_received.as_u64(), expected_resp_bytes);
+    }
+
+    mod prop_tests {
+        use super::*;
+        use crate::protocol::codes::{
+            ACCESS_DENIED, AUTH_OUT_OF_SEQUENCE, AUTH_REJECTED, AUTH_REQUIRED, ENCRYPTION_REQUIRED,
+            SERVICE_UNAVAILABLE,
+        };
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum StatProbeWireReply {
+            Clean430,
+            Clean223,
+            Clean451,
+            Clean403,
+            Continuation340,
+            SessionFatal(u16),
+            Dirty430,
+        }
+
+        impl StatProbeWireReply {
+            fn wire_bytes(self) -> &'static [u8] {
+                match self {
+                    Self::Clean430 => b"430 No such article\r\n",
+                    Self::Clean223 => b"223 0 <probe@example.com> status\r\n",
+                    Self::Clean451 => b"451 Local error in processing\r\n",
+                    Self::Clean403 => b"403 Service temporarily unavailable\r\n",
+                    Self::Continuation340 => b"340 Send more input\r\n",
+                    Self::SessionFatal(SERVICE_UNAVAILABLE) => b"400 Service discontinued\r\n",
+                    Self::SessionFatal(AUTH_REQUIRED) => b"480 Authentication required\r\n",
+                    Self::SessionFatal(AUTH_REJECTED) => b"481 Authentication failed\r\n",
+                    Self::SessionFatal(AUTH_OUT_OF_SEQUENCE) => {
+                        b"482 Authentication out of sequence\r\n"
+                    }
+                    Self::SessionFatal(ENCRYPTION_REQUIRED) => b"483 Encryption required\r\n",
+                    Self::SessionFatal(ACCESS_DENIED) => b"502 Access denied\r\n",
+                    Self::SessionFatal(_) => b"400 Service discontinued\r\n",
+                    Self::Dirty430 => b"430 No such article\r\n223 0 <trailing@example.com>\r\n",
+                }
+            }
+
+            fn should_retire(self) -> bool {
+                matches!(
+                    self,
+                    Self::Continuation340 | Self::SessionFatal(_) | Self::Dirty430
+                )
+            }
+
+            fn expected_status(self) -> Option<StatusCode> {
+                match self {
+                    Self::Clean430 => {
+                        Some(StatusCode::new(crate::protocol::codes::NO_SUCH_ARTICLE_ID))
+                    }
+                    Self::Clean223 => Some(StatusCode::new(223)),
+                    Self::Clean451 => Some(StatusCode::new(451)),
+                    Self::Clean403 => Some(StatusCode::new(403)),
+                    Self::Continuation340 | Self::SessionFatal(_) | Self::Dirty430 => None,
+                }
+            }
+        }
+
+        fn stat_probe_wire_reply_strategy() -> impl Strategy<Value = StatProbeWireReply> {
+            prop_oneof![
+                Just(StatProbeWireReply::Clean430),
+                Just(StatProbeWireReply::Clean223),
+                Just(StatProbeWireReply::Clean451),
+                Just(StatProbeWireReply::Clean403),
+                Just(StatProbeWireReply::Continuation340),
+                Just(StatProbeWireReply::SessionFatal(SERVICE_UNAVAILABLE)),
+                Just(StatProbeWireReply::SessionFatal(AUTH_REQUIRED)),
+                Just(StatProbeWireReply::SessionFatal(AUTH_REJECTED)),
+                Just(StatProbeWireReply::SessionFatal(AUTH_OUT_OF_SEQUENCE)),
+                Just(StatProbeWireReply::SessionFatal(ENCRYPTION_REQUIRED)),
+                Just(StatProbeWireReply::SessionFatal(ACCESS_DENIED)),
+                Just(StatProbeWireReply::Dirty430),
+            ]
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum BackupSweepOutcome {
+            PoolExhausted,
+            Clean430,
+            Clean223,
+            Clean451,
+            SessionFatal(u16),
+            Dirty430,
+            UnfinishedEof,
+        }
+
+        fn backup_sweep_outcome_strategy() -> impl Strategy<Value = BackupSweepOutcome> {
+            prop_oneof![
+                Just(BackupSweepOutcome::PoolExhausted),
+                Just(BackupSweepOutcome::Clean430),
+                Just(BackupSweepOutcome::Clean223),
+                Just(BackupSweepOutcome::Clean451),
+                Just(BackupSweepOutcome::SessionFatal(SERVICE_UNAVAILABLE)),
+                Just(BackupSweepOutcome::SessionFatal(AUTH_REQUIRED)),
+                Just(BackupSweepOutcome::SessionFatal(AUTH_REJECTED)),
+                Just(BackupSweepOutcome::SessionFatal(AUTH_OUT_OF_SEQUENCE)),
+                Just(BackupSweepOutcome::SessionFatal(ENCRYPTION_REQUIRED)),
+                Just(BackupSweepOutcome::SessionFatal(ACCESS_DENIED)),
+                Just(BackupSweepOutcome::Dirty430),
+                Just(BackupSweepOutcome::UnfinishedEof),
+            ]
+        }
+
+        async fn spawn_custom_stat_server(
+            stat_reply: &'static [u8],
+            close_on_stat: bool,
+        ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let stat_commands = Arc::new(AtomicUsize::new(0));
+            let body_commands = Arc::new(AtomicUsize::new(0));
+            let accepts = Arc::clone(&accept_count);
+            let stats = Arc::clone(&stat_commands);
+            let bodies = Arc::clone(&body_commands);
+
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    let stats = Arc::clone(&stats);
+                    let bodies = Arc::clone(&bodies);
+                    tokio::spawn(async move {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+                        if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            match RequestContext::parse(line.as_bytes()).map(|r| r.kind()) {
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    stats.fetch_add(1, Ordering::SeqCst);
+                                    if close_on_stat {
+                                        drop(write_half);
+                                        drop(reader);
+                                        break;
+                                    }
+                                    if write_half.write_all(stat_reply).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(
+                                    crate::protocol::RequestKind::Body
+                                    | crate::protocol::RequestKind::Article,
+                                ) => {
+                                    bodies.fetch_add(1, Ordering::SeqCst);
+                                    let _ = write_half
+                                        .write_all(
+                                            b"222 0 <probe@example.com> body follows\r\npayload\r\n.\r\n",
+                                        )
+                                        .await;
+                                }
+                                Some(crate::protocol::RequestKind::Date) => {
+                                    let _ = write_half.write_all(b"111 20260526120000\r\n").await;
+                                }
+                                Some(crate::protocol::RequestKind::Quit) => {
+                                    let _ = write_half.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                }
+                                _ => {
+                                    let _ = write_half.write_all(b"200 OK\r\n").await;
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+
+            (port, accept_count, stat_commands, body_commands)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                ..ProptestConfig::with_cases(32)
+            })]
+
+            #[test]
+            fn prop_complete_stat_probe_classifies_and_retires_session_fatal_or_dirty(
+                reply in stat_probe_wire_reply_strategy(),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+
+                rt.block_on(async move {
+                    let (port, accept_count) = spawn_greeting_server().await;
+                    let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                        .max_connections(1)
+                        .build()
+                        .unwrap();
+                    let pool = BufferPool::new(BufferSize::try_new(4096).unwrap(), 2);
+                    let stat_req = request_context(b"STAT <probe@example.com>\r\n");
+
+                    let conn = provider
+                        .checkout_connection_guard()
+                        .await
+                        .unwrap()
+                        .activate();
+                    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+                    let mut cursor = std::io::Cursor::new(reply.wire_bytes());
+                    let response = crate::session::backend::ClassifiedResponse::read_for_test(
+                        &mut cursor,
+                        &stat_req,
+                        pool.acquire(),
+                    )
+                    .await
+                    .unwrap();
+                    let exchange = crate::session::backend::BackendResponseExchange::new_for_test(
+                        conn,
+                        response,
+                        &pool,
+                        BackendId::from_index(0),
+                    );
+
+                    let outcome = super::super::complete_stat_probe(exchange).await;
+                    assert_eq!(
+                        outcome,
+                        reply.expected_status(),
+                        "unexpected complete_stat_probe outcome for {:?}",
+                        reply
+                    );
+
+                    let next = provider.checkout_connection_guard().await.unwrap();
+                    next.release();
+                    let expected_accepts = if reply.should_retire() { 2 } else { 1 };
+                    assert_eq!(
+                        accept_count.load(Ordering::SeqCst),
+                        expected_accepts,
+                        "connection retirement mismatch for {:?}",
+                        reply
+                    );
+                });
+            }
+
+            #[test]
+            fn prop_prelookup_stat_probe_retires_fatal_and_never_adds_dirty_missing_bits(
+                reply in stat_probe_wire_reply_strategy(),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+
+                rt.block_on(async move {
+                    let session = test_session();
+                    let (port, accept_count, _stat_cmds, body_cmds) =
+                        spawn_custom_stat_server(reply.wire_bytes(), false).await;
+                    let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                        .max_connections(1)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let router = router_with_backend(provider.clone());
+                    let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
+
+                    let mut request = request_context(b"BODY <probe@example.com>\r\n");
+                    let mut availability = ArticleAvailability::new();
+                    let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+                    let mut backend_connection = None;
+                    let mut unavailable_backends = SuppressedBackends::empty();
+                    let mut state = ArticleAttemptState {
+                        availability: &mut availability,
+                        client_to_backend_bytes: &mut client_to_backend_bytes,
+                        backend_connection: &mut backend_connection,
+                        unavailable_backends: &mut unavailable_backends,
+                    };
+
+                    tokio::time::pause();
+                    let result = session
+                        .try_backend_for_article(
+                            &router,
+                            &mut request,
+                            &mut client_writer,
+                            &mut state,
+                            true,
+                        )
+                        .await
+                        .unwrap();
+                    finalize_backend_connection(&mut backend_connection);
+                    tokio::time::resume();
+
+                    match reply {
+                        StatProbeWireReply::Clean430 => {
+                            assert!(matches!(result, BackendAttemptResult::ArticleNotFound { .. }));
+                            assert!(availability.is_missing_slot(crate::cache::AvailabilitySlot::new(0).unwrap()));
+                            assert_eq!(body_cmds.load(Ordering::SeqCst), 0);
+                        }
+                        StatProbeWireReply::Continuation340
+                        | StatProbeWireReply::SessionFatal(_)
+                        | StatProbeWireReply::Dirty430 => {
+                            assert!(
+                                matches!(result, BackendAttemptResult::BackendUnavailable),
+                                "fatal/dirty STAT reply {:?} must yield BackendUnavailable",
+                                reply
+                            );
+                            assert_eq!(
+                                availability.missing_bits(),
+                                0,
+                                "fatal/dirty STAT reply {:?} must never record 430 bits",
+                                reply
+                            );
+                            assert_eq!(
+                                body_cmds.load(Ordering::SeqCst),
+                                0,
+                                "fatal/dirty STAT reply {:?} must not send BODY on the bad connection",
+                                reply
+                            );
+                            let fresh = provider.checkout_connection_guard().await.unwrap();
+                            fresh.release();
+                            assert!(
+                                accept_count.load(Ordering::SeqCst) >= 2,
+                                "fatal/dirty STAT reply {:?} must retire its connection",
+                                reply
+                            );
+                        }
+                        StatProbeWireReply::Clean223
+                        | StatProbeWireReply::Clean451
+                        | StatProbeWireReply::Clean403 => {
+                            assert!(matches!(result, BackendAttemptResult::Success));
+                            assert_eq!(availability.missing_bits(), 0);
+                            assert_eq!(body_cmds.load(Ordering::SeqCst), 1);
+                        }
+                    }
+                });
+            }
+
+            #[test]
+            fn prop_stat_sweep_pool_exhausted_leaves_backup_eligible_and_fatal_never_marks_missing(
+                backup_outcome in backup_sweep_outcome_strategy(),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+
+                rt.block_on(async move {
+                    let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                    let session = test_session_with_cache(Arc::clone(&cache));
+
+                    let (p0, _, _) = spawn_stat_missing_probe_server().await;
+                    let (p1, _, _) = spawn_stat_missing_probe_server().await;
+                    let (backup_wire, backup_eof) = match backup_outcome {
+                        BackupSweepOutcome::PoolExhausted => (b"223 0 <sweep@example.com>\r\n".as_slice(), false),
+                        BackupSweepOutcome::Clean430 => (b"430 Missing\r\n".as_slice(), false),
+                        BackupSweepOutcome::Clean223 => (b"223 0 <sweep@example.com>\r\n".as_slice(), false),
+                        BackupSweepOutcome::Clean451 => (b"451 Refused\r\n".as_slice(), false),
+                        BackupSweepOutcome::SessionFatal(code) => (
+                            match code {
+                                AUTH_REQUIRED => b"480 Auth required\r\n".as_slice(),
+                                AUTH_REJECTED => b"481 Auth rejected\r\n".as_slice(),
+                                AUTH_OUT_OF_SEQUENCE => b"482 Auth out of sequence\r\n".as_slice(),
+                                ENCRYPTION_REQUIRED => b"483 Encryption required\r\n".as_slice(),
+                                ACCESS_DENIED => b"502 Access denied\r\n".as_slice(),
+                                _ => b"400 Service unavailable\r\n".as_slice(),
+                            },
+                            false,
+                        ),
+                        BackupSweepOutcome::Dirty430 => {
+                            (b"430 Missing\r\n223 0 <trailing@example.com>\r\n".as_slice(), false)
+                        }
+                        BackupSweepOutcome::UnfinishedEof => (b"".as_slice(), true),
+                    };
+                    let (p2, backup_accepts, _, _) =
+                        spawn_custom_stat_server(backup_wire, backup_eof).await;
+
+                    let provider0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                        .max_connections(1)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let provider1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                        .max_connections(1)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let provider2 = DeadpoolConnectionProvider::builder("127.0.0.1", p2)
+                        .max_connections(1)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+
+                    let router = router_with_tiered_backends([
+                        (provider0, 0),
+                        (provider1, 0),
+                        (provider2.clone(), 1),
+                    ]);
+
+                    let held = if backup_outcome == BackupSweepOutcome::PoolExhausted {
+                        Some(
+                            provider2
+                                .checkout_connection_guard()
+                                .await
+                                .unwrap()
+                                .activate(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    let request = request_context(b"BODY <sweep@example.com>\r\n");
+                    let mut availability = ArticleAvailability::new();
+                    availability.record_missing_slot(crate::cache::AvailabilitySlot::new(0).unwrap());
+                    let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+                    let mut backend_connection = None;
+                    let mut unavailable_backends = SuppressedBackends::empty();
+                    let mut state = ArticleAttemptState {
+                        availability: &mut availability,
+                        client_to_backend_bytes: &mut client_to_backend_bytes,
+                        backend_connection: &mut backend_connection,
+                        unavailable_backends: &mut unavailable_backends,
+                    };
+
+                    tokio::time::pause();
+                    session
+                        .parallel_retry_stat_sweep(&router, &request, &mut state)
+                        .await
+                        .unwrap();
+                    drop(held);
+                    tokio::time::resume();
+
+                    let backup_id = BackendId::from_index(2);
+                    let backup_slot = crate::cache::AvailabilitySlot::new(2).unwrap();
+
+                    match backup_outcome {
+                        BackupSweepOutcome::PoolExhausted => {
+                            assert!(
+                                !state.unavailable_backends.contains(backup_id),
+                                "PoolExhausted during STAT sweep must leave backup backend eligible"
+                            );
+                            assert!(!state.availability.is_missing_slot(backup_slot));
+                        }
+                        BackupSweepOutcome::Clean430 => {
+                            assert!(state.availability.is_missing_slot(backup_slot));
+                            assert!(!state.unavailable_backends.contains(backup_id));
+                        }
+                        BackupSweepOutcome::Clean223 | BackupSweepOutcome::Clean451 => {
+                            assert!(!state.availability.is_missing_slot(backup_slot));
+                            assert!(!state.unavailable_backends.contains(backup_id));
+                        }
+                        BackupSweepOutcome::SessionFatal(_)
+                        | BackupSweepOutcome::Dirty430
+                        | BackupSweepOutcome::UnfinishedEof => {
+                            assert!(
+                                !state.availability.is_missing_slot(backup_slot),
+                                "unfinished/fatal/dirty reply {:?} must never add missing bits",
+                                backup_outcome
+                            );
+                            let fresh = provider2.checkout_connection_guard().await.unwrap();
+                            fresh.release();
+                            assert!(
+                                backup_accepts.load(Ordering::SeqCst) >= 2,
+                                "unfinished/fatal/dirty reply {:?} must retire backup connection",
+                                backup_outcome
+                            );
+                        }
+                    }
+                });
+            }
+
+            #[test]
+            fn prop_direct_response_and_prefetch_retire_session_fatal_without_missing_bits(
+                reply in stat_probe_wire_reply_strategy(),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+
+                rt.block_on(async move {
+                    let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                    let session = test_session_with_cache(Arc::clone(&cache));
+
+                    // 1. Direct STAT response path via write_successful_backend_response:
+                    //    session-fatal codes (400, 480..=483, 502) must always retire the connection.
+                    if matches!(reply, StatProbeWireReply::SessionFatal(_)) {
+                        let (port, accept_count) = spawn_greeting_server().await;
+                        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                            .max_connections(1)
+                            .build()
+                            .unwrap();
+                        let conn = provider
+                            .checkout_connection_guard()
+                            .await
+                            .unwrap()
+                            .activate();
+                        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+                        let req = request_context(b"STAT <fatal-direct@example.com>\r\n");
+                        let mut buf = session.buffer_pool.acquire();
+                        buf.copy_from_slice(reply.wire_bytes());
+                        let classified = crate::session::backend::ClassifiedResponse::read_for_test(
+                            &mut tokio::io::empty(),
+                            &req,
+                            buf,
+                        )
+                        .await
+                        .unwrap();
+                        let attempt = PreparedBackendAttempt::for_test(
+                            conn,
+                            classified,
+                            &session.buffer_pool,
+                            BackendId::from_index(0),
+                        );
+                        let mut writer = Vec::new();
+                        let mut backend_connection = None;
+                        session
+                            .write_successful_backend_response(
+                                attempt,
+                                &mut writer,
+                                ResponseWriteContext {
+                                    request: &req,
+                                    article_request:
+                                        crate::command::CommandHandler::article_lookup_request(&req),
+                                },
+                                Some(&mut backend_connection),
+                            )
+                            .await
+                            .unwrap();
+                        assert!(
+                            backend_connection.is_none(),
+                            "session-fatal direct reply {:?} must not lease connection",
+                            reply
+                        );
+                        let fresh = provider.checkout_connection_guard().await.unwrap();
+                        fresh.release();
+                        assert_eq!(
+                            accept_count.load(Ordering::SeqCst),
+                            2,
+                            "session-fatal direct reply {:?} must retire connection",
+                            reply
+                        );
+                    }
+
+                    // 2. Non-primary tier STAT prefetch must retire fatal/dirty connections and
+                    //    only record missing bits for Clean430.
+                    let (p0, _, _, _) =
+                        spawn_custom_stat_server(b"223 0 <pf@example.com>\r\n", false).await;
+                    let (p1, p1_accepts, p1_stats, _) =
+                        spawn_custom_stat_server(reply.wire_bytes(), false).await;
+                    let p0_prov = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                        .max_connections(1)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let p1_prov = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                        .max_connections(1)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let router = router_with_tiered_backends([(p0_prov, 0), (p1_prov.clone(), 1)]);
+                    let req = request_context(b"BODY <pf@example.com>\r\n");
+                    let availability = ArticleAvailability::new();
+
+                    session.spawn_non_primary_tier_stat_prefetch(
+                        &router,
+                        &req,
+                        &availability,
+                        SuppressedBackends::empty(),
+                    );
+
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while p1_stats.load(Ordering::SeqCst) == 0 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    cache.sync().await;
+
+                    let msg_id = MessageId::new("<pf@example.com>".to_string()).unwrap();
+                    let slot1 = crate::cache::AvailabilitySlot::new(1).unwrap();
+                    let recorded = cache
+                        .get(&msg_id)
+                        .await
+                        .is_some_and(|e| e.availability().is_missing_slot(slot1));
+                    assert_eq!(
+                        recorded,
+                        reply == StatProbeWireReply::Clean430,
+                        "prefetch must record 430 iff reply is Clean430 (got {:?})",
+                        reply
+                    );
+                    if reply.should_retire() {
+                        let fresh = p1_prov.checkout_connection_guard().await.unwrap();
+                        fresh.release();
+                        assert!(
+                            p1_accepts.load(Ordering::SeqCst) >= 2,
+                            "prefetch must retire connection on {:?}",
+                            reply
+                        );
+                    }
+                });
+            }
+        }
     }
 }
