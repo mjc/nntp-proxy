@@ -207,6 +207,9 @@ impl ClientSession {
                 {
                     write.wire_len.get()
                 } else {
+                    let merged =
+                        availability.missing_bits() | entry.to_availability().missing_bits();
+                    *availability = ArticleAvailability::from_missing_bits(merged);
                     return Ok(false);
                 }
             }
@@ -284,6 +287,7 @@ impl ClientSession {
         let mut has_confirmed_430 = availability.has_availability_info();
         let mut non_primary_tier_prefetch_started = false;
         let mut retry_stat_sweep_done = false;
+        let mut recorded_user_command = false;
         trace!(
             "Client {} availability routing: missing_bits={:08b}, backend_count={}",
             self.client_addr,
@@ -315,6 +319,9 @@ impl ClientSession {
                 )
                 .await?;
                 retry_stat_sweep_done = true;
+                if availability.all_exhausted(router.availability_mask()) {
+                    break;
+                }
             }
 
             if self.should_use_backend_pipeline(
@@ -335,6 +342,7 @@ impl ClientSession {
                 {
                     PipelineAttemptDecision::Completed => return Ok(()),
                     PipelineAttemptDecision::RetryNext { confirmed_430 } => {
+                        recorded_user_command = true;
                         if confirmed_430 {
                             has_confirmed_430 = true;
                         }
@@ -384,6 +392,7 @@ impl ClientSession {
                     return Ok(());
                 }
                 Ok(BackendAttemptResult::ArticleNotFound { missing }) => {
+                    recorded_user_command = true;
                     has_confirmed_430 = true;
                     let backend_id = missing.backend_id();
                     trace!(
@@ -433,6 +442,9 @@ impl ClientSession {
             request.message_id_value()
         );
         release_backend_lease(io.backend_connection);
+        if !recorded_user_command {
+            self.record_user_command();
+        }
         {
             let client_write = io.client_writer.get_mut();
             self.send_430_to_client(client_write, io.backend_to_client_bytes)
@@ -737,7 +749,7 @@ mod tests {
     }
 
     mod prop_tests {
-        use super::super::RequestExecutionIo;
+        use super::super::{ArticleAvailability, RequestExecutionIo, SuppressedBackends};
         use crate::auth::AuthHandler;
         use crate::cache::{AvailabilitySlot, UnifiedCache};
         use crate::config::BackendSelectionStrategy;
@@ -771,8 +783,6 @@ mod tests {
         struct BackendNodeSpec {
             tier: u8,
             cached_430: bool,
-            precheck_430: bool,
-            stateful_excluded: bool,
             outcome: AttemptOutcome,
         }
 
@@ -796,8 +806,6 @@ mod tests {
                             node_strategies.push((
                                 Just(tier),
                                 any::<bool>(),
-                                any::<bool>(),
-                                any::<bool>(),
                                 attempt_outcome_strategy(),
                             ));
                         }
@@ -807,17 +815,11 @@ mod tests {
                 .prop_map(|nodes| {
                     nodes
                         .into_iter()
-                        .map(
-                            |(tier, cached_430, precheck_430, stateful_excluded, outcome)| {
-                                BackendNodeSpec {
-                                    tier,
-                                    cached_430,
-                                    precheck_430,
-                                    stateful_excluded,
-                                    outcome,
-                                }
-                            },
-                        )
+                        .map(|(tier, cached_430, outcome)| BackendNodeSpec {
+                            tier,
+                            cached_430,
+                            outcome,
+                        })
                         .collect()
                 })
         }
@@ -929,8 +931,8 @@ mod tests {
                     .with_cache(Arc::clone(&cache))
                     .build();
 
-                    // Use LeastLoaded with deterministic backpressure disabled so pool saturation
-                    // from held connections surfaces as PoolExhausted cleanly.
+                    // Use LeastLoaded while keeping pool pressure free of queued commands
+                    // unless a test explicitly injects pending backlog.
                     let mut router = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded);
                     let mut attempt_counters = Vec::with_capacity(specs.len());
                     let mut providers = Vec::with_capacity(specs.len());
@@ -952,13 +954,10 @@ mod tests {
                     }
                     let router = Arc::new(router);
 
-                    // Hold the single slot on PoolExhausted or stateful-excluded backends before pausing time.
+                    // Hold the single slot on PoolExhausted backends before pausing time.
                     let mut held_guards = Vec::new();
                     for (idx, spec) in specs.iter().enumerate() {
-                        if !spec.cached_430
-                            && !spec.precheck_430
-                            && (spec.stateful_excluded || spec.outcome == AttemptOutcome::PoolExhausted)
-                        {
+                        if !spec.cached_430 && spec.outcome == AttemptOutcome::PoolExhausted {
                             let guard = providers[idx]
                                 .checkout_connection_guard()
                                 .await
@@ -971,7 +970,7 @@ mod tests {
                     let msg_text = format!("<prop-tier-{seed_counter}@example.com>");
                     let msg_id = MessageId::new(msg_text.clone()).unwrap();
                     for (idx, spec) in specs.iter().enumerate() {
-                        if spec.cached_430 || spec.precheck_430 {
+                        if spec.cached_430 {
                             cache
                                 .record_availability_missing(
                                     msg_id.clone(),
@@ -1037,15 +1036,11 @@ mod tests {
                     for (idx, spec) in specs.iter().enumerate() {
                         let slot = AvailabilitySlot::new(idx).unwrap();
                         let bit_set = (cached_missing & slot.bit()) != 0;
-                        let was_pre_missing = spec.cached_430 || spec.precheck_430;
-                        if !was_pre_missing
-                            && (spec.stateful_excluded || spec.outcome != AttemptOutcome::Missing430)
-                        {
+                        if !spec.cached_430 && spec.outcome != AttemptOutcome::Missing430 {
                             assert!(
                                 !bit_set,
-                                "non-430 outcome {:?} (stateful_excluded={}) recorded 430 bit on backend {}",
+                                "non-430 outcome {:?} recorded 430 bit on backend {}",
                                 spec.outcome,
-                                spec.stateful_excluded,
                                 idx
                             );
                         }
@@ -1091,12 +1086,10 @@ mod tests {
                     if !all_confirmed_missing {
                         let any_hit = specs.iter().enumerate().any(|(idx, s)| {
                             attempt_counters[idx].load(Ordering::SeqCst) > 0
-                                && !s.stateful_excluded
                                 && s.outcome == AttemptOutcome::Hit
                         });
                         let any_451 = specs.iter().enumerate().any(|(idx, s)| {
                             attempt_counters[idx].load(Ordering::SeqCst) > 0
-                                && !s.stateful_excluded
                                 && s.outcome == AttemptOutcome::Refusal451
                         });
                         if any_hit {
@@ -1486,26 +1479,8 @@ mod tests {
                         }
                     }
 
-                    // If testing BackpressureDelay on the pipeline path, briefly push pending
-                    // above hard queue depth on all tier-0 backends and release on a 1ms timer.
-                    if trigger_pipeline_backpressure {
-                        for idx in 0..tier0_outcomes.len() {
-                            let id = crate::types::BackendId::from_index(idx);
-                            router.mark_backend_pending(id);
-                            router.mark_backend_pending(id);
-                        }
-                        let r_rel = Arc::clone(&router);
-                        let count = tier0_outcomes.len();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                            for idx in 0..count {
-                                let id = crate::types::BackendId::from_index(idx);
-                                r_rel.complete_command(id);
-                                r_rel.complete_command(id);
-                            }
-                        });
-                    }
-
+                    // Connect client sockets before pausing tokio time, then push pending above
+                    // hard queue depth (pipeline_window=1 + hard_limit=1 => pending >= 3).
                     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let client_port = listener.local_addr().unwrap().port();
                     let client_stream = TcpStream::connect(("127.0.0.1", client_port)).await.unwrap();
@@ -1515,6 +1490,35 @@ mod tests {
                     let mut client_writer = crate::session::ClientWriter::new(proxy_write);
 
                     tokio::time::pause();
+
+                    if trigger_pipeline_backpressure {
+                        for idx in 0..tier0_outcomes.len() {
+                            let id = crate::types::BackendId::from_index(idx);
+                            router.mark_backend_pending(id);
+                            router.mark_backend_pending(id);
+                            router.mark_backend_pending(id);
+                        }
+                        assert!(
+                            router
+                                .queue_backpressure_delay_for_article(
+                                    &ArticleAvailability::default(),
+                                    SuppressedBackends::empty(),
+                                )
+                                .is_some(),
+                            "3 pending items must exceed hard depth 1 + 1"
+                        );
+                        let r_rel = Arc::clone(&router);
+                        let count = tier0_outcomes.len();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            for idx in 0..count {
+                                let id = crate::types::BackendId::from_index(idx);
+                                r_rel.complete_command(id);
+                                r_rel.complete_command(id);
+                                r_rel.complete_command(id);
+                            }
+                        });
+                    }
 
                     let raw_cmd = format!("BODY <gating-{seed_counter}@example.com>\r\n");
                     let mut request = RequestContext::parse(raw_cmd.as_bytes()).unwrap();
@@ -1615,6 +1619,363 @@ mod tests {
                     router.shutdown_pipeline_queues();
                 });
             }
+        }
+
+        #[tokio::test]
+        async fn stat_sweep_exhaustion_returns_430_and_zero_attempt_loop_records_user_command() {
+            let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+            let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+
+            let p0_stat = Arc::new(AtomicUsize::new(0));
+            let p0_body = Arc::new(AtomicUsize::new(0));
+            let p1_stat = Arc::new(AtomicUsize::new(0));
+            let p1_body = Arc::new(AtomicUsize::new(0));
+            let p2_stat = Arc::new(AtomicUsize::new(0));
+            let p2_body = Arc::new(AtomicUsize::new(0));
+
+            let port0 = spawn_stat_and_body_server(
+                Tier0StepOutcome::Missing430,
+                b"430 No such article\r\n",
+                Arc::clone(&p0_stat),
+                Arc::clone(&p0_body),
+            )
+            .await;
+            let port1 = spawn_stat_and_body_server(
+                Tier0StepOutcome::Missing430,
+                b"430 No such article\r\n",
+                Arc::clone(&p1_stat),
+                Arc::clone(&p1_body),
+            )
+            .await;
+            let port2 = spawn_stat_and_body_server(
+                Tier0StepOutcome::Missing430,
+                b"430 No such article\r\n",
+                Arc::clone(&p2_stat),
+                Arc::clone(&p2_body),
+            )
+            .await;
+
+            let mut router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            for (idx, port) in [port0, port1, port2].into_iter().enumerate() {
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .stat_missing(true)
+                    .build()
+                    .unwrap();
+                router.add_backend_with_slot(
+                    ServerName::try_new(format!("b{idx}")).unwrap(),
+                    provider,
+                    u8::from(idx == 2),
+                    AvailabilitySlot::new(idx).unwrap(),
+                );
+            }
+            let router = Arc::new(router);
+
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(3),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let msg_text = "<sweep-exhaust-430@example.com>";
+            let msg_id = MessageId::new(msg_text.to_string()).unwrap();
+            cache
+                .record_availability_missing(msg_id.clone(), AvailabilitySlot::new(0).unwrap())
+                .await;
+            cache.sync().await;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_port = listener.local_addr().unwrap().port();
+            let client_stream = TcpStream::connect(("127.0.0.1", client_port))
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+            let raw_cmd = format!("BODY {msg_text}\r\n");
+            let mut request = RequestContext::parse(raw_cmd.as_bytes()).unwrap();
+            let mut backend_connection = None;
+            let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+            let mut backend_to_client_bytes = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            // Partial cached 430 enters parallel_retry_stat_sweep with zero direct attempts:
+            // sweep exhausts remaining backends and returns 430 (not 503), recording 1 user command.
+            session
+                .route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut client_to_backend_bytes,
+                        backend_to_client_bytes: &mut backend_to_client_bytes,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(session.user_metrics().total_commands(), 1);
+            assert_eq!(p1_stat.load(Ordering::SeqCst), 1);
+            assert_eq!(p1_body.load(Ordering::SeqCst), 0);
+
+            // Second call enters execute_article_retry_loop with all backends already exhausted:
+            // must also return 430 and increment user_stats.total_commands to 2.
+            let mut request2 = RequestContext::parse(raw_cmd.as_bytes()).unwrap();
+            session
+                .execute_article_retry_loop(
+                    &router,
+                    &mut request2,
+                    Some(ArticleAvailability::from_missing_bits(0b111)),
+                    &mut RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut client_to_backend_bytes,
+                        backend_to_client_bytes: &mut backend_to_client_bytes,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(session.user_metrics().total_commands(), 2);
+
+            drop(client_writer);
+            let mut client_reader = BufReader::new(client_read);
+            let mut line1 = String::new();
+            let mut line2 = String::new();
+            client_reader.read_line(&mut line1).await.unwrap();
+            client_reader.read_line(&mut line2).await.unwrap();
+            assert_eq!(StatusCode::parse(line1.as_bytes()).unwrap().as_u16(), 430);
+            assert_eq!(StatusCode::parse(line2.as_bytes()).unwrap().as_u16(), 430);
+        }
+
+        #[tokio::test]
+        async fn dirty_stat_probe_and_pipeline_session_fatal_retire_connections_cleanly() {
+            let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+            let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+
+            // 1. Pre-lookup STAT miss probe on a backend sending Dirty430 must retire the dirty
+            //    connection and NOT record a missing bit or skip subsequent tiers.
+            let backup_stat = Arc::new(AtomicUsize::new(0));
+            let backup_body = Arc::new(AtomicUsize::new(0));
+
+            let dirty_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dirty_port = dirty_listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = dirty_listener.accept().await {
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        if w.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
+                                Some(crate::protocol::RequestKind::Quit) => {
+                                    let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                }
+                                Some(
+                                    crate::protocol::RequestKind::Article
+                                    | crate::protocol::RequestKind::Body
+                                    | crate::protocol::RequestKind::Head
+                                    | crate::protocol::RequestKind::Stat,
+                                ) => {
+                                    let _ = w
+                                        .write_all(b"430 No such article\r\n223 0 <extra@example.com> status\r\n")
+                                        .await;
+                                }
+                                _ => {
+                                    let _ = w.write_all(b"200 OK\r\n").await;
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+            let backup_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <x@example.com> status\r\n",
+                Arc::clone(&backup_stat),
+                Arc::clone(&backup_body),
+            )
+            .await;
+
+            let dirty_provider = DeadpoolConnectionProvider::builder("127.0.0.1", dirty_port)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let backup_provider = DeadpoolConnectionProvider::builder("127.0.0.1", backup_port)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+
+            let mut router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            router.add_backend_with_slot(
+                ServerName::try_new("t0-dirty".to_string()).unwrap(),
+                dirty_provider.clone(),
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("t1-backup".to_string()).unwrap(),
+                backup_provider,
+                1,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            let router = Arc::new(router);
+
+            let msg_text = "<dirty-stat@example.com>";
+            let msg_id = MessageId::new(msg_text.to_string()).unwrap();
+            cache
+                .record_availability_missing(msg_id.clone(), AvailabilitySlot::new(1).unwrap())
+                .await;
+            cache.sync().await;
+
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(2),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_port = listener.local_addr().unwrap().port();
+            let client_stream = TcpStream::connect(("127.0.0.1", client_port))
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+            let raw_cmd = format!("BODY {msg_text}\r\n");
+            let mut request = RequestContext::parse(raw_cmd.as_bytes()).unwrap();
+            let mut backend_connection = None;
+            let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+            let mut backend_to_client_bytes = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut client_to_backend_bytes,
+                        backend_to_client_bytes: &mut backend_to_client_bytes,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(dirty_provider.status_counts().size, 0);
+            cache.sync().await;
+            let cached_missing = cache
+                .get(&msg_id)
+                .await
+                .map_or(0usize, |entry| entry.availability().missing_bits());
+            assert_eq!(
+                cached_missing & AvailabilitySlot::new(0).unwrap().bit(),
+                0,
+                "dirty STAT probe 430 must never set missing bit"
+            );
+
+            drop(client_writer);
+            let mut client_reader = BufReader::new(client_read);
+            let mut line = String::new();
+            client_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 503);
+
+            // 2. Cross-client pipeline path receiving 480 must retire the backend connection.
+            let fatal_stat = Arc::new(AtomicUsize::new(0));
+            let fatal_body = Arc::new(AtomicUsize::new(0));
+            let fatal_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::SessionFatal480,
+                b"223 0 <x@example.com> status\r\n",
+                Arc::clone(&fatal_stat),
+                Arc::clone(&fatal_body),
+            )
+            .await;
+            let fatal_provider = DeadpoolConnectionProvider::builder("127.0.0.1", fatal_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let queue = Arc::new(crate::router::backend_queue::BackendQueue::new(1, 2, 8));
+            let mut p_router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            p_router.add_backend_with_slot_and_queue(
+                ServerName::try_new("p-fatal".to_string()).unwrap(),
+                fatal_provider.clone(),
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+                Some(queue),
+            );
+            let p_router = Arc::new(p_router);
+
+            let p_session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(1),
+            )
+            .with_cache(Arc::clone(&cache))
+            .with_active_clients(Arc::new(AtomicUsize::new(4)))
+            .build();
+
+            let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p_port = p_listener.local_addr().unwrap().port();
+            let p_client = TcpStream::connect(("127.0.0.1", p_port)).await.unwrap();
+            let (p_proxy, _) = p_listener.accept().await.unwrap();
+            let (_pr, pw) = p_proxy.into_split();
+            let (_cr, _cw) = p_client.into_split();
+            let mut p_writer = crate::session::ClientWriter::new(pw);
+            let mut p_req = RequestContext::parse(b"BODY <fatal-pipe@example.com>\r\n").unwrap();
+            let mut p_conn = None;
+            let mut p_c2b = ClientToBackendBytes::zero();
+            let mut p_b2c = BackendToClientBytes::zero();
+            let mut p_mode = PassthroughTransferMode::Buffered;
+
+            p_session
+                .route_and_execute_request(
+                    Arc::clone(&p_router),
+                    &mut p_req,
+                    RequestExecutionIo {
+                        client_writer: &mut p_writer,
+                        backend_connection: &mut p_conn,
+                        client_to_backend_bytes: &mut p_c2b,
+                        backend_to_client_bytes: &mut p_b2c,
+                        transfer_mode: &mut p_mode,
+                    },
+                )
+                .await
+                .unwrap();
+
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                fatal_provider.status_counts().size,
+                0,
+                "pipeline 480 must retire the session-fatal connection instead of returning it to the pool"
+            );
+            p_router.shutdown_pipeline_queues();
         }
     }
 }

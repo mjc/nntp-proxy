@@ -508,11 +508,24 @@ mod tests {
     }
 
     mod prop_tests {
-        use super::super::{ExactLoadRatio, ServiceTimeEwma, ServiceWeightedLoadScore};
+        use super::super::{
+            ExactLoadRatio, ServiceTimeEwma, ServiceWeightedLoadScore, mul_u128_wide,
+        };
         use proptest::prelude::*;
         use std::cmp::Ordering;
         use std::num::{NonZeroU64, NonZeroUsize};
         use std::time::Duration;
+
+        #[test]
+        fn mul_u128_wide_matches_small_products_and_high_carry_boundaries() {
+            assert_eq!(mul_u128_wide(0, u128::MAX), (0, 0));
+            assert_eq!(mul_u128_wide(u128::MAX, u128::MAX), (u128::MAX - 1, 1));
+            assert_eq!(mul_u128_wide(1u128 << 127, 1u128 << 127), (1u128 << 126, 0));
+            assert_eq!(
+                mul_u128_wide((1u128 << 64) - 1, (1u128 << 64) - 1),
+                (0, ((1u128 << 64) - 1) * ((1u128 << 64) - 1))
+            );
+        }
 
         fn extreme_usize() -> impl Strategy<Value = usize> {
             prop_oneof![0usize..=64, (usize::MAX - 32)..=usize::MAX, any::<usize>(),]
@@ -587,6 +600,31 @@ mod tests {
                 }
                 if a >= b && b >= c {
                     prop_assert!(a >= c);
+                }
+
+                // Exact mathematical monotonicity within the same saturation tier, including
+                // combinations whose product ((active + 1) * service_us * cap) overflows u128.
+                let base = ServiceWeightedLoadScore::new(a_active, a_cap, a_svc);
+                if a_active < usize::MAX {
+                    let more_active = ServiceWeightedLoadScore::new(a_active + 1, a_cap, a_svc);
+                    if (a_active < a_cap.get()) == (a_active + 1 < a_cap.get()) {
+                        prop_assert!(base < more_active);
+                    }
+                }
+                if let Some(higher_svc) = a_svc.get().checked_add(1).and_then(NonZeroU64::new) {
+                    let slower = ServiceWeightedLoadScore::new(a_active, a_cap, higher_svc);
+                    prop_assert!(base < slower);
+                }
+                if let (Some(double_svc), Some(double_cap)) = (
+                    a_svc.get().checked_mul(2).and_then(NonZeroU64::new),
+                    a_cap.get().checked_mul(2).and_then(NonZeroUsize::new),
+                ) {
+                    let active_sat = a_active >= a_cap.get();
+                    if (a_active >= double_cap.get()) == active_sat {
+                        let scaled =
+                            ServiceWeightedLoadScore::new(a_active, double_cap, double_svc);
+                        prop_assert_eq!(base.cmp(&scaled), Ordering::Equal);
+                    }
                 }
             }
 

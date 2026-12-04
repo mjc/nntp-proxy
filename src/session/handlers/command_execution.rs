@@ -242,19 +242,6 @@ enum RetryStatProbeOutcome {
     Unavailable(BackendId),
 }
 
-#[inline]
-const fn is_session_fatal_status(status: StatusCode) -> bool {
-    matches!(
-        status.as_u16(),
-        crate::protocol::codes::SERVICE_UNAVAILABLE
-            | crate::protocol::codes::AUTH_REQUIRED
-            | crate::protocol::codes::AUTH_REJECTED
-            | crate::protocol::codes::AUTH_OUT_OF_SEQUENCE
-            | crate::protocol::codes::ENCRYPTION_REQUIRED
-            | crate::protocol::codes::ACCESS_DENIED
-    )
-}
-
 pub(super) enum BackendAttemptOutcome<'pool> {
     Prepared(Box<PreparedBackendAttempt<'pool>>),
     StatProbeMissing(AuthoritativeArticleMissing),
@@ -603,7 +590,13 @@ impl ClientSession {
                 msg_id = ?request.message_id_value(),
                 "Direct backend attempt returned 430 before writing response"
             );
-            let conn = attempt.observe().await?;
+            let conn = match attempt.observe().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    state.unavailable_backends.suppress(backend_id);
+                    return Err(error);
+                }
+            };
             self.record_authoritative_missing_for_request(&missing, request, state.availability)
                 .await;
             self.release_or_reuse_connection(
@@ -1014,12 +1007,13 @@ impl ClientSession {
                 first_read_at,
             }) => {
                 if let Err(io_err) = client_write.flush().await {
-                    return Ok(Err(self.handle_passthrough_response_transfer_error(
+                    return Ok(Err(self.handle_response_transfer_error_for_status(
                         conn,
                         backend_id,
                         request,
                         ResponseTransferError::from_client_write(io_err),
                         PipelineReusePolicy::SingleInFlight,
+                        Some(status_code),
                     )));
                 }
                 if let (Some(start), Some(after_send), Some(first_read_at)) =
@@ -1528,6 +1522,7 @@ impl ClientSession {
     {
         let PreparedBackendAttempt { mut exchange, .. } = attempt;
         let backend_id = exchange.backend_id();
+        let observed_status = exchange.status_code();
         let backend_bytes = match exchange.receiving() {
             Ok(receiving) => receiving,
             Err(error) => {
@@ -1540,11 +1535,13 @@ impl ClientSession {
         {
             Ok(result) => result,
             Err(e) => {
-                return Err(self.handle_response_transfer_error(
+                return Err(self.handle_response_transfer_error_for_status(
                     exchange.into_connection_after_failure(),
                     backend_id,
                     context.request,
                     e,
+                    PipelineReusePolicy::SingleInFlight,
+                    observed_status,
                 ));
             }
         };
@@ -1561,11 +1558,13 @@ impl ClientSession {
             "Writing backend response to client"
         );
         if let Err(e) = client_write.flush().await {
-            return Err(self.handle_response_transfer_error(
+            return Err(self.handle_response_transfer_error_for_status(
                 exchange.into_connection(),
                 backend_id,
                 context.request,
                 classify_response_write_err(e),
+                PipelineReusePolicy::SingleInFlight,
+                Some(status_code),
             ));
         }
 
@@ -1626,14 +1625,14 @@ async fn complete_stat_probe(
     exchange: crate::session::backend::BackendResponseExchange<'_>,
 ) -> Option<StatusCode> {
     let status_code = exchange.status_code();
-    let conn = exchange.observe_and_reuse().await.ok()?;
+    let mut conn = exchange.observe_and_reuse().await.ok()?;
     let Some(status) =
-        status_code.filter(|status| !status.is_continuation() && !is_session_fatal_status(*status))
+        status_code.filter(|status| !status.is_continuation() && !status.is_session_fatal())
     else {
         conn.fail_backend();
         return None;
     };
-    if conn.has_pending_bytes() {
+    if conn.has_pending_bytes() || conn.has_tls_buffered_plaintext() {
         conn.fail_backend();
         return None;
     }
@@ -1689,19 +1688,33 @@ impl ClientSession {
         }
     }
 
-    pub(super) fn handle_response_transfer_error(
+    fn handle_response_transfer_error_for_status(
         &self,
         conn: crate::pool::ConnectionGuard,
         backend_id: BackendId,
         request: &RequestContext,
         error: ResponseTransferError,
+        reuse_policy: PipelineReusePolicy,
+        status_code: Option<StatusCode>,
     ) -> SessionError {
+        if status_code.is_some_and(StatusCode::is_session_fatal) {
+            warn!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                status_code = status_code.map(StatusCode::into_inner),
+                error = %error,
+                "Response write error followed session-fatal backend reply; retiring connection"
+            );
+            conn.fail_backend();
+            return SessionError::from(error);
+        }
         self.handle_response_transfer_error_with_policy(
             conn,
             backend_id,
             request,
             error,
-            PipelineReusePolicy::SingleInFlight,
+            reuse_policy,
         )
     }
 
@@ -1774,7 +1787,7 @@ impl ClientSession {
         status_code: StatusCode,
         backend_connection: Option<&mut Option<BackendLease>>,
     ) {
-        if is_session_fatal_status(status_code) {
+        if status_code.is_session_fatal() {
             warn!(
                 client = %self.client_addr,
                 backend = backend_id.as_index(),
@@ -2097,13 +2110,13 @@ impl ClientSession {
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
             let probe_status = probe.exchange.status_code();
-            let guard = probe.observe().await?;
-            if guard.has_pending_bytes() {
+            let mut guard = probe.observe().await?;
+            if guard.has_pending_bytes() || guard.has_tls_buffered_plaintext() {
                 guard.fail_backend();
                 anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
             }
             let Some(status) = probe_status
-                .filter(|status| !status.is_continuation() && !is_session_fatal_status(*status))
+                .filter(|status| !status.is_continuation() && !status.is_session_fatal())
             else {
                 guard.fail_backend();
                 anyhow::bail!(
@@ -2544,12 +2557,15 @@ impl ClientSession {
         {
             Ok(result) => result,
             Err(error) => {
-                return Err(self.already_sent_transfer_error(
-                    exchange.into_connection_after_failure(),
-                    backend_id,
-                    request,
-                    error,
-                    reuse_policy,
+                return Err(AlreadySentResponseError::Transfer(
+                    self.handle_response_transfer_error_for_status(
+                        exchange.into_connection_after_failure(),
+                        backend_id,
+                        request,
+                        error,
+                        reuse_policy,
+                        Some(status_code),
+                    ),
                 ));
             }
         };
@@ -2559,12 +2575,15 @@ impl ClientSession {
         } = write_result;
         let conn = exchange.into_connection();
         if let Err(error) = client_write.flush().await {
-            return Err(self.already_sent_transfer_error(
-                conn,
-                backend_id,
-                request,
-                classify_response_write_err(error),
-                reuse_policy,
+            return Err(AlreadySentResponseError::Transfer(
+                self.handle_response_transfer_error_for_status(
+                    conn,
+                    backend_id,
+                    request,
+                    classify_response_write_err(error),
+                    reuse_policy,
+                    Some(written_status_code),
+                ),
             ));
         }
         self.record_response_metrics(

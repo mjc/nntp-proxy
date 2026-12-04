@@ -1953,7 +1953,17 @@ impl ClientSession {
             }
         }
         if let Some(conn) = conn {
-            if conn.has_pending_bytes() {
+            let session_fatal = (0..params.batch.len()).any(|idx| {
+                params
+                    .batch
+                    .context(idx)
+                    .request()
+                    .response_metadata()
+                    .is_some_and(|meta| meta.status().is_session_fatal())
+            });
+            if session_fatal {
+                conn.fail_backend();
+            } else if conn.has_pending_bytes() {
                 conn.fail_client();
             } else if conn.is_borrowed_stateful() {
                 conn.complete_success();

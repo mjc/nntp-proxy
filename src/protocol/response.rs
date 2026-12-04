@@ -140,6 +140,22 @@ impl StatusCode {
     pub fn is_article_missing(&self) -> bool {
         self.into_inner() == 430
     }
+
+    /// Response codes meaning the backend will not accept further commands on
+    /// this connection, so it must be retired instead of returned to the pool.
+    #[inline]
+    #[must_use]
+    pub const fn is_session_fatal(self) -> bool {
+        matches!(
+            self.into_inner(),
+            crate::protocol::codes::SERVICE_UNAVAILABLE
+                | crate::protocol::codes::AUTH_REQUIRED
+                | crate::protocol::codes::AUTH_REJECTED
+                | crate::protocol::codes::AUTH_OUT_OF_SEQUENCE
+                | crate::protocol::codes::ENCRYPTION_REQUIRED
+                | crate::protocol::codes::ACCESS_DENIED
+        )
+    }
 }
 
 impl StatusCode {

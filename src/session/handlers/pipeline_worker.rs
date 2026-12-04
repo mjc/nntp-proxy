@@ -523,10 +523,10 @@ async fn complete_tls_in_flight_response(
                     ResponseTransferError::from_client_write(io_err),
                     front.sent_wire_len,
                 );
-                return Some(next_conn);
+                return retire_if_session_fatal(next_conn, status_code);
             }
             finalize_passthrough_forwarded_response(state, front, status_code, bytes_written);
-            Some(next_conn)
+            retire_if_session_fatal(next_conn, status_code)
         }
         Ok(TlsForwardOutcome::ArticleNotFound {
             conn: next_conn,
@@ -539,7 +539,7 @@ async fn complete_tls_in_flight_response(
             front
                 .queued
                 .complete_article_not_found(status_code, front.sent_wire_len);
-            Some(next_conn)
+            retire_if_session_fatal(next_conn, status_code)
         }
         Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
             complete_in_flight_response(state, front, exchange).await
@@ -632,6 +632,11 @@ async fn complete_spliced_in_flight_response(
         }) => {
             state.splice_cursor = Some(cursor);
             finalize_passthrough_forwarded_response(state, front, status_code, bytes_written);
+            if status_code.is_session_fatal() {
+                state.release_empty_splice_cursor();
+                next_conn.fail_backend();
+                return None;
+            }
             Some(next_conn)
         }
         Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {
@@ -866,7 +871,7 @@ async fn complete_in_flight_response(
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;
-        return Some(next_conn);
+        return retire_if_session_fatal(next_conn, status_code);
     }
 
     // Authoritative 430: consume from backend without writing to client_writer so
@@ -894,7 +899,7 @@ async fn complete_in_flight_response(
         front
             .queued
             .complete_article_not_found(status_code, front.sent_wire_len);
-        return Some(next_conn);
+        return retire_if_session_fatal(next_conn, status_code);
     }
 
     let article_request = CommandHandler::article_lookup_request(&front.queued.request);
@@ -943,7 +948,7 @@ async fn complete_in_flight_response(
             if keep_conn {
                 state.ctx.metrics.record_pipeline_complete();
                 state.burst_pipelined_responses += 1;
-                return Some(conn_after);
+                return retire_if_session_fatal(conn_after, status_code);
             }
             if is_client_error {
                 conn_after.fail_client();
@@ -979,11 +984,24 @@ async fn complete_in_flight_response(
             ResponseTransferError::from_client_write(io_err),
             front.sent_wire_len,
         );
-        return Some(next_conn);
+        return retire_if_session_fatal(next_conn, status_code);
     }
 
     finish_delivered_response(state, front, status_code, bytes_written);
-    Some(next_conn)
+    retire_if_session_fatal(next_conn, status_code)
+}
+
+#[inline]
+fn retire_if_session_fatal(
+    conn: ConnectionGuard,
+    status_code: crate::protocol::StatusCode,
+) -> Option<ConnectionGuard> {
+    if status_code.is_session_fatal() {
+        conn.fail_backend();
+        None
+    } else {
+        Some(conn)
+    }
 }
 
 fn finish_delivered_response(
