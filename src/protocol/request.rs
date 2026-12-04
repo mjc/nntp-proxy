@@ -348,7 +348,7 @@ impl<'a> RequestLine<'a> {
         };
 
         Self {
-            kind: classify_verb(verb),
+            kind: classify_request_kind(verb, args),
             verb,
             args,
             message_id: find_message_id(args),
@@ -555,7 +555,7 @@ impl RequestContext {
     pub(crate) fn from_verb_args(verb: &[u8], args: &[u8]) -> Self {
         let verb = SmallVec::from_slice(verb);
         let args = SmallVec::from_slice(args);
-        let kind = classify_verb(&verb);
+        let kind = classify_request_kind(&verb, &args);
         let message_id = find_message_id(&args);
 
         Self::from_parts(kind, verb, args, message_id)
@@ -570,7 +570,7 @@ impl RequestContext {
         for part in args {
             joined_args.extend_from_slice(part);
         }
-        let kind = classify_verb(&verb);
+        let kind = classify_request_kind(&verb, &joined_args);
         let message_id = find_message_id(&joined_args);
 
         Self::from_parts(kind, verb, joined_args, message_id)
@@ -1069,6 +1069,39 @@ const fn route_class(kind: RequestKind, has_message_id: bool) -> RequestRouteCla
         | RequestKind::NewGroups
         | RequestKind::NewNews => RequestRouteClass::Stateless,
     }
+}
+
+const fn classify_request_kind(verb: &[u8], args: &[u8]) -> RequestKind {
+    let kind = classify_verb(verb);
+    if matches!(kind, RequestKind::Unknown)
+        && eq_ignore_ascii_case_const(verb, b"XFEATURE")
+        && first_token_eq_ignore_ascii_case_const(args, b"COMPRESS")
+    {
+        return RequestKind::Compress;
+    }
+    kind
+}
+
+const fn first_token_eq_ignore_ascii_case_const(bytes: &[u8], token: &[u8]) -> bool {
+    let mut start = 0;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let mut end = start;
+    while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+        end += 1;
+    }
+    if end - start != token.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < token.len() {
+        if ascii_upper(bytes[start + index]) != ascii_upper(token[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 const fn classify_verb(verb: &[u8]) -> RequestKind {

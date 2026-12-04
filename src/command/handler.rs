@@ -389,7 +389,7 @@ fn strip_authinfo_arg<'a>(args: &'a [u8], subcommand: &[u8]) -> Option<&'a str> 
     let head = &args[..split];
     let tail = trim_ascii(args.get(split..).unwrap_or_default());
 
-    head.eq_ignore_ascii_case(subcommand)
+    (head.eq_ignore_ascii_case(subcommand) && !tail.is_empty())
         .then(|| std::str::from_utf8(tail).ok())
         .flatten()
 }
@@ -701,18 +701,18 @@ mod tests {
 
     #[test]
     fn test_auth_commands_without_arguments() {
-        // AUTHINFO USER without username (still intercept, empty username)
+        // AUTHINFO USER without username must reject with 501 syntax error without mutating state
         let action = classify("AUTHINFO USER");
         assert!(matches!(
             action,
-            CommandAction::InterceptAuth(AuthAction::RequestPassword(username)) if username.is_empty()
+            CommandAction::InterceptAuth(AuthAction::UnknownSubcommand)
         ));
 
-        // AUTHINFO PASS without password (still intercept, empty password)
+        // AUTHINFO PASS without password must reject with 501 syntax error without mutating state
         let action = classify("AUTHINFO PASS");
         assert!(matches!(
             action,
-            CommandAction::InterceptAuth(AuthAction::ValidateAndRespond { password }) if password.is_empty()
+            CommandAction::InterceptAuth(AuthAction::UnknownSubcommand)
         ));
     }
 
