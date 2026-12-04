@@ -14,7 +14,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -176,6 +176,7 @@ impl Drop for CheckoutLease {
 struct LiveConnectionRelease {
     _addr: Option<AddrLiveGuard>,
     tracker: Arc<PoolSlotTracker>,
+    last_exchange_nanos: AtomicU64,
 }
 
 impl Drop for LiveConnectionRelease {
@@ -435,9 +436,14 @@ impl InSetupGuard {
             state.live += 1;
             state.in_setup = state.in_setup.saturating_sub(1);
         }
+        let now_nanos = ReadyBackendConnection::offset_nanos_at(
+            tokio::time::Instant::now(),
+            self.tracker.epoch,
+        );
         LiveConnectionGuard(Arc::new(LiveConnectionRelease {
             _addr: addr,
             tracker: Arc::clone(&self.tracker),
+            last_exchange_nanos: AtomicU64::new(now_nanos),
         }))
     }
 }
@@ -459,7 +465,6 @@ impl Drop for InSetupGuard {
 pub struct ReadyBackendConnection {
     stream: ConnectionStream,
     live_guard: LiveConnectionGuard,
-    last_exchange_nanos: u64,
 }
 
 impl ReadyBackendConnection {
@@ -469,24 +474,27 @@ impl ReadyBackendConnection {
     }
 
     fn new(stream: ConnectionStream, live_guard: LiveConnectionGuard) -> Self {
-        let last_exchange_nanos =
-            Self::offset_nanos_at(tokio::time::Instant::now(), live_guard.0.tracker.epoch);
-        Self {
-            stream,
-            live_guard,
-            last_exchange_nanos,
-        }
+        Self { stream, live_guard }
     }
 
     pub(crate) fn mark_exchange_activity(&mut self) {
-        self.last_exchange_nanos =
+        let now_nanos =
             Self::offset_nanos_at(tokio::time::Instant::now(), self.live_guard.0.tracker.epoch);
+        self.live_guard
+            .0
+            .last_exchange_nanos
+            .store(now_nanos, Ordering::Relaxed);
     }
 
     #[must_use]
     pub(crate) fn idle_elapsed_at(&self, now: tokio::time::Instant) -> std::time::Duration {
         let now_nanos = Self::offset_nanos_at(now, self.live_guard.0.tracker.epoch);
-        std::time::Duration::from_nanos(now_nanos.saturating_sub(self.last_exchange_nanos))
+        let prev_nanos = self
+            .live_guard
+            .0
+            .last_exchange_nanos
+            .load(Ordering::Relaxed);
+        std::time::Duration::from_nanos(now_nanos.saturating_sub(prev_nanos))
     }
 }
 
@@ -546,19 +554,13 @@ pub type Pool = managed::Pool<TcpManager>;
 pub struct PooledConnection {
     inner: Option<managed::Object<TcpManager>>,
     lease: Option<CheckoutLease>,
-    slot_tracker: Arc<PoolSlotTracker>,
 }
 
 impl PooledConnection {
-    pub(crate) fn new(
-        inner: managed::Object<TcpManager>,
-        lease: CheckoutLease,
-        slot_tracker: Arc<PoolSlotTracker>,
-    ) -> Self {
+    pub(crate) fn new(inner: managed::Object<TcpManager>, lease: CheckoutLease) -> Self {
         Self {
             inner: Some(inner),
             lease: Some(lease),
-            slot_tracker,
         }
     }
 
@@ -593,7 +595,11 @@ impl std::ops::DerefMut for PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            if self.slot_tracker.should_retire_on_return() {
+            let should_retire = self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.0.should_retire_on_return());
+            if should_retire {
                 let _ = socket2::SockRef::from(inner.underlying_tcp_stream())
                     .shutdown(std::net::Shutdown::Both);
                 drop(managed::Object::take(inner));

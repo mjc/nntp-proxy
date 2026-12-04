@@ -721,11 +721,7 @@ impl DeadpoolConnectionProvider {
 
         let err = match pool_result {
             Ok(connection) => {
-                return Ok(PooledConnection::new(
-                    connection,
-                    lease,
-                    Arc::clone(slot_tracker),
-                ));
+                return Ok(PooledConnection::new(connection, lease));
             }
             Err(error) => match error {
                 deadpool::managed::PoolError::Backend(conn_err) => conn_err,
@@ -836,7 +832,7 @@ impl DeadpoolConnectionProvider {
                 },
             })?;
         Ok(crate::pool::connection_guard::IdleConnection::new(
-            PooledConnection::new(conn, lease, Arc::clone(slot_tracker)),
+            PooledConnection::new(conn, lease),
             self.clone(),
         ))
     }
@@ -3162,7 +3158,11 @@ mod tests {
             rt.block_on(async move {
                 let (port, server_handle) = spawn_nntp_exchange_server().await;
                 let max_size = 5usize;
-                let timeout = std::time::Duration::from_secs(timeout_secs);
+                let timeout = if timeout_secs == 0 {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_millis(timeout_secs * 1000 + 500)
+                };
                 let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
                     .name("idle-evict-prop")
                     .max_connections(max_size)

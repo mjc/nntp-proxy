@@ -499,12 +499,15 @@ mod tests {
                     }
 
                     // Ensure cumulative distinct hosts exceed 64 across the restart sequence.
-                    if restart_idx >= 16 && all_seen.len() <= 72 {
-                        if active.len() == 64 {
-                            active.remove(0);
+                    if restart_idx >= 8 && all_seen.len() <= 68 {
+                        let batch = (68usize.saturating_sub(all_seen.len())).clamp(1, 6);
+                        for _ in 0..batch {
+                            if active.len() == 64 {
+                                active.remove(0);
+                            }
+                            active.push(next_fresh_host);
+                            next_fresh_host = next_fresh_host.wrapping_add(1);
                         }
-                        active.push(next_fresh_host);
-                        next_fresh_host = next_fresh_host.wrapping_add(1);
                     }
                     all_seen.extend(active.iter().copied());
 
