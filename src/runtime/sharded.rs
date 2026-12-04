@@ -666,7 +666,7 @@ pub async fn spawn_sharded_workers(cfg: ShardedWorkersConfig) -> Result<ShardedW
 /// worker dispatch channels immediately, and waits for all workers to finish reporting.
 ///
 /// # Errors
-/// Returns the first listener accept error, dispatch failure, or worker failure encountered.
+/// Returns the first dispatch failure or worker failure encountered.
 pub async fn run_sharded_accept_loop(cfg: ShardedAcceptConfig) -> Result<()> {
     let ShardedAcceptConfig {
         listener,
@@ -679,6 +679,8 @@ pub async fn run_sharded_accept_loop(cfg: ShardedAcceptConfig) -> Result<()> {
 
     let mut first_error: Option<anyhow::Error> = None;
     let mut completed_workers = 0usize;
+    let mut accept_monitor = crate::network::AcceptErrorMonitor::default();
+    let mut accept_backoff: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
     loop {
         tokio::select! {
@@ -714,7 +716,11 @@ pub async fn run_sharded_accept_loop(cfg: ShardedAcceptConfig) -> Result<()> {
                 }
             }
 
-            accept_res = listener.accept() => {
+            () = crate::network::wait_optional_backoff(&mut accept_backoff), if accept_backoff.is_some() => {
+                accept_backoff = None;
+            }
+
+            accept_res = listener.accept(), if accept_backoff.is_none() => {
                 match accept_res {
                     Ok((stream, addr)) => {
                         if let Err(err) = dispatcher.dispatch_tokio(stream, addr) {
@@ -727,10 +733,9 @@ pub async fn run_sharded_accept_loop(cfg: ShardedAcceptConfig) -> Result<()> {
                         }
                     }
                     Err(err) => {
-                        error!(error = %err, "Listener accept failed in sharded accept loop");
-                        first_error = Some(err.into());
-                        let _ = shutdown_tx.send(true);
-                        break;
+                        if let Some(delay) = accept_monitor.on_error("sharded client listener", &err) {
+                            accept_backoff = Some(Box::pin(tokio::time::sleep(delay)));
+                        }
                     }
                 }
             }

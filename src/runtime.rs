@@ -1109,7 +1109,10 @@ pub(crate) async fn wait_for_watch_true(rx: &mut tokio::sync::watch::Receiver<bo
 }
 
 pub(crate) enum ConnectionIngress {
-    Listener(tokio::net::TcpListener),
+    Listener {
+        listener: tokio::net::TcpListener,
+        accept_monitor: crate::network::AcceptErrorMonitor,
+    },
     Dispatched(tokio::sync::mpsc::UnboundedReceiver<sharded::DispatchedConnection>),
     #[cfg(test)]
     Test(tokio::sync::mpsc::UnboundedReceiver<Result<Option<IngressConnection>>>),
@@ -1121,18 +1124,39 @@ type IngressConnection = (
     Option<sharded::WorkerConnectionGuard>,
 );
 
+enum IngressStep {
+    Connection(IngressConnection),
+    Closed,
+    AcceptBackoff(std::time::Duration),
+}
+
 impl ConnectionIngress {
-    async fn next(&mut self) -> Result<Option<IngressConnection>> {
+    async fn next(&mut self) -> Result<IngressStep> {
         match self {
-            Self::Listener(listener) => {
-                let (stream, addr) = listener.accept().await?;
-                Ok(Some((stream, addr, None)))
-            }
+            Self::Listener {
+                listener,
+                accept_monitor,
+            } => loop {
+                match listener.accept().await {
+                    Ok((stream, addr)) => {
+                        return Ok(IngressStep::Connection((stream, addr, None)));
+                    }
+                    Err(err) => {
+                        if let Some(delay) = accept_monitor.on_error("client listener", &err) {
+                            return Ok(IngressStep::AcceptBackoff(delay));
+                        }
+                    }
+                }
+            },
             Self::Dispatched(rx) => {
                 while let Some(dispatched) = rx.recv().await {
                     match tokio::net::TcpStream::from_std(dispatched.stream) {
                         Ok(stream) => {
-                            return Ok(Some((stream, dispatched.addr, Some(dispatched._guard))));
+                            return Ok(IngressStep::Connection((
+                                stream,
+                                dispatched.addr,
+                                Some(dispatched._guard),
+                            )));
                         }
                         Err(err) => {
                             tracing::error!(
@@ -1143,10 +1167,13 @@ impl ConnectionIngress {
                         }
                     }
                 }
-                Ok(None)
+                Ok(IngressStep::Closed)
             }
             #[cfg(test)]
-            Self::Test(rx) => rx.recv().await.unwrap_or(Ok(None)),
+            Self::Test(rx) => match rx.recv().await.unwrap_or(Ok(None))? {
+                Some(conn) => Ok(IngressStep::Connection(conn)),
+                None => Ok(IngressStep::Closed),
+            },
         }
     }
 }
@@ -1154,10 +1181,11 @@ impl ConnectionIngress {
 /// Run the main accept loop for client connections
 ///
 /// Accepts connections and spawns a task for each based on routing mode.
-/// Exits when shutdown signal is received.
+/// Transient accept errors are retried immediately and resource-exhaustion
+/// errors back off briefly until shutdown.
 ///
 /// # Errors
-/// Returns error if `listener.accept()` fails
+/// Returns an error only if ingress ends with an unrecoverable failure.
 pub async fn run_accept_loop(
     proxy: std::sync::Arc<crate::NntpProxy>,
     listener: tokio::net::TcpListener,
@@ -1166,7 +1194,10 @@ pub async fn run_accept_loop(
 ) -> Result<()> {
     run_ingress_loop_with_shutdown(
         proxy,
-        ConnectionIngress::Listener(listener),
+        ConnectionIngress::Listener {
+            listener,
+            accept_monitor: crate::network::AcceptErrorMonitor::default(),
+        },
         AcceptShutdown::Mpsc(shutdown_rx),
         routing_mode,
         AcceptPoolShutdown::FullProxy,
@@ -1185,6 +1216,7 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
 
     let uses_per_command = routing_mode.supports_per_command_routing();
     let mut client_tasks = tokio::task::JoinSet::new();
+    let mut accept_backoff: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
     let ingress_result = loop {
         tokio::select! {
@@ -1203,10 +1235,18 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
                 }
             }
 
-            accept_result = ingress.next() => {
+            () = crate::network::wait_optional_backoff(&mut accept_backoff), if accept_backoff.is_some() => {
+                accept_backoff = None;
+            }
+
+            accept_result = ingress.next(), if accept_backoff.is_none() => {
                 let (stream, addr, guard) = match accept_result {
-                    Ok(Some(conn)) => conn,
-                    Ok(None) => {
+                    Ok(IngressStep::Connection(conn)) => conn,
+                    Ok(IngressStep::AcceptBackoff(delay)) => {
+                        accept_backoff = Some(Box::pin(tokio::time::sleep(delay)));
+                        continue;
+                    }
+                    Ok(IngressStep::Closed) => {
                         info!("Connection dispatch channel closed, stopping worker loop");
                         break Ok(());
                     }

@@ -221,15 +221,15 @@ fn handle_dashboard_accept_result(
     accept_result: std::io::Result<(TcpStream, SocketAddr)>,
     state_tx: &watch::Sender<Arc<DashboardState>>,
     log_buffer: &LogBuffer,
-) {
+    accept_monitor: &mut crate::network::AcceptErrorMonitor,
+) -> Option<Duration> {
     match accept_result {
         Ok((stream, _)) => {
             let rx = state_tx.subscribe();
             spawn_dashboard_client_task(stream, rx, log_buffer.clone());
+            None
         }
-        Err(err) => {
-            warn!(error = %err, "Dashboard websocket accept failed; continuing");
-        }
+        Err(err) => accept_monitor.on_error("dashboard websocket listener", &err),
     }
 }
 
@@ -262,17 +262,30 @@ pub async fn run_dashboard_publisher_on_listener(
     let log_buffer = app.log_buffer().as_ref().clone();
     let mut update_interval = tokio::time::interval(Duration::from_millis(250));
     update_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut accept_monitor = crate::network::AcceptErrorMonitor::default();
+    let mut accept_backoff: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
     loop {
         tokio::select! {
+            biased;
             _ = shutdown_rx.recv() => {
                 break;
             }
             _ = update_interval.tick() => {
                 publish_dashboard_snapshot(&mut app, &state_tx);
             }
-            accept_result = listener.accept() => {
-                handle_dashboard_accept_result(accept_result, &state_tx, &log_buffer);
+            () = crate::network::wait_optional_backoff(&mut accept_backoff), if accept_backoff.is_some() => {
+                accept_backoff = None;
+            }
+            accept_result = listener.accept(), if accept_backoff.is_none() => {
+                if let Some(delay) = handle_dashboard_accept_result(
+                    accept_result,
+                    &state_tx,
+                    &log_buffer,
+                    &mut accept_monitor,
+                ) {
+                    accept_backoff = Some(Box::pin(tokio::time::sleep(delay)));
+                }
             }
         }
     }
@@ -761,11 +774,25 @@ mod tests {
     fn dashboard_accept_errors_are_nonfatal() {
         let app = build_test_app();
         let (state_tx, _state_rx) = watch::channel(Arc::new(remote_dashboard_state(&app)));
+        let mut monitor = crate::network::AcceptErrorMonitor::default();
 
-        handle_dashboard_accept_result(
-            Err(std::io::Error::other("synthetic accept error")),
-            &state_tx,
-            app.log_buffer().as_ref(),
+        assert_eq!(
+            handle_dashboard_accept_result(
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+                &state_tx,
+                app.log_buffer().as_ref(),
+                &mut monitor,
+            ),
+            None
+        );
+        assert_eq!(
+            handle_dashboard_accept_result(
+                Err(std::io::Error::other("synthetic accept error")),
+                &state_tx,
+                app.log_buffer().as_ref(),
+                &mut monitor,
+            ),
+            Some(crate::network::ACCEPT_RETRY_BACKOFF)
         );
     }
 
