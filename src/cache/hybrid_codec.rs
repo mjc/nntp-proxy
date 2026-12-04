@@ -658,8 +658,12 @@ impl DiskCachedArticle {
     }
 
     pub(crate) fn record_availability_missing(&mut self, slot: AvailabilitySlot) {
+        let now = ttl::CacheTimestampMillis::now();
         self.availability.record_missing_slot(slot);
-        self.negative_timestamps[slot.index()] = ttl::CacheTimestampMillis::now();
+        self.negative_timestamps[slot.index()] = now;
+        if matches!(self.payload, CachedPayload::Missing) {
+            self.timestamp = now;
+        }
     }
 
     pub(crate) fn set_availability_epoch(&mut self, epoch: u64) {
@@ -730,22 +734,34 @@ impl DiskCachedArticle {
 
     pub(crate) fn expire_stale_availability(&mut self, base_ttl: ttl::CacheTtlMillis) {
         let mut missing_bits = self.availability.missing_bits();
+        let mut latest_fresh_negative: Option<ttl::CacheTimestampMillis> = None;
         for index in 0..super::MAX_BACKENDS {
             let Some(slot) = AvailabilitySlot::new(index) else {
                 continue;
             };
-            if self.availability.is_missing_slot(slot)
-                && ttl::is_expired(
-                    self.negative_timestamps[index],
-                    base_ttl,
-                    ttl::CacheTier::new(0),
-                )
-            {
-                missing_bits &= !slot.bit();
-                self.negative_timestamps[index] = ttl::CacheTimestampMillis::new(0);
+            if self.availability.is_missing_slot(slot) {
+                let ts = self.negative_timestamps[index];
+                if ttl::is_expired(ts, base_ttl, ttl::CacheTier::new(0)) {
+                    missing_bits &= !slot.bit();
+                    self.negative_timestamps[index] = ttl::CacheTimestampMillis::new(0);
+                } else {
+                    latest_fresh_negative =
+                        Some(latest_fresh_negative.map_or(ts, |prev| prev.max(ts)));
+                }
             }
         }
         self.availability = ArticleAvailability::from_missing_bits(missing_bits);
+        if let Some(latest_neg) = latest_fresh_negative
+            && !matches!(self.payload, CachedPayload::Missing)
+            && self.is_expired(base_ttl)
+        {
+            // Positive payload expired while at least one 430 observation
+            // remains fresh: drop the positive payload and preserve the 430s.
+            self.status_code = CacheableStatusCode::Missing;
+            self.payload = CachedPayload::Missing;
+            self.tier = ttl::CacheTier::new(0);
+            self.timestamp = latest_neg;
+        }
     }
 
     #[must_use]
@@ -886,6 +902,116 @@ mod tests {
                 entry.expire_stale_availability(ttl::CacheTtlMillis::new(300_000));
                 for (index, &(missing, fresh)) in observations.iter().enumerate() {
                     prop_assert_eq!(!entry.should_try_slot(AvailabilitySlot::new(index).unwrap()), missing && fresh);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_disk_per_slot_430_ttl_expiration_across_interleaved_observations(
+            ttl_ms in 1_000u64..=20_000,
+            ops in prop::collection::vec(
+                (
+                    prop_oneof![0usize..6, Just(crate::cache::MAX_BACKENDS - 1)],
+                    0u64..=30_000,
+                    prop_oneof![Just(None), (0u8..=2).prop_map(Some)],
+                ),
+                1..32,
+            ),
+        ) {
+            use foyer::Code;
+
+            let mut now = 1_000_000u64;
+            let clock = ttl::hold_now_millis(now);
+            let base_ttl = ttl::CacheTtlMillis::new(ttl_ms);
+            let article_bytes = b"220 0 <disk-430@example.com>\r\nSubject: T\r\n\r\nBody\r\n.\r\n";
+
+            let mut entry: Option<DiskCachedArticle> = None;
+            let mut slot_missing_until = [None::<u64>; crate::cache::MAX_BACKENDS];
+            let mut positive_until: Option<u64> = None;
+
+            for (slot_idx, delta, positive_tier) in ops {
+                now = now.saturating_add(delta);
+                clock.set(now);
+
+                for expiry in &mut slot_missing_until {
+                    if expiry.is_some_and(|until| now >= until) {
+                        *expiry = None;
+                    }
+                }
+                if positive_until.is_some_and(|until| now >= until) {
+                    positive_until = None;
+                }
+
+                if let Some(existing) = entry.as_mut() {
+                    existing.expire_stale_availability(base_ttl);
+                    if existing.is_expired(base_ttl) {
+                        entry = None;
+                    }
+                }
+
+                let slot = AvailabilitySlot::new(slot_idx).unwrap();
+                match positive_tier {
+                    None => {
+                        let target = entry.get_or_insert_with(|| DiskCachedArticle::missing(0.into()));
+                        target.record_availability_missing(slot);
+                        slot_missing_until[slot_idx] = Some(now.saturating_add(ttl_ms));
+                    }
+                    Some(tier) => {
+                        if let Some(existing) = entry.as_mut() {
+                            if !existing.availability().is_missing_slot(slot)
+                                && !existing.is_complete_article()
+                            {
+                                let mut replacement = disk_cached_article_from_ingest_bytes(article_bytes).unwrap();
+                                replacement.tier = ttl::CacheTier::new(tier);
+                                replacement.availability = existing.availability();
+                                replacement.set_negative_timestamps(existing.negative_timestamps());
+                                *existing = replacement;
+                                let eff = ttl::effective_ttl(base_ttl, ttl::CacheTier::new(tier)).get();
+                                positive_until = Some(now.saturating_add(eff));
+                            }
+                        } else {
+                            let mut created = disk_cached_article_from_ingest_bytes(article_bytes).unwrap();
+                            created.tier = ttl::CacheTier::new(tier);
+                            entry = Some(created);
+                            let eff = ttl::effective_ttl(base_ttl, ttl::CacheTier::new(tier)).get();
+                            positive_until = Some(now.saturating_add(eff));
+                        }
+                    }
+                }
+
+                // Round-trip encode/decode through foyer::Code on every step.
+                if let Some(current) = entry.take() {
+                    let mut encoded = Vec::new();
+                    current.encode(&mut encoded).unwrap();
+                    let mut decoded = DiskCachedArticle::decode(&mut encoded.as_slice()).unwrap();
+                    decoded.expire_stale_availability(base_ttl);
+                    if !decoded.is_expired(base_ttl) {
+                        entry = Some(decoded);
+                    }
+                }
+
+                let expected_any_missing = slot_missing_until.iter().any(Option::is_some);
+                if positive_until.is_none() && !expected_any_missing {
+                    prop_assert!(entry.is_none(), "expected disk entry expired at now={now}");
+                } else {
+                    let current = entry.as_ref().expect("disk entry should remain alive while positive or any 430 is unexpired");
+                    for (idx, until) in slot_missing_until.iter().enumerate() {
+                        let s = AvailabilitySlot::new(idx).unwrap();
+                        prop_assert_eq!(
+                            current.availability().is_missing_slot(s),
+                            until.is_some(),
+                            "disk slot {} mismatch at now={}",
+                            idx,
+                            now
+                        );
+                    }
+                    if positive_until.is_some() {
+                        prop_assert!(current.is_complete_article());
+                        prop_assert_eq!(current.status_code(), StatusCode::new(220));
+                    } else {
+                        prop_assert!(!current.is_complete_article());
+                        prop_assert_eq!(current.status_code(), StatusCode::new(430));
+                    }
                 }
             }
         }

@@ -418,6 +418,17 @@ impl CachedArticle {
             }
         });
         self.backend_availability = ArticleAvailability::from_missing_bits(missing_bits);
+        if let Some(latest_neg) = self.negative_timestamps.iter().map(|(_, ts)| *ts).max()
+            && !matches!(self.payload, CachedPayload::Missing)
+            && self.is_expired(base_ttl)
+        {
+            // Positive payload expired while at least one 430 observation
+            // remains fresh: drop the positive payload and preserve the 430s.
+            self.status_code = StatusCode::new(430);
+            self.payload = CachedPayload::Missing;
+            self.tier = ttl::CacheTier::new(0);
+            self.inserted_at = latest_neg;
+        }
     }
 
     /// Create an availability-only cache entry without payload bytes.
@@ -617,16 +628,19 @@ impl CachedArticle {
 
     /// Record that a backend returned 430 (doesn't have this article)
     pub fn record_availability_missing(&mut self, slot: AvailabilitySlot) {
+        let now = ttl::CacheTimestampMillis::now();
         self.backend_availability.record_missing_slot(slot);
         if let Some((_, timestamp)) = self
             .negative_timestamps
             .iter_mut()
             .find(|(recorded, _)| *recorded == slot)
         {
-            *timestamp = ttl::CacheTimestampMillis::now();
+            *timestamp = now;
         } else {
-            self.negative_timestamps
-                .push((slot, ttl::CacheTimestampMillis::now()));
+            self.negative_timestamps.push((slot, now));
+        }
+        if matches!(self.payload, CachedPayload::Missing) {
+            self.inserted_at = now;
         }
     }
 
@@ -1125,18 +1139,19 @@ impl ArticleCache {
         let result = self.cache.get(key).await;
 
         match result {
-            Some(mut entry) if !entry.is_expired(self.ttl_millis) => {
+            Some(mut entry) => {
                 entry.expire_stale_availability(self.ttl_millis);
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(entry)
-            }
-            Some(_) => {
-                // Entry exists but expired by tier-aware TTL - invalidate and treat as cache miss
-                // Invalidating immediately frees capacity rather than waiting for LRU eviction,
-                // preventing repeated cache misses on the same stale key
-                self.cache.invalidate(key).await;
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                None
+                if !entry.is_expired(self.ttl_millis) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    Some(entry)
+                } else {
+                    // Entry exists but expired by tier-aware TTL - invalidate and treat as cache miss
+                    // Invalidating immediately frees capacity rather than waiting for LRU eviction,
+                    // preventing repeated cache misses on the same stale key
+                    self.cache.invalidate(key).await;
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
             }
             None => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -1778,6 +1793,102 @@ mod tests {
                         prop_assert_eq!(retrieved.availability().is_missing_slot(AvailabilitySlot::new(index).unwrap()), missing && fresh);
                     }
                     prop_assert!(retrieved.should_try_slot(positive_slot));
+                }
+                Ok(())
+            })?;
+        }
+
+        #[test]
+        fn prop_per_slot_430_ttl_expiration_across_interleaved_observations(
+            ttl_ms in 1_000u64..=20_000,
+            ops in prop::collection::vec(
+                (
+                    prop_oneof![0usize..6, Just(super::super::MAX_BACKENDS - 1)],
+                    0u64..=30_000,
+                    prop_oneof![Just(None), (0u8..=2).prop_map(Some)],
+                ),
+                1..32,
+            ),
+        ) {
+            let mut now = 1_000_000u64;
+            let clock = ttl::hold_now_millis(now);
+            let cache = ArticleCache::new(1_000_000, Duration::from_millis(ttl_ms));
+            let message = MessageId::from_borrowed("<interleaved-430@example.com>").unwrap();
+            let article_bytes = b"220 0 <interleaved-430@example.com>\r\nSubject: T\r\n\r\nBody\r\n.\r\n";
+
+            // Reference model: per-slot 430 expiry timestamp, plus optional positive payload expiry.
+            let mut slot_missing_until = [None::<u64>; super::super::MAX_BACKENDS];
+            let mut positive_until: Option<u64> = None;
+
+            block_on(async {
+                for (slot_idx, delta, positive_tier) in ops {
+                    now = now.saturating_add(delta);
+                    clock.set(now);
+
+                    // Advance model expiration to `now`.
+                    for expiry in &mut slot_missing_until {
+                        if expiry.is_some_and(|until| now >= until) {
+                            *expiry = None;
+                        }
+                    }
+                    if positive_until.is_some_and(|until| now >= until) {
+                        positive_until = None;
+                    }
+
+                    let slot = AvailabilitySlot::new(slot_idx).unwrap();
+                    match positive_tier {
+                        None => {
+                            cache.record_availability_missing(message.clone(), slot).await;
+                            slot_missing_until[slot_idx] = Some(now.saturating_add(ttl_ms));
+                            // Positive payload TTL is never extended by later 430s.
+                        }
+                        Some(tier) => {
+                            let entry_template = CachedArticle::from_contiguous_ingest_with_tier(
+                                article_bytes,
+                                ttl::CacheTier::new(tier),
+                            );
+                            cache
+                                .upsert_cached_entry_for_slot(message.clone(), entry_template, slot)
+                                .await;
+                            if slot_missing_until[slot_idx].is_none() && positive_until.is_none() {
+                                let eff = ttl::effective_ttl(
+                                    ttl::CacheTtlMillis::new(ttl_ms),
+                                    ttl::CacheTier::new(tier),
+                                )
+                                .get();
+                                positive_until = Some(now.saturating_add(eff));
+                            }
+                        }
+                    }
+
+                    let expected_any_missing = slot_missing_until.iter().any(Option::is_some);
+                    let retrieved = cache.get(&message).await;
+                    if positive_until.is_none() && !expected_any_missing {
+                        prop_assert!(
+                            retrieved.is_none(),
+                            "expected expired entry at now={now}, got {:?}",
+                            retrieved.map(|e| (e.status_code(), e.availability().missing_bits()))
+                        );
+                    } else {
+                        let entry = retrieved.expect("entry should remain visible while positive or any 430 is unexpired");
+                        for (idx, until) in slot_missing_until.iter().enumerate() {
+                            let s = AvailabilitySlot::new(idx).unwrap();
+                            prop_assert_eq!(
+                                entry.availability().is_missing_slot(s),
+                                until.is_some(),
+                                "slot {} mismatch at now={}",
+                                idx,
+                                now
+                            );
+                        }
+                        if positive_until.is_some() {
+                            prop_assert!(entry.is_complete_article());
+                            prop_assert_eq!(entry.status_code(), StatusCode::new(220));
+                        } else {
+                            prop_assert!(!entry.is_complete_article());
+                            prop_assert_eq!(entry.status_code(), StatusCode::new(430));
+                        }
+                    }
                 }
                 Ok(())
             })?;
