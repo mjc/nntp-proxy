@@ -108,7 +108,8 @@ impl NntpProxy {
 
         let mut stale_backends = Vec::new();
         for (server, provider) in self.servers.iter().zip(&self.connection_providers) {
-            if idle_duration > server.backend_idle_timeout {
+            if !server.backend_idle_timeout.is_zero() && idle_duration > server.backend_idle_timeout
+            {
                 provider.clear_idle_connections();
                 stale_backends.push((
                     server.name.as_ref().to_string(),
@@ -129,6 +130,17 @@ impl NntpProxy {
         );
 
         true
+    }
+
+    /// Evict pooled backend connections whose per-connection idle time exceeds their timeout.
+    ///
+    /// Unlike [`Self::check_and_clear_stale_pools`], this safely evicts idle sockets on
+    /// unused backends even while other clients remain connected.
+    pub(crate) fn evict_idle_backend_connections(&self) -> usize {
+        self.connection_providers
+            .iter()
+            .map(crate::pool::DeadpoolConnectionProvider::evict_idle_connections)
+            .sum()
     }
 
     /// Build a session with standard configuration (conditionally enables metrics)
@@ -1183,6 +1195,90 @@ mod tests {
             cleared,
             "Should return true when at least one backend exceeded its timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn test_evict_idle_backend_connections_ignores_active_clients_and_zero_timeout() {
+        use crate::config::{Config, Server};
+        use crate::types::{MaxConnections, Port};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener_evict = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_evict = listener_evict.local_addr().unwrap().port();
+        let listener_keep = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_keep = listener_keep.local_addr().unwrap().port();
+
+        let spawn_stub = |listener: tokio::net::TcpListener| {
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = stream.into_split();
+                        if w.write_all(b"200 ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut buf = [0u8; 64];
+                        loop {
+                            match r.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                                    if req.contains("MODE READER") {
+                                        let _ = w.write_all(b"200 mode reader\r\n").await;
+                                    } else if req.contains("COMPRESS") {
+                                        let _ = w.write_all(b"503 nope\r\n").await;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            })
+        };
+        let stub1 = spawn_stub(listener_evict);
+        let stub2 = spawn_stub(listener_keep);
+
+        let config = Config {
+            servers: vec![
+                Server::builder("127.0.0.1", Port::try_new(port_evict).unwrap())
+                    .name("Short Evict")
+                    .max_connections(MaxConnections::try_new(2).unwrap())
+                    .backend_idle_timeout(Duration::from_millis(5))
+                    .build()
+                    .unwrap(),
+                Server::builder("127.0.0.1", Port::try_new(port_keep).unwrap())
+                    .name("Zero Disabled")
+                    .max_connections(MaxConnections::try_new(2).unwrap())
+                    .backend_idle_timeout(Duration::ZERO)
+                    .build()
+                    .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let proxy = NntpProxy::new_sync(config, RoutingMode::Stateful).unwrap();
+        proxy.increment_active_clients();
+
+        let c1 = proxy.connection_providers[0]
+            .checkout_connection_guard()
+            .await
+            .unwrap();
+        let c2 = proxy.connection_providers[1]
+            .checkout_connection_guard()
+            .await
+            .unwrap();
+        c1.release();
+        c2.release();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Whole-proxy stale clearing still skips when clients are active.
+        assert!(!proxy.check_and_clear_stale_pools());
+        // Per-connection idle eviction clears only the expired non-zero backend.
+        let evicted = proxy.evict_idle_backend_connections();
+        assert_eq!(evicted, 1);
+        assert_eq!(proxy.connection_providers[0].status_counts().available, 0);
+        assert_eq!(proxy.connection_providers[1].status_counts().available, 1);
+
+        stub1.abort();
+        stub2.abort();
     }
 
     #[tokio::test]

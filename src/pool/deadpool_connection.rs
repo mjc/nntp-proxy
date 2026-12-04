@@ -14,7 +14,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -25,13 +25,569 @@ use crate::protocol::{RequestContext, authinfo_pass, authinfo_user};
 use crate::stream::ConnectionStream;
 use crate::tls::{TlsConfig, TlsManager, TlsPolicy};
 
+/// Shared slot ledger coordinating `live`, `in_setup`, `cooling`, and `target_max_size`.
+#[derive(Debug)]
+struct SlotTrackerState {
+    target_max_size: usize,
+    active_cooldowns: usize,
+    checked_out_leases: usize,
+    in_setup: usize,
+    live: usize,
+    retiring: usize,
+    notify_revision: u64,
+}
+
+impl SlotTrackerState {
+    const fn effective_max_size(&self) -> usize {
+        if self.target_max_size == 0 {
+            0
+        } else {
+            let reduced = self.target_max_size.saturating_sub(self.active_cooldowns);
+            if reduced == 0 { 1 } else { reduced }
+        }
+    }
+
+    const fn can_acquire_lease(&self) -> bool {
+        let effective = self.effective_max_size();
+        self.checked_out_leases < effective && self.live + self.in_setup <= effective
+    }
+}
+
+/// Live, setup, cooldown, and target-capacity accounting shared between
+/// `TcpManager` and `DeadpoolConnectionProvider`.
+pub(crate) struct PoolSlotTracker {
+    state: std::sync::Mutex<SlotTrackerState>,
+    /// Serializes return/retirement decisions with deadpool's internal queue so a
+    /// concurrent normal return cannot be discarded before a claimed retirement calls `Object::take`.
+    return_lock: std::sync::Mutex<()>,
+    notify: tokio::sync::Notify,
+    epoch: tokio::time::Instant,
+    #[cfg(test)]
+    after_claim_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for PoolSlotTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolSlotTracker")
+            .field("state", &self.state)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
+}
+
+impl PoolSlotTracker {
+    pub(crate) fn new(target_max_size: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SlotTrackerState {
+                target_max_size,
+                active_cooldowns: 0,
+                checked_out_leases: 0,
+                in_setup: 0,
+                live: 0,
+                retiring: 0,
+                notify_revision: 0,
+            }),
+            return_lock: std::sync::Mutex::new(()),
+            notify: tokio::sync::Notify::new(),
+            epoch: tokio::time::Instant::now(),
+            #[cfg(test)]
+            after_claim_hook: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn lock_return(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.return_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_claim_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_claim_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn take_after_claim_hook(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.after_claim_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SlotTrackerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub(crate) fn try_acquire_lease(self: &Arc<Self>) -> Option<CheckoutLease> {
+        let mut state = self.lock_state();
+        if state.can_acquire_lease() {
+            state.checked_out_leases += 1;
+            Some(CheckoutLease(Arc::clone(self)))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn try_reserve_setup(self: &Arc<Self>) -> Option<InSetupGuard> {
+        let mut state = self.lock_state();
+        let effective = state.effective_max_size();
+        if state.live + state.in_setup < effective {
+            state.in_setup += 1;
+            Some(InSetupGuard {
+                tracker: Arc::clone(self),
+                armed: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn try_claim_retirement(self: &Arc<Self>) -> Option<RetirementReservation> {
+        let mut state = self.lock_state();
+        if state.live + state.in_setup > state.effective_max_size().saturating_add(state.retiring) {
+            state.retiring += 1;
+            Some(RetirementReservation {
+                tracker: Arc::clone(self),
+                armed: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_target_max_size(&self, new_target: usize) -> usize {
+        let mut state = self.lock_state();
+        state.target_max_size = new_target;
+        state.notify_revision = state.notify_revision.wrapping_add(1);
+        state.effective_max_size()
+    }
+
+    pub(crate) fn excess_over_effective(&self, effective: usize) -> usize {
+        let state = self.lock_state();
+        (state.live + state.in_setup).saturating_sub(effective.saturating_add(state.retiring))
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.lock_state().notify_revision
+    }
+
+    pub(crate) fn try_begin_cooldown(&self) -> Option<(usize, usize, usize)> {
+        let mut state = self.lock_state();
+        let max_reduction = state.target_max_size / 2;
+        if state.active_cooldowns >= max_reduction {
+            return None;
+        }
+        state.active_cooldowns += 1;
+        let new_max = state.effective_max_size();
+        Some((new_max, state.active_cooldowns, state.target_max_size))
+    }
+
+    pub(crate) fn finish_cooldown(&self) -> (usize, usize) {
+        let mut state = self.lock_state();
+        state.active_cooldowns = state.active_cooldowns.saturating_sub(1);
+        state.notify_revision = state.notify_revision.wrapping_add(1);
+        (state.effective_max_size(), state.active_cooldowns)
+    }
+
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
+        let state = self.lock_state();
+        (
+            state.live,
+            state.in_setup,
+            state.active_cooldowns,
+            state.target_max_size,
+            state.effective_max_size(),
+        )
+    }
+
+    pub(crate) fn effective_max_size(&self) -> usize {
+        self.lock_state().effective_max_size()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CheckoutLease(Arc<PoolSlotTracker>);
+
+impl Drop for CheckoutLease {
+    fn drop(&mut self) {
+        {
+            let mut state = self.0.lock_state();
+            state.checked_out_leases = state.checked_out_leases.saturating_sub(1);
+            state.notify_revision = state.notify_revision.wrapping_add(1);
+        }
+        self.0.notify_waiters();
+    }
+}
+
+/// Coordinates concurrent excess-connection retirement so at most `excess` droppers retire sockets.
+#[derive(Debug)]
+pub(crate) struct RetirementReservation {
+    tracker: Arc<PoolSlotTracker>,
+    armed: bool,
+}
+
+impl RetirementReservation {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RetirementReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.tracker.lock_state();
+            state.retiring = state.retiring.saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LiveConnectionRelease {
+    _addr: Option<AddrLiveGuard>,
+    tracker: Arc<PoolSlotTracker>,
+    last_exchange_nanos: AtomicU64,
+    retired: AtomicBool,
+}
+
+impl Drop for LiveConnectionRelease {
+    fn drop(&mut self) {
+        {
+            let mut state = self.tracker.lock_state();
+            state.live = state.live.saturating_sub(1);
+            if self.retired.load(Ordering::Acquire) {
+                state.retiring = state.retiring.saturating_sub(1);
+            }
+            state.notify_revision = state.notify_revision.wrapping_add(1);
+        }
+        self.tracker.notify_waiters();
+    }
+}
+
+#[derive(Debug)]
+struct LiveConnectionGuard(Arc<LiveConnectionRelease>);
+
+const DEFAULT_ADDR_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AddrLoad {
+    pub(crate) live: usize,
+    pub(crate) in_flight: usize,
+    pub(crate) cooldown_until: Option<tokio::time::Instant>,
+}
+
+impl AddrLoad {
+    #[cfg(test)]
+    fn is_cooling_at(self, now: tokio::time::Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| until > now)
+    }
+
+    const fn total_load(self) -> usize {
+        self.live + self.in_flight
+    }
+}
+
+#[derive(Debug)]
+struct AddressBalancerInner {
+    active_dns: Vec<SocketAddr>,
+    entries: std::collections::HashMap<SocketAddr, AddrLoad>,
+}
+
+#[derive(Debug)]
+pub(crate) struct AddressBalancer {
+    cooldown: Duration,
+    inner: Mutex<AddressBalancerInner>,
+}
+
+impl AddressBalancer {
+    pub(crate) fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            inner: Mutex::new(AddressBalancerInner {
+                active_dns: Vec::new(),
+                entries: std::collections::HashMap::new(),
+            }),
+        }
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, AddressBalancerInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn dns_update(&self, addrs: &[SocketAddr]) {
+        let now = tokio::time::Instant::now();
+        let mut inner = self.lock_inner();
+        inner.active_dns = addrs.to_vec();
+        // Retain retired addresses while they still have live/in-flight
+        // connections or an unexpired cooldown.
+        inner.entries.retain(|addr, entry| {
+            addrs.contains(addr)
+                || entry.live > 0
+                || entry.in_flight > 0
+                || entry.cooldown_until.is_some_and(|until| until > now)
+        });
+        for &addr in addrs {
+            inner.entries.entry(addr).or_default();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_and_begin_setup(
+        self: &Arc<Self>,
+        candidates: &[SocketAddr],
+        now: tokio::time::Instant,
+    ) -> Option<AddrSetupGuard> {
+        let excluded: [SocketAddr; 0] = [];
+        self.select_and_begin_setup_excluding(candidates, &excluded, now)
+    }
+
+    pub(crate) fn select_and_begin_setup_excluding(
+        self: &Arc<Self>,
+        candidates: &[SocketAddr],
+        excluded: &[SocketAddr],
+        now: tokio::time::Instant,
+    ) -> Option<AddrSetupGuard> {
+        let mut available: Vec<SocketAddr> = Vec::with_capacity(candidates.len());
+        for &addr in candidates {
+            if !excluded.contains(&addr) && !available.contains(&addr) {
+                available.push(addr);
+            }
+        }
+        if available.is_empty() {
+            return None;
+        }
+
+        let mut inner = self.lock_inner();
+        let mut healthy: Vec<(SocketAddr, usize)> = Vec::new();
+        let mut cooling: Vec<(SocketAddr, tokio::time::Instant, usize)> = Vec::new();
+
+        for &addr in &available {
+            let entry = inner.entries.entry(addr).or_default();
+            if entry.cooldown_until.is_some_and(|until| until <= now) {
+                entry.cooldown_until = None;
+            }
+            let load = entry.total_load();
+            match entry.cooldown_until {
+                Some(until) => cooling.push((addr, until, load)),
+                None => healthy.push((addr, load)),
+            }
+        }
+
+        let chosen = if !healthy.is_empty() {
+            let min_load = healthy
+                .iter()
+                .map(|&(_, load)| load)
+                .min()
+                .expect("healthy is non-empty");
+            let tied: Vec<SocketAddr> = healthy
+                .into_iter()
+                .filter_map(|(addr, load)| (load == min_load).then_some(addr))
+                .collect();
+            let pick = NEXT_ADDR_START.fetch_add(1, Ordering::Relaxed) % tied.len();
+            tied[pick]
+        } else {
+            let earliest = cooling
+                .iter()
+                .map(|&(_, until, _)| until)
+                .min()
+                .expect("available is non-empty");
+            let mut min_load = usize::MAX;
+            for &(_, until, load) in &cooling {
+                if until == earliest && load < min_load {
+                    min_load = load;
+                }
+            }
+            let tied: Vec<SocketAddr> = cooling
+                .into_iter()
+                .filter_map(|(addr, until, load)| {
+                    (until == earliest && load == min_load).then_some(addr)
+                })
+                .collect();
+            let pick = NEXT_ADDR_START.fetch_add(1, Ordering::Relaxed) % tied.len();
+            tied[pick]
+        };
+
+        inner.entries.entry(chosen).or_default().in_flight += 1;
+        Some(AddrSetupGuard {
+            balancer: Arc::clone(self),
+            addr: chosen,
+            armed: true,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn addr_load(&self, addr: SocketAddr) -> AddrLoad {
+        self.lock_inner()
+            .entries
+            .get(&addr)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct AddrLiveGuard {
+    balancer: Arc<AddressBalancer>,
+    addr: SocketAddr,
+}
+
+impl Drop for AddrLiveGuard {
+    fn drop(&mut self) {
+        let now = tokio::time::Instant::now();
+        let mut inner = self.balancer.lock_inner();
+        if let Some(entry) = inner.entries.get_mut(&self.addr) {
+            entry.live = entry.live.saturating_sub(1);
+        }
+        let still_active = inner.active_dns.contains(&self.addr);
+        if !still_active
+            && inner.entries.get(&self.addr).is_some_and(|e| {
+                e.live == 0 && e.in_flight == 0 && e.cooldown_until.is_none_or(|until| until <= now)
+            })
+        {
+            inner.entries.remove(&self.addr);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct AddrSetupGuard {
+    balancer: Arc<AddressBalancer>,
+    addr: SocketAddr,
+    armed: bool,
+}
+
+impl AddrSetupGuard {
+    pub(crate) const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn into_live(mut self) -> AddrLiveGuard {
+        self.armed = false;
+        let mut inner = self.balancer.lock_inner();
+        let entry = inner.entries.entry(self.addr).or_default();
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        entry.live += 1;
+        entry.cooldown_until = None;
+        AddrLiveGuard {
+            balancer: Arc::clone(&self.balancer),
+            addr: self.addr,
+        }
+    }
+
+    fn finish_failed_at(&mut self, now: tokio::time::Instant) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut inner = self.balancer.lock_inner();
+        let entry = inner.entries.entry(self.addr).or_default();
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        entry.cooldown_until = Some(now + self.balancer.cooldown);
+    }
+
+    pub(crate) fn fail(mut self) {
+        self.finish_failed_at(tokio::time::Instant::now());
+    }
+}
+
+impl Drop for AddrSetupGuard {
+    fn drop(&mut self) {
+        self.finish_failed_at(tokio::time::Instant::now());
+    }
+}
+
+pub(crate) struct InSetupGuard {
+    tracker: Arc<PoolSlotTracker>,
+    armed: bool,
+}
+
+impl InSetupGuard {
+    fn into_live(mut self, addr: Option<AddrLiveGuard>) -> LiveConnectionGuard {
+        self.armed = false;
+        {
+            let mut state = self.tracker.lock_state();
+            state.live += 1;
+            state.in_setup = state.in_setup.saturating_sub(1);
+        }
+        let now_nanos = ReadyBackendConnection::offset_nanos_at(
+            tokio::time::Instant::now(),
+            self.tracker.epoch,
+        );
+        LiveConnectionGuard(Arc::new(LiveConnectionRelease {
+            _addr: addr,
+            tracker: Arc::clone(&self.tracker),
+            last_exchange_nanos: AtomicU64::new(now_nanos),
+            retired: AtomicBool::new(false),
+        }))
+    }
+}
+
+impl Drop for InSetupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            {
+                let mut state = self.tracker.lock_state();
+                state.in_setup = state.in_setup.saturating_sub(1);
+                state.notify_revision = state.notify_revision.wrapping_add(1);
+            }
+            self.tracker.notify_waiters();
+        }
+    }
+}
+
 /// A backend connection that has completed all setup negotiations.
 #[derive(Debug)]
-pub struct ReadyBackendConnection(ConnectionStream);
+pub struct ReadyBackendConnection {
+    stream: ConnectionStream,
+    live_guard: LiveConnectionGuard,
+}
 
 impl ReadyBackendConnection {
-    fn new(stream: ConnectionStream) -> Self {
-        Self(stream)
+    fn offset_nanos_at(now: tokio::time::Instant, epoch: tokio::time::Instant) -> u64 {
+        let nanos = now.saturating_duration_since(epoch).as_nanos();
+        u64::try_from(nanos).unwrap_or(u64::MAX)
+    }
+
+    fn new(stream: ConnectionStream, live_guard: LiveConnectionGuard) -> Self {
+        Self { stream, live_guard }
+    }
+
+    pub(crate) fn mark_retired_on_drop(&self) {
+        self.live_guard.0.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_exchange_activity(&mut self) {
+        let now_nanos =
+            Self::offset_nanos_at(tokio::time::Instant::now(), self.live_guard.0.tracker.epoch);
+        self.live_guard
+            .0
+            .last_exchange_nanos
+            .store(now_nanos, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub(crate) fn idle_elapsed_at(&self, now: tokio::time::Instant) -> std::time::Duration {
+        let now_nanos = Self::offset_nanos_at(now, self.live_guard.0.tracker.epoch);
+        let prev_nanos = self
+            .live_guard
+            .0
+            .last_exchange_nanos
+            .load(Ordering::Relaxed);
+        std::time::Duration::from_nanos(now_nanos.saturating_sub(prev_nanos))
     }
 }
 
@@ -39,13 +595,13 @@ impl std::ops::Deref for ReadyBackendConnection {
     type Target = ConnectionStream;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.stream
     }
 }
 
 impl std::ops::DerefMut for ReadyBackendConnection {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.stream
     }
 }
 
@@ -55,7 +611,7 @@ impl tokio::io::AsyncRead for ReadyBackendConnection {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
     }
 }
 
@@ -65,38 +621,119 @@ impl tokio::io::AsyncWrite for ReadyBackendConnection {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
     }
 
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_flush(cx)
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_flush(cx)
     }
 
     fn poll_shutdown(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
     }
 }
 
 /// Type alias for the deadpool connection pool
 pub type Pool = managed::Pool<TcpManager>;
-pub(crate) type PooledConnection = managed::Object<TcpManager>;
+
+/// Guarded pooled connection holding a slot lease and retiring excess sockets on shrink.
+#[derive(Debug)]
+pub struct PooledConnection {
+    inner: Option<managed::Object<TcpManager>>,
+    lease: Option<CheckoutLease>,
+}
+
+impl PooledConnection {
+    pub(crate) fn new(inner: managed::Object<TcpManager>, lease: CheckoutLease) -> Self {
+        Self {
+            inner: Some(inner),
+            lease: Some(lease),
+        }
+    }
+
+    pub(crate) fn retire(mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _ = socket2::SockRef::from(inner.underlying_tcp_stream())
+                .shutdown(std::net::Shutdown::Both);
+            drop(managed::Object::take(inner));
+        }
+        drop(self.lease.take());
+    }
+}
+
+impl std::ops::Deref for PooledConnection {
+    type Target = ReadyBackendConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
+            .as_ref()
+            .expect("PooledConnection accessed after retirement")
+    }
+}
+
+impl std::ops::DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
+            .as_mut()
+            .expect("PooledConnection accessed after retirement")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        let mut detached_to_retire = None;
+        if let Some(inner) = self.inner.take() {
+            let _return_guard = self.lease.as_ref().map(|lease| lease.0.lock_return());
+            let retirement = self
+                .lease
+                .as_ref()
+                .and_then(|lease| lease.0.try_claim_retirement());
+            if let Some(retirement) = retirement {
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .lease
+                    .as_ref()
+                    .and_then(|lease| lease.0.take_after_claim_hook())
+                {
+                    hook();
+                }
+                let detached = managed::Object::take(inner);
+                detached.mark_retired_on_drop();
+                retirement.disarm();
+                detached_to_retire = Some(detached);
+            } else {
+                drop(inner);
+            }
+        }
+        if let Some(detached) = detached_to_retire {
+            let _ = socket2::SockRef::from(detached.underlying_tcp_stream())
+                .shutdown(std::net::Shutdown::Both);
+            drop(detached);
+        }
+        drop(self.lease.take());
+    }
+}
 
 /// Build a pool whose wait, create, and recycle deadlines match connection setup.
 ///
 /// Deadpool reports those deadlines as distinct timeout kinds. Callers can tell
 /// a full pool from a setup timeout instead of treating every failure as an
 /// empty pool.
-pub(crate) fn try_configured_pool(manager: TcpManager, max_size: usize) -> anyhow::Result<Pool> {
+pub(crate) fn try_configured_pool(
+    mut manager: TcpManager,
+    max_size: usize,
+) -> anyhow::Result<Pool> {
     let max_limit = crate::constants::pool::max_pool_connections_limit();
     if max_size > max_limit {
         anyhow::bail!("pool max_size {max_size} exceeds maximum supported pool size ({max_limit})");
     }
+    manager.slot_tracker = Arc::new(PoolSlotTracker::new(max_size));
     let limit = crate::constants::timeout::CONNECTION;
     Pool::builder(manager)
         .max_size(max_size)
@@ -130,7 +767,6 @@ enum CacheKind {
 
 static DNS_RESOLVER: Mutex<Option<CachedResolver>> = Mutex::new(None);
 static NEXT_ADDR_START: AtomicUsize = AtomicUsize::new(0);
-static NEXT_IPV4_ROTATION: AtomicUsize = AtomicUsize::new(0);
 
 const RESOLV_CONF_RETRY: Duration = Duration::from_secs(5 * 60);
 
@@ -355,6 +991,8 @@ pub struct TcpManager {
     compression_support: Arc<OnceCell<CompressionSupport>>,
     /// Whether to send MODE READER after authentication (RFC 3977 §5.3)
     pub(crate) send_mode_reader: bool,
+    pub(crate) slot_tracker: Arc<PoolSlotTracker>,
+    pub(crate) address_balancer: Arc<AddressBalancer>,
 }
 
 impl std::fmt::Debug for TcpManager {
@@ -372,6 +1010,8 @@ impl std::fmt::Debug for TcpManager {
             .field("compression", &self.compression)
             .field("compression_support", &self.compression_support)
             .field("send_mode_reader", &self.send_mode_reader)
+            .field("slot_tracker", &self.slot_tracker)
+            .field("address_balancer", &self.address_balancer)
             .finish()
     }
 }
@@ -413,23 +1053,6 @@ impl TcpManager {
             return Err(ConnectionError::DnsNoAddresses {
                 address: format!("{}:{}", self.host, self.port),
             });
-        }
-
-        let ipv4_positions: SmallVec<[usize; 4]> = addrs
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, addr)| addr.is_ipv4().then_some(idx))
-            .collect();
-        if ipv4_positions.len() > 1 {
-            let shift = NEXT_IPV4_ROTATION.fetch_add(1, Ordering::Relaxed) % ipv4_positions.len();
-            if shift != 0 {
-                let mut rotated_ipv4: SmallVec<[SocketAddr; 4]> =
-                    ipv4_positions.iter().map(|&idx| addrs[idx]).collect();
-                rotated_ipv4.rotate_left(shift);
-                for (idx, addr) in ipv4_positions.into_iter().zip(rotated_ipv4) {
-                    addrs[idx] = addr;
-                }
-            }
         }
 
         Ok(addrs)
@@ -493,6 +1116,8 @@ impl TcpManager {
             compression,
             compression_support: Arc::new(OnceCell::new()),
             send_mode_reader: options.send_mode_reader,
+            slot_tracker: Arc::new(PoolSlotTracker::new(usize::MAX)),
+            address_balancer: Arc::new(AddressBalancer::new(DEFAULT_ADDR_COOLDOWN)),
         })
     }
 
@@ -537,10 +1162,19 @@ impl TcpManager {
         Ok(tcp_stream)
     }
 
+    #[cfg(test)]
     async fn create_connected_tcp_stream(&self) -> Result<TcpStream, ConnectionError> {
+        let (stream, addr_guard) = self.create_connected_tcp_stream_tracked().await?;
+        drop(addr_guard.into_live());
+        Ok(stream)
+    }
+
+    async fn create_connected_tcp_stream_tracked(
+        &self,
+    ) -> Result<(TcpStream, AddrSetupGuard), ConnectionError> {
         let addrs = self.lookup_socket_addrs().await?;
-        if let Ok(tcp_stream) = self.try_resolved_socket_addrs(&addrs).await {
-            return Ok(tcp_stream);
+        if let Ok(connected) = self.try_resolved_socket_addrs_tracked(&addrs).await {
+            return Ok(connected);
         }
 
         tracing::debug!(
@@ -553,7 +1187,7 @@ impl TcpManager {
         resolver.clear_lookup_cache(self.host.as_str(), RecordType::A);
         resolver.clear_lookup_cache(self.host.as_str(), RecordType::AAAA);
         let addrs = self.lookup_socket_addrs().await?;
-        self.try_resolved_socket_addrs(&addrs)
+        self.try_resolved_socket_addrs_tracked(&addrs)
             .await
             .map_err(|last_error| {
                 last_error.unwrap_or_else(|| ConnectionError::DnsNoAddresses {
@@ -562,25 +1196,49 @@ impl TcpManager {
             })
     }
 
+    #[cfg(test)]
     async fn try_resolved_socket_addrs(
         &self,
         addrs: &[SocketAddr],
     ) -> Result<TcpStream, Option<ConnectionError>> {
+        let (stream, addr_guard) = self.try_resolved_socket_addrs_tracked(addrs).await?;
+        drop(addr_guard.into_live());
+        Ok(stream)
+    }
+
+    async fn try_resolved_socket_addrs_tracked(
+        &self,
+        addrs: &[SocketAddr],
+    ) -> Result<(TcpStream, AddrSetupGuard), Option<ConnectionError>> {
         if addrs.is_empty() {
             return Err(None);
         }
 
+        self.address_balancer.dns_update(addrs);
         let mut last_error = None;
         let mut skip_ipv6 = false;
-        let start = NEXT_ADDR_START.fetch_add(1, Ordering::Relaxed) % addrs.len();
-        for offset in 0..addrs.len() {
-            let socket_addr = addrs[(start + offset) % addrs.len()];
-            if skip_ipv6 && socket_addr.is_ipv6() {
-                continue;
-            }
+        let mut tried: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+
+        loop {
+            let candidates: SmallVec<[SocketAddr; 4]> = addrs
+                .iter()
+                .copied()
+                .filter(|addr| !(skip_ipv6 && addr.is_ipv6()))
+                .collect();
+            let now = tokio::time::Instant::now();
+            let Some(addr_guard) =
+                self.address_balancer
+                    .select_and_begin_setup_excluding(&candidates, &tried, now)
+            else {
+                break;
+            };
+            let socket_addr = addr_guard.addr();
+            tried.push(socket_addr);
+
             match self.connect_socket_addr(socket_addr).await {
-                Ok(tcp_stream) => return Ok(tcp_stream),
+                Ok(tcp_stream) => return Ok((tcp_stream, addr_guard)),
                 Err(error) => {
+                    addr_guard.fail();
                     if Self::is_ipv6_network_unreachable(socket_addr, &error) {
                         let resolver = match dns_resolver() {
                             Ok(r) => r,
@@ -605,15 +1263,14 @@ impl TcpManager {
         Err(last_error)
     }
 
-    /// Create an optimized connection (TCP or TLS)
-    pub(crate) async fn create_optimized_stream(
+    async fn create_optimized_stream(
         &self,
-    ) -> Result<ConnectionStream, ConnectionError> {
-        let tcp_stream = self.create_connected_tcp_stream().await?;
+    ) -> Result<(ConnectionStream, AddrSetupGuard), ConnectionError> {
+        let (tcp_stream, addr_guard) = self.create_connected_tcp_stream_tracked().await?;
 
-        // Perform TLS handshake if enabled
+        // Perform TLS handshake if enabled; `?` drops `addr_guard` while armed
+        // so TLS failures also decrement `in_flight` and cool the address.
         if self.tls_policy.is_enabled() {
-            // Use cached TLS manager to avoid re-parsing certificates
             let Some(tls_manager) = self.tls_manager.as_ref() else {
                 return Err(ConnectionError::TlsHandshake {
                     backend: self.name.clone(),
@@ -628,9 +1285,9 @@ impl TcpManager {
                     backend: self.name.clone(),
                     source: e.into(),
                 })?;
-            Ok(ConnectionStream::tls(tls_stream))
+            Ok((ConnectionStream::tls(tls_stream), addr_guard))
         } else {
-            Ok(ConnectionStream::plain(tcp_stream))
+            Ok((ConnectionStream::plain(tcp_stream), addr_guard))
         }
     }
 }
@@ -916,8 +1573,14 @@ impl managed::Manager for TcpManager {
     type Error = ConnectionError;
 
     async fn create(&self) -> Result<ReadyBackendConnection, ConnectionError> {
+        let Some(setup_guard) = self.slot_tracker.try_reserve_setup() else {
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.clone(),
+                max_size: self.slot_tracker.effective_max_size(),
+            });
+        };
         tokio::time::timeout(crate::constants::timeout::CONNECTION, async {
-            let mut stream = self.create_optimized_stream().await?;
+            let (mut stream, addr_guard) = self.create_optimized_stream().await?;
             let mut buffer = [0u8; 4096];
 
             self.consume_greeting(&mut stream, &mut buffer).await?;
@@ -932,7 +1595,11 @@ impl managed::Manager for TcpManager {
                 stream = stream.into_compressed(level)?;
             }
 
-            Ok(ReadyBackendConnection::new(stream))
+            let addr_live = addr_guard.into_live();
+            Ok(ReadyBackendConnection::new(
+                stream,
+                setup_guard.into_live(Some(addr_live)),
+            ))
         })
         .await
         .map_err(|_| {
@@ -949,7 +1616,7 @@ impl managed::Manager for TcpManager {
         _metrics: &managed::Metrics,
     ) -> managed::RecycleResult<ConnectionError> {
         use super::health_check::check_tcp_alive;
-        match check_tcp_alive(&mut conn.0) {
+        match check_tcp_alive(&mut conn.stream) {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Shut down TCP immediately so backend releases the slot
@@ -1528,5 +2195,397 @@ mod tests {
             1,
             "auto mode should remember unsupported COMPRESS DEFLATE"
         );
+    }
+
+    #[derive(Debug, Clone)]
+    enum AddrBalanceOp {
+        SelectAddr,
+        Succeed(usize),
+        Fail(usize),
+        CancelSetup(usize),
+        DropConn(usize),
+        DnsUpdate(Vec<usize>),
+        AdvanceSecs(u64),
+    }
+
+    fn addr_balance_op_strategy() -> impl proptest::strategy::Strategy<Value = AddrBalanceOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            5 => Just(AddrBalanceOp::SelectAddr),
+            3 => (0usize..8).prop_map(AddrBalanceOp::Succeed),
+            3 => (0usize..8).prop_map(AddrBalanceOp::Fail),
+            2 => (0usize..8).prop_map(AddrBalanceOp::CancelSetup),
+            2 => (0usize..8).prop_map(AddrBalanceOp::DropConn),
+            2 => proptest::collection::btree_set(0usize..4, 1..=4)
+                .prop_map(|s| AddrBalanceOp::DnsUpdate(s.into_iter().collect())),
+            3 => (1u64..=20).prop_map(AddrBalanceOp::AdvanceSecs),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_per_backend_addr_balancing_and_whole_setup_cooldown_transitions(
+            initial_indices in proptest::collection::btree_set(0usize..4, 2..=4),
+            ops in proptest::collection::vec(addr_balance_op_strategy(), 8..40),
+        ) {
+            use proptest::prelude::*;
+            use std::collections::{BTreeSet, HashMap};
+            use std::net::{IpAddr, Ipv4Addr};
+
+            let all_addrs: [SocketAddr; 4] = [
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 119),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 119),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 119),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)), 119),
+            ];
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async move {
+                tokio::time::pause();
+                let cooldown = Duration::from_secs(10);
+                let balancer = Arc::new(AddressBalancer::new(cooldown));
+
+                let mut active_dns: Vec<SocketAddr> =
+                    initial_indices.into_iter().map(|i| all_addrs[i]).collect();
+                balancer.dns_update(&active_dns);
+
+                #[derive(Clone, Copy, Default)]
+                struct ModelEntry {
+                    live: usize,
+                    in_flight: usize,
+                    cooldown_until: Option<tokio::time::Instant>,
+                }
+
+                let mut model: HashMap<SocketAddr, ModelEntry> = HashMap::new();
+                for &addr in &active_dns {
+                    model.insert(addr, ModelEntry::default());
+                }
+
+                let mut pending_setups: Vec<(SocketAddr, AddrSetupGuard)> = Vec::new();
+                let mut live_conns: Vec<(SocketAddr, AddrLiveGuard)> = Vec::new();
+
+                for (step, op) in ops.into_iter().enumerate() {
+                    let now = tokio::time::Instant::now();
+                    match op {
+                        AddrBalanceOp::SelectAddr => {
+                            let guard = balancer
+                                .select_and_begin_setup(&active_dns, now)
+                                .expect("non-empty active_dns must yield an address");
+                            let chosen = guard.addr();
+
+                            prop_assert!(
+                                active_dns.contains(&chosen),
+                                "selected retired/unknown address {} at step {}",
+                                chosen,
+                                step
+                            );
+
+                            let healthy: Vec<(SocketAddr, usize)> = active_dns
+                                .iter()
+                                .copied()
+                                .filter_map(|a| {
+                                    let e = model.get(&a).copied().unwrap_or_default();
+                                    let is_cooling =
+                                        e.cooldown_until.is_some_and(|until| until > now);
+                                    (!is_cooling).then_some((a, e.live + e.in_flight))
+                                })
+                                .collect();
+
+                            let chosen_before = model.get(&chosen).copied().unwrap_or_default();
+                            let chosen_load = chosen_before.live + chosen_before.in_flight;
+
+                            if !healthy.is_empty() {
+                                prop_assert!(
+                                    chosen_before
+                                        .cooldown_until
+                                        .is_none_or(|until| until <= now),
+                                    "cooling address {} selected while healthy addresses {:?} existed at step {}",
+                                    chosen,
+                                    healthy,
+                                    step
+                                );
+                                let min_load = healthy.iter().map(|(_, l)| *l).min().unwrap();
+                                prop_assert_eq!(
+                                    chosen_load,
+                                    min_load,
+                                    "must select healthy address with fewest live+in_flight at step {}",
+                                    step
+                                );
+                            } else {
+                                let chosen_cooldown = chosen_before
+                                    .cooldown_until
+                                    .expect("all active addresses must be cooling");
+                                let best_key = active_dns
+                                    .iter()
+                                    .map(|a| {
+                                        let e = model.get(a).copied().unwrap_or_default();
+                                        (
+                                            e.cooldown_until.expect("cooling"),
+                                            e.live + e.in_flight,
+                                        )
+                                    })
+                                    .min()
+                                    .unwrap();
+                                prop_assert_eq!(
+                                    (chosen_cooldown, chosen_load),
+                                    best_key,
+                                    "all-cooling fallback must pick earliest expiry then lowest load at step {}",
+                                    step
+                                );
+                            }
+
+                            model.entry(chosen).or_default().in_flight += 1;
+                            pending_setups.push((chosen, guard));
+                        }
+                        AddrBalanceOp::Succeed(idx) => {
+                            if !pending_setups.is_empty() {
+                                let i = idx % pending_setups.len();
+                                let (addr, guard) = pending_setups.swap_remove(i);
+                                let live_guard = guard.into_live();
+                                let entry = model.entry(addr).or_default();
+                                entry.in_flight -= 1;
+                                entry.live += 1;
+                                entry.cooldown_until = None;
+                                live_conns.push((addr, live_guard));
+                            }
+                        }
+                        AddrBalanceOp::Fail(idx) => {
+                            if !pending_setups.is_empty() {
+                                let i = idx % pending_setups.len();
+                                let (addr, guard) = pending_setups.swap_remove(i);
+                                guard.fail();
+                                let entry = model.entry(addr).or_default();
+                                entry.in_flight -= 1;
+                                entry.cooldown_until = Some(now + cooldown);
+                            }
+                        }
+                        AddrBalanceOp::CancelSetup(idx) => {
+                            if !pending_setups.is_empty() {
+                                let i = idx % pending_setups.len();
+                                let (addr, guard) = pending_setups.swap_remove(i);
+                                drop(guard);
+                                let entry = model.entry(addr).or_default();
+                                entry.in_flight -= 1;
+                                entry.cooldown_until = Some(now + cooldown);
+                            }
+                        }
+                        AddrBalanceOp::DropConn(idx) => {
+                            if !live_conns.is_empty() {
+                                let i = idx % live_conns.len();
+                                let (addr, live_guard) = live_conns.swap_remove(i);
+                                drop(live_guard);
+                                let entry = model.entry(addr).or_default();
+                                entry.live -= 1;
+                            }
+                        }
+                        AddrBalanceOp::DnsUpdate(indices) => {
+                            active_dns = indices.into_iter().map(|i| all_addrs[i]).collect();
+                            balancer.dns_update(&active_dns);
+                            for &addr in &active_dns {
+                                model.entry(addr).or_default();
+                            }
+                            let active_set: BTreeSet<SocketAddr> =
+                                active_dns.iter().copied().collect();
+                            model.retain(|addr, e| {
+                                active_set.contains(addr)
+                                    || e.live > 0
+                                    || e.in_flight > 0
+                                    || e.cooldown_until.is_some_and(|until| until > now)
+                            });
+                        }
+                        AddrBalanceOp::AdvanceSecs(secs) => {
+                            tokio::time::advance(Duration::from_secs(secs)).await;
+                        }
+                    }
+
+                    let check_now = tokio::time::Instant::now();
+                    for &addr in &all_addrs {
+                        let actual = balancer.addr_load(addr);
+                        let expected = model.get(&addr).copied().unwrap_or_default();
+                        prop_assert_eq!(
+                            actual.live,
+                            expected.live,
+                            "live count mismatch for {} at step {}",
+                            addr,
+                            step
+                        );
+                        prop_assert_eq!(
+                            actual.in_flight,
+                            expected.in_flight,
+                            "in_flight count mismatch for {} at step {}",
+                            addr,
+                            step
+                        );
+                        prop_assert_eq!(
+                            actual.is_cooling_at(check_now),
+                            expected
+                                .cooldown_until
+                                .is_some_and(|until| until > check_now),
+                            "cooldown state mismatch for {} at step {}",
+                            addr,
+                            step
+                        );
+                    }
+                }
+
+                // Cleanup remaining setups and live conns and verify zero leaks.
+                for (_, guard) in pending_setups {
+                    drop(guard);
+                }
+                drop(live_conns);
+                for &addr in &all_addrs {
+                    let load = balancer.addr_load(addr);
+                    prop_assert_eq!(load.live, 0, "live leaked on {}", addr);
+                    prop_assert_eq!(load.in_flight, 0, "in_flight leaked on {}", addr);
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_setup_auth_failure_and_cancel_cool_addr_without_leaking_inflight() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let (auth_seen_tx, auth_seen_rx) = tokio::sync::oneshot::channel();
+        let server_a = tokio::spawn(async move {
+            // Connection 1: sends greeting then rejects AUTHINFO USER with 481.
+            let (mut s1, _) = listener_a.accept().await.unwrap();
+            s1.write_all(b"200 ready\r\n").await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = s1.read(&mut buf).await;
+            s1.write_all(b"481 auth rejected\r\n").await.unwrap();
+
+            // Connection 2: sends greeting, waits for AUTHINFO USER, signals caller, then stalls.
+            if let Ok((mut s2, _)) = listener_a.accept().await {
+                let _ = s2.write_all(b"200 ready\r\n").await;
+                let mut req = [0u8; 64];
+                if s2.read(&mut req).await.is_ok_and(|n| n > 0) {
+                    let _ = auth_seen_tx.send(());
+                }
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let server_b = tokio::spawn(async move {
+            let (mut s, _) = listener_b.accept().await.unwrap();
+            s.write_all(b"200 ready\r\n").await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"381 pass required\r\n").await.unwrap();
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"281 ok\r\n").await.unwrap();
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"200 mode reader\r\n").await.unwrap();
+        });
+
+        let opts = TcpManagerOptions {
+            username: Some("u".into()),
+            password: Some("super-secret-pass".into()),
+            compress: Some(false),
+            ..TcpManagerOptions::default()
+        };
+        let opts_dbg = format!("{opts:?}");
+        assert!(!opts_dbg.contains("super-secret-pass"));
+        assert!(opts_dbg.contains("[redacted]"));
+        let manager = TcpManager::new(
+            addr_a.ip().to_string(),
+            addr_a.port(),
+            "whole-setup-test".into(),
+            opts,
+        )
+        .unwrap();
+        let mgr_dbg = format!("{manager:?}");
+        assert!(!mgr_dbg.contains("super-secret-pass"));
+        assert!(mgr_dbg.contains("[redacted]"));
+
+        // Phase 1: Auth failure keeps in_flight == 0 and cools addr_a.
+        let (_tcp1, guard1) = manager
+            .try_resolved_socket_addrs_tracked(&[addr_a])
+            .await
+            .unwrap();
+        let mut stream1 = ConnectionStream::plain(_tcp1);
+        let mut buf = [0u8; 512];
+        manager
+            .consume_greeting(&mut stream1, &mut buf)
+            .await
+            .unwrap();
+        let auth_err = manager.negotiate_auth(&mut stream1, &mut buf).await;
+        assert!(auth_err.is_err());
+        drop(guard1);
+
+        let load_a = manager.address_balancer.addr_load(addr_a);
+        assert_eq!(load_a.in_flight, 0);
+        assert_eq!(load_a.live, 0);
+        assert!(load_a.cooldown_until.is_some());
+
+        // Phase 2: When addr_b is healthy and addr_a is cooling, balancer skips addr_a for addr_b.
+        let (tcp_b, guard_b) = manager
+            .try_resolved_socket_addrs_tracked(&[addr_a, addr_b])
+            .await
+            .unwrap();
+        assert_eq!(tcp_b.peer_addr().unwrap(), addr_b);
+        let mut stream_b = ConnectionStream::plain(tcp_b);
+        manager
+            .consume_greeting(&mut stream_b, &mut buf)
+            .await
+            .unwrap();
+        manager
+            .negotiate_auth(&mut stream_b, &mut buf)
+            .await
+            .unwrap();
+        manager
+            .negotiate_mode_reader(&mut stream_b, &mut buf)
+            .await
+            .unwrap();
+        let live_b = guard_b.into_live();
+        assert_eq!(manager.address_balancer.addr_load(addr_b).live, 1);
+        assert_eq!(manager.address_balancer.addr_load(addr_b).in_flight, 0);
+
+        // Phase 3: Advance past Phase 1 cooldown, cancel real Manager::create() after AUTHINFO USER,
+        // and confirm cancellation creates a fresh future cooldown with zero leaked in_flight.
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_ADDR_COOLDOWN + Duration::from_secs(1)).await;
+        let phase3_start = tokio::time::Instant::now();
+        assert!(
+            !manager
+                .address_balancer
+                .addr_load(addr_a)
+                .is_cooling_at(phase3_start)
+        );
+        {
+            let create_fut = <TcpManager as managed::Manager>::create(&manager);
+            tokio::pin!(create_fut);
+            tokio::select! {
+                _ = &mut create_fut => panic!("stalled auth must not complete before cancellation"),
+                seen = auth_seen_rx => {
+                    seen.expect("server_a should observe AUTHINFO USER before cancellation");
+                }
+            }
+        }
+        assert_eq!(manager.address_balancer.addr_load(addr_a).in_flight, 0);
+        assert!(
+            manager
+                .address_balancer
+                .addr_load(addr_a)
+                .cooldown_until
+                .is_some_and(|until| until > phase3_start),
+            "cancelling Manager::create after AUTHINFO USER must set a fresh future cooldown"
+        );
+
+        drop(live_b);
+        assert_eq!(manager.address_balancer.addr_load(addr_b).live, 0);
+
+        server_a.abort();
+        server_b.abort();
     }
 }

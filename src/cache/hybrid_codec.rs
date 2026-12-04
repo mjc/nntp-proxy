@@ -658,8 +658,12 @@ impl DiskCachedArticle {
     }
 
     pub(crate) fn record_availability_missing(&mut self, slot: AvailabilitySlot) {
+        let now = ttl::CacheTimestampMillis::now();
         self.availability.record_missing_slot(slot);
-        self.negative_timestamps[slot.index()] = ttl::CacheTimestampMillis::now();
+        self.negative_timestamps[slot.index()] = self.negative_timestamps[slot.index()].max(now);
+        if matches!(self.payload, CachedPayload::Missing) {
+            self.timestamp = self.timestamp.max(now);
+        }
     }
 
     pub(crate) fn set_availability_epoch(&mut self, epoch: u64) {
@@ -730,22 +734,34 @@ impl DiskCachedArticle {
 
     pub(crate) fn expire_stale_availability(&mut self, base_ttl: ttl::CacheTtlMillis) {
         let mut missing_bits = self.availability.missing_bits();
+        let mut latest_fresh_negative: Option<ttl::CacheTimestampMillis> = None;
         for index in 0..super::MAX_BACKENDS {
             let Some(slot) = AvailabilitySlot::new(index) else {
                 continue;
             };
-            if self.availability.is_missing_slot(slot)
-                && ttl::is_expired(
-                    self.negative_timestamps[index],
-                    base_ttl,
-                    ttl::CacheTier::new(0),
-                )
-            {
-                missing_bits &= !slot.bit();
-                self.negative_timestamps[index] = ttl::CacheTimestampMillis::new(0);
+            if self.availability.is_missing_slot(slot) {
+                let ts = self.negative_timestamps[index];
+                if ttl::is_expired(ts, base_ttl, ttl::CacheTier::new(0)) {
+                    missing_bits &= !slot.bit();
+                    self.negative_timestamps[index] = ttl::CacheTimestampMillis::new(0);
+                } else {
+                    latest_fresh_negative =
+                        Some(latest_fresh_negative.map_or(ts, |prev| prev.max(ts)));
+                }
             }
         }
         self.availability = ArticleAvailability::from_missing_bits(missing_bits);
+        if let Some(latest_neg) = latest_fresh_negative
+            && !matches!(self.payload, CachedPayload::Missing)
+            && self.is_expired(base_ttl)
+        {
+            // Positive payload expired while at least one 430 observation
+            // remains fresh: drop the positive payload and preserve the 430s.
+            self.status_code = CacheableStatusCode::Missing;
+            self.payload = CachedPayload::Missing;
+            self.tier = ttl::CacheTier::new(0);
+            self.timestamp = latest_neg;
+        }
     }
 
     #[must_use]
@@ -889,6 +905,116 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn prop_disk_per_slot_430_ttl_expiration_across_interleaved_observations(
+            ttl_ms in 1_000u64..=20_000,
+            ops in prop::collection::vec(
+                (
+                    prop_oneof![0usize..6, Just(crate::cache::MAX_BACKENDS - 1)],
+                    0u64..=30_000,
+                    prop_oneof![Just(None), (0u8..=2).prop_map(Some)],
+                ),
+                1..32,
+            ),
+        ) {
+            use foyer::Code;
+
+            let mut now = 1_000_000u64;
+            let clock = ttl::hold_now_millis(now);
+            let base_ttl = ttl::CacheTtlMillis::new(ttl_ms);
+            let article_bytes = b"220 0 <disk-430@example.com>\r\nSubject: T\r\n\r\nBody\r\n.\r\n";
+
+            let mut entry: Option<DiskCachedArticle> = None;
+            let mut slot_missing_until = [None::<u64>; crate::cache::MAX_BACKENDS];
+            let mut positive_until: Option<u64> = None;
+
+            for (slot_idx, delta, positive_tier) in ops {
+                now = now.saturating_add(delta);
+                clock.set(now);
+
+                for expiry in &mut slot_missing_until {
+                    if expiry.is_some_and(|until| now >= until) {
+                        *expiry = None;
+                    }
+                }
+                if positive_until.is_some_and(|until| now >= until) {
+                    positive_until = None;
+                }
+
+                if let Some(existing) = entry.as_mut() {
+                    existing.expire_stale_availability(base_ttl);
+                    if existing.is_expired(base_ttl) {
+                        entry = None;
+                    }
+                }
+
+                let slot = AvailabilitySlot::new(slot_idx).unwrap();
+                match positive_tier {
+                    None => {
+                        let target = entry.get_or_insert_with(|| DiskCachedArticle::missing(0.into()));
+                        target.record_availability_missing(slot);
+                        slot_missing_until[slot_idx] = Some(now.saturating_add(ttl_ms));
+                    }
+                    Some(tier) => {
+                        if let Some(existing) = entry.as_mut() {
+                            if !existing.availability().is_missing_slot(slot)
+                                && !existing.is_complete_article()
+                            {
+                                let mut replacement = disk_cached_article_from_ingest_bytes(article_bytes).unwrap();
+                                replacement.tier = ttl::CacheTier::new(tier);
+                                replacement.availability = existing.availability();
+                                replacement.set_negative_timestamps(existing.negative_timestamps());
+                                *existing = replacement;
+                                let eff = ttl::effective_ttl(base_ttl, ttl::CacheTier::new(tier)).get();
+                                positive_until = Some(now.saturating_add(eff));
+                            }
+                        } else {
+                            let mut created = disk_cached_article_from_ingest_bytes(article_bytes).unwrap();
+                            created.tier = ttl::CacheTier::new(tier);
+                            entry = Some(created);
+                            let eff = ttl::effective_ttl(base_ttl, ttl::CacheTier::new(tier)).get();
+                            positive_until = Some(now.saturating_add(eff));
+                        }
+                    }
+                }
+
+                // Round-trip encode/decode through foyer::Code on every step.
+                if let Some(current) = entry.take() {
+                    let mut encoded = Vec::new();
+                    current.encode(&mut encoded).unwrap();
+                    let mut decoded = DiskCachedArticle::decode(&mut encoded.as_slice()).unwrap();
+                    decoded.expire_stale_availability(base_ttl);
+                    if !decoded.is_expired(base_ttl) {
+                        entry = Some(decoded);
+                    }
+                }
+
+                let expected_any_missing = slot_missing_until.iter().any(Option::is_some);
+                if positive_until.is_none() && !expected_any_missing {
+                    prop_assert!(entry.is_none(), "expected disk entry expired at now={now}");
+                } else {
+                    let current = entry.as_ref().expect("disk entry should remain alive while positive or any 430 is unexpired");
+                    for (idx, until) in slot_missing_until.iter().enumerate() {
+                        let s = AvailabilitySlot::new(idx).unwrap();
+                        prop_assert_eq!(
+                            current.availability().is_missing_slot(s),
+                            until.is_some(),
+                            "disk slot {} mismatch at now={}",
+                            idx,
+                            now
+                        );
+                    }
+                    if positive_until.is_some() {
+                        prop_assert!(current.is_complete_article());
+                        prop_assert_eq!(current.status_code(), StatusCode::new(220));
+                    } else {
+                        prop_assert!(!current.is_complete_article());
+                        prop_assert_eq!(current.status_code(), StatusCode::new(430));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -901,6 +1027,61 @@ mod tests {
         entry.record_backend_has_status(CacheableStatusCode::Head, ttl::CacheTier::new(3));
         entry.expire_stale_availability(ttl::CacheTtlMillis::new(1000));
         assert!(entry.should_try_slot(slot));
+    }
+
+    #[test]
+    fn backward_clock_step_does_not_expire_fresh_430_early_on_disk_missing_entry() {
+        let clock = ttl::hold_now_millis(2_000);
+        let base_ttl = ttl::CacheTtlMillis::new(1_000);
+        let slot_a = AvailabilitySlot::new(0).unwrap();
+        let slot_b = AvailabilitySlot::new(1).unwrap();
+        let mut entry = DiskCachedArticle::missing(0.into());
+        entry.record_availability_missing(slot_a);
+
+        // Simulated backward wall-clock jump before re-recording slot_a and recording slot_b.
+        clock.set(1_500);
+        entry.record_availability_missing(slot_a);
+        entry.record_availability_missing(slot_b);
+
+        // At t = 2500, slot_a (recorded at 2000) and slot_b (1500+1000 -> expires at 2500)
+        // must preserve slot_a without invalidating the whole Missing entry early.
+        clock.set(2_500);
+        entry.expire_stale_availability(base_ttl);
+        assert!(!entry.is_expired(base_ttl));
+        assert!(!entry.should_try_slot(slot_a));
+        assert!(entry.should_try_slot(slot_b));
+    }
+
+    #[test]
+    fn head_body_merge_and_stat_preserve_independent_per_slot_430_ttls() {
+        let clock = ttl::hold_now_millis(10_000);
+        let base_ttl = ttl::CacheTtlMillis::new(1_000);
+        let slot0 = AvailabilitySlot::new(0).unwrap();
+        let slot1 = AvailabilitySlot::new(1).unwrap();
+
+        let mut head = DiskCachedArticle::from_contiguous_ingest_with_tier(
+            b"221 0 <hb@example.com>\r\nSubject: H\r\n\r\n.\r\n",
+            ttl::CacheTier::new(0),
+        )
+        .unwrap();
+        head.record_availability_missing(slot0);
+
+        clock.set(10_500);
+        let body = DiskCachedArticle::from_contiguous_ingest_with_tier(
+            b"222 0 <hb@example.com>\r\nBody\r\n.\r\n",
+            ttl::CacheTier::new(1),
+        )
+        .unwrap();
+        assert!(head.merge_compatible_sections(&body));
+        head.record_availability_missing(slot1);
+        head.record_backend_has_status(CacheableStatusCode::Stat, ttl::CacheTier::new(2));
+
+        // Both merged 220 and slot0 (10_000+1000=11_000) expire at 11_000? Notice tier=1 extends 220!
+        clock.set(11_000);
+        head.expire_stale_availability(base_ttl);
+        assert!(!head.is_expired(base_ttl));
+        assert!(head.should_try_slot(slot0));
+        assert!(!head.should_try_slot(slot1));
     }
 
     #[test]

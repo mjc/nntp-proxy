@@ -1589,6 +1589,7 @@ pub fn spawn_idle_connection_clearer(proxy: &std::sync::Arc<crate::NntpProxy>) {
 
         loop {
             interval.tick().await;
+            proxy.evict_idle_backend_connections();
             proxy.check_and_clear_stale_pools();
         }
     });
