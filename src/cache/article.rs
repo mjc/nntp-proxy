@@ -640,7 +640,7 @@ impl CachedArticle {
             self.negative_timestamps.push((slot, now));
         }
         if matches!(self.payload, CachedPayload::Missing) {
-            self.inserted_at = now;
+            self.inserted_at = self.inserted_at.max(now);
         }
     }
 
@@ -1893,6 +1893,25 @@ mod tests {
                 Ok(())
             })?;
         }
+    }
+
+    #[tokio::test]
+    async fn backward_clock_step_preserves_fresh_430_on_memory_missing_entry() {
+        let clock = ttl::hold_now_millis(2_000);
+        let base_ttl = ttl::CacheTtlMillis::new(1_000);
+        let slot_a = AvailabilitySlot::new(0).unwrap();
+        let slot_b = AvailabilitySlot::new(1).unwrap();
+        let mut entry = CachedArticle::missing(ttl::CacheTier::new(0));
+        entry.record_availability_missing(slot_a);
+
+        clock.set(1_500);
+        entry.record_availability_missing(slot_b);
+
+        clock.set(2_500);
+        entry.expire_stale_availability(base_ttl);
+        assert!(!entry.is_expired(base_ttl));
+        assert!(!entry.should_try_slot(slot_a));
+        assert!(entry.should_try_slot(slot_b));
     }
 
     #[tokio::test]

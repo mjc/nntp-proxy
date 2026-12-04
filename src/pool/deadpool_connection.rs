@@ -33,11 +33,18 @@ struct SlotTrackerState {
     checked_out_leases: usize,
     in_setup: usize,
     live: usize,
+    retiring: usize,
+    notify_revision: u64,
 }
 
 impl SlotTrackerState {
     const fn effective_max_size(&self) -> usize {
-        self.target_max_size.saturating_sub(self.active_cooldowns)
+        if self.target_max_size == 0 {
+            0
+        } else {
+            let reduced = self.target_max_size.saturating_sub(self.active_cooldowns);
+            if reduced == 0 { 1 } else { reduced }
+        }
     }
 
     const fn can_acquire_lease(&self) -> bool {
@@ -64,6 +71,8 @@ impl PoolSlotTracker {
                 checked_out_leases: 0,
                 in_setup: 0,
                 live: 0,
+                retiring: 0,
+                notify_revision: 0,
             }),
             notify: tokio::sync::Notify::new(),
             epoch: tokio::time::Instant::now(),
@@ -108,22 +117,30 @@ impl PoolSlotTracker {
         }
     }
 
-    pub(crate) fn should_retire_on_return(&self) -> bool {
-        let state = self.lock_state();
-        state.live > state.effective_max_size()
+    pub(crate) fn try_claim_retirement(self: &Arc<Self>) -> Option<RetirementReservation> {
+        let mut state = self.lock_state();
+        if state.live + state.in_setup > state.effective_max_size().saturating_add(state.retiring) {
+            state.retiring += 1;
+            Some(RetirementReservation(Arc::clone(self)))
+        } else {
+            None
+        }
     }
 
-    pub(crate) fn set_target_max_size(&self, new_target: usize) -> (usize, usize) {
+    pub(crate) fn set_target_max_size(&self, new_target: usize) -> usize {
         let mut state = self.lock_state();
         state.target_max_size = new_target;
-        let effective = state.effective_max_size();
-        let excess_idle = (state.live + state.in_setup).saturating_sub(effective);
-        (effective, excess_idle)
+        state.notify_revision = state.notify_revision.wrapping_add(1);
+        state.effective_max_size()
     }
 
     pub(crate) fn excess_over_effective(&self, effective: usize) -> usize {
         let state = self.lock_state();
-        (state.live + state.in_setup).saturating_sub(effective)
+        (state.live + state.in_setup).saturating_sub(effective.saturating_add(state.retiring))
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.lock_state().notify_revision
     }
 
     pub(crate) fn try_begin_cooldown(&self) -> Option<(usize, usize, usize)> {
@@ -133,13 +150,14 @@ impl PoolSlotTracker {
             return None;
         }
         state.active_cooldowns += 1;
-        let new_max = state.effective_max_size().max(1);
+        let new_max = state.effective_max_size();
         Some((new_max, state.active_cooldowns, state.target_max_size))
     }
 
     pub(crate) fn finish_cooldown(&self) -> (usize, usize) {
         let mut state = self.lock_state();
         state.active_cooldowns = state.active_cooldowns.saturating_sub(1);
+        state.notify_revision = state.notify_revision.wrapping_add(1);
         (state.effective_max_size(), state.active_cooldowns)
     }
 
@@ -167,8 +185,20 @@ impl Drop for CheckoutLease {
         {
             let mut state = self.0.lock_state();
             state.checked_out_leases = state.checked_out_leases.saturating_sub(1);
+            state.notify_revision = state.notify_revision.wrapping_add(1);
         }
         self.0.notify_waiters();
+    }
+}
+
+/// Coordinates concurrent excess-connection retirement so at most `excess` droppers retire sockets.
+#[derive(Debug)]
+pub(crate) struct RetirementReservation(Arc<PoolSlotTracker>);
+
+impl Drop for RetirementReservation {
+    fn drop(&mut self) {
+        let mut state = self.0.lock_state();
+        state.retiring = state.retiring.saturating_sub(1);
     }
 }
 
@@ -184,6 +214,7 @@ impl Drop for LiveConnectionRelease {
         {
             let mut state = self.tracker.lock_state();
             state.live = state.live.saturating_sub(1);
+            state.notify_revision = state.notify_revision.wrapping_add(1);
         }
         self.tracker.notify_waiters();
     }
@@ -454,6 +485,7 @@ impl Drop for InSetupGuard {
             {
                 let mut state = self.tracker.lock_state();
                 state.in_setup = state.in_setup.saturating_sub(1);
+                state.notify_revision = state.notify_revision.wrapping_add(1);
             }
             self.tracker.notify_waiters();
         }
@@ -595,14 +627,15 @@ impl std::ops::DerefMut for PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            let should_retire = self
+            let retirement = self
                 .lease
                 .as_ref()
-                .is_some_and(|lease| lease.0.should_retire_on_return());
-            if should_retire {
+                .and_then(|lease| lease.0.try_claim_retirement());
+            if retirement.is_some() {
                 let _ = socket2::SockRef::from(inner.underlying_tcp_stream())
                     .shutdown(std::net::Shutdown::Both);
                 drop(managed::Object::take(inner));
+                drop(retirement);
             } else {
                 drop(inner);
             }
@@ -805,7 +838,7 @@ impl CompressionPolicy {
 ///
 /// Groups optional parameters (credentials, TLS, compression) to keep
 /// the `TcpManager::new()` signature concise.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpManagerOptions {
     pub username: Option<String>,
     pub password: Option<String>,
@@ -825,6 +858,21 @@ pub struct TcpManagerOptions {
     pub send_mode_reader: bool,
 }
 
+impl std::fmt::Debug for TcpManagerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpManagerOptions")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("tls_config", &self.tls_config)
+            .field("recv_buffer_size", &self.recv_buffer_size)
+            .field("send_buffer_size", &self.send_buffer_size)
+            .field("compress", &self.compress)
+            .field("compress_level", &self.compress_level)
+            .field("send_mode_reader", &self.send_mode_reader)
+            .finish()
+    }
+}
+
 impl Default for TcpManagerOptions {
     fn default() -> Self {
         Self {
@@ -841,7 +889,7 @@ impl Default for TcpManagerOptions {
 }
 
 /// TCP connection manager for deadpool with cached TLS config
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpManager {
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -859,6 +907,27 @@ pub struct TcpManager {
     pub(crate) send_mode_reader: bool,
     pub(crate) slot_tracker: Arc<PoolSlotTracker>,
     pub(crate) address_balancer: Arc<AddressBalancer>,
+}
+
+impl std::fmt::Debug for TcpManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpManager")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("name", &self.name)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("tls_policy", &self.tls_policy)
+            .field("tls_manager", &self.tls_manager)
+            .field("recv_buffer_size", &self.recv_buffer_size)
+            .field("send_buffer_size", &self.send_buffer_size)
+            .field("compression", &self.compression)
+            .field("compression_support", &self.compression_support)
+            .field("send_mode_reader", &self.send_mode_reader)
+            .field("slot_tracker", &self.slot_tracker)
+            .field("address_balancer", &self.address_balancer)
+            .finish()
+    }
 }
 
 impl TcpManager {
@@ -2059,50 +2128,15 @@ mod tests {
         );
     }
 
-    #[derive(Debug, Clone, Copy)]
-    enum SetupPhase {
-        Tcp,
-        Tls,
-        Greeting,
-        Auth,
-        ModeReader,
-        Compress,
-    }
-
-    impl SetupPhase {
-        const fn label(self) -> &'static str {
-            match self {
-                Self::Tcp => "tcp",
-                Self::Tls => "tls",
-                Self::Greeting => "greeting",
-                Self::Auth => "auth",
-                Self::ModeReader => "mode_reader",
-                Self::Compress => "compress",
-            }
-        }
-    }
-
     #[derive(Debug, Clone)]
     enum AddrBalanceOp {
         SelectAddr,
         Succeed(usize),
-        Fail(usize, SetupPhase),
+        Fail(usize),
         CancelSetup(usize),
         DropConn(usize),
         DnsUpdate(Vec<usize>),
         AdvanceSecs(u64),
-    }
-
-    fn setup_phase_strategy() -> impl proptest::strategy::Strategy<Value = SetupPhase> {
-        use proptest::prelude::*;
-        prop_oneof![
-            Just(SetupPhase::Tcp),
-            Just(SetupPhase::Tls),
-            Just(SetupPhase::Greeting),
-            Just(SetupPhase::Auth),
-            Just(SetupPhase::ModeReader),
-            Just(SetupPhase::Compress),
-        ]
     }
 
     fn addr_balance_op_strategy() -> impl proptest::strategy::Strategy<Value = AddrBalanceOp> {
@@ -2110,8 +2144,7 @@ mod tests {
         prop_oneof![
             5 => Just(AddrBalanceOp::SelectAddr),
             3 => (0usize..8).prop_map(AddrBalanceOp::Succeed),
-            3 => (0usize..8, setup_phase_strategy())
-                .prop_map(|(i, p)| AddrBalanceOp::Fail(i, p)),
+            3 => (0usize..8).prop_map(AddrBalanceOp::Fail),
             2 => (0usize..8).prop_map(AddrBalanceOp::CancelSetup),
             2 => (0usize..8).prop_map(AddrBalanceOp::DropConn),
             2 => proptest::collection::btree_set(0usize..4, 1..=4)
@@ -2215,6 +2248,27 @@ mod tests {
                                     "must select healthy address with fewest live+in_flight at step {}",
                                     step
                                 );
+                            } else {
+                                let chosen_cooldown = chosen_before
+                                    .cooldown_until
+                                    .expect("all active addresses must be cooling");
+                                let best_key = active_dns
+                                    .iter()
+                                    .map(|a| {
+                                        let e = model.get(a).copied().unwrap_or_default();
+                                        (
+                                            e.cooldown_until.expect("cooling"),
+                                            e.live + e.in_flight,
+                                        )
+                                    })
+                                    .min()
+                                    .unwrap();
+                                prop_assert_eq!(
+                                    (chosen_cooldown, chosen_load),
+                                    best_key,
+                                    "all-cooling fallback must pick earliest expiry then lowest load at step {}",
+                                    step
+                                );
                             }
 
                             model.entry(chosen).or_default().in_flight += 1;
@@ -2232,11 +2286,10 @@ mod tests {
                                 live_conns.push((addr, live_guard));
                             }
                         }
-                        AddrBalanceOp::Fail(idx, phase) => {
+                        AddrBalanceOp::Fail(idx) => {
                             if !pending_setups.is_empty() {
                                 let i = idx % pending_setups.len();
                                 let (addr, guard) = pending_setups.swap_remove(i);
-                                let _ = phase.label();
                                 guard.fail();
                                 let entry = model.entry(addr).or_default();
                                 entry.in_flight -= 1;
@@ -2361,18 +2414,25 @@ mod tests {
             s.write_all(b"200 mode reader\r\n").await.unwrap();
         });
 
+        let opts = TcpManagerOptions {
+            username: Some("u".into()),
+            password: Some("super-secret-pass".into()),
+            compress: Some(false),
+            ..TcpManagerOptions::default()
+        };
+        let opts_dbg = format!("{opts:?}");
+        assert!(!opts_dbg.contains("super-secret-pass"));
+        assert!(opts_dbg.contains("[redacted]"));
         let manager = TcpManager::new(
             addr_a.ip().to_string(),
             addr_a.port(),
             "whole-setup-test".into(),
-            TcpManagerOptions {
-                username: Some("u".into()),
-                password: Some("p".into()),
-                compress: Some(false),
-                ..TcpManagerOptions::default()
-            },
+            opts,
         )
         .unwrap();
+        let mgr_dbg = format!("{manager:?}");
+        assert!(!mgr_dbg.contains("super-secret-pass"));
+        assert!(mgr_dbg.contains("[redacted]"));
 
         // Phase 1: Auth failure keeps in_flight == 0 and cools addr_a.
         let (_tcp1, guard1) = manager

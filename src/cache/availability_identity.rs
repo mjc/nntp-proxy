@@ -315,20 +315,6 @@ impl AvailabilityLayout {
             LayoutEpoch::Registered(epoch) => epoch.0.get(),
         }
     }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn availability_for_epoch(
-        &self,
-        entry_epoch: u64,
-        stored: super::ArticleAvailability,
-    ) -> super::ArticleAvailability {
-        if entry_epoch == self.availability_epoch() {
-            stored
-        } else {
-            super::ArticleAvailability::new()
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

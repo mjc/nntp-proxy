@@ -462,13 +462,18 @@ mod tests {
                 let mut current_epoch = layout.availability_epoch();
                 prop_assert_ne!(current_epoch, 0);
 
-                // Track cached (epoch, slot_bitset_per_entry, host_id_recorded) entries.
-                let mut cached_entries: Vec<(u64, ArticleAvailability, u16)> = Vec::new();
+                // Track cached (DiskCachedArticle, host_id_recorded) entries across restarts.
+                let mut cached_entries: Vec<(
+                    crate::cache::hybrid_codec::DiskCachedArticle,
+                    u16,
+                )> = Vec::new();
                 if let Some(&first_host) = active.first() {
                     let slot = layout.slot_for_backend(BackendId::from_index(0));
-                    let mut avail = ArticleAvailability::new();
-                    avail.record_missing_slot(slot);
-                    cached_entries.push((current_epoch, avail, first_host));
+                    let mut disk_entry =
+                        crate::cache::hybrid_codec::DiskCachedArticle::missing(0.into());
+                    disk_entry.set_availability_epoch(current_epoch);
+                    disk_entry.record_availability_missing(slot);
+                    cached_entries.push((disk_entry, first_host));
                 }
 
                 let mut compactions = 0usize;
@@ -550,12 +555,16 @@ mod tests {
                         cumulative_in_epoch.extend(active.iter().copied());
                     }
 
-                    // Stale entries from compacted epochs must never attribute 430s to current hosts.
-                    for &(entry_epoch, stored_avail, recorded_host) in &cached_entries {
-                        let resolved = next_layout.availability_for_epoch(entry_epoch, stored_avail);
+                    // Stale entries from compacted epochs must clear persisted 430 bits across restart.
+                    for (stored_entry, recorded_host) in &cached_entries {
+                        let entry_epoch = stored_entry.availability_epoch();
+                        let mut resolved_entry = stored_entry.clone();
+                        if resolved_entry.availability_epoch() != next_epoch {
+                            resolved_entry.clear_availability();
+                        }
                         if entry_epoch != next_epoch {
                             prop_assert_eq!(
-                                resolved.missing_bits(),
+                                resolved_entry.availability().missing_bits(),
                                 0,
                                 "stale entry from compacted epoch {} leaked 430 bits into epoch {}",
                                 entry_epoch,
@@ -563,20 +572,22 @@ mod tests {
                             );
                             for (idx, _) in active.iter().enumerate() {
                                 let slot = next_layout.slot_for_backend(BackendId::from_index(idx));
-                                prop_assert!(resolved.should_try_slot(slot));
+                                prop_assert!(resolved_entry.should_try_slot(slot));
                             }
-                        } else if let Some(active_idx) = active.iter().position(|&h| h == recorded_host) {
+                        } else if let Some(active_idx) = active.iter().position(|&h| h == *recorded_host) {
                             let slot = next_layout.slot_for_backend(BackendId::from_index(active_idx));
-                            prop_assert!(!resolved.should_try_slot(slot));
+                            prop_assert!(!resolved_entry.should_try_slot(slot));
                         }
                     }
 
                     // Record a new cached 430 entry in the current epoch for the last active host.
                     if let Some(&last_host) = active.last() {
                         let slot = next_layout.slot_for_backend(BackendId::from_index(active.len() - 1));
-                        let mut avail = ArticleAvailability::new();
-                        avail.record_missing_slot(slot);
-                        cached_entries.push((next_epoch, avail, last_host));
+                        let mut disk_entry =
+                            crate::cache::hybrid_codec::DiskCachedArticle::missing(0.into());
+                        disk_entry.set_availability_epoch(next_epoch);
+                        disk_entry.record_availability_missing(slot);
+                        cached_entries.push((disk_entry, last_host));
                     }
 
                     layout = next_layout;

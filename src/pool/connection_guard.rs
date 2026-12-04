@@ -272,13 +272,16 @@ impl ConnectionGuard {
     ///
     /// Panics if the guard has already been consumed.
     pub(crate) fn get_mut(&mut self) -> &mut PooledConnection {
+        let was_idle = matches!(self.phase, ConnectionPhase::Idle);
         self.phase = ConnectionPhase::InFlight;
         let conn = self
             .state
             .as_mut()
             .expect("ConnectionGuard already consumed")
             .as_mut();
-        conn.mark_exchange_activity();
+        if was_idle {
+            conn.mark_exchange_activity();
+        }
         conn
     }
     /// Get mutable access to the protocol stream without exposing the pool object.

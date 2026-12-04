@@ -662,7 +662,7 @@ impl DiskCachedArticle {
         self.availability.record_missing_slot(slot);
         self.negative_timestamps[slot.index()] = now;
         if matches!(self.payload, CachedPayload::Missing) {
-            self.timestamp = now;
+            self.timestamp = self.timestamp.max(now);
         }
     }
 
@@ -1027,6 +1027,60 @@ mod tests {
         entry.record_backend_has_status(CacheableStatusCode::Head, ttl::CacheTier::new(3));
         entry.expire_stale_availability(ttl::CacheTtlMillis::new(1000));
         assert!(entry.should_try_slot(slot));
+    }
+
+    #[test]
+    fn backward_clock_step_does_not_expire_fresh_430_early_on_disk_missing_entry() {
+        let clock = ttl::hold_now_millis(2_000);
+        let base_ttl = ttl::CacheTtlMillis::new(1_000);
+        let slot_a = AvailabilitySlot::new(0).unwrap();
+        let slot_b = AvailabilitySlot::new(1).unwrap();
+        let mut entry = DiskCachedArticle::missing(0.into());
+        entry.record_availability_missing(slot_a);
+
+        // Simulated backward wall-clock jump before recording slot_b.
+        clock.set(1_500);
+        entry.record_availability_missing(slot_b);
+
+        // At t = 2500, slot_a (recorded at 2000) and slot_b (1500+1000 -> expires at 2500)
+        // must preserve slot_a without invalidating the whole Missing entry early.
+        clock.set(2_500);
+        entry.expire_stale_availability(base_ttl);
+        assert!(!entry.is_expired(base_ttl));
+        assert!(!entry.should_try_slot(slot_a));
+        assert!(entry.should_try_slot(slot_b));
+    }
+
+    #[test]
+    fn head_body_merge_and_stat_preserve_independent_per_slot_430_ttls() {
+        let clock = ttl::hold_now_millis(10_000);
+        let base_ttl = ttl::CacheTtlMillis::new(1_000);
+        let slot0 = AvailabilitySlot::new(0).unwrap();
+        let slot1 = AvailabilitySlot::new(1).unwrap();
+
+        let mut head = DiskCachedArticle::from_contiguous_ingest_with_tier(
+            b"221 0 <hb@example.com>\r\nSubject: H\r\n\r\n.\r\n",
+            ttl::CacheTier::new(0),
+        )
+        .unwrap();
+        head.record_availability_missing(slot0);
+
+        clock.set(10_500);
+        let body = DiskCachedArticle::from_contiguous_ingest_with_tier(
+            b"222 0 <hb@example.com>\r\nBody\r\n.\r\n",
+            ttl::CacheTier::new(1),
+        )
+        .unwrap();
+        assert!(head.merge_compatible_sections(&body));
+        head.record_availability_missing(slot1);
+        head.record_backend_has_status(CacheableStatusCode::Stat, ttl::CacheTier::new(2));
+
+        // Both merged 220 and slot0 (10_000+1000=11_000) expire at 11_000? Notice tier=1 extends 220!
+        clock.set(11_000);
+        head.expire_stale_availability(base_ttl);
+        assert!(!head.is_expired(base_ttl));
+        assert!(head.should_try_slot(slot0));
+        assert!(!head.should_try_slot(slot1));
     }
 
     #[test]
