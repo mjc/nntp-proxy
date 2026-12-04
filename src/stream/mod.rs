@@ -14,3 +14,4 @@ pub(crate) use splice::{
     DEFAULT_MAX_IDLE_PIPE_PAIRS, SplicePipePair, SplicePipePool, is_splice_syscall_unsupported,
 };
 pub use unbuffered_tls::UnbufferedTlsStream;
+pub(crate) use unbuffered_tls::WireBatchRemainder;

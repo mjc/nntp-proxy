@@ -118,15 +118,29 @@ impl WireBatch {
     }
 }
 
+/// Whether unread ciphertext stashed into `rx_partial` has already been
+/// inspected by `rustls` or may still contain a complete TLS record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireBatchRemainder {
+    /// `rustls` did not finish inspecting these bytes (for example, after an
+    /// early exit on response completion or fallback). They must be fed back to
+    /// `process_tls_records` before waiting for TCP readability.
+    MayContainCompleteRecord,
+    /// `rustls` already inspected these bytes and needs more wire data from the
+    /// socket before decrypting another TLS record.
+    NeedsMoreSocketBytes,
+}
+
 /// Pure-Rust `rustls` client stream using `UnbufferedClientConnection`.
 pub struct UnbufferedTlsStream {
     io: TcpStream,
     conn: UnbufferedClientConnection,
-    /// Trailing incomplete ciphertext bytes (< `MAX_TLS_WIRE_RECORD_BYTES`), or
-    /// scratch ciphertext storage for non-hot `AsyncRead` calls. Always empty
-    /// whenever `rx_pooled_tail` is `Some`.
+    /// Trailing ciphertext bytes (< `MAX_TLS_WIRE_RECORD_BYTES`), or scratch
+    /// ciphertext storage for non-hot `AsyncRead` calls. Always empty whenever
+    /// `rx_pooled_tail` is `Some`.
     rx_partial: Vec<u8>,
     rx_partial_pos: usize,
+    rx_partial_remainder: WireBatchRemainder,
     /// Leftover ciphertext from a previous pass-through `PooledBuffer` batch
     /// when a response terminated mid-batch with >= 1 full record still unread.
     rx_pooled_tail: Option<(PooledBuffer, Range<usize>)>,
@@ -333,10 +347,13 @@ impl UnbufferedTlsStream {
             }
 
             if handshake_done {
-                let rx_partial = if rx_used > 0 {
-                    rx_buf[..rx_used].to_vec()
+                let (rx_partial, rx_partial_remainder) = if rx_used > 0 {
+                    (
+                        rx_buf[..rx_used].to_vec(),
+                        WireBatchRemainder::MayContainCompleteRecord,
+                    )
                 } else {
-                    Vec::new()
+                    (Vec::new(), WireBatchRemainder::NeedsMoreSocketBytes)
                 };
                 tx_buf.clear();
                 tx_buf.shrink_to(STEADY_TX_CAPACITY);
@@ -345,6 +362,7 @@ impl UnbufferedTlsStream {
                     conn,
                     rx_partial,
                     rx_partial_pos: 0,
+                    rx_partial_remainder,
                     rx_pooled_tail: None,
                     rx_plaintext,
                     tx_buf,
@@ -481,13 +499,15 @@ impl UnbufferedTlsStream {
 
     /// Stash unread ciphertext remaining in a [`WireBatch`].
     ///
-    /// Small partial records (< `MAX_TLS_WIRE_RECORD_BYTES`) are copied into
-    /// `rx_partial` so the LIFO `PooledBuffer` returns immediately to `BufferPool`.
-    /// Larger packed pipelined tails (>= 1 full record) retain the `PooledBuffer`
-    /// without copying so the next response consumes it directly.
-    pub(crate) fn stash_wire_batch(&mut self, batch: WireBatch) {
+    /// Small remainders (< `MAX_TLS_WIRE_RECORD_BYTES`) or already-inspected
+    /// partial records are stored in `rx_partial` so the LIFO `PooledBuffer`
+    /// returns immediately to `BufferPool`. Larger uninspected pipelined tails
+    /// (>= 1 full record) retain the `PooledBuffer` without copying so the next
+    /// response consumes it directly.
+    pub(crate) fn stash_wire_batch(&mut self, batch: WireBatch, remainder: WireBatchRemainder) {
         let remaining = batch.remaining_len();
         if remaining == 0 {
+            self.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
             return;
         }
         debug_assert!(self.rx_partial_remaining() == 0);
@@ -495,27 +515,39 @@ impl UnbufferedTlsStream {
 
         match batch {
             WireBatch::Pooled { buf, pos, end } => {
-                if remaining >= MAX_TLS_WIRE_RECORD_BYTES {
+                if remaining >= MAX_TLS_WIRE_RECORD_BYTES
+                    && remainder == WireBatchRemainder::MayContainCompleteRecord
+                {
                     self.rx_pooled_tail = Some((buf, pos..end));
+                    self.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
                 } else {
                     self.rx_partial.clear();
                     self.rx_partial_pos = 0;
                     self.rx_partial.extend_from_slice(&buf[pos..end]);
+                    self.rx_partial_remainder = remainder;
                 }
             }
-            WireBatch::SmallPoolScratch { bytes, pos, end } => {
-                self.rx_partial.clear();
-                self.rx_partial_pos = 0;
-                self.rx_partial.extend_from_slice(&bytes[pos..end]);
+            WireBatch::SmallPoolScratch {
+                mut bytes,
+                pos,
+                end,
+            } => {
+                bytes.truncate(end);
+                self.rx_partial = bytes;
+                self.rx_partial_pos = pos;
+                self.rx_partial_remainder = remainder;
             }
         }
     }
 
     /// Acquire the next ciphertext batch for pass-through TLS decryption.
     ///
-    /// Waits for `io.readable().await` **before** acquiring a LIFO `PooledBuffer`,
-    /// so no pooled buffer is retained across backend network RTT awaits.
-    /// Returns `Ok(None)` on clean TCP EOF with no remaining partial ciphertext.
+    /// Yields any uninspected buffered ciphertext immediately without waiting on
+    /// socket readability, so pipelined short TLS records (such as `430`) packed
+    /// behind an earlier response never deadlock waiting for more TCP bytes.
+    /// When socket I/O is needed, waits for `io.readable().await` **before**
+    /// acquiring a LIFO `PooledBuffer`, so no pooled buffer is retained across
+    /// backend network RTT awaits. Returns `Ok(None)` on TCP EOF.
     pub(crate) async fn next_wire_batch(
         &mut self,
         pool: &BufferPool,
@@ -526,6 +558,17 @@ impl UnbufferedTlsStream {
                 pos: range.start,
                 end: range.end,
             }));
+        }
+
+        if self.rx_partial_remaining() > 0
+            && self.rx_partial_remainder == WireBatchRemainder::MayContainCompleteRecord
+        {
+            let bytes = std::mem::take(&mut self.rx_partial);
+            let pos = self.rx_partial_pos;
+            let end = bytes.len();
+            self.rx_partial_pos = 0;
+            self.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
+            return Ok(Some(WireBatch::SmallPoolScratch { bytes, pos, end }));
         }
 
         if self.peer_closed {
@@ -543,20 +586,16 @@ impl UnbufferedTlsStream {
                 let prefix = &self.rx_partial[self.rx_partial_pos..];
                 match buf.try_read_tcp_after_prefix(&self.io, prefix, TLS_UNBUF_READ_CAP) {
                     Ok(0) => {
+                        self.peer_closed = true;
                         self.rx_partial.clear();
                         self.rx_partial_pos = 0;
-                        if partial_len == 0 {
-                            return Ok(None);
-                        }
-                        return Ok(Some(WireBatch::Pooled {
-                            buf,
-                            pos: 0,
-                            end: partial_len,
-                        }));
+                        self.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
+                        return Ok(None);
                     }
                     Ok(n) => {
                         self.rx_partial.clear();
                         self.rx_partial_pos = 0;
+                        self.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
                         return Ok(Some(WireBatch::Pooled {
                             buf,
                             pos: 0,
@@ -578,21 +617,16 @@ impl UnbufferedTlsStream {
                 bytes.resize(target_cap, 0);
                 match self.io.try_read(&mut bytes[partial_len..]) {
                     Ok(0) => {
+                        self.peer_closed = true;
                         self.rx_partial.clear();
                         self.rx_partial_pos = 0;
-                        if partial_len == 0 {
-                            return Ok(None);
-                        }
-                        bytes.truncate(partial_len);
-                        return Ok(Some(WireBatch::SmallPoolScratch {
-                            bytes,
-                            pos: 0,
-                            end: partial_len,
-                        }));
+                        self.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
+                        return Ok(None);
                     }
                     Ok(n) => {
                         self.rx_partial.clear();
                         self.rx_partial_pos = 0;
+                        self.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
                         let total = partial_len + n;
                         bytes.truncate(total);
                         return Ok(Some(WireBatch::SmallPoolScratch {
@@ -647,6 +681,7 @@ impl UnbufferedTlsStream {
         if let Some((buf, range)) = self.rx_pooled_tail.take() {
             self.compact_rx_partial();
             self.rx_partial.extend_from_slice(&buf[range]);
+            self.rx_partial_remainder = WireBatchRemainder::MayContainCompleteRecord;
         }
     }
 
@@ -741,15 +776,19 @@ impl AsyncRead for UnbufferedTlsStream {
                         this.peer_closed = true;
                         this.rx_partial.clear();
                         this.rx_partial_pos = 0;
+                        this.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
                         return Poll::Ready(Ok(()));
                     }
                     Ok(ConnectionState::WriteTraffic(_)) => {
+                        this.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
                         need_socket_read = true;
                     }
                     Ok(ConnectionState::BlockedHandshake | ConnectionState::ReadEarlyData(_)) => {
+                        this.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
                         need_socket_read = true;
                     }
                     Ok(_) => {
+                        this.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
                         need_socket_read = true;
                     }
                     Err(err) => {
@@ -765,6 +804,7 @@ impl AsyncRead for UnbufferedTlsStream {
                     if this.rx_partial_pos == this.rx_partial.len() {
                         this.rx_partial.clear();
                         this.rx_partial_pos = 0;
+                        this.rx_partial_remainder = WireBatchRemainder::NeedsMoreSocketBytes;
                     }
                 }
             } else {
@@ -813,6 +853,7 @@ impl AsyncRead for UnbufferedTlsStream {
                                 "unexpected EOF on TLS backend stream without close_notify",
                             )));
                         }
+                        this.rx_partial_remainder = WireBatchRemainder::MayContainCompleteRecord;
                     }
                 }
             }

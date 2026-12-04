@@ -5439,7 +5439,10 @@ async fn drain_tls_multiline(
                 ));
             }
             if response_complete {
-                tls.stash_wire_batch(batch);
+                tls.stash_wire_batch(
+                    batch,
+                    crate::stream::WireBatchRemainder::MayContainCompleteRecord,
+                );
                 return Ok(());
             }
             if batch_done {
@@ -5447,7 +5450,10 @@ async fn drain_tls_multiline(
             }
         }
 
-        tls.stash_wire_batch(batch);
+        tls.stash_wire_batch(
+            batch,
+            crate::stream::WireBatchRemainder::NeedsMoreSocketBytes,
+        );
     }
 }
 
@@ -5954,7 +5960,10 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     .stream_mut()
                     .as_tls_stream_mut()
                     .expect("verified uncompressed TLS stream");
-                tls.stash_wire_batch(batch);
+                tls.stash_wire_batch(
+                    batch,
+                    crate::stream::WireBatchRemainder::MayContainCompleteRecord,
+                );
                 return fallback_from_tls_initial(conn, request, pool, backend_id).await;
             }
             if let Some((io_err, was_complete)) = client_write_err {
@@ -5963,7 +5972,10 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                         .stream_mut()
                         .as_tls_stream_mut()
                         .expect("verified uncompressed TLS stream");
-                    tls.stash_wire_batch(batch);
+                    tls.stash_wire_batch(
+                        batch,
+                        crate::stream::WireBatchRemainder::MayContainCompleteRecord,
+                    );
                 }
                 let transfer_err = if was_complete {
                     conn.mark_response_complete();
@@ -5996,7 +6008,10 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                         .stream_mut()
                         .as_tls_stream_mut()
                         .expect("verified uncompressed TLS stream");
-                    tls.stash_wire_batch(batch);
+                    tls.stash_wire_batch(
+                        batch,
+                        crate::stream::WireBatchRemainder::MayContainCompleteRecord,
+                    );
                 }
                 progress.write_stats.record();
                 conn.mark_response_complete();
@@ -6018,7 +6033,10 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
             .stream_mut()
             .as_tls_stream_mut()
             .expect("verified uncompressed TLS stream");
-        tls.stash_wire_batch(batch);
+        tls.stash_wire_batch(
+            batch,
+            crate::stream::WireBatchRemainder::NeedsMoreSocketBytes,
+        );
     }
 }
 
@@ -11609,6 +11627,103 @@ mod tests {
             let conn = exchange.observe_and_reuse().await.unwrap();
             conn.complete_success();
             let _server = send_task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn forward_tls_passthrough_reads_second_pipelined_short_tls_record_without_deadlock()
+        {
+            let (conn, mut server) = tls_connection_pair().await;
+            let resp1 = b"222 0 <one@example>\r\nfirst body line\r\n.\r\n".to_vec();
+            let resp2 = b"430 No such article\r\n".to_vec();
+            let resp3 = b"430 No such article\r\n".to_vec();
+
+            // Write three separate TLS records before the client reads so one
+            // pooled recvfrom pulls all three records at once and stashes the
+            // short trailing ciphertext (< MAX_TLS_WIRE_RECORD_BYTES) into
+            // `rx_partial`.
+            server.write_all(&resp1).await.unwrap();
+            server.flush().await.unwrap();
+            server.write_all(&resp2).await.unwrap();
+            server.flush().await.unwrap();
+            server.write_all(&resp3).await.unwrap();
+            server.flush().await.unwrap();
+            // Let loopback deliver all three records into the client socket buffer.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+            // Use a pool buffer >= MAX_TLS_WIRE_RECORD_BYTES to exercise the
+            // production pooled WireBatch + rx_partial stash path.
+            let pool = BufferPool::new(BufferSize::try_new(65536).unwrap(), 2);
+
+            let req1 = RequestContext::parse(b"BODY <one@example>\r\n").unwrap();
+            let mut out1 = Vec::new();
+            let TlsForwardOutcome::Forwarded {
+                conn, status_code, ..
+            } = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                forward_tls_passthrough_response(TlsForwardRequest {
+                    conn,
+                    writer: &mut out1,
+                    request: &req1,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    sample_timing: false,
+                }),
+            )
+            .await
+            .expect("first pipelined TLS response must not hang")
+            .expect("first pipelined TLS response should succeed")
+            else {
+                panic!("expected Forwarded for first response");
+            };
+            assert_eq!(status_code, StatusCode::new(222));
+            assert_eq!(out1, resp1);
+
+            let req2 = RequestContext::parse(b"BODY <two@example>\r\n").unwrap();
+            let mut out2 = Vec::new();
+            let TlsForwardOutcome::FallbackExchange(exchange2) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                forward_tls_passthrough_response(TlsForwardRequest {
+                    conn,
+                    writer: &mut out2,
+                    request: &req2,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    sample_timing: false,
+                }),
+            )
+            .await
+            .expect("second pipelined short TLS record in rx_partial must not deadlock")
+            .expect("second pipelined 430 should fall back cleanly") else {
+                panic!("expected FallbackExchange for second response (430)");
+            };
+            assert!(out2.is_empty());
+            assert_eq!(exchange2.status_code(), Some(StatusCode::new(430)));
+            let conn = exchange2.observe_and_reuse().await.unwrap();
+
+            let req3 = RequestContext::parse(b"BODY <three@example>\r\n").unwrap();
+            let mut out3 = Vec::new();
+            let TlsForwardOutcome::FallbackExchange(exchange3) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                forward_tls_passthrough_response(TlsForwardRequest {
+                    conn,
+                    writer: &mut out3,
+                    request: &req3,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    sample_timing: false,
+                }),
+            )
+            .await
+            .expect("third pipelined short TLS record in rx_partial must not deadlock")
+            .expect("third pipelined 430 should fall back cleanly") else {
+                panic!("expected FallbackExchange for third response (430)");
+            };
+            assert!(out3.is_empty());
+            assert_eq!(exchange3.status_code(), Some(StatusCode::new(430)));
+            let mut conn = exchange3.observe_and_reuse().await.unwrap();
+            assert!(!conn.has_tls_buffered_plaintext());
+            conn.complete_success();
+            drop(server);
         }
 
         #[tokio::test]
