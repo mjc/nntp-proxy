@@ -146,14 +146,6 @@ impl ClientSession {
                 .is_some()
                 .then(ArticleAvailability::new)
         });
-        if let Some(availability) = availability.as_ref() {
-            self.spawn_non_primary_tier_stat_prefetch(
-                router,
-                request,
-                availability,
-                SuppressedBackends::empty(),
-            );
-        }
         if self
             .try_adaptive_precheck(router, request, io, availability.as_ref())
             .await?

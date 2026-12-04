@@ -3652,6 +3652,208 @@ mod tests {
         assert!(session.cache.get(&msg_id).await.is_none());
     }
 
+    #[tokio::test]
+    async fn route_and_execute_request_dispatches_lower_tier_stat_prefetch_at_most_once() {
+        let session = test_session();
+        let (port0, stat0, body0) = spawn_stat_missing_probe_server().await;
+        let (port1, stat1, body1) = spawn_stat_missing_probe_server().await;
+        let router = router_with_tiered_backends([
+            (
+                DeadpoolConnectionProvider::builder("127.0.0.1", port0)
+                    .max_connections(1)
+                    .stat_missing(true)
+                    .build()
+                    .unwrap(),
+                0,
+            ),
+            (
+                DeadpoolConnectionProvider::builder("127.0.0.1", port1)
+                    .max_connections(1)
+                    .stat_missing(true)
+                    .build()
+                    .unwrap(),
+                1,
+            ),
+        ]);
+
+        let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
+        let mut backend_connection = None;
+        let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+        let mut backend_to_client_bytes = crate::types::BackendToClientBytes::zero();
+        let mut transfer_mode = crate::session::handlers::PassthroughTransferMode::Buffered;
+        let mut request = request_context(b"BODY <single-prefetch@example.com>\r\n");
+
+        session
+            .route_and_execute_request(
+                Arc::clone(&router),
+                &mut request,
+                crate::session::handlers::article_retry::RequestExecutionIo {
+                    client_writer: &mut client_writer,
+                    backend_connection: &mut backend_connection,
+                    client_to_backend_bytes: &mut client_to_backend_bytes,
+                    backend_to_client_bytes: &mut backend_to_client_bytes,
+                    transfer_mode: &mut transfer_mode,
+                },
+            )
+            .await
+            .expect("route_and_execute_request should succeed");
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while stat1.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("lower-tier STAT prefetch should complete");
+        // Allow any duplicate background prefetch task a chance to run if present.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(stat0.load(Ordering::SeqCst), 0);
+        assert_eq!(body0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            stat1.load(Ordering::SeqCst),
+            1,
+            "lower-tier STAT prefetch must fire once per routed BODY request"
+        );
+        assert_eq!(body1.load(Ordering::SeqCst), 0);
+
+        // A payload-caching session caches the first BODY response and serves the second
+        // from cache without dispatching any lower-tier STAT prefetch.
+        let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let hit_session = crate::session::ClientSession::builder(
+            ClientAddress::from(addr),
+            BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+            Arc::new(AuthHandler::new(None, None).unwrap()),
+            MetricsCollector::new(2),
+        )
+        .with_cache(Arc::new(UnifiedCache::memory(
+            1_000_000,
+            Duration::from_secs(60),
+        )))
+        .build();
+
+        let mut fill_req = request_context(b"BODY <cached-no-prefetch@example.com>\r\n");
+        hit_session
+            .route_and_execute_request(
+                Arc::clone(&router),
+                &mut fill_req,
+                crate::session::handlers::article_retry::RequestExecutionIo {
+                    client_writer: &mut client_writer,
+                    backend_connection: &mut backend_connection,
+                    client_to_backend_bytes: &mut client_to_backend_bytes,
+                    backend_to_client_bytes: &mut backend_to_client_bytes,
+                    transfer_mode: &mut transfer_mode,
+                },
+            )
+            .await
+            .expect("cache fill request should succeed");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while stat1.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("single lower-tier prefetch on cache miss fill should finish");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(stat1.load(Ordering::SeqCst), 2);
+        hit_session.cache.sync().await;
+
+        let mut hit_req = request_context(b"BODY <cached-no-prefetch@example.com>\r\n");
+        hit_session
+            .route_and_execute_request(
+                Arc::clone(&router),
+                &mut hit_req,
+                crate::session::handlers::article_retry::RequestExecutionIo {
+                    client_writer: &mut client_writer,
+                    backend_connection: &mut backend_connection,
+                    client_to_backend_bytes: &mut client_to_backend_bytes,
+                    backend_to_client_bytes: &mut backend_to_client_bytes,
+                    transfer_mode: &mut transfer_mode,
+                },
+            )
+            .await
+            .expect("cache hit should succeed");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            stat1.load(Ordering::SeqCst),
+            2,
+            "cache hit must not dispatch another lower-tier STAT prefetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_and_execute_request_prefetches_once_even_when_adaptive_precheck_enabled() {
+        let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let session = crate::session::ClientSession::builder(
+            ClientAddress::from(addr),
+            BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+            Arc::new(AuthHandler::new(None, None).unwrap()),
+            MetricsCollector::new(2),
+        )
+        .with_cache(Arc::new(UnifiedCache::memory(
+            1_000_000,
+            Duration::from_secs(60),
+        )))
+        .with_adaptive_precheck(true)
+        .build();
+
+        let (port0, stat0, body0) = spawn_stat_missing_probe_server().await;
+        let (port1, stat1, body1) = spawn_stat_missing_probe_server().await;
+        let router = router_with_tiered_backends([
+            (
+                DeadpoolConnectionProvider::builder("127.0.0.1", port0)
+                    .max_connections(1)
+                    .stat_missing(true)
+                    .build()
+                    .unwrap(),
+                0,
+            ),
+            (
+                DeadpoolConnectionProvider::builder("127.0.0.1", port1)
+                    .max_connections(1)
+                    .stat_missing(true)
+                    .build()
+                    .unwrap(),
+                1,
+            ),
+        ]);
+
+        let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
+        let mut backend_connection = None;
+        let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+        let mut backend_to_client_bytes = crate::types::BackendToClientBytes::zero();
+        let mut transfer_mode = crate::session::handlers::PassthroughTransferMode::Buffered;
+        let mut request = request_context(b"BODY <precheck-enabled@example.com>\r\n");
+
+        session
+            .route_and_execute_request(
+                Arc::clone(&router),
+                &mut request,
+                crate::session::handlers::article_retry::RequestExecutionIo {
+                    client_writer: &mut client_writer,
+                    backend_connection: &mut backend_connection,
+                    client_to_backend_bytes: &mut client_to_backend_bytes,
+                    backend_to_client_bytes: &mut backend_to_client_bytes,
+                    transfer_mode: &mut transfer_mode,
+                },
+            )
+            .await
+            .expect("BODY request with adaptive_precheck enabled should succeed");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while stat1.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("lower-tier prefetch should complete");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(stat0.load(Ordering::SeqCst), 0);
+        assert_eq!(body0.load(Ordering::SeqCst), 1);
+        assert_eq!(stat1.load(Ordering::SeqCst), 1);
+        assert_eq!(body1.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn stat_missing_probe_requires_retry_state() {
         let request = request_context(b"BODY <missing@example.com>\r\n");
