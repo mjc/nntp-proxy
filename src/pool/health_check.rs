@@ -137,7 +137,7 @@ impl HealthCheckMetrics {
 pub fn check_tcp_alive(
     conn: &mut ConnectionStream,
 ) -> managed::RecycleResult<crate::connection_error::ConnectionError> {
-    if conn.has_pending_bytes() {
+    if conn.has_pending_bytes() || conn.has_buffered_transport_bytes() {
         return Err(HealthCheckError::UnexpectedData.into());
     }
 

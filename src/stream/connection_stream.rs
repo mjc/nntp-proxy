@@ -188,11 +188,11 @@ enum ConnectionTransport {
     /// Plain TCP connection
     Plain(TcpStream),
     /// TLS-encrypted connection
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream>),
     /// Compressed plain TCP connection (RFC 8054 / XFEATURE COMPRESS GZIP)
     CompressedPlain(Box<DecompressStream<TcpStream>>),
     /// Compressed TLS connection (RFC 8054 / XFEATURE COMPRESS GZIP)
-    CompressedTls(Box<DecompressStream<TlsStream<TcpStream>>>),
+    CompressedTls(Box<DecompressStream<TlsStream>>),
     #[cfg(test)]
     Test(TestStream),
 }
@@ -234,7 +234,7 @@ impl ConnectionStream {
     }
 
     /// Create a new TLS-encrypted connection stream
-    pub fn tls(stream: TlsStream<TcpStream>) -> Self {
+    pub fn tls(stream: TlsStream) -> Self {
         Self::new(ConnectionTransport::Tls(Box::new(stream)))
     }
 
@@ -246,7 +246,7 @@ impl ConnectionStream {
     }
 
     /// Create a compressed TLS connection stream
-    pub fn compressed_tls(stream: TlsStream<TcpStream>) -> Self {
+    pub fn compressed_tls(stream: TlsStream) -> Self {
         Self::new(ConnectionTransport::CompressedTls(Box::new(
             DecompressStream::new(stream),
         )))
@@ -364,7 +364,7 @@ impl ConnectionStream {
 
     /// Get a reference to the TLS stream (if uncompressed TLS connection)
     #[must_use]
-    pub fn as_tls_stream(&self) -> Option<&TlsStream<TcpStream>> {
+    pub fn as_tls_stream(&self) -> Option<&TlsStream> {
         match &self.transport {
             ConnectionTransport::Tls(tls) => Some(tls.as_ref()),
             _ => None,
@@ -372,21 +372,30 @@ impl ConnectionStream {
     }
 
     /// Get a mutable reference to the TLS stream (if uncompressed TLS connection)
-    pub fn as_tls_stream_mut(&mut self) -> Option<&mut TlsStream<TcpStream>> {
+    pub fn as_tls_stream_mut(&mut self) -> Option<&mut TlsStream> {
         match &mut self.transport {
             ConnectionTransport::Tls(tls) => Some(tls.as_mut()),
             _ => None,
         }
     }
 
-    /// Returns true if an uncompressed TLS stream already has decrypted plaintext buffered.
+    /// Returns true if an uncompressed TLS stream already has decrypted plaintext
+    /// or read-ahead ciphertext buffered in userspace.
     #[must_use]
     pub fn has_tls_buffered_plaintext(&mut self) -> bool {
-        match &mut self.transport {
-            ConnectionTransport::Tls(tls) => {
-                std::io::BufRead::fill_buf(&mut tls.get_mut().1.reader())
-                    .is_ok_and(|buf| !buf.is_empty())
-            }
+        match &self.transport {
+            ConnectionTransport::Tls(tls) => tls.has_buffered_input(),
+            _ => false,
+        }
+    }
+
+    /// Returns true if the underlying transport holds unread buffered bytes.
+    #[inline]
+    #[must_use]
+    pub fn has_buffered_transport_bytes(&self) -> bool {
+        match &self.transport {
+            ConnectionTransport::Tls(tls) => tls.has_buffered_input(),
+            ConnectionTransport::CompressedTls(cs) => cs.get_ref().has_buffered_input(),
             _ => false,
         }
     }
@@ -400,9 +409,9 @@ impl ConnectionStream {
     pub fn underlying_tcp_stream(&self) -> &TcpStream {
         match &self.transport {
             ConnectionTransport::Plain(tcp) => tcp,
-            ConnectionTransport::Tls(tls) => tls.get_ref().0,
+            ConnectionTransport::Tls(tls) => tls.get_ref(),
             ConnectionTransport::CompressedPlain(cs) => cs.get_ref(),
-            ConnectionTransport::CompressedTls(cs) => cs.get_ref().get_ref().0,
+            ConnectionTransport::CompressedTls(cs) => cs.get_ref().get_ref(),
             #[cfg(test)]
             ConnectionTransport::Test(_) => panic!("test transport has no underlying TCP stream"),
         }

@@ -6,9 +6,11 @@
 mod connection_stream;
 #[cfg(target_os = "linux")]
 mod splice;
+mod unbuffered_tls;
 
 pub use connection_stream::{AsyncStream, ConnectionStream};
 #[cfg(target_os = "linux")]
 pub(crate) use splice::{
     DEFAULT_MAX_IDLE_PIPE_PAIRS, SplicePipePair, SplicePipePool, is_splice_syscall_unsupported,
 };
+pub use unbuffered_tls::UnbufferedTlsStream;

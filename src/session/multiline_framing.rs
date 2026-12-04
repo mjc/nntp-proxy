@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 
 use anyhow::Context;
 use smallvec::SmallVec;
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 const TERMINATOR: &[u8; 5] = b"\r\n.\r\n";
 const DOT_TERMINATOR: &[u8; 3] = b".\r\n";
@@ -5232,7 +5232,7 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
 }
 
 /// Inputs for zero-copy TLS pass-through forwarding directly from `rustls`'s
-/// decrypted plaintext buffer without copying through a pooled read buffer.
+/// decrypted plaintext without copying through a pooled scratch buffer.
 pub(crate) struct TlsForwardRequest<'a, 'pool, W: AsyncWrite + Unpin> {
     pub(crate) conn: crate::pool::ConnectionGuard,
     pub(crate) writer: &'a mut W,
@@ -5286,51 +5286,168 @@ impl std::fmt::Debug for TlsForwardError {
 }
 
 async fn drain_tls_multiline(
-    tls: &mut crate::tls::TlsStream<tokio::net::TcpStream>,
+    tls: &mut crate::tls::TlsStream,
     framer: &mut MultilineFramer,
+    pool: &crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
     bytes_received: &mut u64,
 ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-    loop {
-        let data = match tls.fill_buf().await {
-            Ok(&[]) => {
-                return Err(
-                    crate::session::response_transfer::ResponseTransferError::BackendEof {
-                        backend_id,
-                        bytes_received: *bytes_received,
-                    },
-                );
-            }
-            Ok(data) => data,
-            Err(err) => {
-                return Err(
-                    crate::session::response_transfer::ResponseTransferError::Io(
-                        anyhow::Error::from(err)
-                            .context("Failed to drain remaining TLS response body"),
-                    ),
-                );
-            }
-        };
+    use crate::session::response_transfer::ResponseTransferError;
+    use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
+
+    while let Some(data) = tls.peek_plaintext() {
         match framer.split_chunk(data, PackedPendingBytesPolicy::AllowIfStatusPrefix) {
             Ok(ChunkProgress::Complete(complete)) => {
                 let end = complete.consumed.0;
                 *bytes_received += end as u64;
-                tls.consume(end);
+                tls.consume_plaintext(end);
                 return Ok(());
             }
             Ok(ChunkProgress::Incomplete) => {
                 let len = data.len();
                 *bytes_received += len as u64;
-                tls.consume(len);
+                tls.consume_plaintext(len);
             }
             Err(framing_err) => {
-                return Err(
-                    crate::session::response_transfer::ResponseTransferError::Io(
-                        isolated_multiline_error(framing_err),
-                    ),
-                );
+                return Err(ResponseTransferError::Io(isolated_multiline_error(
+                    framing_err,
+                )));
             }
         }
+    }
+
+    loop {
+        let Some(mut batch) = (match tls.next_wire_batch(pool).await {
+            Ok(batch) => batch,
+            Err(err) => {
+                return Err(ResponseTransferError::Io(
+                    anyhow::Error::from(err).context("Failed to drain remaining TLS response body"),
+                ));
+            }
+        }) else {
+            return Err(ResponseTransferError::BackendEof {
+                backend_id,
+                bytes_received: *bytes_received,
+            });
+        };
+
+        while batch.remaining_len() > 0 {
+            let mut need_flush = false;
+            let mut batch_done = false;
+            let mut response_complete = false;
+            let mut trailing_plaintext: SmallVec<[Vec<u8>; 2]> = SmallVec::new();
+            let mut framing_error: Option<anyhow::Error> = None;
+            let mut tls_error: Option<rustls::Error> = None;
+            let mut peer_closed = false;
+
+            let discard = {
+                let (conn, tx_buf) = tls.conn_and_tx_mut();
+                let UnbufferedStatus { mut discard, state } =
+                    conn.process_tls_records(batch.remaining_mut());
+
+                match state {
+                    Ok(ConnectionState::ReadTraffic(mut rt)) => {
+                        while let Some(rec) = rt.next_record() {
+                            let rec = match rec {
+                                Ok(rec) => rec,
+                                Err(err) => {
+                                    tls_error = Some(err);
+                                    break;
+                                }
+                            };
+                            discard += rec.discard;
+                            if rec.payload.is_empty() {
+                                continue;
+                            }
+                            if response_complete {
+                                trailing_plaintext.push(rec.payload.to_vec());
+                                continue;
+                            }
+                            match framer.split_chunk(
+                                rec.payload,
+                                PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                            ) {
+                                Ok(ChunkProgress::Complete(complete)) => {
+                                    let end = complete.consumed.0;
+                                    *bytes_received += end as u64;
+                                    if end < rec.payload.len() {
+                                        trailing_plaintext.push(rec.payload[end..].to_vec());
+                                    }
+                                    response_complete = true;
+                                }
+                                Ok(ChunkProgress::Incomplete) => {
+                                    *bytes_received += rec.payload.len() as u64;
+                                }
+                                Err(err) => {
+                                    framing_error = Some(isolated_multiline_error(err));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                        if let Err(err) = crate::stream::UnbufferedTlsStream::encode_control_into(
+                            &mut enc, tx_buf,
+                        ) {
+                            return Err(ResponseTransferError::Io(anyhow::Error::from(err)));
+                        }
+                    }
+                    Ok(ConnectionState::TransmitTlsData(tx)) => {
+                        tx.done();
+                        need_flush = true;
+                    }
+                    Ok(ConnectionState::WriteTraffic(_) | ConnectionState::BlockedHandshake) => {
+                        batch_done = true;
+                    }
+                    Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+                        peer_closed = true;
+                    }
+                    Ok(ConnectionState::ReadEarlyData(_)) | Ok(_) => {
+                        batch_done = true;
+                    }
+                    Err(err) => {
+                        tls_error = Some(err);
+                    }
+                }
+                discard
+            };
+
+            batch.advance(discard);
+            for chunk in trailing_plaintext {
+                tls.push_plaintext_back(&chunk);
+            }
+
+            if let Some(err) = tls_error {
+                tls.send_pending_alert().await;
+                return Err(ResponseTransferError::Io(
+                    anyhow::Error::from(err).context("TLS error while draining response body"),
+                ));
+            }
+            if let Some(err) = framing_error {
+                return Err(ResponseTransferError::Io(err));
+            }
+            if peer_closed {
+                tls.mark_peer_closed();
+                return Err(ResponseTransferError::BackendEof {
+                    backend_id,
+                    bytes_received: *bytes_received,
+                });
+            }
+            if need_flush && let Err(err) = tls.flush_tx().await {
+                return Err(ResponseTransferError::Io(
+                    anyhow::Error::from(err).context("Failed to flush TLS control record"),
+                ));
+            }
+            if response_complete {
+                tls.stash_wire_batch(batch);
+                return Ok(());
+            }
+            if batch_done {
+                break;
+            }
+        }
+
+        tls.stash_wire_batch(batch);
     }
 }
 
@@ -5348,25 +5465,28 @@ async fn fallback_from_tls_initial<'pool>(
                 error: anyhow::anyhow!("TLS passthrough fallback requires uncompressed TLS stream"),
             }));
         };
-        let data = match tls.fill_buf().await {
-            Ok(data) => data,
-            Err(err) => {
+        if let Some(data) = tls.peek_plaintext() {
+            let copy_len = data.len().min(buffer.capacity());
+            buffer.copy_from_slice(&data[..copy_len]);
+            tls.consume_plaintext(copy_len);
+        } else {
+            let n = match buffer.read_from(tls).await {
+                Ok(n) => n,
+                Err(err) => {
+                    return Err(Box::new(TlsForwardError::BeforeClientDelivery {
+                        conn: Some(conn),
+                        error: anyhow::Error::from(err)
+                            .context("Failed to read TLS initial fallback bytes"),
+                    }));
+                }
+            };
+            if n == 0 {
                 return Err(Box::new(TlsForwardError::BeforeClientDelivery {
                     conn: Some(conn),
-                    error: anyhow::Error::from(err)
-                        .context("Failed to read TLS initial fallback bytes"),
+                    error: anyhow::anyhow!("Backend connection closed unexpectedly"),
                 }));
             }
-        };
-        if data.is_empty() {
-            return Err(Box::new(TlsForwardError::BeforeClientDelivery {
-                conn: Some(conn),
-                error: anyhow::anyhow!("Backend connection closed unexpectedly"),
-            }));
         }
-        let copy_len = data.len().min(buffer.capacity());
-        buffer.copy_from_slice(&data[..copy_len]);
-        tls.consume(copy_len);
     }
 
     match BackendResponseExchange::read(conn, request, buffer, pool, backend_id).await {
@@ -5378,111 +5498,145 @@ async fn fallback_from_tls_initial<'pool>(
     }
 }
 
-enum TlsChunkStep {
-    Continue,
-    Complete,
+struct TlsBatchContext<'a> {
+    request: &'a crate::protocol::RequestContext,
+    borrowed_stateful: bool,
+    sample_timing: bool,
 }
 
-async fn write_tls_framed_chunk<W: AsyncWrite + Unpin>(
-    conn: &mut crate::pool::ConnectionGuard,
+struct TlsForwardProgress {
+    status_code: Option<crate::protocol::StatusCode>,
+    first_read_at: Option<std::time::Instant>,
+    framer: MultilineFramer,
+    write_stats: ResponseWriteStats,
+    bytes_received: u64,
+}
+
+impl TlsForwardProgress {
+    fn new() -> Self {
+        Self {
+            status_code: None,
+            first_read_at: None,
+            framer: MultilineFramer::default(),
+            write_stats: ResponseWriteStats::default(),
+            bytes_received: 0,
+        }
+    }
+}
+
+enum TlsRecordAction {
+    Continue,
+    Complete {
+        leftover_start: Option<usize>,
+    },
+    NeedFallback,
+    ClientWriteError {
+        error: std::io::Error,
+        response_complete: bool,
+        leftover_start: Option<usize>,
+    },
+    FramingError(anyhow::Error),
+}
+
+async fn process_tls_plaintext_slice<W: AsyncWrite + Unpin>(
+    slice: &[u8],
     writer: &mut W,
-    framer: &mut MultilineFramer,
-    backend_id: crate::types::BackendId,
-    write_stats: &mut ResponseWriteStats,
-    bytes_received: &mut u64,
-    status_line_prefix_len: usize,
-) -> Result<TlsChunkStep, crate::session::response_transfer::ResponseTransferError> {
-    let Some(tls) = conn.stream_mut().as_tls_stream_mut() else {
-        return Err(
-            crate::session::response_transfer::ResponseTransferError::Io(anyhow::anyhow!(
-                "TLS passthrough requires uncompressed TLS backend stream"
-            )),
-        );
-    };
-    let data = match tls.fill_buf().await {
-        Ok(&[]) => {
-            return Err(
-                crate::session::response_transfer::ResponseTransferError::BackendEof {
-                    backend_id,
-                    bytes_received: *bytes_received,
-                },
-            );
+    ctx: &TlsBatchContext<'_>,
+    progress: &mut TlsForwardProgress,
+) -> TlsRecordAction {
+    let status_line_prefix_len = if progress.status_code.is_none() {
+        let Some(status_line_end) = status_line_len(slice) else {
+            return TlsRecordAction::NeedFallback;
+        };
+        let Some(status_code) = parse_response_status(slice).status_code else {
+            return TlsRecordAction::NeedFallback;
+        };
+        if ctx.borrowed_stateful
+            || !status_code.is_success()
+            || !ctx.request.has_response_body(status_code)
+        {
+            return TlsRecordAction::NeedFallback;
         }
-        Ok(data) if data.len() >= status_line_prefix_len => data,
-        Ok(_) => {
-            return Err(
-                crate::session::response_transfer::ResponseTransferError::Io(anyhow::anyhow!(
-                    "TLS buffer shrunk before initial framing"
-                )),
-            );
-        }
-        Err(err) => {
-            return Err(
-                crate::session::response_transfer::ResponseTransferError::Io(
-                    anyhow::Error::from(err).context("Failed to read remaining TLS response body"),
-                ),
-            );
-        }
+        progress.status_code = Some(status_code);
+        progress.first_read_at = ctx.sample_timing.then(std::time::Instant::now);
+        progress.framer.update(&slice[..status_line_end]);
+        status_line_end
+    } else {
+        0
     };
 
-    if status_line_prefix_len > 0 {
-        framer.update(&data[..status_line_prefix_len]);
-    }
-    let scan_slice = &data[status_line_prefix_len..];
-    match framer.split_chunk(scan_slice, PackedPendingBytesPolicy::AllowIfStatusPrefix) {
+    let scan_slice = &slice[status_line_prefix_len..];
+    match progress
+        .framer
+        .split_chunk(scan_slice, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+    {
         Ok(ChunkProgress::Complete(complete)) => {
             let end = status_line_prefix_len + complete.consumed.0;
-            *bytes_received += end as u64;
-            if let Err(io_err) = writer.write_all(&data[..end]).await {
-                tls.consume(end);
-                conn.mark_response_complete();
-                return Err(
-                    crate::session::response_transfer::ResponseTransferError::from_client_write(
-                        io_err,
-                    ),
-                );
+            let leftover_start = (end < slice.len()).then_some(end);
+            progress.bytes_received += end as u64;
+            if let Err(error) = writer.write_all(&slice[..end]).await {
+                return TlsRecordAction::ClientWriteError {
+                    error,
+                    response_complete: true,
+                    leftover_start,
+                };
             }
-            tls.consume(end);
-            write_stats.add_chunk(end);
-            Ok(TlsChunkStep::Complete)
+            progress.write_stats.add_chunk(end);
+            TlsRecordAction::Complete { leftover_start }
         }
         Ok(ChunkProgress::Incomplete) => {
-            let len = data.len();
-            *bytes_received += len as u64;
-            if let Err(io_err) = writer.write_all(data).await {
-                tls.consume(len);
-                let cleanup = drain_tls_multiline(tls, framer, backend_id, bytes_received).await;
-                if cleanup.is_ok() {
-                    conn.mark_response_complete();
-                }
-                return Err(
-                    crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
-                        io_err, cleanup,
-                    ),
-                );
+            let len = slice.len();
+            progress.bytes_received += len as u64;
+            if let Err(error) = writer.write_all(slice).await {
+                return TlsRecordAction::ClientWriteError {
+                    error,
+                    response_complete: false,
+                    leftover_start: None,
+                };
             }
-            tls.consume(len);
-            write_stats.add_chunk(len);
-            Ok(TlsChunkStep::Continue)
+            progress.write_stats.add_chunk(len);
+            TlsRecordAction::Continue
         }
-        Err(framing_err) => Err(
-            crate::session::response_transfer::ResponseTransferError::Io(isolated_multiline_error(
-                framing_err,
-            )),
-        ),
+        Err(framing_err) => TlsRecordAction::FramingError(isolated_multiline_error(framing_err)),
     }
+}
+
+fn finish_tls_transfer_error(
+    conn: crate::pool::ConnectionGuard,
+    progress: &TlsForwardProgress,
+    error: crate::session::response_transfer::ResponseTransferError,
+) -> Box<TlsForwardError> {
+    if progress.write_stats.bytes_written == 0 && !error.is_client_write_error() {
+        let anyhow_err = match error {
+            crate::session::response_transfer::ResponseTransferError::Io(err) => err,
+            other => anyhow::Error::from(other),
+        };
+        return Box::new(TlsForwardError::BeforeClientDelivery {
+            conn: Some(conn),
+            error: anyhow_err,
+        });
+    }
+    let error = if progress.write_stats.bytes_written > 0 {
+        error.after_client_delivery()
+    } else {
+        error
+    };
+    Box::new(TlsForwardError::AfterClientDelivery { conn, error })
 }
 
 /// Frame and zero-copy forward a pass-through 2xx multiline response directly
-/// from an uncompressed [`crate::tls::TlsStream`]'s internal decrypted buffer.
+/// from an uncompressed [`crate::tls::TlsStream`] backed by
+/// `rustls::client::UnbufferedClientConnection`.
 ///
-/// Avoids copying decrypted TLS plaintext into a 1 MiB pooled scratch buffer on
-/// every record. Any incomplete status line, invalid status, non-2xx (such as
-/// `430`), single-line response, or borrowed-stateful response falls back cleanly
-/// to [`TlsForwardOutcome::FallbackExchange`] before writing any bytes to `writer`.
+/// Reads up to 256 KiB of ciphertext per `recvfrom` into a transiently borrowed
+/// LIFO `PooledBuffer`, decrypts complete TLS records without `DeframerVecBuffer`
+/// churn, and writes each decrypted slice directly to `writer`.
 pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + Unpin>(
     params: TlsForwardRequest<'a, 'pool, W>,
 ) -> Result<TlsForwardOutcome<'pool>, Box<TlsForwardError>> {
+    use crate::session::response_transfer::ResponseTransferError;
+    use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
+
     let TlsForwardRequest {
         mut conn,
         writer,
@@ -5492,98 +5646,379 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
         sample_timing,
     } = params;
 
-    let borrowed_stateful = conn.is_borrowed_stateful();
-    let (status_code, status_line_end) = {
-        let Some(tls) = conn.stream_mut().as_tls_stream_mut() else {
-            return Err(Box::new(TlsForwardError::BeforeClientDelivery {
-                conn: Some(conn),
-                error: anyhow::anyhow!("TLS passthrough requires uncompressed TLS backend stream"),
-            }));
-        };
-        let initial_slice = match tls.fill_buf().await {
-            Ok(&[]) => {
-                return Err(Box::new(TlsForwardError::BeforeClientDelivery {
-                    conn: Some(conn),
-                    error: anyhow::anyhow!("Backend connection closed unexpectedly"),
-                }));
-            }
-            Ok(data) => data,
-            Err(err) => {
-                return Err(Box::new(TlsForwardError::BeforeClientDelivery {
-                    conn: Some(conn),
-                    error: anyhow::Error::from(err)
-                        .context("Failed to read initial TLS backend response"),
-                }));
-            }
-        };
-
-        let Some(status_line_end) = status_line_len(initial_slice) else {
-            return fallback_from_tls_initial(conn, request, pool, backend_id).await;
-        };
-        let parsed = parse_response_status(initial_slice);
-        let Some(status_code) = parsed.status_code else {
-            return fallback_from_tls_initial(conn, request, pool, backend_id).await;
-        };
-        if borrowed_stateful || !status_code.is_success() || !request.has_response_body(status_code)
-        {
-            return fallback_from_tls_initial(conn, request, pool, backend_id).await;
-        }
-        (status_code, status_line_end)
+    let ctx = TlsBatchContext {
+        request,
+        borrowed_stateful: conn.is_borrowed_stateful(),
+        sample_timing,
     };
+    let mut progress = TlsForwardProgress::new();
 
-    let first_read_at = sample_timing.then(std::time::Instant::now);
-    let mut framer = MultilineFramer::default();
-    let mut write_stats = ResponseWriteStats::default();
-    let mut bytes_received: u64 = 0;
-    let mut status_line_prefix_len = status_line_end;
+    if conn.stream_mut().as_tls_stream_mut().is_none() {
+        return Err(Box::new(TlsForwardError::BeforeClientDelivery {
+            conn: Some(conn),
+            error: anyhow::anyhow!("TLS passthrough requires uncompressed TLS backend stream"),
+        }));
+    }
 
+    // 1. Drain any already-decrypted plaintext chunks (e.g., packed next response).
     loop {
-        match write_tls_framed_chunk(
-            &mut conn,
-            writer,
-            &mut framer,
-            backend_id,
-            &mut write_stats,
-            &mut bytes_received,
-            status_line_prefix_len,
-        )
-        .await
-        {
-            Ok(TlsChunkStep::Complete) => {
-                write_stats.record();
+        let action = {
+            let tls = conn
+                .stream_mut()
+                .as_tls_stream_mut()
+                .expect("verified uncompressed TLS stream");
+            let Some(data) = tls.peek_plaintext() else {
+                break;
+            };
+            let len = data.len();
+            let action = process_tls_plaintext_slice(data, writer, &ctx, &mut progress).await;
+            match &action {
+                TlsRecordAction::Continue => tls.consume_plaintext(len),
+                TlsRecordAction::Complete { leftover_start } => {
+                    let consumed = leftover_start.unwrap_or(len);
+                    tls.consume_plaintext(consumed);
+                }
+                TlsRecordAction::NeedFallback => {}
+                TlsRecordAction::ClientWriteError { leftover_start, .. } => {
+                    let consumed = leftover_start.unwrap_or(len);
+                    tls.consume_plaintext(consumed);
+                }
+                TlsRecordAction::FramingError(_) => {}
+            }
+            action
+        };
+
+        match action {
+            TlsRecordAction::Continue => {}
+            TlsRecordAction::Complete { .. } => {
+                progress.write_stats.record();
                 conn.mark_response_complete();
                 return Ok(TlsForwardOutcome::Forwarded {
                     conn,
-                    status_code,
-                    bytes_written: write_stats.bytes_written_u64(),
-                    first_read_at,
+                    status_code: progress
+                        .status_code
+                        .expect("status code parsed before completion"),
+                    bytes_written: progress.write_stats.bytes_written_u64(),
+                    first_read_at: progress.first_read_at,
                 });
             }
-            Ok(TlsChunkStep::Continue) => {
-                status_line_prefix_len = 0;
+            TlsRecordAction::NeedFallback => {
+                return fallback_from_tls_initial(conn, request, pool, backend_id).await;
             }
-            Err(error) => {
-                if write_stats.bytes_written == 0 && !error.is_client_write_error() {
-                    let anyhow_err = match error {
-                        crate::session::response_transfer::ResponseTransferError::Io(err) => err,
-                        other => anyhow::Error::from(other),
-                    };
-                    return Err(Box::new(TlsForwardError::BeforeClientDelivery {
-                        conn: Some(conn),
-                        error: anyhow_err,
-                    }));
-                }
-                let error = if write_stats.bytes_written > 0 {
-                    error.after_client_delivery()
+            TlsRecordAction::ClientWriteError {
+                error: io_err,
+                response_complete,
+                ..
+            } => {
+                let cleanup = if response_complete {
+                    Ok(())
                 } else {
-                    error
+                    let tls = conn
+                        .stream_mut()
+                        .as_tls_stream_mut()
+                        .expect("verified uncompressed TLS stream");
+                    drain_tls_multiline(
+                        tls,
+                        &mut progress.framer,
+                        pool,
+                        backend_id,
+                        &mut progress.bytes_received,
+                    )
+                    .await
                 };
-                return Err(Box::new(TlsForwardError::AfterClientDelivery {
+                if cleanup.is_ok() {
+                    conn.mark_response_complete();
+                }
+                let err = ResponseTransferError::from_client_write_after_cleanup(io_err, cleanup);
+                return Err(finish_tls_transfer_error(conn, &progress, err));
+            }
+            TlsRecordAction::FramingError(err) => {
+                return Err(finish_tls_transfer_error(
                     conn,
-                    error,
-                }));
+                    &progress,
+                    ResponseTransferError::Io(err),
+                ));
             }
         }
+    }
+
+    // 2. Main unbuffered pass-through loop over transient LIFO ciphertext batches.
+    loop {
+        let maybe_batch = {
+            let tls = conn
+                .stream_mut()
+                .as_tls_stream_mut()
+                .expect("verified uncompressed TLS stream");
+            tls.next_wire_batch(pool).await
+        };
+        let Some(mut batch) = (match maybe_batch {
+            Ok(batch) => batch,
+            Err(err) => {
+                let transfer_err = ResponseTransferError::Io(
+                    anyhow::Error::from(err).context("Failed to read TLS backend response"),
+                );
+                return Err(finish_tls_transfer_error(conn, &progress, transfer_err));
+            }
+        }) else {
+            let transfer_err = if progress.write_stats.bytes_written == 0 {
+                ResponseTransferError::Io(anyhow::anyhow!("Backend connection closed unexpectedly"))
+            } else {
+                ResponseTransferError::BackendEof {
+                    backend_id,
+                    bytes_received: progress.bytes_received,
+                }
+            };
+            return Err(finish_tls_transfer_error(conn, &progress, transfer_err));
+        };
+
+        while batch.remaining_len() > 0 {
+            let mut need_flush = false;
+            let mut batch_done = false;
+            let mut response_complete = false;
+            let mut need_fallback = false;
+            let mut trailing_plaintext: SmallVec<[Vec<u8>; 2]> = SmallVec::new();
+            let mut client_write_err: Option<(std::io::Error, bool)> = None;
+            let mut framing_error: Option<anyhow::Error> = None;
+            let mut tls_error: Option<rustls::Error> = None;
+            let mut encode_error: Option<std::io::Error> = None;
+            let mut peer_closed = false;
+
+            let discard = {
+                let tls = conn
+                    .stream_mut()
+                    .as_tls_stream_mut()
+                    .expect("verified uncompressed TLS stream");
+                let (tls_conn, tx_buf) = tls.conn_and_tx_mut();
+                let UnbufferedStatus { mut discard, state } =
+                    tls_conn.process_tls_records(batch.remaining_mut());
+
+                match state {
+                    Ok(ConnectionState::ReadTraffic(mut rt)) => {
+                        while let Some(rec) = rt.next_record() {
+                            let rec = match rec {
+                                Ok(rec) => rec,
+                                Err(err) => {
+                                    tls_error = Some(err);
+                                    break;
+                                }
+                            };
+                            discard += rec.discard;
+                            if rec.payload.is_empty() {
+                                continue;
+                            }
+                            if response_complete || need_fallback || client_write_err.is_some() {
+                                trailing_plaintext.push(rec.payload.to_vec());
+                                continue;
+                            }
+
+                            match process_tls_plaintext_slice(
+                                rec.payload,
+                                writer,
+                                &ctx,
+                                &mut progress,
+                            )
+                            .await
+                            {
+                                TlsRecordAction::Continue => {}
+                                TlsRecordAction::Complete { leftover_start } => {
+                                    if let Some(start) = leftover_start {
+                                        trailing_plaintext.push(rec.payload[start..].to_vec());
+                                    }
+                                    response_complete = true;
+                                }
+                                TlsRecordAction::NeedFallback => {
+                                    trailing_plaintext.push(rec.payload.to_vec());
+                                    need_fallback = true;
+                                }
+                                TlsRecordAction::ClientWriteError {
+                                    error: io_err,
+                                    response_complete: was_complete,
+                                    leftover_start,
+                                } => {
+                                    if let Some(start) = leftover_start {
+                                        trailing_plaintext.push(rec.payload[start..].to_vec());
+                                    }
+                                    client_write_err = Some((io_err, was_complete));
+                                }
+                                TlsRecordAction::FramingError(err) => {
+                                    framing_error = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                        if let Err(err) = crate::stream::UnbufferedTlsStream::encode_control_into(
+                            &mut enc, tx_buf,
+                        ) {
+                            encode_error = Some(err);
+                        }
+                    }
+                    Ok(ConnectionState::TransmitTlsData(tx)) => {
+                        tx.done();
+                        need_flush = true;
+                    }
+                    Ok(ConnectionState::WriteTraffic(_) | ConnectionState::BlockedHandshake) => {
+                        batch_done = true;
+                    }
+                    Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+                        peer_closed = true;
+                    }
+                    Ok(ConnectionState::ReadEarlyData(_)) | Ok(_) => {
+                        batch_done = true;
+                    }
+                    Err(err) => {
+                        tls_error = Some(err);
+                    }
+                }
+                discard
+            };
+
+            batch.advance(discard);
+            {
+                let tls = conn
+                    .stream_mut()
+                    .as_tls_stream_mut()
+                    .expect("verified uncompressed TLS stream");
+                for chunk in trailing_plaintext {
+                    tls.push_plaintext_back(&chunk);
+                }
+            }
+
+            if let Some(err) = encode_error {
+                return Err(finish_tls_transfer_error(
+                    conn,
+                    &progress,
+                    ResponseTransferError::Io(anyhow::Error::from(err)),
+                ));
+            }
+            if let Some(err) = tls_error {
+                let tls = conn
+                    .stream_mut()
+                    .as_tls_stream_mut()
+                    .expect("verified uncompressed TLS stream");
+                tls.send_pending_alert().await;
+                return Err(finish_tls_transfer_error(
+                    conn,
+                    &progress,
+                    ResponseTransferError::Io(
+                        anyhow::Error::from(err).context("Failed to decrypt TLS backend response"),
+                    ),
+                ));
+            }
+            if let Some(err) = framing_error {
+                return Err(finish_tls_transfer_error(
+                    conn,
+                    &progress,
+                    ResponseTransferError::Io(err),
+                ));
+            }
+            if peer_closed {
+                let tls = conn
+                    .stream_mut()
+                    .as_tls_stream_mut()
+                    .expect("verified uncompressed TLS stream");
+                tls.mark_peer_closed();
+                let transfer_err = if progress.write_stats.bytes_written == 0 {
+                    ResponseTransferError::Io(anyhow::anyhow!(
+                        "Backend connection closed unexpectedly"
+                    ))
+                } else {
+                    ResponseTransferError::BackendEof {
+                        backend_id,
+                        bytes_received: progress.bytes_received,
+                    }
+                };
+                return Err(finish_tls_transfer_error(conn, &progress, transfer_err));
+            }
+            if need_flush {
+                let flush_res = {
+                    let tls = conn
+                        .stream_mut()
+                        .as_tls_stream_mut()
+                        .expect("verified uncompressed TLS stream");
+                    tls.flush_tx().await
+                };
+                if let Err(err) = flush_res {
+                    return Err(finish_tls_transfer_error(
+                        conn,
+                        &progress,
+                        ResponseTransferError::Io(
+                            anyhow::Error::from(err).context("Failed to flush TLS control record"),
+                        ),
+                    ));
+                }
+            }
+            if need_fallback {
+                let tls = conn
+                    .stream_mut()
+                    .as_tls_stream_mut()
+                    .expect("verified uncompressed TLS stream");
+                tls.stash_wire_batch(batch);
+                return fallback_from_tls_initial(conn, request, pool, backend_id).await;
+            }
+            if let Some((io_err, was_complete)) = client_write_err {
+                {
+                    let tls = conn
+                        .stream_mut()
+                        .as_tls_stream_mut()
+                        .expect("verified uncompressed TLS stream");
+                    tls.stash_wire_batch(batch);
+                }
+                let transfer_err = if was_complete {
+                    conn.mark_response_complete();
+                    ResponseTransferError::from_client_write(io_err)
+                } else {
+                    let cleanup = {
+                        let tls = conn
+                            .stream_mut()
+                            .as_tls_stream_mut()
+                            .expect("verified uncompressed TLS stream");
+                        drain_tls_multiline(
+                            tls,
+                            &mut progress.framer,
+                            pool,
+                            backend_id,
+                            &mut progress.bytes_received,
+                        )
+                        .await
+                    };
+                    if cleanup.is_ok() {
+                        conn.mark_response_complete();
+                    }
+                    ResponseTransferError::from_client_write_after_cleanup(io_err, cleanup)
+                };
+                return Err(finish_tls_transfer_error(conn, &progress, transfer_err));
+            }
+            if response_complete {
+                {
+                    let tls = conn
+                        .stream_mut()
+                        .as_tls_stream_mut()
+                        .expect("verified uncompressed TLS stream");
+                    tls.stash_wire_batch(batch);
+                }
+                progress.write_stats.record();
+                conn.mark_response_complete();
+                return Ok(TlsForwardOutcome::Forwarded {
+                    conn,
+                    status_code: progress
+                        .status_code
+                        .expect("status code parsed before completion"),
+                    bytes_written: progress.write_stats.bytes_written_u64(),
+                    first_read_at: progress.first_read_at,
+                });
+            }
+            if batch_done {
+                break;
+            }
+        }
+
+        let tls = conn
+            .stream_mut()
+            .as_tls_stream_mut()
+            .expect("verified uncompressed TLS stream");
+        tls.stash_wire_batch(batch);
     }
 }
 
@@ -11268,6 +11703,191 @@ mod tests {
             assert!(!conn.has_tls_buffered_plaintext());
             conn.complete_success();
             let _server = send_task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn forward_tls_passthrough_releases_pooled_buffer_while_awaiting_backend() {
+            let (conn, mut server) = tls_connection_pair().await;
+            let (first_sent_tx, first_sent_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_second_tx, release_second_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let mut part1 = b"220 0 <lifo@example>\r\n".to_vec();
+            for i in 0..400 {
+                part1.extend_from_slice(
+                    format!("First half line {i:04} padded for multiple TLS records\r\n")
+                        .as_bytes(),
+                );
+            }
+            let part2 = b"Final body line\r\n.\r\n".to_vec();
+            let mut expected = part1.clone();
+            expected.extend_from_slice(&part2);
+
+            let send_task = tokio::spawn(async move {
+                server.write_all(&part1).await.unwrap();
+                server.flush().await.unwrap();
+                let _ = first_sent_tx.send(());
+                let _ = release_second_rx.await;
+                server.write_all(&part2).await.unwrap();
+                server.flush().await.unwrap();
+                server
+            });
+
+            let pool = BufferPool::new(BufferSize::try_new(64 * 1024).unwrap(), 1);
+            drop(pool.acquire());
+            assert_eq!(pool.available_buffers(), 1);
+
+            let request = RequestContext::parse(b"ARTICLE <lifo@example>\r\n").unwrap();
+            let mut client_out = Vec::new();
+            let outcome = {
+                let forward_fut = forward_tls_passthrough_response(TlsForwardRequest {
+                    conn,
+                    writer: &mut client_out,
+                    request: &request,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    sample_timing: false,
+                });
+                tokio::pin!(forward_fut);
+
+                let mut first_sent = Some(first_sent_rx);
+                let mut release_second = Some(release_second_tx);
+                loop {
+                    tokio::select! {
+                        res = &mut forward_fut => break res.unwrap(),
+                        _ = async {
+                            if let Some(rx) = first_sent.take() {
+                                let _ = rx.await;
+                                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            assert_eq!(
+                                pool.available_buffers(),
+                                1,
+                                "TLS passthrough must release its LIFO pooled buffer while awaiting backend ciphertext"
+                            );
+                            if let Some(tx) = release_second.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+            };
+
+            let TlsForwardOutcome::Forwarded {
+                conn,
+                status_code,
+                bytes_written,
+                ..
+            } = outcome
+            else {
+                panic!("expected Forwarded");
+            };
+            assert_eq!(status_code, StatusCode::new(220));
+            assert_eq!(bytes_written, expected.len() as u64);
+            assert_eq!(client_out, expected);
+            assert_eq!(pool.available_buffers(), 1);
+            conn.complete_success();
+            let _server = send_task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn forward_tls_passthrough_preserves_large_packed_ciphertext_tail() {
+            let (conn, mut server) = tls_connection_pair().await;
+            let first = b"220 0 <pack1@example>\r\nfirst body\r\n.\r\n".to_vec();
+            let mut second = b"220 0 <pack2@example>\r\n".to_vec();
+            for i in 0..800 {
+                second.extend_from_slice(
+                    format!("Packed second response line {i:04} across multiple TLS records\r\n")
+                        .as_bytes(),
+                );
+            }
+            second.extend_from_slice(b".\r\n");
+
+            let mut combined = first.clone();
+            combined.extend_from_slice(&second);
+
+            let send_task = tokio::spawn(async move {
+                server.write_all(&combined).await.unwrap();
+                server.flush().await.unwrap();
+                server
+            });
+
+            let pool = BufferPool::new(BufferSize::try_new(256 * 1024).unwrap(), 2);
+            let req1 = RequestContext::parse(b"ARTICLE <pack1@example>\r\n").unwrap();
+            let mut out1 = Vec::new();
+            let outcome1 = forward_tls_passthrough_response(TlsForwardRequest {
+                conn,
+                writer: &mut out1,
+                request: &req1,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                sample_timing: false,
+            })
+            .await
+            .unwrap();
+            let TlsForwardOutcome::Forwarded { mut conn, .. } = outcome1 else {
+                panic!("expected first response Forwarded");
+            };
+            assert_eq!(out1, first);
+            assert!(
+                conn.has_tls_buffered_plaintext(),
+                "packed second response ciphertext/plaintext must remain buffered on the connection"
+            );
+
+            let req2 = RequestContext::parse(b"ARTICLE <pack2@example>\r\n").unwrap();
+            let mut out2 = Vec::new();
+            let outcome2 = forward_tls_passthrough_response(TlsForwardRequest {
+                conn,
+                writer: &mut out2,
+                request: &req2,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                sample_timing: false,
+            })
+            .await
+            .unwrap();
+            let TlsForwardOutcome::Forwarded { mut conn, .. } = outcome2 else {
+                panic!("expected second response Forwarded");
+            };
+            assert_eq!(out2, second);
+            assert!(!conn.has_tls_buffered_plaintext());
+            conn.complete_success();
+            let _server = send_task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn unbuffered_tls_stream_async_read_write_and_close_notify() {
+            use tokio::io::AsyncReadExt;
+
+            let (mut conn, mut server) = tls_connection_pair().await;
+            let server_task = tokio::spawn(async move {
+                let mut req = [0u8; 64];
+                let n = server.read(&mut req).await.unwrap();
+                assert_eq!(&req[..n], b"STAT <ping@example>\r\n");
+                server.write_all(b"223 0 <ping@example>\r\n").await.unwrap();
+                server.flush().await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+
+            conn.stream_mut()
+                .write_all(b"STAT <ping@example>\r\n")
+                .await
+                .unwrap();
+            conn.stream_mut().flush().await.unwrap();
+
+            let mut resp = Vec::new();
+            let mut chunk = [0u8; 64];
+            loop {
+                let n = conn.stream_mut().read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                resp.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(resp, b"223 0 <ping@example>\r\n");
+            server_task.await.unwrap();
         }
     }
 }

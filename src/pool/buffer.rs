@@ -347,6 +347,44 @@ impl BufferStorage {
         self.take().freeze()
     }
 
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes[self.visible_from as usize..]
+    }
+
+    fn try_read_tcp_after_prefix(
+        &mut self,
+        tcp: &tokio::net::TcpStream,
+        prefix: &[u8],
+        max_total: usize,
+    ) -> std::io::Result<usize> {
+        self.clear();
+        let spare = self.bytes.spare_capacity_mut();
+        let cap = spare.len().min(max_total);
+        if prefix.len() > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "prefix exceeds pooled buffer capacity",
+            ));
+        }
+        if !prefix.is_empty() {
+            let mut prefix_buf = ReadBuf::uninit(&mut spare[..prefix.len()]);
+            prefix_buf.put_slice(prefix);
+            // SAFETY: `prefix.len() <= cap <= spare.len()`, and `ReadBuf::put_slice`
+            // initialized exactly `prefix.len()` contiguous bytes at the start of `spare`.
+            unsafe {
+                self.bytes.advance_mut(prefix.len());
+            }
+        }
+        let max_read = cap - prefix.len();
+        if max_read == 0 {
+            return Ok(0);
+        }
+        // `max_read <= self.bytes.capacity() - self.bytes.len()`, so `try_read_buf`
+        // writes directly into remaining pre-allocated spare capacity without growing.
+        let mut limited = (&mut self.bytes).limit(max_read);
+        tcp.try_read_buf(&mut limited)
+    }
+
     fn take(&mut self) -> BytesMut {
         let visible_from = std::mem::take(&mut self.visible_from) as usize;
         self.retained_prefix = RetainedPrefix::None;
@@ -501,6 +539,28 @@ impl PooledBuffer {
         let limit = self.read_limit().min(max_len);
         self.buffer
             .fill_from_pipe(limit, pipe, SplicePipeReadOp::Drain)
+    }
+
+    /// Borrow the initialized portion of the buffer mutably (e.g. for in-place
+    /// TLS record deframing/decryption).
+    #[inline]
+    pub(crate) fn as_mut_initialized_slice(&mut self) -> &mut [u8] {
+        self.buffer.as_mut_slice()
+    }
+
+    /// Clear the buffer, place `prefix` at the front, and perform a single
+    /// non-blocking `try_read_buf` from `tcp` up to `min(read_limit, max_total)`.
+    ///
+    /// Returns the number of newly read bytes; total initialized length is
+    /// `prefix.len() + n`.
+    pub(crate) fn try_read_tcp_after_prefix(
+        &mut self,
+        tcp: &tokio::net::TcpStream,
+        prefix: &[u8],
+        max_total: usize,
+    ) -> std::io::Result<usize> {
+        let limit = self.read_limit().min(max_total);
+        self.buffer.try_read_tcp_after_prefix(tcp, prefix, limit)
     }
 
     /// Read from an `AsyncRead` source, automatically tracking initialized bytes

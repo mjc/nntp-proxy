@@ -8,6 +8,7 @@
 //! - System certificate loading with Mozilla CA bundle fallback
 
 use crate::connection_error::ConnectionError;
+use crate::stream::UnbufferedTlsStream;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -16,11 +17,10 @@ use rustls::{
 };
 use std::sync::Arc;
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
-// Re-export TlsStream for use in other modules
-pub use tokio_rustls::client::TlsStream;
+/// Backend TLS client stream backed by `rustls::client::UnbufferedClientConnection`.
+pub type TlsStream = UnbufferedTlsStream;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TlsVerification {
@@ -275,18 +275,18 @@ mod rustls_backend {
 /// during initialization and reused for all connections.
 pub struct TlsManager {
     config: TlsConfig,
-    /// Cached TLS connector with pre-loaded certificates
+    /// Cached TLS client configuration with pre-loaded certificates.
     ///
     /// Avoids expensive certificate parsing overhead (DER parsing, X.509 validation,
     /// signature verification) on every connection by loading certificates once at init.
-    cached_connector: Arc<TlsConnector>,
+    client_config: Arc<ClientConfig>,
 }
 
 impl std::fmt::Debug for TlsManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsManager")
             .field("config", &self.config)
-            .field("cached_connector", &"<TlsConnector>")
+            .field("client_config", &"<ClientConfig>")
             .finish()
     }
 }
@@ -295,7 +295,7 @@ impl Clone for TlsManager {
     fn clone(&self) -> Self {
         Self {
             config: self.config.clone(),
-            cached_connector: Arc::clone(&self.cached_connector),
+            client_config: Arc::clone(&self.client_config),
         }
     }
 }
@@ -319,11 +319,9 @@ impl TlsManager {
             cert_result.sources.join(", ")
         );
 
-        let cached_connector = Arc::new(TlsConnector::from(Arc::new(client_config)));
-
         Ok(Self {
             config,
-            cached_connector,
+            client_config: Arc::new(client_config),
         })
     }
 
@@ -337,7 +335,7 @@ impl TlsManager {
         stream: TcpStream,
         hostname: &str,
         backend_name: &str,
-    ) -> Result<TlsStream<TcpStream>, anyhow::Error> {
+    ) -> Result<TlsStream, anyhow::Error> {
         use anyhow::Context;
 
         debug!("TLS: Connecting to {} with cached config", hostname);
@@ -346,8 +344,7 @@ impl TlsManager {
             .context("Invalid hostname for TLS")?
             .to_owned();
 
-        self.cached_connector
-            .connect(domain, stream)
+        UnbufferedTlsStream::connect(stream, Arc::clone(&self.client_config), domain)
             .await
             .map_err(|e| {
                 ConnectionError::TlsHandshake {
@@ -437,6 +434,24 @@ impl TlsManager {
         added_count
     }
 
+    /// Build the ring `CryptoProvider` with 10-round AES-128-GCM preferred over
+    /// 14-round AES-256-GCM so servers that honor client cipher preference pick
+    /// the faster hardware-accelerated suite.
+    fn optimized_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        use rustls::crypto::ring::cipher_suite;
+
+        let mut provider = rustls::crypto::ring::default_provider();
+        if let Some(idx) = provider
+            .cipher_suites
+            .iter()
+            .position(|suite| *suite == cipher_suite::TLS13_AES_128_GCM_SHA256)
+        {
+            let aes128 = provider.cipher_suites.remove(idx);
+            provider.cipher_suites.insert(0, aes128);
+        }
+        Arc::new(provider)
+    }
+
     /// Create optimized client configuration using ring crypto provider
     fn create_optimized_config_inner(
         root_store: RootCertStore,
@@ -445,9 +460,10 @@ impl TlsManager {
         use anyhow::Context;
         use rustls_backend::NoVerifier;
 
+        let provider = Self::optimized_ring_provider();
         let mut client_config = if config.tls_verify_cert {
             debug!("TLS: Certificate verification enabled with ring crypto provider");
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .context("Failed to create TLS config with ring provider")?
                 .with_root_certificates(root_store)
@@ -457,7 +473,7 @@ impl TlsManager {
                 "TLS: Certificate verification DISABLED - this is insecure and should only be used for testing!"
             );
             // Use custom verifier that accepts all certificates
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .context("Failed to create TLS config with ring provider")?
                 .dangerous()
@@ -547,7 +563,7 @@ mod tests {
         let config = TlsConfig::default();
         let manager = TlsManager::new(config).unwrap();
         // Manager should successfully initialize with cached config
-        assert!(Arc::strong_count(&manager.cached_connector) >= 1);
+        assert!(Arc::strong_count(&manager.client_config) >= 1);
     }
 
     #[test]
@@ -598,10 +614,10 @@ mod tests {
         let manager1 = TlsManager::new(config).unwrap();
         let manager2 = manager1.clone();
 
-        // Both should share the same Arc<TlsConnector>
+        // Both should share the same Arc<ClientConfig>
         assert!(Arc::ptr_eq(
-            &manager1.cached_connector,
-            &manager2.cached_connector
+            &manager1.client_config,
+            &manager2.client_config
         ));
     }
 
@@ -612,7 +628,7 @@ mod tests {
         let debug_str = format!("{manager:?}");
 
         assert!(debug_str.contains("TlsManager"));
-        assert!(debug_str.contains("<TlsConnector>"));
+        assert!(debug_str.contains("<ClientConfig>"));
     }
 
     #[test]
