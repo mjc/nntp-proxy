@@ -1738,5 +1738,21 @@ backend_selection = "least-loaded"
                 );
             }
         }
+
+        #[test]
+        fn env_max_connections_above_semaphore_limit_returns_error_without_panic() {
+            let mut env = MockEnv::new();
+            env.set("NNTP_SERVER_0_HOST", "news.example.com");
+            env.set("NNTP_SERVER_0_MAX_CONNECTIONS", usize::MAX.to_string());
+            let mut empty_file = NamedTempFile::new().unwrap();
+            writeln!(empty_file, "servers = []").unwrap();
+            empty_file.flush().unwrap();
+            let err = load_config_with_env_provider(empty_file.path().to_str().unwrap(), &env)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Semaphore::MAX_PERMITS"),
+                "unexpected error for extreme max_connections: {err}"
+            );
+        }
     }
 }

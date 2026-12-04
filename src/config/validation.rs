@@ -100,6 +100,15 @@ fn validate_server(server: &Server) -> Result<()> {
         ));
     }
 
+    if server.max_connections.get() > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(anyhow::anyhow!(
+            "backend '{}' max_connections {} exceeds tokio::sync::Semaphore::MAX_PERMITS ({})",
+            server.name.as_str(),
+            server.max_connections.get(),
+            tokio::sync::Semaphore::MAX_PERMITS
+        ));
+    }
+
     // Name, host, port, max_connections validations now enforced by types:
     // - HostName/ServerName cannot be empty (validated at construction)
     // - Port cannot be 0 (NonZeroU16)
@@ -387,6 +396,25 @@ mod tests {
                     prop_assert!(res.is_ok(), "unique server names should pass validation: {:?} -> {:?}", raw_names, res);
                 }
             }
+        }
+
+        #[test]
+        fn max_connections_above_semaphore_limit_fails_validation() {
+            let over_limit = tokio::sync::Semaphore::MAX_PERMITS.saturating_add(1);
+            let server = Server::builder("localhost", Port::try_new(119).unwrap())
+                .name("too-large")
+                .max_connections(crate::types::MaxConnections::try_new(over_limit).unwrap())
+                .build()
+                .unwrap();
+            let config = Config {
+                servers: vec![server],
+                ..Default::default()
+            };
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("Semaphore::MAX_PERMITS"),
+                "unexpected error: {err}"
+            );
         }
     }
 }

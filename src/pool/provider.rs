@@ -237,12 +237,12 @@ impl Builder {
             },
         )?;
 
-        Ok(DeadpoolConnectionProvider::from_manager(
+        DeadpoolConnectionProvider::try_from_manager(
             manager,
             name,
             self.max_size,
             self.stat_missing,
-        ))
+        )
     }
 }
 
@@ -439,6 +439,17 @@ impl DeadpoolConnectionProvider {
         ))
     }
 
+    /// Construct a provider from a pre-built `TcpManager`, rejecting pool sizes above Tokio's limit.
+    fn try_from_manager(
+        manager: TcpManager,
+        name: String,
+        max_size: usize,
+        stat_missing: StatMissingPolicy,
+    ) -> Result<Self> {
+        let pool = super::deadpool_connection::try_configured_pool(manager, max_size)?;
+        Ok(Self::with_pool(pool, name, max_size, stat_missing))
+    }
+
     /// Construct a provider from a pre-built `TcpManager`
     fn from_manager(
         manager: TcpManager,
@@ -447,7 +458,15 @@ impl DeadpoolConnectionProvider {
         stat_missing: StatMissingPolicy,
     ) -> Self {
         let pool = super::deadpool_connection::configured_pool(manager, max_size);
+        Self::with_pool(pool, name, max_size, stat_missing)
+    }
 
+    fn with_pool(
+        pool: Pool,
+        name: String,
+        max_size: usize,
+        stat_missing: StatMissingPolicy,
+    ) -> Self {
         Self {
             pool,
             name: Arc::from(name),
@@ -507,7 +526,7 @@ impl DeadpoolConnectionProvider {
             },
         )?;
         let max_size = server.max_connections.get();
-        let pool = super::deadpool_connection::configured_pool(manager, max_size);
+        let pool = super::deadpool_connection::try_configured_pool(manager, max_size)?;
 
         let keepalive_interval = server.connection_keepalive;
 

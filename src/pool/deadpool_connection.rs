@@ -92,7 +92,13 @@ pub(crate) type PooledConnection = managed::Object<TcpManager>;
 /// Deadpool reports those deadlines as distinct timeout kinds. Callers can tell
 /// a full pool from a setup timeout instead of treating every failure as an
 /// empty pool.
-pub(crate) fn configured_pool(manager: TcpManager, max_size: usize) -> Pool {
+pub(crate) fn try_configured_pool(manager: TcpManager, max_size: usize) -> anyhow::Result<Pool> {
+    if max_size > tokio::sync::Semaphore::MAX_PERMITS {
+        anyhow::bail!(
+            "pool max_size {max_size} exceeds tokio::sync::Semaphore::MAX_PERMITS ({})",
+            tokio::sync::Semaphore::MAX_PERMITS
+        );
+    }
     let limit = crate::constants::timeout::CONNECTION;
     Pool::builder(manager)
         .max_size(max_size)
@@ -103,7 +109,11 @@ pub(crate) fn configured_pool(manager: TcpManager, max_size: usize) -> Pool {
         })
         .runtime(deadpool::Runtime::Tokio1)
         .build()
-        .expect("Failed to create connection pool")
+        .map_err(|e| anyhow::anyhow!("Failed to create connection pool: {e}"))
+}
+
+pub(crate) fn configured_pool(manager: TcpManager, max_size: usize) -> Pool {
+    try_configured_pool(manager, max_size).expect("Failed to create connection pool")
 }
 
 /// Shared DNS resolver. The hosts-file fallback is tried against
