@@ -307,7 +307,7 @@ mod tests {
     use super::*;
     use crate::metrics::{BackendHealthStatus, BackendStats};
     use crate::tui::dashboard::{BackendDisplay, BackendView};
-    use crate::types::tui::{CommandsPerSecond, Throughput, Timestamp};
+    use crate::types::tui::{CommandsPerSecond, Throughput};
     use crate::types::{HostName, MaxConnections, Port, ServerName};
 
     #[test]
@@ -431,13 +431,11 @@ mod tests {
             traffic_share: Some(42.0),
             history: vec![
                 ThroughputPoint::new_backend(
-                    Timestamp::now(),
                     Throughput::new(100.0),
                     Throughput::new(200.0),
                     CommandsPerSecond::new(10.0),
                 ),
                 ThroughputPoint::new_backend(
-                    Timestamp::now(),
                     Throughput::new(150.0),
                     Throughput::new(175.0),
                     CommandsPerSecond::new(12.0),
@@ -478,10 +476,9 @@ mod tests {
     #[test]
     fn test_format_summary_throughput_with_data() {
         use super::super::constants::text;
-        use crate::types::tui::{CommandsPerSecond, Throughput, Timestamp};
+        use crate::types::tui::{CommandsPerSecond, Throughput};
 
         let point = ThroughputPoint::new_backend(
-            Timestamp::now(),
             Throughput::new(1_000_000.0),
             Throughput::new(2_000_000.0),
             CommandsPerSecond::new(10.0),

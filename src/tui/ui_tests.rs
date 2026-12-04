@@ -7,7 +7,7 @@ mod tests {
     use crate::tui::helpers::{
         calculate_chart_bounds, format_summary_throughput, format_throughput_label,
     };
-    use crate::types::tui::{Throughput, Timestamp};
+    use crate::types::tui::Throughput;
 
     fn assert_f64_eq(actual: f64, expected: f64) {
         assert_eq!(actual.to_bits(), expected.to_bits());
@@ -95,11 +95,8 @@ mod tests {
 
     #[test]
     fn test_summary_throughput_formatting() {
-        let point = ThroughputPoint::new_client(
-            Timestamp::now(),
-            Throughput::new(1_000_000.0),
-            Throughput::new(2_000_000.0),
-        );
+        let point =
+            ThroughputPoint::new_client(Throughput::new(1_000_000.0), Throughput::new(2_000_000.0));
 
         let (up, down) = format_summary_throughput(Some(&point));
 

@@ -7,7 +7,6 @@ description = "High-throughput NNTP proxy with connection pooling, multiple back
 license = "MIT"
 repository = "https://github.com/mjc/nntp-proxy"
 documentation = "https://docs.rs/nntp-proxy"
-homepage = "https://github.com/mjc/nntp-proxy"
 keywords = ["nntp", "proxy", "server", "usenet", "multiplexing"]
 categories = [
     "network-programming",
@@ -87,7 +86,7 @@ rustls-native-certs = "0.8"  # Load system CA certificates
 rustls-pki-types = "1.16"  # PKI types for rustls
 webpki-roots = "1.0.12"  # Mozilla CA certificate bundle fallback
 crc32fast = "1.5.6"
-yenc = "0.2.2"  # yEnc encoding/decoding - faster and more correct than custom impl
+yenc = { version = "0.2.2", optional = true }  # yEnc fixture generation for framing-bench
 bytesize = { version = "2.7.0", features = ["serde"] }
 twox-hash = "2.1.5"
 rand = "0.10"  # Jittered backoff for stale-connection retries
@@ -107,7 +106,7 @@ gungraun = "0.20"  # Callgrind instruction/branch/cache benchmarking
 
 [features]
 default = []
-framing-bench = []
+framing-bench = ["dep:yenc"]
 tokio-console = ["dep:console-subscriber", "tokio/tracing"]  # Runtime/task instrumentation for tokio-console; build with RUSTFLAGS="--cfg tokio_unstable"
 
 [lints.rust]

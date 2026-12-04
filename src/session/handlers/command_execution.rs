@@ -1540,7 +1540,7 @@ impl ClientSession {
     ) -> SessionError {
         let reuse = crate::session::response_transfer::connection_reuse_after_response(&conn);
         match error.pool_fate(reuse) {
-            BackendConnectionOutcome::BackendFailed => {
+            BackendConnectionOutcome::Failed => {
                 warn!(
                     client = %self.client_addr,
                     backend = backend_id.as_index(),
@@ -1552,7 +1552,7 @@ impl ClientSession {
                 self.record_user_error();
                 conn.fail_backend();
             }
-            BackendConnectionOutcome::BackendDirty => {
+            BackendConnectionOutcome::Dirty => {
                 let ResponseConnectionReuse::QueuedBytes { len } = reuse else {
                     unreachable!("dirty backend fate requires queued bytes");
                 };
@@ -1565,7 +1565,7 @@ impl ClientSession {
                 );
                 conn.fail_client();
             }
-            BackendConnectionOutcome::BackendHealthy => match reuse_policy {
+            BackendConnectionOutcome::Healthy => match reuse_policy {
                 PipelineReusePolicy::MultipleInFlight => {
                     debug!(
                         client = %self.client_addr,
@@ -1612,7 +1612,7 @@ impl ClientSession {
         }
         let reuse = crate::session::response_transfer::connection_reuse_after_response(&conn);
         match reuse.pool_fate() {
-            BackendConnectionOutcome::BackendDirty => {
+            BackendConnectionOutcome::Dirty => {
                 let ResponseConnectionReuse::QueuedBytes { len } =
                     crate::session::response_transfer::connection_reuse_after_response(&conn)
                 else {
@@ -1630,7 +1630,7 @@ impl ClientSession {
                 );
                 conn.fail_client();
             }
-            BackendConnectionOutcome::BackendHealthy => {
+            BackendConnectionOutcome::Healthy => {
                 if let Some(slot) = backend_connection
                     && slot.is_none()
                     && !conn.is_borrowed_stateful()
@@ -1666,7 +1666,7 @@ impl ClientSession {
                     conn.complete_success();
                 }
             }
-            BackendConnectionOutcome::BackendFailed => {
+            BackendConnectionOutcome::Failed => {
                 warn!(
                     client = %self.client_addr,
                     backend = backend_id.as_index(),
@@ -4368,7 +4368,7 @@ mod tests {
         );
         assert!(matches!(session_err, SessionError::ClientDisconnect(_)));
 
-        // SingleInFlight + BackendHealthy must return the clean socket back to its stateful owner.
+        // SingleInFlight + Healthy must return the clean socket back to its stateful owner.
         stateful_session
             .reclaim()
             .await

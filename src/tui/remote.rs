@@ -528,7 +528,7 @@ mod tests {
     use crate::tui::app::{ThroughputPoint, ViewMode};
     use crate::tui::dashboard::{BackendDisplay, BackendView, BufferPoolStats, DashboardMetrics};
     use crate::tui::{LogBuffer, TuiAppBuilder};
-    use crate::types::tui::{HistorySize, Throughput, Timestamp};
+    use crate::types::tui::{HistorySize, Throughput};
     use crate::types::{HostName, MaxConnections, Port, ServerName};
     use futures::{FutureExt, stream};
     use std::sync::Arc;
@@ -590,14 +590,12 @@ mod tests {
                 stateful_count: crate::metrics::StatefulSessions::ZERO,
                 traffic_share: None,
                 history: vec![ThroughputPoint::new_backend(
-                    Timestamp::now(),
                     Throughput::new(sample),
                     Throughput::new(sample + 1.0),
                     crate::types::tui::CommandsPerSecond::new(sample + 2.0),
                 )],
             }],
             client_history: vec![ThroughputPoint::new_client(
-                Timestamp::now(),
                 Throughput::new(sample),
                 Throughput::new(sample + 1.0),
             )],
@@ -996,7 +994,6 @@ mod tests {
             backend_views: Vec::new(),
             top_users: Vec::new(),
             client_history: vec![ThroughputPoint::new_client(
-                Timestamp::now(),
                 Throughput::new(1.0),
                 Throughput::new(2.0),
             )],

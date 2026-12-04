@@ -47,7 +47,6 @@ impl ThroughputPoint {
     /// Create a new backend throughput point
     #[must_use]
     pub const fn new_backend(
-        _timestamp: Timestamp,
         sent_per_sec: Throughput,
         received_per_sec: Throughput,
         commands_per_sec: CommandsPerSecond,
@@ -64,9 +63,7 @@ impl ThroughputPoint {
 
     /// Create a new backend throughput point from raw and smoothed estimates.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub const fn new_backend_estimate(
-        _timestamp: Timestamp,
         raw_sent_per_sec: Throughput,
         sent_per_sec: Throughput,
         raw_received_per_sec: Throughput,
@@ -86,11 +83,7 @@ impl ThroughputPoint {
 
     /// Create a new client throughput point
     #[must_use]
-    pub const fn new_client(
-        _timestamp: Timestamp,
-        sent_per_sec: Throughput,
-        received_per_sec: Throughput,
-    ) -> Self {
+    pub const fn new_client(sent_per_sec: Throughput, received_per_sec: Throughput) -> Self {
         Self {
             sent_per_sec,
             received_per_sec,
@@ -104,7 +97,6 @@ impl ThroughputPoint {
     /// Create a new client throughput point from raw and smoothed estimates.
     #[must_use]
     pub const fn new_client_estimate(
-        _timestamp: Timestamp,
         raw_sent_per_sec: Throughput,
         sent_per_sec: Throughput,
         raw_received_per_sec: Throughput,
@@ -479,7 +471,6 @@ impl TuiApp {
             Self::command_estimate(&mut estimators.commands, stats.total_commands.get(), now);
 
         ThroughputPoint::new_backend_estimate(
-            now,
             raw_sent,
             sent,
             raw_received,
@@ -596,7 +587,6 @@ impl TuiApp {
             );
 
             let client_point = ThroughputPoint::new_client_estimate(
-                now,
                 raw_client_sent_rate,
                 client_sent_rate,
                 raw_client_recv_rate,
@@ -806,17 +796,21 @@ impl TuiApp {
     ) -> DashboardState {
         let buffer_pool = (!self.buffer_pools.is_empty())
             .then(|| Self::snapshot_buffer_pools(&self.buffer_pools));
-        DashboardState::new(
-            self.snapshot_metrics(),
-            self.snapshot_backend_views(history_limit),
-            self.snapshot_top_users(),
-            Self::snapshot_history_points(self.client_history.points(), history_limit),
-            self.system_stats.clone(),
-            self.view_mode,
-            self.show_details,
-            self.snapshot_log_lines(log_limit),
+        DashboardState {
+            metrics: self.snapshot_metrics(),
+            backend_views: self.snapshot_backend_views(history_limit),
+            top_users: self.snapshot_top_users(),
+            client_history: Self::snapshot_history_points(
+                self.client_history.points(),
+                history_limit,
+            ),
+            system_stats: self.system_stats.clone(),
+            view_mode: self.view_mode,
+            show_details: self.show_details,
+            log_lines: self.snapshot_log_lines(log_limit),
             buffer_pool,
-        )
+        }
+        .normalized()
     }
 
     /// Build a serializable attached-dashboard snapshot with only remote-render fields.
@@ -827,14 +821,15 @@ impl TuiApp {
         history_limit: Option<usize>,
         top_user_limit: Option<usize>,
     ) -> RemoteDashboardState {
-        RemoteDashboardState::new(
-            self.snapshot_metrics(),
-            self.snapshot_remote_backend_views(history_limit),
-            self.snapshot_top_users_with_limit(top_user_limit),
-            self.client_history.latest().cloned(),
-            self.system_stats.clone(),
-            self.snapshot_log_lines(log_limit),
-        )
+        RemoteDashboardState {
+            metrics: self.snapshot_metrics(),
+            backend_views: self.snapshot_remote_backend_views(history_limit),
+            top_users: self.snapshot_top_users_with_limit(top_user_limit),
+            latest_client_throughput: self.client_history.latest().cloned(),
+            system_stats: self.system_stats.clone(),
+            log_lines: self.snapshot_log_lines(log_limit),
+        }
+        .normalized()
     }
 
     fn snapshot_log_lines(&self, log_limit: Option<usize>) -> Vec<String> {
@@ -1274,7 +1269,6 @@ mod tests {
     #[test]
     fn test_throughput_point_accessors() {
         let point = ThroughputPoint::new_backend(
-            Timestamp::now(),
             Throughput::new(1000.0),
             Throughput::new(2000.0),
             CommandsPerSecond::new(50.0),
@@ -1284,11 +1278,8 @@ mod tests {
         assert_f64_eq(point.received_per_sec().get(), 2000.0);
         assert_f64_eq(point.commands_per_sec().unwrap().get(), 50.0);
 
-        let client_point = ThroughputPoint::new_client(
-            Timestamp::now(),
-            Throughput::new(500.0),
-            Throughput::new(1500.0),
-        );
+        let client_point =
+            ThroughputPoint::new_client(Throughput::new(500.0), Throughput::new(1500.0));
 
         assert_f64_eq(client_point.sent_per_sec().get(), 500.0);
         assert_f64_eq(client_point.received_per_sec().get(), 1500.0);
@@ -1301,21 +1292,13 @@ mod tests {
 
         assert!(history.latest().is_none());
 
-        let point1 = ThroughputPoint::new_client(
-            Timestamp::now(),
-            Throughput::new(100.0),
-            Throughput::new(200.0),
-        );
+        let point1 = ThroughputPoint::new_client(Throughput::new(100.0), Throughput::new(200.0));
         history.push(point1);
 
         assert!(history.latest().is_some());
         assert_f64_eq(history.latest().unwrap().sent_per_sec().get(), 100.0);
 
-        let point2 = ThroughputPoint::new_client(
-            Timestamp::now(),
-            Throughput::new(300.0),
-            Throughput::new(400.0),
-        );
+        let point2 = ThroughputPoint::new_client(Throughput::new(300.0), Throughput::new(400.0));
         history.push(point2);
 
         // Latest should be point2
@@ -1461,13 +1444,9 @@ mod tests {
             .with_buffer_pool(buffer_pool)
             .build();
 
-        let client_point = ThroughputPoint::new_client(
-            Timestamp::now(),
-            Throughput::new(10.0),
-            Throughput::new(20.0),
-        );
+        let client_point =
+            ThroughputPoint::new_client(Throughput::new(10.0), Throughput::new(20.0));
         let backend_point = ThroughputPoint::new_backend(
-            Timestamp::now(),
             Throughput::new(30.0),
             Throughput::new(40.0),
             CommandsPerSecond::new(5.0),
@@ -2086,7 +2065,6 @@ mod tests {
     #[test]
     fn test_throughput_point_preserves_raw_and_smoothed_rates_for_dashboard_serde() {
         let point = ThroughputPoint::new_backend_estimate(
-            Timestamp::now(),
             Throughput::new(10_000.0),
             Throughput::new(2_500.0),
             Throughput::new(20_000.0),

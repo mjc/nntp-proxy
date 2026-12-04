@@ -53,12 +53,11 @@ impl ResponseTransferError {
 }
 
 /// Fate of a backend connection after a response transfer.
-#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackendConnectionOutcome {
-    BackendHealthy,
-    BackendDirty,
-    BackendFailed,
+    Healthy,
+    Dirty,
+    Failed,
 }
 
 impl ResponseTransferError {
@@ -116,19 +115,19 @@ impl ResponseTransferError {
         reuse: ResponseConnectionReuse,
     ) -> BackendConnectionOutcome {
         if let Self::ClientWriteUnpreserved(_) | Self::DeliveredPrefix(_) = self {
-            return BackendConnectionOutcome::BackendFailed;
+            return BackendConnectionOutcome::Failed;
         }
         match reuse {
-            ResponseConnectionReuse::Incomplete => BackendConnectionOutcome::BackendFailed,
-            ResponseConnectionReuse::QueuedBytes { .. } => BackendConnectionOutcome::BackendDirty,
+            ResponseConnectionReuse::Incomplete => BackendConnectionOutcome::Failed,
+            ResponseConnectionReuse::QueuedBytes { .. } => BackendConnectionOutcome::Dirty,
             ResponseConnectionReuse::Reusable => match self {
                 Self::ClientDisconnect(_) | Self::ClientWrite(_) => {
-                    BackendConnectionOutcome::BackendHealthy
+                    BackendConnectionOutcome::Healthy
                 }
                 Self::ClientWriteUnpreserved(_)
                 | Self::DeliveredPrefix(_)
                 | Self::BackendEof { .. }
-                | Self::Io(_) => BackendConnectionOutcome::BackendFailed,
+                | Self::Io(_) => BackendConnectionOutcome::Failed,
             },
         }
     }
@@ -187,9 +186,9 @@ impl ResponseConnectionReuse {
     /// Derive the backend connection fate from a successful transfer.
     pub(super) const fn pool_fate(self) -> BackendConnectionOutcome {
         match self {
-            Self::Incomplete => BackendConnectionOutcome::BackendFailed,
-            Self::Reusable => BackendConnectionOutcome::BackendHealthy,
-            Self::QueuedBytes { .. } => BackendConnectionOutcome::BackendDirty,
+            Self::Incomplete => BackendConnectionOutcome::Failed,
+            Self::Reusable => BackendConnectionOutcome::Healthy,
+            Self::QueuedBytes { .. } => BackendConnectionOutcome::Dirty,
         }
     }
 }
@@ -232,59 +231,59 @@ mod tests {
 
         assert_eq!(
             disconnect.pool_fate(ResponseConnectionReuse::Reusable),
-            BackendConnectionOutcome::BackendHealthy
+            BackendConnectionOutcome::Healthy
         );
         assert_eq!(
             disconnect.pool_fate(ResponseConnectionReuse::Incomplete),
-            BackendConnectionOutcome::BackendFailed
+            BackendConnectionOutcome::Failed
         );
         assert_eq!(
             disconnect.pool_fate(ResponseConnectionReuse::QueuedBytes { len: 1 }),
-            BackendConnectionOutcome::BackendDirty
+            BackendConnectionOutcome::Dirty
         );
         assert_eq!(
             client_write.pool_fate(ResponseConnectionReuse::Reusable),
-            BackendConnectionOutcome::BackendHealthy
+            BackendConnectionOutcome::Healthy
         );
         assert_eq!(
             client_write.pool_fate(ResponseConnectionReuse::Incomplete),
-            BackendConnectionOutcome::BackendFailed
+            BackendConnectionOutcome::Failed
         );
         assert_eq!(
             client_write.pool_fate(ResponseConnectionReuse::QueuedBytes { len: 1 }),
-            BackendConnectionOutcome::BackendDirty
+            BackendConnectionOutcome::Dirty
         );
         let unpreserved = ResponseTransferError::ClientWriteUnpreserved(std::io::Error::from(
             std::io::ErrorKind::TimedOut,
         ));
         assert_eq!(
             unpreserved.pool_fate(ResponseConnectionReuse::Reusable),
-            BackendConnectionOutcome::BackendFailed
+            BackendConnectionOutcome::Failed
         );
         assert_eq!(
             eof.pool_fate(ResponseConnectionReuse::Reusable),
-            BackendConnectionOutcome::BackendFailed
+            BackendConnectionOutcome::Failed
         );
         let delivered = eof.after_client_delivery();
         assert_eq!(
             delivered.pool_fate(ResponseConnectionReuse::Reusable),
-            BackendConnectionOutcome::BackendFailed
+            BackendConnectionOutcome::Failed
         );
         assert_eq!(
             io.pool_fate(ResponseConnectionReuse::Reusable),
-            BackendConnectionOutcome::BackendFailed
+            BackendConnectionOutcome::Failed
         );
         assert_eq!(
             ResponseConnectionReuse::Reusable.pool_fate(),
-            BackendConnectionOutcome::BackendHealthy
+            BackendConnectionOutcome::Healthy
         );
         assert_eq!(
             ResponseConnectionReuse::Incomplete.pool_fate(),
-            BackendConnectionOutcome::BackendFailed
+            BackendConnectionOutcome::Failed
         );
         assert_eq!(
             ResponseConnectionReuse::QueuedBytes { len: 12 }.pool_fate(),
-            BackendConnectionOutcome::BackendDirty
+            BackendConnectionOutcome::Dirty
         );
     }
 

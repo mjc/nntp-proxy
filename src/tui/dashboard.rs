@@ -117,34 +117,6 @@ pub struct DashboardUserStats {
 }
 
 impl DashboardUserStats {
-    #[allow(clippy::too_many_arguments)]
-    #[must_use]
-    pub fn new(
-        username: String,
-        active_connections: UserActiveConnections,
-        total_connections: TotalConnections,
-        bytes_sent: BytesSent,
-        bytes_received: BytesReceived,
-        bytes_sent_per_sec: BytesPerSecondRate,
-        bytes_received_per_sec: BytesPerSecondRate,
-        total_commands: CommandCount,
-        errors: ErrorCount,
-    ) -> Self {
-        let active_connections = cap_user_active_connections(active_connections, total_connections);
-
-        Self {
-            username,
-            active_connections,
-            total_connections,
-            bytes_sent,
-            bytes_received,
-            bytes_sent_per_sec,
-            bytes_received_per_sec,
-            total_commands,
-            errors,
-        }
-    }
-
     #[must_use]
     pub fn from_user_stats(user: &UserStats) -> Self {
         Self::from(user)
@@ -155,17 +127,20 @@ impl DashboardUserStats {
         user: &UserStats,
         active_connections: UserActiveConnections,
     ) -> Self {
-        Self::new(
-            user.username.clone(),
-            active_connections,
-            user.total_connections,
-            user.bytes_sent,
-            user.bytes_received,
-            user.bytes_sent_per_sec,
-            user.bytes_received_per_sec,
-            user.total_commands,
-            user.errors,
-        )
+        Self {
+            username: user.username.clone(),
+            active_connections: cap_user_active_connections(
+                active_connections,
+                user.total_connections,
+            ),
+            total_connections: user.total_connections,
+            bytes_sent: user.bytes_sent,
+            bytes_received: user.bytes_received,
+            bytes_sent_per_sec: user.bytes_sent_per_sec,
+            bytes_received_per_sec: user.bytes_received_per_sec,
+            total_commands: user.total_commands,
+            errors: user.errors,
+        }
     }
 
     #[must_use]
@@ -295,53 +270,24 @@ pub struct DashboardMetrics {
 }
 
 impl DashboardMetrics {
-    #[allow(clippy::too_many_arguments)]
+    /// Enforce monotonic counter and percentage bounds across snapshot fields.
     #[must_use]
-    pub fn new(
-        total_connections: TotalConnections,
-        active_connections: ActiveConnections,
-        stateful_sessions: StatefulSessions,
-        client_to_backend_bytes: ClientToBackendBytes,
-        backend_to_client_bytes: BackendToClientBytes,
-        uptime: Duration,
-        cache_entries: CacheEntries,
-        cache_size_bytes: u64,
-        cache_hit_rate: f64,
-        disk_cache: Option<DiskCacheStats>,
-        pipeline_batches: PipelineBatches,
-        pipeline_commands: PipelineCommands,
-        pipeline_requests_queued: PipelineRequestsQueued,
-        pipeline_requests_completed: PipelineRequestsCompleted,
-    ) -> Self {
-        let active_connections = cap_active_connections(active_connections, total_connections);
-        let stateful_sessions = cap_stateful_sessions(stateful_sessions, active_connections);
-        let pipeline_requests_completed =
-            cap_completed_requests_to_queued(pipeline_requests_completed, pipeline_requests_queued);
-        let pipeline_batches =
-            cap_pipeline_batches_to_commands(pipeline_batches, pipeline_commands);
-        let cache_hit_rate = clamp_percent(cache_hit_rate);
-        let disk_cache = disk_cache.map(|mut stats| {
+    pub fn normalized(mut self) -> Self {
+        self.active_connections =
+            cap_active_connections(self.active_connections, self.total_connections);
+        self.stateful_sessions =
+            cap_stateful_sessions(self.stateful_sessions, self.active_connections);
+        self.pipeline_requests_completed = cap_completed_requests_to_queued(
+            self.pipeline_requests_completed,
+            self.pipeline_requests_queued,
+        );
+        self.pipeline_batches =
+            cap_pipeline_batches_to_commands(self.pipeline_batches, self.pipeline_commands);
+        self.cache_hit_rate = clamp_percent(self.cache_hit_rate);
+        if let Some(stats) = &mut self.disk_cache {
             stats.disk_hit_rate = clamp_percent(stats.disk_hit_rate);
-            stats
-        });
-
-        Self {
-            total_connections,
-            active_connections,
-            stateful_sessions,
-            client_to_backend_bytes,
-            backend_to_client_bytes,
-            uptime,
-            cache_entries,
-            cache_size_bytes,
-            cache_hit_rate,
-            disk_cache,
-            pipeline_batches,
-            pipeline_commands,
-            pipeline_requests_queued,
-            pipeline_requests_completed,
-            in_flight_requests: PendingRequests::ZERO,
         }
+        self
     }
 
     #[must_use]
@@ -376,22 +322,24 @@ impl DashboardMetrics {
 
 impl From<&MetricsSnapshot> for DashboardMetrics {
     fn from(snapshot: &MetricsSnapshot) -> Self {
-        Self::new(
-            snapshot.total_connections,
-            snapshot.active_connections,
-            snapshot.stateful_sessions,
-            snapshot.client_to_backend_bytes,
-            snapshot.backend_to_client_bytes,
-            snapshot.uptime,
-            snapshot.cache_entries,
-            snapshot.cache_size_bytes,
-            snapshot.cache_hit_rate,
-            snapshot.disk_cache,
-            snapshot.pipeline_batches,
-            snapshot.pipeline_commands,
-            snapshot.pipeline_requests_queued,
-            snapshot.pipeline_requests_completed,
-        )
+        Self {
+            total_connections: snapshot.total_connections,
+            active_connections: snapshot.active_connections,
+            stateful_sessions: snapshot.stateful_sessions,
+            client_to_backend_bytes: snapshot.client_to_backend_bytes,
+            backend_to_client_bytes: snapshot.backend_to_client_bytes,
+            uptime: snapshot.uptime,
+            cache_entries: snapshot.cache_entries,
+            cache_size_bytes: snapshot.cache_size_bytes,
+            cache_hit_rate: snapshot.cache_hit_rate,
+            disk_cache: snapshot.disk_cache,
+            pipeline_batches: snapshot.pipeline_batches,
+            pipeline_commands: snapshot.pipeline_commands,
+            pipeline_requests_queued: snapshot.pipeline_requests_queued,
+            pipeline_requests_completed: snapshot.pipeline_requests_completed,
+            in_flight_requests: PendingRequests::ZERO,
+        }
+        .normalized()
     }
 }
 
@@ -421,33 +369,12 @@ pub struct RemoteDashboardState {
 }
 
 impl DashboardState {
-    #[allow(clippy::too_many_arguments)]
+    /// Normalize backend error counters and cap user active counts to the global budget.
     #[must_use]
-    pub fn new(
-        metrics: DashboardMetrics,
-        mut backend_views: Vec<BackendView>,
-        mut top_users: Vec<DashboardUserStats>,
-        client_history: Vec<ThroughputPoint>,
-        system_stats: SystemStats,
-        view_mode: ViewMode,
-        show_details: bool,
-        log_lines: Vec<String>,
-        buffer_pool: Option<BufferPoolStats>,
-    ) -> Self {
-        normalize_backend_views(&mut backend_views);
-        normalize_user_active_counts(&mut top_users, metrics.active_connections);
-
-        Self {
-            metrics,
-            backend_views,
-            top_users,
-            client_history,
-            system_stats,
-            view_mode,
-            show_details,
-            log_lines,
-            buffer_pool,
-        }
+    pub fn normalized(mut self) -> Self {
+        normalize_backend_views(&mut self.backend_views);
+        normalize_user_active_counts(&mut self.top_users, self.metrics.active_connections);
+        self
     }
 
     #[must_use]
@@ -503,27 +430,12 @@ impl DashboardState {
 }
 
 impl RemoteDashboardState {
-    #[allow(clippy::too_many_arguments)]
+    /// Normalize backend error counters and cap user active counts to the global budget.
     #[must_use]
-    pub fn new(
-        metrics: DashboardMetrics,
-        mut backend_views: Vec<RemoteBackendView>,
-        mut top_users: Vec<DashboardUserStats>,
-        latest_client_throughput: Option<ThroughputPoint>,
-        system_stats: SystemStats,
-        log_lines: Vec<String>,
-    ) -> Self {
-        normalize_backend_views(&mut backend_views);
-        normalize_user_active_counts(&mut top_users, metrics.active_connections);
-
-        Self {
-            metrics,
-            backend_views,
-            top_users,
-            latest_client_throughput,
-            system_stats,
-            log_lines,
-        }
+    pub fn normalized(mut self) -> Self {
+        normalize_backend_views(&mut self.backend_views);
+        normalize_user_active_counts(&mut self.top_users, self.metrics.active_connections);
+        self
     }
 
     #[must_use]
@@ -572,18 +484,19 @@ impl From<BackendView> for RemoteBackendView {
 
 impl From<DashboardState> for RemoteDashboardState {
     fn from(state: DashboardState) -> Self {
-        Self::new(
-            state.metrics,
-            state
+        Self {
+            metrics: state.metrics,
+            backend_views: state
                 .backend_views
                 .into_iter()
                 .map(RemoteBackendView::from)
                 .collect(),
-            state.top_users,
-            state.client_history.last().cloned(),
-            state.system_stats,
-            state.log_lines,
-        )
+            top_users: state.top_users,
+            latest_client_throughput: state.client_history.last().cloned(),
+            system_stats: state.system_stats,
+            log_lines: state.log_lines,
+        }
+        .normalized()
     }
 }
 
@@ -610,7 +523,7 @@ mod tests {
     use crate::metrics::{BackendHealthStatus, BackendStats, UserActiveConnections};
     use crate::tui::app::{ThroughputPoint, ViewMode};
     use crate::types::Port;
-    use crate::types::tui::{Throughput, Timestamp};
+    use crate::types::tui::Throughput;
 
     fn sample_backend_view() -> BackendView {
         BackendView {
@@ -628,7 +541,6 @@ mod tests {
             stateful_count: StatefulSessions::new(3),
             traffic_share: Some(42.0),
             history: vec![ThroughputPoint::new_backend(
-                Timestamp::now(),
                 Throughput::new(1.0),
                 Throughput::new(2.0),
                 crate::types::tui::CommandsPerSecond::new(3.0),
@@ -660,21 +572,14 @@ mod tests {
 
     #[test]
     fn remote_dashboard_state_keeps_latest_client_point_and_drops_local_only_fields() {
-        let latest_client = ThroughputPoint::new_client(
-            Timestamp::now(),
-            Throughput::new(10.0),
-            Throughput::new(20.0),
-        );
+        let latest_client =
+            ThroughputPoint::new_client(Throughput::new(10.0), Throughput::new(20.0));
         let state = DashboardState {
             metrics: DashboardMetrics::default(),
             backend_views: vec![sample_backend_view()],
             top_users: Vec::new(),
             client_history: vec![
-                ThroughputPoint::new_client(
-                    Timestamp::now(),
-                    Throughput::new(1.0),
-                    Throughput::new(2.0),
-                ),
+                ThroughputPoint::new_client(Throughput::new(1.0), Throughput::new(2.0)),
                 latest_client.clone(),
             ],
             system_stats: SystemStats::default(),
