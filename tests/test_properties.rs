@@ -951,42 +951,17 @@ proptest! {
 async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_modes() {
     use nntp_proxy::NntpProxy;
     use nntp_proxy::config::{ClientAuth, Config, RoutingMode, Server, UserCredentials};
+    use nntp_proxy::protocol::{RequestKind, StatusCode};
+    use nntp_proxy::session::TestResponseReader;
     use nntp_proxy::types::Port;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
-    async fn read_multiline(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Vec<String> {
-        let mut lines = Vec::new();
-        loop {
-            let mut line = String::new();
-            let n = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                reader.read_line(&mut line),
-            )
-            .await
-            .expect("timed out reading multiline")
-            .expect("read error");
-            assert!(n > 0, "unexpected EOF while reading multiline");
-            let done = line == ".\r\n";
-            lines.push(line);
-            if done {
-                break;
-            }
-        }
-        lines
-    }
-
-    async fn read_line(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> String {
-        let mut line = String::new();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("timed out reading line")
-        .expect("read error");
-        assert!(n > 0, "unexpected EOF while reading line");
-        line
+    fn assert_status(reply: &str, expected: u16, context: &str) {
+        let code = StatusCode::parse(reply.as_bytes())
+            .unwrap_or_else(|| panic!("invalid status line in {context}: {reply:?}"))
+            .as_u16();
+        assert_eq!(code, expected, "{context}: got {reply:?}");
     }
 
     for mode in [
@@ -1081,30 +1056,44 @@ async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_mod
         });
 
         let client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
-        let (cr, mut cw) = client.into_split();
-        let mut reader = BufReader::new(cr);
-        let greeting = read_line(&mut reader).await;
-        assert!(greeting.starts_with("200") || greeting.starts_with("201"));
+        let (mut cr, mut cw) = client.into_split();
+        let mut reader = TestResponseReader::new();
+        let greeting = reader
+            .read_response(&mut cr, RequestKind::Date)
+            .await
+            .unwrap();
+        let greeting_code = StatusCode::parse(greeting.as_bytes()).unwrap().as_u16();
+        assert!(
+            matches!(greeting_code, 200 | 201),
+            "unexpected greeting: {greeting:?}"
+        );
 
         // AUTHINFO USER with no username returns 501 and keeps session alive and unauthenticated.
         cw.write_all(b"AUTHINFO\tUSER  \r\n").await.unwrap();
-        let err_501 = read_line(&mut reader).await;
-        assert!(
-            err_501.starts_with("501 "),
-            "expected 501, got {err_501:?} in {mode:?}"
+        let err_501 = reader
+            .read_response(&mut cr, RequestKind::AuthInfo)
+            .await
+            .unwrap();
+        assert_status(
+            &err_501,
+            501,
+            &format!("missing AUTHINFO USER arg in {mode:?}"),
         );
 
         // Auth state was not mutated: commands still require auth.
         cw.write_all(b"LIST\r\n").await.unwrap();
-        let err_480 = read_line(&mut reader).await;
-        assert!(
-            err_480.starts_with("480 "),
-            "expected 480, got {err_480:?} in {mode:?}"
-        );
+        let err_480 = reader
+            .read_response(&mut cr, RequestKind::List)
+            .await
+            .unwrap();
+        assert_status(&err_480, 480, &format!("unauthenticated LIST in {mode:?}"));
 
         // Capabilities before auth includes AUTHINFO USER PASS, excludes unsupported transport/posting.
         cw.write_all(b"CAPABILITIES\r\n").await.unwrap();
-        let caps_before = read_multiline(&mut reader).await.concat();
+        let caps_before = reader
+            .read_response(&mut cr, RequestKind::Capabilities)
+            .await
+            .unwrap();
         assert!(caps_before.contains("AUTHINFO USER PASS\r\n"));
         assert!(!caps_before.contains("COMPRESS"));
         assert!(!caps_before.contains("STARTTLS"));
@@ -1113,52 +1102,91 @@ async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_mod
 
         // Complete valid authentication on the same session.
         cw.write_all(b"AUTHINFO USER alice\r\n").await.unwrap();
-        assert!(read_line(&mut reader).await.starts_with("381 "));
+        let auth_381 = reader
+            .read_response(&mut cr, RequestKind::AuthInfo)
+            .await
+            .unwrap();
+        assert_status(&auth_381, 381, "AUTHINFO USER alice");
         cw.write_all(b"AUTHINFO PASS wonderland\r\n").await.unwrap();
-        assert!(read_line(&mut reader).await.starts_with("281 "));
+        let auth_281 = reader
+            .read_response(&mut cr, RequestKind::AuthInfo)
+            .await
+            .unwrap();
+        assert_status(&auth_281, 281, "AUTHINFO PASS wonderland");
 
         // Capabilities after auth omits AUTHINFO.
         cw.write_all(b"CAPABILITIES\r\n").await.unwrap();
-        let caps_after = read_multiline(&mut reader).await.concat();
+        let caps_after = reader
+            .read_response(&mut cr, RequestKind::Capabilities)
+            .await
+            .unwrap();
         assert!(!caps_after.contains("AUTHINFO"));
 
         // XFEATURE COMPRESS GZIP [TERMINATOR] is rejected with 503 in every mode.
         cw.write_all(b"XFEATURE\tCOMPRESS  GZIP TERMINATOR\r\n")
             .await
             .unwrap();
-        let xfeature_reply = read_line(&mut reader).await;
-        assert!(
-            xfeature_reply.starts_with("503 "),
-            "expected 503 for XFEATURE COMPRESS GZIP in {mode:?}, got {xfeature_reply:?}"
+        let xfeature_reply = reader
+            .read_response(&mut cr, RequestKind::Unknown)
+            .await
+            .unwrap();
+        assert_status(
+            &xfeature_reply,
+            503,
+            &format!("XFEATURE COMPRESS GZIP in {mode:?}"),
         );
 
         // Advertised OVER/HDR/READER extensions match mode acceptance in Hybrid and Stateful.
         match mode {
             RoutingMode::PerCommand => {
                 cw.write_all(b"OVER 1-2\r\n").await.unwrap();
-                assert!(read_line(&mut reader).await.starts_with("503 "));
+                let over_503 = reader
+                    .read_response(&mut cr, RequestKind::Over)
+                    .await
+                    .unwrap();
+                assert_status(&over_503, 503, "PerCommand OVER");
                 cw.write_all(b"HDR Subject 1-2\r\n").await.unwrap();
-                assert!(read_line(&mut reader).await.starts_with("503 "));
+                let hdr_503 = reader
+                    .read_response(&mut cr, RequestKind::Hdr)
+                    .await
+                    .unwrap();
+                assert_status(&hdr_503, 503, "PerCommand HDR");
             }
             RoutingMode::Hybrid | RoutingMode::Stateful => {
                 assert!(caps_after.contains("READER\r\n"));
                 assert!(caps_after.contains("OVER\r\n"));
                 assert!(caps_after.contains("HDR\r\n"));
                 cw.write_all(b"GROUP alt.test\r\n").await.unwrap();
-                assert!(read_line(&mut reader).await.starts_with("211 "));
+                let group_211 = reader
+                    .read_response(&mut cr, RequestKind::Group)
+                    .await
+                    .unwrap();
+                assert_status(&group_211, 211, "GROUP alt.test");
                 cw.write_all(b"OVER\r\n").await.unwrap();
-                assert!(read_multiline(&mut reader).await[0].starts_with("224 "));
+                let over_224 = reader
+                    .read_response(&mut cr, RequestKind::Over)
+                    .await
+                    .unwrap();
+                assert_status(&over_224, 224, "OVER");
                 cw.write_all(b"HDR Subject 1-2\r\n").await.unwrap();
-                assert!(read_multiline(&mut reader).await[0].starts_with("225 "));
+                let hdr_225 = reader
+                    .read_response(&mut cr, RequestKind::Hdr)
+                    .await
+                    .unwrap();
+                assert_status(&hdr_225, 225, "HDR");
             }
         }
 
         cw.write_all(b"QUIT\r\n").await.unwrap();
-        assert!(read_line(&mut reader).await.starts_with("205 "));
+        let quit_205 = reader
+            .read_response(&mut cr, RequestKind::Quit)
+            .await
+            .unwrap();
+        assert_status(&quit_205, 205, "QUIT");
         let mut eof = [0u8; 1];
-        assert_eq!(reader.read(&mut eof).await.unwrap(), 0);
+        assert_eq!(cr.read(&mut eof).await.unwrap(), 0);
         drop(cw);
-        drop(reader);
+        drop(cr);
         proxy_task.await.unwrap();
         backend_task.abort();
     }

@@ -4641,12 +4641,16 @@ mod tests {
                         .await
                 });
 
-                client_end.write_all(&client_wire).await.unwrap();
-                client_end.flush().await.unwrap();
                 let mut got_client = vec![0u8; expected_client_read.len()];
-                tokio::io::AsyncReadExt::read_exact(&mut client_end, &mut got_client)
-                    .await
-                    .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    client_end.write_all(&client_wire).await.unwrap();
+                    client_end.flush().await.unwrap();
+                    tokio::io::AsyncReadExt::read_exact(&mut client_end, &mut got_client)
+                        .await
+                        .unwrap();
+                })
+                .await
+                .expect("client exchange timed out");
                 assert_eq!(got_client, expected_client_read);
                 drop(client_end);
 

@@ -24,7 +24,7 @@ struct CredentialsOverlay {
 
 #[derive(serde::Deserialize)]
 struct ServerCredentialsOverlay {
-    name: crate::types::ServerName,
+    name: String,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
@@ -73,22 +73,28 @@ fn apply_credentials_overlay(config: &mut Config, overlay_path: &str) -> Result<
 
     let mut seen_servers = std::collections::HashSet::with_capacity(overlay.servers.len());
     for server_overlay in overlay.servers {
-        if !seen_servers.insert(server_overlay.name.clone()) {
+        let server_name =
+            crate::types::ServerName::try_new(server_overlay.name).map_err(|err| {
+                anyhow::anyhow!(
+                    "Invalid server name in credentials overlay '{overlay_path}': {err}"
+                )
+            })?;
+        if !seen_servers.insert(server_name.clone()) {
             anyhow::bail!(
                 "Credentials overlay '{}' contains duplicate server name '{}'",
                 overlay_path,
-                server_overlay.name.as_str()
+                server_name.as_str()
             );
         }
         let server = config
             .servers
             .iter_mut()
-            .find(|server| server.name == server_overlay.name)
+            .find(|server| server.name == server_name)
             .with_context(|| {
                 format!(
                     "Credentials overlay '{}' references unknown server '{}'",
                     overlay_path,
-                    server_overlay.name.as_str()
+                    server_name.as_str()
                 )
             })?;
 
@@ -360,12 +366,12 @@ pub fn parse_server_from_env<E: EnvProvider>(index: usize, env: &E) -> Result<Op
     let name = crate::types::ServerName::try_new(name_str.clone())
         .with_context(|| format!("Invalid server name in {name_key}: '{name_str}'"))?;
 
-    // Optional fields
+    // Optional fields (preserve password edge whitespace verbatim so exact backend secrets work)
     let username_key = format!("NNTP_SERVER_{index}_USERNAME");
     let username = env_non_empty(env, &username_key);
 
     let password_key = format!("NNTP_SERVER_{index}_PASSWORD");
-    let password = env_non_empty(env, &password_key);
+    let password = env.get(&password_key).filter(|value| !value.is_empty());
 
     let max_conn_key = format!("NNTP_SERVER_{index}_MAX_CONNECTIONS");
     let max_conn_raw = parse_env_value(env, &max_conn_key, defaults::max_connections().get())?;
@@ -446,7 +452,8 @@ pub fn parse_server_from_env<E: EnvProvider>(index: usize, env: &E) -> Result<Op
 /// Load servers using a custom environment provider (testable version)
 ///
 /// # Errors
-/// Returns an error if any indexed `NNTP_SERVER_<index>_*` environment entry is invalid.
+/// Returns an error if any indexed `NNTP_SERVER_<index>_*` entry in the
+/// contiguous prefix starting at index `0` is invalid.
 pub fn load_servers_from_env_provider<E: EnvProvider>(env: &E) -> Result<Option<Vec<Server>>> {
     let mut servers = Vec::new();
     for index in 0.. {
@@ -532,22 +539,12 @@ fn load_config_with_env_provider<E: EnvProvider>(config_path: &str, env: &E) -> 
         .with_context(|| format!("Failed to parse config file '{config_path}'"))?;
 
     let mut file_config = config.clone();
-    let migrated = migrate_legacy_config(&mut file_config, &raw_config);
-
-    if migrated {
-        tracing::info!(
-            "Migrating legacy configuration schema in '{}' to the new routing/cache/memory/client-auth layout",
-            config_path
-        );
-        config = file_config;
-        if let Err(error) = write_canonical_config(config_path, &config) {
-            tracing::warn!(
-                "Failed to write migrated config schema for '{}': {:#}. Continuing with migrated in-memory config.",
-                config_path,
-                error
-            );
-        }
-    }
+    let migrated_file_config = if migrate_legacy_config(&mut file_config, &raw_config) {
+        config = file_config.clone();
+        Some(file_config)
+    } else {
+        None
+    };
 
     // Check for environment variable server overrides after migration so
     // canonical file rewrites never discard container-provided backends.
@@ -561,8 +558,22 @@ fn load_config_with_env_provider<E: EnvProvider>(config_path: &str, env: &E) -> 
 
     apply_credentials_overlay_from_env(&mut config, env)?;
 
-    // Validate the loaded configuration
+    // Validate the loaded configuration before persisting any migrated schema.
     config.validate()?;
+
+    if let Some(migrated_config) = migrated_file_config {
+        tracing::info!(
+            "Migrating legacy configuration schema in '{}' to the new routing/cache/memory/client-auth layout",
+            config_path
+        );
+        if let Err(error) = write_canonical_config(config_path, &migrated_config) {
+            tracing::warn!(
+                "Failed to write migrated config schema for '{}': {:#}. Continuing with migrated in-memory config.",
+                config_path,
+                error
+            );
+        }
+    }
 
     Ok(config)
 }
@@ -1610,7 +1621,11 @@ backend_selection = "least-loaded"
                     load_config_from_env_provider(&env)
                 }));
                 prop_assert!(env_res.is_ok(), "duplicate env server names must not panic");
-                prop_assert!(env_res.unwrap().is_err(), "duplicate env server names must fail");
+                let env_err = env_res.unwrap().unwrap_err();
+                prop_assert!(
+                    env_err.to_string().contains("Duplicate backend server name"),
+                    "expected duplicate server name error, got: {env_err:#}"
+                );
 
                 // 2. TOML duplicate names
                 let mut cfg_file = NamedTempFile::new().unwrap();
@@ -1621,11 +1636,15 @@ backend_selection = "least-loaded"
                 )
                 .unwrap();
                 cfg_file.flush().unwrap();
-                let toml_res = load_config_with_env_provider(
+                let toml_err = load_config_with_env_provider(
                     cfg_file.path().to_str().unwrap(),
                     &MockEnv::new(),
+                )
+                .unwrap_err();
+                prop_assert!(
+                    toml_err.to_string().contains("Duplicate backend server name"),
+                    "expected duplicate server name error, got: {toml_err:#}"
                 );
-                prop_assert!(toml_res.is_err(), "duplicate TOML server names must fail");
 
                 // 3. Overlay duplicate server entries
                 let mut base_file = NamedTempFile::new().unwrap();
@@ -1645,11 +1664,15 @@ backend_selection = "least-loaded"
                 overlay_file.flush().unwrap();
                 let mut overlay_env = MockEnv::new();
                 overlay_env.set(CREDENTIALS_FILE_ENV, overlay_file.path().to_str().unwrap());
-                let overlay_res = load_config_with_env_provider(
+                let overlay_err = load_config_with_env_provider(
                     base_file.path().to_str().unwrap(),
                     &overlay_env,
+                )
+                .unwrap_err();
+                prop_assert!(
+                    overlay_err.to_string().contains("duplicate server name"),
+                    "expected duplicate overlay server name error, got: {overlay_err:#}"
                 );
-                prop_assert!(overlay_res.is_err(), "duplicate overlay server names must fail");
             }
 
             #[test]
@@ -1663,7 +1686,7 @@ backend_selection = "least-loaded"
 
                 let overlay = CredentialsOverlay {
                     servers: vec![ServerCredentialsOverlay {
-                        name: crate::types::ServerName::try_new("primary").unwrap(),
+                        name: "primary".to_string(),
                         username: Some(username.clone()),
                         password: Some(password.clone()),
                     }],
@@ -1687,6 +1710,32 @@ backend_selection = "least-loaded"
                         "CredentialsOverlay leaked password: {rendered}"
                     );
                 }
+
+                // Inline overlay with an invalid empty server name and same-line secret must
+                // fail ServerName validation without surfacing the TOML line / password.
+                let mut base_file = NamedTempFile::new().unwrap();
+                writeln!(
+                    base_file,
+                    "[[servers]]\nhost = \"a.example.com\"\nport = 119\nname = \"primary\""
+                )
+                .unwrap();
+                base_file.flush().unwrap();
+                let mut overlay_file = NamedTempFile::new().unwrap();
+                writeln!(
+                    overlay_file,
+                    "servers = [{{ name = \"   \", username = \"{username}\", password = \"{password}\" }}]"
+                )
+                .unwrap();
+                overlay_file.flush().unwrap();
+                let mut env = MockEnv::new();
+                env.set(CREDENTIALS_FILE_ENV, overlay_file.path().to_str().unwrap());
+                let err = load_config_with_env_provider(base_file.path().to_str().unwrap(), &env)
+                    .unwrap_err();
+                let rendered_err = format!("{err:#}");
+                prop_assert!(
+                    !rendered_err.contains(&password),
+                    "invalid overlay server name leaked inline password: {rendered_err}"
+                );
             }
         }
     }
