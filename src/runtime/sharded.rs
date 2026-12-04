@@ -670,13 +670,31 @@ pub async fn spawn_sharded_workers(cfg: ShardedWorkersConfig) -> Result<ShardedW
 pub async fn run_sharded_accept_loop(cfg: ShardedAcceptConfig) -> Result<()> {
     let ShardedAcceptConfig {
         listener,
-        mut dispatcher,
+        dispatcher,
         shutdown_tx,
-        mut shutdown_rx,
-        mut worker_done_rx,
+        shutdown_rx,
+        worker_done_rx,
         worker_count,
     } = cfg;
+    run_sharded_accept_loop_with(
+        listener,
+        dispatcher,
+        shutdown_tx,
+        shutdown_rx,
+        worker_done_rx,
+        worker_count,
+    )
+    .await
+}
 
+async fn run_sharded_accept_loop_with<L: crate::runtime::TcpAcceptSource>(
+    listener: L,
+    mut dispatcher: ShardedDispatcher,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut worker_done_rx: mpsc::Receiver<(usize, Result<()>)>,
+    worker_count: usize,
+) -> Result<()> {
     let mut first_error: Option<anyhow::Error> = None;
     let mut completed_workers = 0usize;
     let mut accept_monitor = crate::network::AcceptErrorMonitor::default();
@@ -720,7 +738,7 @@ pub async fn run_sharded_accept_loop(cfg: ShardedAcceptConfig) -> Result<()> {
                 accept_backoff = None;
             }
 
-            accept_res = listener.accept(), if accept_backoff.is_none() => {
+            accept_res = crate::runtime::TcpAcceptSource::accept(&listener), if accept_backoff.is_none() => {
                 match accept_res {
                     Ok((stream, addr)) => {
                         if let Err(err) = dispatcher.dispatch_tokio(stream, addr) {
@@ -1143,5 +1161,99 @@ mod tests {
         let rt = build_sharded_control_runtime(4).unwrap();
         let value = rt.block_on(async { 42usize });
         assert_eq!(value, 42);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        #[test]
+        fn sharded_accept_loop_handles_transient_backoff_and_shutdown(
+            tags in crate::runtime::tests::accept_event_strategy(),
+            shutdown_during_backoff in proptest::bool::ANY,
+        ) {
+            use crate::runtime::tests::{
+                ScriptedAcceptOutcome, ScriptedTcpListener, decode_accept_events,
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut events = decode_accept_events(&tags);
+                if shutdown_during_backoff {
+                    events.push(ScriptedAcceptOutcome::ResourceEnfile);
+                    events.push(ScriptedAcceptOutcome::Stream);
+                }
+                let expected_streams = tags.iter().filter(|&&t| t % 9 == 0).count();
+                let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+                let dispatcher = ShardedDispatcher::new(vec![WorkerDispatchSlot {
+                    active_connections: Arc::new(AtomicUsize::new(0)),
+                    conn_tx,
+                }]);
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let (_worker_done_tx, worker_done_rx) = mpsc::channel(1);
+                let listener = Arc::new(ScriptedTcpListener::new(events.clone(), None).await);
+                let listener_obs = Arc::clone(&listener);
+                let started = tokio::time::Instant::now();
+
+                let loop_task = tokio::spawn(run_sharded_accept_loop_with(
+                    Arc::clone(&listener),
+                    dispatcher,
+                    shutdown_tx.clone(),
+                    shutdown_rx,
+                    worker_done_rx,
+                    1,
+                ));
+
+                if shutdown_during_backoff {
+                    let backoff = crate::network::ACCEPT_RETRY_BACKOFF;
+                    let expected_before = tags.iter().filter(|&&t| matches!(t % 9, 7 | 8)).count();
+                    let min_ready = backoff.saturating_mul(expected_before as u32)
+                        + std::time::Duration::from_millis(40);
+                    tokio::time::sleep(min_ready).await;
+                    let before_shutdown_elapsed = started.elapsed();
+                    let _ = shutdown_tx.send(true);
+                    drop(_worker_done_tx);
+                    loop_task.await.unwrap().unwrap();
+                    assert!(started.elapsed() < before_shutdown_elapsed + backoff);
+                    assert_eq!(listener_obs.poll_timestamps().len(), tags.len() + 1);
+                } else {
+                    let expected_backoffs = events
+                        .iter()
+                        .filter(|e| matches!(e, ScriptedAcceptOutcome::ResourceEmfile | ScriptedAcceptOutcome::ResourceEnfile))
+                        .count();
+                    tokio::time::sleep(
+                        crate::network::ACCEPT_RETRY_BACKOFF
+                            .saturating_mul(expected_backoffs as u32)
+                            + std::time::Duration::from_millis(20),
+                    )
+                    .await;
+                    let polls = listener_obs.poll_timestamps();
+                    assert_eq!(polls.len(), events.len());
+                    for (i, event) in events.iter().enumerate().take(events.len().saturating_sub(1)) {
+                        let gap = polls[i + 1].saturating_duration_since(polls[i]);
+                        match event {
+                            ScriptedAcceptOutcome::ResourceEmfile
+                            | ScriptedAcceptOutcome::ResourceEnfile => {
+                                assert_eq!(gap, crate::network::ACCEPT_RETRY_BACKOFF);
+                            }
+                            ScriptedAcceptOutcome::Transient(_) => {
+                                assert_eq!(gap, std::time::Duration::ZERO);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut dispatched = 0usize;
+                    while conn_rx.try_recv().is_ok() {
+                        dispatched += 1;
+                    }
+                    assert_eq!(dispatched, expected_streams);
+                    let _ = shutdown_tx.send(true);
+                    drop(_worker_done_tx);
+                    loop_task.await.unwrap().unwrap();
+                }
+            });
+        }
     }
 }
