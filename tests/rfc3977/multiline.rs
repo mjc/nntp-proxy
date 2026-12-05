@@ -3,11 +3,9 @@
 use nntp_proxy::protocol::CRLF;
 
 fn unstuff_line(line: &str) -> &str {
-    if line.starts_with("..") {
-        &line[1..]
-    } else {
-        line
-    }
+    line.strip_prefix('.')
+        .filter(|rest| rest.starts_with('.'))
+        .unwrap_or(line)
 }
 
 fn parse_multiline_body(lines: &[&str]) -> Vec<String> {

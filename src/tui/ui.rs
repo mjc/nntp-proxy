@@ -2310,7 +2310,7 @@ fn split_display_width_prefix(text: &str, max_width: usize) -> (&str, &str) {
         end = text.len();
     }
 
-    (&text[..end], &text[end..])
+    text.split_at_checked(end).unwrap_or((text, ""))
 }
 
 fn render_block_lines(

@@ -102,7 +102,7 @@ pub fn format_count(count: u64) -> String {
 #[inline]
 #[must_use]
 pub fn short_id(uuid: &uuid::Uuid) -> String {
-    uuid.to_string()[..8].to_string()
+    uuid.to_string().chars().take(8).collect()
 }
 
 #[cfg(test)]

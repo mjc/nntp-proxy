@@ -893,16 +893,20 @@ mod tests {
             panic!("Expected Reject")
         };
 
-        // Must start with 3-digit status code
-        assert!(response.len() >= 3, "Response too short");
+        // Must start with 3-digit status code followed by a space
+        let status_prefix: String = response.chars().take(3).collect();
+        assert_eq!(status_prefix.len(), 3, "Response too short");
         assert!(
-            response[0..3].chars().all(|c| c.is_ascii_digit()),
-            "First 3 chars must be digits, got: {}",
-            &response[0..3]
+            status_prefix.chars().all(|c| c.is_ascii_digit()),
+            "First 3 chars must be digits, got: {status_prefix}",
         );
 
         // Must have space after status code
-        assert_eq!(&response[3..4], " ", "Must have space after status code");
+        assert_eq!(
+            response.chars().nth(3),
+            Some(' '),
+            "Must have space after status code"
+        );
 
         // Must end with CRLF
         assert!(response.ends_with("\r\n"), "Response must end with CRLF");

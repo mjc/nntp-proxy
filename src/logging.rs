@@ -82,9 +82,11 @@ fn stdout_log_writer() -> (NonBlocking, WorkerGuard) {
     tracing_appender::non_blocking(std::io::stdout())
 }
 
+#[expect(
+    clippy::mem_forget,
+    reason = "Intentionally keep WorkerGuard alive for program lifetime so non-blocking logs do not drop before exit"
+)]
 fn leak_guard(guard: WorkerGuard) {
-    // SAFETY: Intentionally leak the WorkerGuard to keep the file appender
-    // alive for the program lifetime. Drop would flush and close the writer.
     std::mem::forget(guard);
 }
 
