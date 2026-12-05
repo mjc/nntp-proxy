@@ -1297,12 +1297,23 @@ impl TcpManager {
 // ============================================================================
 
 impl TcpManager {
+    fn redacted_status_summary(
+        status: Option<crate::protocol::StatusCode>,
+        fallback: &str,
+    ) -> String {
+        status.map_or_else(
+            || fallback.to_string(),
+            |code| format!("status {}", code.as_u16()),
+        )
+    }
+
     /// Read one single-line setup reply using the same backend reply framing
     /// facade as normal commands.
     ///
     /// Connection setup commands are not on the hot article path, but they must
     /// still tolerate split TCP reads and must not open another place that
-    /// reasons about response line boundaries.
+    /// reasons about response line boundaries. Raw reply bytes are omitted from
+    /// error strings so echoed credentials cannot leak through setup errors.
     async fn read_backend_setup_reply(
         stream: &mut ConnectionStream,
         request: &RequestContext,
@@ -1311,14 +1322,11 @@ impl TcpManager {
         match crate::session::backend::read_single_line_reply(stream, request, buffer).await {
             Ok(reply) => Ok(reply),
             Err(
-                crate::session::backend::SingleLineReplyReadError::Full { bytes_read }
-                | crate::session::backend::SingleLineReplyReadError::Invalid { bytes_read },
+                crate::session::backend::SingleLineReplyReadError::Full { .. }
+                | crate::session::backend::SingleLineReplyReadError::Invalid { .. },
             ) => Err(ConnectionError::IoError(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!(
-                    "invalid or truncated backend setup reply: {}",
-                    String::from_utf8_lossy(&buffer[..bytes_read]).trim_end()
-                ),
+                "invalid or truncated backend setup reply",
             ))),
             Err(crate::session::backend::SingleLineReplyReadError::Io(err)) => Err(err.into()),
             Err(crate::session::backend::SingleLineReplyReadError::Closed) => {
@@ -1338,13 +1346,12 @@ impl TcpManager {
     ) -> Result<(), ConnectionError> {
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
         let greeting = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let status = crate::protocol::StatusCode::parse(greeting.as_bytes());
 
-        if !crate::protocol::StatusCode::parse(greeting.as_bytes())
-            .is_some_and(|code| code.is_greeting())
-        {
+        if !status.as_ref().is_some_and(|code| code.is_greeting()) {
             return Err(ConnectionError::InvalidGreeting {
                 backend: self.name.clone(),
-                greeting: greeting.trim().to_string(),
+                greeting: Self::redacted_status_summary(status, "unrecognized backend setup reply"),
             });
         }
 
@@ -1366,14 +1373,18 @@ impl TcpManager {
 
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
         let response = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let status = crate::protocol::StatusCode::parse(response.as_bytes());
 
         // RFC 3977 §5.3: 200 = reader mode + posting allowed, 201 = reader mode + posting not permitted
-        if crate::protocol::StatusCode::parse(response.as_bytes())
+        if status
+            .as_ref()
             .is_some_and(|code| matches!(code.as_u16(), 200 | 201))
         {
             tracing::debug!(
                 backend = %self.name,
-                response = %response.trim(),
+                host = %self.host,
+                port = self.port,
+                status = status.as_ref().map(crate::protocol::StatusCode::as_u16),
                 "MODE READER accepted"
             );
             return Ok(());
@@ -1381,7 +1392,7 @@ impl TcpManager {
 
         Err(ConnectionError::InvalidGreeting {
             backend: self.name.clone(),
-            greeting: response.trim().to_string(),
+            greeting: Self::redacted_status_summary(status, "unrecognized backend setup reply"),
         })
     }
 
@@ -1455,13 +1466,15 @@ impl TcpManager {
 
         let request = RequestContext::from_verb_args(b"COMPRESS", b"DEFLATE");
         let response = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let status = crate::protocol::StatusCode::parse(response.as_bytes());
 
         // 206 = Compression active
-        if crate::protocol::StatusCode::parse(response.as_bytes())
-            .is_some_and(|code| code.as_u16() == 206)
-        {
+        if status.as_ref().is_some_and(|code| code.as_u16() == 206) {
             tracing::debug!(
                 backend = %self.name,
+                host = %self.host,
+                port = self.port,
+                status = 206_u16,
                 "COMPRESS DEFLATE negotiated successfully"
             );
             return Ok(CompressionSupport::Supported);
@@ -1470,14 +1483,16 @@ impl TcpManager {
         if matches!(self.compression.mode, CompressionMode::Required) {
             return Err(ConnectionError::CompressionRequired {
                 backend: self.name.clone(),
-                response: response.trim().to_string(),
+                response: Self::redacted_status_summary(status, "unrecognized backend setup reply"),
             });
         }
 
         // Auto mode: compression not supported, continue without it
         tracing::debug!(
             backend = %self.name,
-            response = %response.trim(),
+            host = %self.host,
+            port = self.port,
+            status = status.as_ref().map(crate::protocol::StatusCode::as_u16),
             "COMPRESS DEFLATE not supported, continuing without compression"
         );
         Ok(CompressionSupport::Unsupported)
@@ -1497,11 +1512,17 @@ impl TcpManager {
         let user_request = authinfo_user(username);
         let response = Self::read_backend_setup_reply(stream, &user_request, buffer).await?;
 
-        if crate::protocol::StatusCode::parse(response.as_bytes())
-            .is_some_and(|code| code.requires_auth_credentials())
-        {
+        let user_status = crate::protocol::StatusCode::parse(response.as_bytes());
+        if user_status.is_some_and(|code| code.requires_auth_credentials()) {
             // Password required
             let Some(password) = self.password.as_ref() else {
+                tracing::error!(
+                    backend = %self.name,
+                    host = %self.host,
+                    port = self.port,
+                    status = user_status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                    "Backend requested password but none is configured"
+                );
                 return Err(ConnectionError::PasswordRequired {
                     backend: self.name.clone(),
                 });
@@ -1511,52 +1532,62 @@ impl TcpManager {
             let pass_request = authinfo_pass(password);
             let response = Self::read_backend_setup_reply(stream, &pass_request, buffer).await?;
 
-            if !crate::protocol::StatusCode::parse(response.as_bytes())
-                .is_some_and(|code| code.is_auth_accepted())
-            {
+            let pass_status = crate::protocol::StatusCode::parse(response.as_bytes());
+            if !pass_status.is_some_and(|code| code.is_auth_accepted()) {
                 // Some backends use 482 for connection-limit style auth setup failures.
-                if crate::protocol::StatusCode::parse(response.as_bytes())
-                    .is_some_and(|c| c.as_u16() == 482)
-                {
+                if pass_status.is_some_and(|c| c.as_u16() == 482) {
                     tracing::error!(
                         backend = %self.name,
                         host = %self.host,
                         port = self.port,
-                        response = %response.trim(),
+                        status = 482_u16,
                         "Backend connection limit exceeded"
                     );
                     return Err(ConnectionError::ConnectionLimitExceeded {
                         backend: self.name.clone(),
-                        response: response.trim().to_string(),
+                        response: Self::redacted_status_summary(
+                            pass_status,
+                            "unrecognized backend auth reply",
+                        ),
                     });
                 }
 
                 tracing::error!(
-                    "Authentication failed for {} ({}:{}) - Server response: {} - Username: {}",
-                    self.name,
-                    self.host,
-                    self.port,
-                    response.trim(),
-                    username
+                    backend = %self.name,
+                    host = %self.host,
+                    port = self.port,
+                    status = pass_status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                    "Authentication failed for backend"
                 );
                 return Err(ConnectionError::AuthenticationFailed {
                     backend: self.name.clone(),
-                    response: response.trim().to_string(),
+                    response: Self::redacted_status_summary(
+                        pass_status,
+                        "unrecognized backend auth reply",
+                    ),
                 });
             }
             tracing::debug!(
-                "Successfully authenticated to {} ({}:{}) as {}",
-                self.name,
-                self.host,
-                self.port,
-                username
+                backend = %self.name,
+                host = %self.host,
+                port = self.port,
+                status = pass_status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                "Successfully authenticated to backend"
             );
-        } else if !crate::protocol::StatusCode::parse(response.as_bytes())
-            .is_some_and(|code| code.is_auth_accepted())
-        {
+        } else if !user_status.is_some_and(|code| code.is_auth_accepted()) {
+            tracing::error!(
+                backend = %self.name,
+                host = %self.host,
+                port = self.port,
+                status = user_status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                "Unexpected authentication response from backend"
+            );
             return Err(ConnectionError::UnexpectedAuthResponse {
                 backend: self.name.clone(),
-                response: response.trim().to_string(),
+                response: Self::redacted_status_summary(
+                    user_status,
+                    "unrecognized backend auth reply",
+                ),
             });
         }
 
@@ -1979,6 +2010,42 @@ mod tests {
         assert!(debug_output.contains("TcpManager"));
         assert!(debug_output.contains("news.example.com"));
         assert!(debug_output.contains("119"));
+        assert!(debug_output.contains("username: Some(\"[redacted]\")"));
+        assert!(debug_output.contains("password: Some(\"[redacted]\")"));
+        assert!(!debug_output.contains("\"user\""));
+        assert!(!debug_output.contains("\"pass\""));
+    }
+
+    #[test]
+    fn tcp_manager_and_options_debug_redact_hostile_credentials() {
+        let hostile_user = "hostile-pool-user!@#=$%";
+        let hostile_pass = "hostile-pool-pass!@#=$%";
+        let opts = TcpManagerOptions {
+            username: Some(hostile_user.to_string()),
+            password: Some(hostile_pass.to_string()),
+            ..TcpManagerOptions::default()
+        };
+        for rendered in [format!("{opts:?}"), format!("{opts:#?}")] {
+            assert!(!rendered.contains(hostile_user));
+            assert!(!rendered.contains(hostile_pass));
+            assert!(rendered.contains("[redacted]"));
+        }
+
+        let manager = TcpManager::new(
+            "news.example.com".to_string(),
+            563,
+            "PoolBackend".to_string(),
+            opts,
+        )
+        .unwrap();
+        for rendered in [format!("{manager:?}"), format!("{manager:#?}")] {
+            assert!(!rendered.contains(hostile_user));
+            assert!(!rendered.contains(hostile_pass));
+            assert!(rendered.contains("[redacted]"));
+            assert!(rendered.contains("news.example.com"));
+            assert!(rendered.contains("563"));
+            assert!(rendered.contains("PoolBackend"));
+        }
     }
 
     #[tokio::test]
@@ -2587,5 +2654,453 @@ mod tests {
 
         server_a.abort();
         server_b.abort();
+    }
+
+    #[derive(Clone)]
+    struct TestLogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogBuffer {
+        type Writer = TestLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            TestLogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    fn assert_logs_redact_credentials(
+        logs: &str,
+        hostile_user: &str,
+        hostile_pass: &str,
+        backend_name: &str,
+        addr: SocketAddr,
+        expected_status_field: Option<&str>,
+    ) {
+        assert!(
+            !logs.contains(hostile_user),
+            "auth log leaked username: {logs}"
+        );
+        assert!(
+            !logs.contains(hostile_pass),
+            "auth log leaked password: {logs}"
+        );
+        if let Some(status_field) = expected_status_field {
+            assert!(
+                logs.contains(backend_name),
+                "auth log omitted backend name: {logs}"
+            );
+            assert!(
+                logs.contains(&addr.ip().to_string()),
+                "auth log omitted host: {logs}"
+            );
+            assert!(
+                logs.contains(&addr.port().to_string()),
+                "auth log omitted port: {logs}"
+            );
+            assert!(
+                logs.contains(status_field),
+                "auth log omitted {status_field}: {logs}"
+            );
+        }
+    }
+
+    async fn read_crlf_line(reader: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> String {
+        use tokio::io::AsyncBufReadExt;
+
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "expected command line before EOF");
+        line
+    }
+
+    #[tokio::test]
+    async fn negotiate_auth_logs_and_errors_redact_hostile_credentials_while_keeping_backend_context()
+     {
+        use tracing::instrument::WithSubscriber;
+
+        let hostile_user = "hostile-user-token=481-secret";
+        let hostile_pass = "hostile-pass-token=s3cr3t!";
+
+        async fn run_auth_exchange(
+            user: Option<&str>,
+            pass: Option<&str>,
+            backend_name: &str,
+            expected_status_field: Option<&str>,
+            on_connect: impl FnOnce(tokio::net::TcpStream) -> tokio::task::JoinHandle<()>
+            + Send
+            + 'static,
+        ) -> Result<(), ConnectionError> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_handle = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.unwrap();
+                on_connect(s).await.unwrap();
+            });
+
+            let manager = TcpManager::new(
+                addr.ip().to_string(),
+                addr.port(),
+                backend_name.to_string(),
+                TcpManagerOptions {
+                    username: user.map(str::to_string),
+                    password: pass.map(str::to_string),
+                    compress: Some(false),
+                    ..TcpManagerOptions::default()
+                },
+            )
+            .unwrap();
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = ConnectionStream::plain(tcp);
+            let mut buf = [0u8; 512];
+
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(TestLogBuffer(Arc::clone(&logs)))
+                .finish();
+
+            let result = manager
+                .negotiate_auth(&mut stream, &mut buf)
+                .with_subscriber(subscriber)
+                .await;
+
+            server_handle.await.unwrap();
+            let captured = String::from_utf8(
+                logs.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            )
+            .unwrap();
+            assert_logs_redact_credentials(
+                &captured,
+                user.unwrap_or("hostile-user-token=481-secret"),
+                pass.unwrap_or("hostile-pass-token=s3cr3t!"),
+                backend_name,
+                addr,
+                expected_status_field,
+            );
+            result
+        }
+
+        // 1. 481 auth failure after password, including backend echoing credentials back
+        let err = run_auth_exchange(
+            Some(hostile_user),
+            Some(hostile_pass),
+            "auth-diag-481",
+            Some("status=481"),
+            move |s| {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(s);
+                    let _ = read_crlf_line(&mut reader).await;
+                    reader
+                        .get_mut()
+                        .write_all(b"381 Password required\r\n")
+                        .await
+                        .unwrap();
+                    let _ = read_crlf_line(&mut reader).await;
+                    let echoed = format!(
+                        "481 Authentication failed for {hostile_user} with {hostile_pass}\r\n"
+                    );
+                    reader.get_mut().write_all(echoed.as_bytes()).await.unwrap();
+                })
+            },
+        )
+        .await
+        .expect_err("481 must fail authentication");
+        assert!(matches!(err, ConnectionError::AuthenticationFailed { .. }));
+        assert!(!format!("{err} | {err:?}").contains(hostile_user));
+        assert!(!format!("{err} | {err:?}").contains(hostile_pass));
+        assert!(err.to_string().contains("481"));
+
+        // 2. 482 connection limit exceeded during auth (even with echoed username)
+        let err = run_auth_exchange(
+            Some(hostile_user),
+            Some(hostile_pass),
+            "auth-diag-482",
+            Some("status=482"),
+            move |s| {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(s);
+                    let _ = read_crlf_line(&mut reader).await;
+                    reader
+                        .get_mut()
+                        .write_all(b"381 Password required\r\n")
+                        .await
+                        .unwrap();
+                    let _ = read_crlf_line(&mut reader).await;
+                    let echoed = format!("482 Too many connections for {hostile_user}\r\n");
+                    reader.get_mut().write_all(echoed.as_bytes()).await.unwrap();
+                })
+            },
+        )
+        .await
+        .expect_err("482 must fail with connection limit exceeded");
+        assert!(matches!(
+            err,
+            ConnectionError::ConnectionLimitExceeded { .. }
+        ));
+        assert!(!format!("{err} | {err:?}").contains(hostile_user));
+        assert!(!format!("{err} | {err:?}").contains(hostile_pass));
+        assert!(err.to_string().contains("482"));
+
+        // 3. Unexpected response to AUTHINFO USER (even with echoed username)
+        let err = run_auth_exchange(
+            Some(hostile_user),
+            Some(hostile_pass),
+            "auth-diag-user-reject",
+            Some("status=481"),
+            move |s| {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(s);
+                    let _ = read_crlf_line(&mut reader).await;
+                    let echoed = format!("481 User rejected: {hostile_user}\r\n");
+                    reader.get_mut().write_all(echoed.as_bytes()).await.unwrap();
+                })
+            },
+        )
+        .await
+        .expect_err("481 on USER must fail");
+        assert!(matches!(
+            err,
+            ConnectionError::UnexpectedAuthResponse { .. }
+        ));
+        assert!(!format!("{err} | {err:?}").contains(hostile_user));
+        assert!(!format!("{err} | {err:?}").contains(hostile_pass));
+        assert!(err.to_string().contains("481"));
+
+        // 4. 381 Password required when password is None
+        let err = run_auth_exchange(
+            Some(hostile_user),
+            None,
+            "auth-diag-missing-pass",
+            Some("status=381"),
+            |s| {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(s);
+                    let _ = read_crlf_line(&mut reader).await;
+                    reader
+                        .get_mut()
+                        .write_all(b"381 Password required\r\n")
+                        .await
+                        .unwrap();
+                })
+            },
+        )
+        .await
+        .expect_err("missing password must fail");
+        assert!(matches!(err, ConnectionError::PasswordRequired { .. }));
+        assert!(!format!("{err} | {err:?}").contains(hostile_user));
+
+        // 5. Overlong/truncated auth reply must not leak echoed credential bytes
+        let err = run_auth_exchange(
+            Some(hostile_user),
+            Some(hostile_pass),
+            "auth-diag-oversized",
+            None,
+            move |s| {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(s);
+                    let _ = read_crlf_line(&mut reader).await;
+                    let echoed =
+                        format!("481 {hostile_user} {hostile_pass} {}\r\n", "x".repeat(600));
+                    reader.get_mut().write_all(echoed.as_bytes()).await.unwrap();
+                })
+            },
+        )
+        .await
+        .expect_err("oversized auth reply must fail");
+        assert!(!format!("{err} | {err:?}").contains(hostile_user));
+        assert!(!format!("{err} | {err:?}").contains(hostile_pass));
+
+        // 6. 281 auth success still sends real wire credentials while redacting debug logs
+        run_auth_exchange(
+            Some(hostile_user),
+            Some(hostile_pass),
+            "auth-diag-ok",
+            Some("status=281"),
+            move |s| {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(s);
+                    let user_cmd = read_crlf_line(&mut reader).await;
+                    assert_eq!(user_cmd, format!("AUTHINFO USER {hostile_user}\r\n"));
+                    reader
+                        .get_mut()
+                        .write_all(b"381 Password required\r\n")
+                        .await
+                        .unwrap();
+                    let pass_cmd = read_crlf_line(&mut reader).await;
+                    assert_eq!(pass_cmd, format!("AUTHINFO PASS {hostile_pass}\r\n"));
+                    reader
+                        .get_mut()
+                        .write_all(b"281 Authentication accepted\r\n")
+                        .await
+                        .unwrap();
+                })
+            },
+        )
+        .await
+        .expect("valid credentials must succeed");
+    }
+
+    #[tokio::test]
+    async fn tcp_manager_create_redacts_echoed_credentials_in_post_auth_setup_logs_and_errors() {
+        use tracing::instrument::WithSubscriber;
+
+        let hostile_user = "hostile-create-user!@#=$%";
+        let hostile_pass = "hostile-create-pass!@#=$%";
+
+        async fn run_create_with_backend(
+            hostile_user: &str,
+            hostile_pass: &str,
+            compress: Option<bool>,
+            mode_reader_reply: String,
+            compress_reply: Option<String>,
+        ) -> (Result<ReadyBackendConnection, ConnectionError>, String) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let user_owned = hostile_user.to_string();
+            let pass_owned = hostile_pass.to_string();
+            let server = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(s);
+                reader.get_mut().write_all(b"200 Ready\r\n").await.unwrap();
+                let user_cmd = read_crlf_line(&mut reader).await;
+                assert_eq!(user_cmd, format!("AUTHINFO USER {user_owned}\r\n"));
+                reader
+                    .get_mut()
+                    .write_all(b"381 Password required\r\n")
+                    .await
+                    .unwrap();
+                let pass_cmd = read_crlf_line(&mut reader).await;
+                assert_eq!(pass_cmd, format!("AUTHINFO PASS {pass_owned}\r\n"));
+                reader
+                    .get_mut()
+                    .write_all(b"281 Authentication accepted\r\n")
+                    .await
+                    .unwrap();
+                let mode_cmd = read_crlf_line(&mut reader).await;
+                assert_eq!(mode_cmd, "MODE READER\r\n");
+                reader
+                    .get_mut()
+                    .write_all(mode_reader_reply.as_bytes())
+                    .await
+                    .unwrap();
+                if let Some(compress_reply) = compress_reply {
+                    let compress_cmd = read_crlf_line(&mut reader).await;
+                    assert_eq!(compress_cmd, "COMPRESS DEFLATE\r\n");
+                    reader
+                        .get_mut()
+                        .write_all(compress_reply.as_bytes())
+                        .await
+                        .unwrap();
+                }
+            });
+
+            let manager = TcpManager::new(
+                addr.ip().to_string(),
+                addr.port(),
+                "full-setup-backend".to_string(),
+                TcpManagerOptions {
+                    username: Some(hostile_user.to_string()),
+                    password: Some(hostile_pass.to_string()),
+                    compress,
+                    ..TcpManagerOptions::default()
+                },
+            )
+            .unwrap();
+
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(TestLogBuffer(Arc::clone(&logs)))
+                .finish();
+
+            let result = managed::Manager::create(&manager)
+                .with_subscriber(subscriber)
+                .await;
+            server.await.unwrap();
+
+            let captured = String::from_utf8(
+                logs.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            )
+            .unwrap();
+            assert!(
+                !captured.contains(hostile_user),
+                "setup log leaked username: {captured}"
+            );
+            assert!(
+                !captured.contains(hostile_pass),
+                "setup log leaked password: {captured}"
+            );
+            (result, captured)
+        }
+
+        // 1. Successful MODE READER + unsupported COMPRESS DEFLATE echoing credentials
+        let (res, logs) = run_create_with_backend(
+            hostile_user,
+            hostile_pass,
+            None,
+            format!("200 Welcome {hostile_user} {hostile_pass}\r\n"),
+            Some(format!(
+                "500 No compression for {hostile_user} {hostile_pass}\r\n"
+            )),
+        )
+        .await;
+        res.expect("full create setup should succeed");
+        assert!(logs.contains("full-setup-backend"));
+        assert!(logs.contains("status=200"));
+        assert!(logs.contains("status=500"));
+
+        // 2. Rejected MODE READER echoing credentials
+        let (err, _) = run_create_with_backend(
+            hostile_user,
+            hostile_pass,
+            None,
+            format!("502 Reader denied for {hostile_user} {hostile_pass}\r\n"),
+            None,
+        )
+        .await;
+        let err = err.expect_err("502 MODE READER must fail");
+        let rendered = format!("{err} | {err:?}");
+        assert!(!rendered.contains(hostile_user));
+        assert!(!rendered.contains(hostile_pass));
+        assert!(err.to_string().contains("502"));
+
+        // 3. Required compression rejected while echoing credentials
+        let (err, _) = run_create_with_backend(
+            hostile_user,
+            hostile_pass,
+            Some(true),
+            "200 Ready\r\n".to_string(),
+            Some(format!(
+                "500 Compression unavailable for {hostile_user} {hostile_pass}\r\n"
+            )),
+        )
+        .await;
+        let err = err.expect_err("required compression 500 must fail");
+        let rendered = format!("{err} | {err:?}");
+        assert!(!rendered.contains(hostile_user));
+        assert!(!rendered.contains(hostile_pass));
+        assert!(err.to_string().contains("500"));
     }
 }
