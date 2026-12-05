@@ -802,3 +802,186 @@ async fn test_stateful_auth_disabled_never_forwards_authinfo_on_shared_pooled_so
 
     Ok(())
 }
+
+/// Reproduction / regression stress test for GH #34 (NZBDav):
+/// five concurrent hybrid clients requesting overlapping GROUP + ARTICLE/BODY
+/// sequences while aggressive DATE health checks and tier-0 430 fallback run.
+#[tokio::test]
+async fn test_gh34_five_concurrent_hybrid_clients_with_health_checks_and_failover() -> Result<()> {
+    use nntp_proxy::config::{HealthCheck, Routing};
+    use nntp_proxy::protocol::RequestKind;
+    use nntp_proxy::types::MaxErrors;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    async fn spawn_hybrid_stress_backend(
+        serve_message_ids: bool,
+    ) -> Result<(u16, tokio::task::JoinHandle<()>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    if w.write_all(b"200 HybridStress Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let trimmed = line.trim();
+                        let upper = trimmed.to_ascii_uppercase();
+                        let reply: Vec<u8> = if upper == "COMPRESS DEFLATE" {
+                            b"500 Not supported\r\n".to_vec()
+                        } else if upper == "MODE READER" {
+                            b"200 Posting allowed\r\n".to_vec()
+                        } else if upper == "DATE" {
+                            b"111 20261205000000\r\n".to_vec()
+                        } else if upper == "QUIT" {
+                            let _ = w.write_all(b"205 Goodbye\r\n").await;
+                            break;
+                        } else if upper.starts_with("GROUP ") {
+                            b"211 10 1 10 alt.binaries.nzbdav\r\n".to_vec()
+                        } else if upper.starts_with("BODY <") || upper.starts_with("ARTICLE <") {
+                            let msg_id = trimmed.split_whitespace().nth(1).unwrap_or("<unknown>");
+                            if !serve_message_ids {
+                                b"430 No such article\r\n".to_vec()
+                            } else if upper.starts_with("BODY ") {
+                                format!("222 0 {msg_id} body\r\npayload-{msg_id}\r\n.\r\n")
+                                    .into_bytes()
+                            } else {
+                                format!(
+                                    "220 0 {msg_id} article\r\nSubject: NZBDav\r\n\r\npayload-{msg_id}\r\n.\r\n"
+                                )
+                                .into_bytes()
+                            }
+                        } else if upper.starts_with("ARTICLE ") {
+                            let num = trimmed.split_whitespace().nth(1).unwrap_or("1");
+                            format!(
+                                "220 {num} <seg-{num}@nzbdav>\r\nSubject: Seg {num}\r\n\r\nseg-body-{num}\r\n.\r\n"
+                            )
+                            .into_bytes()
+                        } else {
+                            b"500 Unknown command\r\n".to_vec()
+                        };
+                        if w.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        Ok((port, handle))
+    }
+
+    let (tier0_port, _h0) = spawn_hybrid_stress_backend(false).await?;
+    let (tier1_port, _h1) = spawn_hybrid_stress_backend(true).await?;
+
+    let mut primary = Server::builder(
+        independent_provider_host(0),
+        Port::try_new(tier0_port).unwrap(),
+    )
+    .name("Tier0Miss")
+    .max_connections(MaxConnections::try_new(3).unwrap())
+    .connection_keepalive(Duration::from_millis(50))
+    .compress(Some(false))
+    .build()
+    .expect("valid primary server");
+    primary.tier = 0;
+
+    let mut backup = Server::builder(
+        independent_provider_host(1),
+        Port::try_new(tier1_port).unwrap(),
+    )
+    .name("Tier1Backup")
+    .max_connections(MaxConnections::try_new(6).unwrap())
+    .connection_keepalive(Duration::from_millis(50))
+    .compress(Some(false))
+    .build()
+    .expect("valid backup server");
+    backup.tier = 1;
+
+    let config = Config {
+        servers: vec![primary, backup],
+        routing: Routing {
+            routing_mode: RoutingMode::Hybrid,
+            ..Default::default()
+        },
+        health_check: HealthCheck {
+            interval: Duration::from_millis(50),
+            timeout: Duration::from_millis(500),
+            unhealthy_threshold: MaxErrors::try_new(3).unwrap(),
+        },
+        ..Default::default()
+    };
+
+    let proxy = NntpProxy::new(config, RoutingMode::Hybrid).await?;
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    let proxy_addr = format!("127.0.0.1:{proxy_port}");
+    wait_for_server(&proxy_addr, 20).await?;
+
+    // Give background health checks a couple of cycles before clients connect.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut tasks = Vec::with_capacity(5);
+    for client_idx in 0..5 {
+        let addr = proxy_addr.clone();
+        tasks.push(tokio::spawn(async move {
+            let (mut stream, mut reader) = connect_client(&addr).await?;
+            // Phase 1: per-command message-ID lookups with tier-0 430 failover + aggressive health checks.
+            for item in 0..8 {
+                let msg_id = format!("<nzbdav-c{client_idx}-i{item}@example.com>");
+                let cmd = format!("BODY {msg_id}\r\n");
+                stream.write_all(cmd.as_bytes()).await?;
+                let resp = timeout(
+                    Duration::from_secs(3),
+                    reader.read_response(&mut stream, RequestKind::Body),
+                )
+                .await??;
+                assert!(
+                    resp.contains(&format!("payload-{msg_id}")),
+                    "client {client_idx} item {item} expected payload, got {resp}"
+                );
+            }
+            // Client 4 simulates a watch-together peer disconnecting mid-playback.
+            if client_idx == 4 {
+                return Result::<()>::Ok(());
+            }
+            // Phase 2: hybrid-to-stateful transition (GROUP + numbered ARTICLE).
+            stream.write_all(b"GROUP alt.binaries.nzbdav\r\n").await?;
+            let group_resp = timeout(
+                Duration::from_secs(3),
+                reader.read_response(&mut stream, RequestKind::Group),
+            )
+            .await??;
+            assert!(group_resp.starts_with("211 "));
+
+            for num in 1..=5 {
+                let cmd = format!("ARTICLE {num}\r\n");
+                stream.write_all(cmd.as_bytes()).await?;
+                let art_resp = timeout(
+                    Duration::from_secs(3),
+                    reader.read_response(&mut stream, RequestKind::Article),
+                )
+                .await??;
+                assert!(
+                    art_resp.contains(&format!("seg-body-{num}")),
+                    "client {client_idx} seg {num} mismatch: {art_resp}"
+                );
+            }
+            stream.write_all(b"QUIT\r\n").await?;
+            let _ = timeout(
+                Duration::from_secs(2),
+                reader.read_response(&mut stream, RequestKind::Quit),
+            )
+            .await;
+            Result::<()>::Ok(())
+        }));
+    }
+
+    for task in tasks {
+        task.await??;
+    }
+
+    Ok(())
+}
