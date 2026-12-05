@@ -4502,6 +4502,135 @@ pub fn benchmark_framed_cache_response(
     crate::cache::FramedChunkedResponse::from_article_state(state)
 }
 
+/// Pre-allocated drained-response framing harness for zero-allocation tests.
+#[doc(hidden)]
+pub struct DrainedFramingHarness {
+    tracker: BackendReplyTracker,
+}
+
+impl DrainedFramingHarness {
+    /// Pre-allocate pending request slots before entering a zero-allocation region.
+    #[must_use]
+    pub fn with_pending_kinds(kinds: &[crate::protocol::RequestKind]) -> Self {
+        let mut tracker = BackendReplyTracker {
+            pending: VecDeque::with_capacity(kinds.len()),
+            framing_health: StreamFramingHealth::Clean,
+        };
+        for &kind in kinds {
+            tracker.push_request(kind);
+        }
+        Self { tracker }
+    }
+
+    /// Drain pre-split wire chunks through [`BackendReplyTracker`] and return
+    /// `(completed_reply_count, total_forwarded_bytes)`.
+    #[must_use]
+    pub fn drain_chunks(&mut self, chunks: &[&[u8]]) -> (usize, usize) {
+        let mut completed = 0;
+        let mut forwarded = 0;
+        for chunk in chunks {
+            for item in self.tracker.accept_backend_bytes(chunk) {
+                match item {
+                    BackendReplyBytes::ForwardUntracked(bytes) => {
+                        forwarded += bytes.len();
+                    }
+                    BackendReplyBytes::CompletedTrackedReply(bytes) => {
+                        completed += 1;
+                        forwarded += bytes.len();
+                    }
+                }
+            }
+        }
+        (completed, forwarded)
+    }
+
+    /// Return whether the tracker saw a malformed boundary.
+    #[must_use]
+    pub const fn has_malformed_reply(&self) -> bool {
+        self.tracker.has_malformed_reply()
+    }
+}
+
+/// Build an arbitrary-size multiline response for framing allocation checks.
+#[doc(hidden)]
+#[must_use]
+pub fn build_test_multiline_response(status_line: &str, body_len: usize) -> Vec<u8> {
+    let mut response = Vec::with_capacity(status_line.len() + body_len + TERMINATOR.len());
+    response.extend_from_slice(status_line.as_bytes());
+    response.extend(std::iter::repeat_n(b'x', body_len));
+    response.extend_from_slice(TERMINATOR);
+    response
+}
+
+/// Build a packed stream containing `article_count` consecutive `222` bodies.
+#[cfg(feature = "framing-bench")]
+#[must_use]
+pub fn benchmark_packed_stream_response(
+    article_count: usize,
+    body_len: usize,
+) -> (Vec<u8>, Vec<crate::protocol::RequestKind>) {
+    let single = benchmark_multiline_response(body_len);
+    let mut stream = Vec::with_capacity(single.len() * article_count);
+    for _ in 0..article_count {
+        stream.extend_from_slice(&single);
+    }
+    let kinds = vec![crate::protocol::RequestKind::Body; article_count];
+    (stream, kinds)
+}
+
+/// Build a mixed stream interleaving single-line `STAT`/`430` replies with `222` bodies.
+#[cfg(feature = "framing-bench")]
+#[must_use]
+pub fn benchmark_mixed_stream_response(
+    article_count: usize,
+    body_len: usize,
+) -> (Vec<u8>, Vec<crate::protocol::RequestKind>) {
+    let single = benchmark_multiline_response(body_len);
+    let stat_reply = b"223 1 <stat@example.com> status\r\n";
+    let missing_reply = b"430 No such article\r\n";
+    let mut stream =
+        Vec::with_capacity((single.len() + stat_reply.len() + missing_reply.len()) * article_count);
+    let mut kinds = Vec::with_capacity(article_count * 3);
+    for idx in 0..article_count {
+        stream.extend_from_slice(if idx % 2 == 0 {
+            stat_reply
+        } else {
+            missing_reply
+        });
+        kinds.push(crate::protocol::RequestKind::Stat);
+        stream.extend_from_slice(&single);
+        kinds.push(crate::protocol::RequestKind::Body);
+    }
+    (stream, kinds)
+}
+
+/// Drain a packed/mixed stream across fixed chunk sizes through [`BackendReplyTracker`].
+#[cfg(feature = "framing-bench")]
+#[must_use]
+pub fn benchmark_drain_stream_chunks(
+    kinds: &[crate::protocol::RequestKind],
+    stream: &[u8],
+    chunk_size: usize,
+) -> usize {
+    let mut tracker = BackendReplyTracker {
+        pending: VecDeque::with_capacity(kinds.len()),
+        framing_health: StreamFramingHealth::Clean,
+    };
+    for &kind in kinds {
+        tracker.push_request(kind);
+    }
+    let chunk_size = chunk_size.max(1);
+    let mut completed = 0;
+    for chunk in stream.chunks(chunk_size) {
+        for item in tracker.accept_backend_bytes(chunk) {
+            if matches!(item, BackendReplyBytes::CompletedTrackedReply(_)) {
+                completed += 1;
+            }
+        }
+    }
+    completed
+}
+
 #[inline]
 #[cfg(test)]
 fn find_terminator_end_from(data: &[u8], start: usize) -> Option<usize> {

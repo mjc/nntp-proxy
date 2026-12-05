@@ -4,9 +4,11 @@
 //! `devenv shell cargo bench --features framing-bench --bench multiline_framing`
 
 use divan::{Bencher, black_box, counter::BytesCount};
+use nntp_proxy::protocol::RequestKind;
 use nntp_proxy::session::{
-    benchmark_incremental_multiline_frame, benchmark_multiline_response,
-    benchmark_stateless_multiline_frame,
+    benchmark_drain_stream_chunks, benchmark_incremental_multiline_frame,
+    benchmark_mixed_stream_response, benchmark_multiline_response,
+    benchmark_packed_stream_response, benchmark_stateless_multiline_frame,
 };
 use std::sync::LazyLock;
 
@@ -19,6 +21,10 @@ const BODY_768K: usize = 768 * 1024;
 
 static RESPONSE_64K: LazyLock<Vec<u8>> = LazyLock::new(|| benchmark_multiline_response(BODY_64K));
 static RESPONSE_768K: LazyLock<Vec<u8>> = LazyLock::new(|| benchmark_multiline_response(BODY_768K));
+static PACKED_16M: LazyLock<(Vec<u8>, Vec<RequestKind>)> =
+    LazyLock::new(|| benchmark_packed_stream_response(21, BODY_768K));
+static MIXED_16M: LazyLock<(Vec<u8>, Vec<RequestKind>)> =
+    LazyLock::new(|| benchmark_mixed_stream_response(21, BODY_768K));
 
 fn bench_incremental(bencher: Bencher, response: &[u8], chunk_size: usize) {
     bencher.counter(BytesCount::new(response.len())).bench(|| {
@@ -114,3 +120,31 @@ stateless_benchmarks!(
         (whole_read, usize::MAX, 20),
     ]
 );
+
+mod packed_read_sizes {
+    use super::*;
+
+    #[divan::bench(
+        args = [64 * 1024, 256 * 1024, 1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024],
+        sample_count = 30,
+        sample_size = 1
+    )]
+    fn packed_16m(bencher: Bencher, chunk_size: usize) {
+        let (stream, kinds) = &*PACKED_16M;
+        bencher
+            .counter(BytesCount::new(stream.len()))
+            .bench(|| black_box(benchmark_drain_stream_chunks(kinds, stream, chunk_size)));
+    }
+
+    #[divan::bench(
+        args = [64 * 1024, 256 * 1024, 1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024],
+        sample_count = 30,
+        sample_size = 1
+    )]
+    fn mixed_16m(bencher: Bencher, chunk_size: usize) {
+        let (stream, kinds) = &*MIXED_16M;
+        bencher
+            .counter(BytesCount::new(stream.len()))
+            .bench(|| black_box(benchmark_drain_stream_chunks(kinds, stream, chunk_size)));
+    }
+}

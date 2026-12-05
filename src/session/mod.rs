@@ -188,8 +188,10 @@ pub use multiline_framing::scanner_experiment::{
 };
 #[cfg(feature = "framing-bench")]
 pub use multiline_framing::{
-    benchmark_framed_cache_response, benchmark_incremental_multiline_frame,
-    benchmark_multiline_response, benchmark_stateless_multiline_frame,
+    benchmark_drain_stream_chunks, benchmark_framed_cache_response,
+    benchmark_incremental_multiline_frame, benchmark_mixed_stream_response,
+    benchmark_multiline_response, benchmark_packed_stream_response,
+    benchmark_stateless_multiline_frame,
 };
 mod precheck;
 pub(crate) mod response_transfer;
@@ -208,7 +210,9 @@ pub use core::{ClientSession, ClientSessionBuilder};
 pub use metrics_ext::MetricsRecorder;
 pub use mode_state::{ModeState, ModeTransition, SessionMode};
 #[doc(hidden)]
-pub use multiline_framing::TestResponseReader;
+pub use multiline_framing::{
+    DrainedFramingHarness, TestResponseReader, build_test_multiline_response,
+};
 pub use session_error::SessionError;
 pub(crate) use shared_client_writer::ClientWriter;
 pub use state::SessionLoopState;
