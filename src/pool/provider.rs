@@ -9,7 +9,8 @@
 
 use super::connection_trait::ConnectionProvider;
 use super::deadpool_connection::{
-    Pool, PoolSlotTracker, PooledConnection, TcpManager, TcpManagerOptions,
+    DEFAULT_CAPACITY_LIMIT_COOLDOWN, Pool, PoolSlotTracker, PooledConnection, TcpManager,
+    TcpManagerOptions,
 };
 use super::health_check::{HealthCheckMetrics, check_date_response};
 use super::stateful_loan::{CheckoutPolicy, StatefulLoanRegistry};
@@ -171,6 +172,7 @@ pub struct Builder {
     password: Option<String>,
     tls_config: Option<TlsConfig>,
     backend_idle_timeout: std::time::Duration,
+    capacity_limit_cooldown: std::time::Duration,
 }
 
 impl Builder {
@@ -191,6 +193,7 @@ impl Builder {
             password: None,
             tls_config: None,
             backend_idle_timeout: std::time::Duration::ZERO,
+            capacity_limit_cooldown: DEFAULT_CAPACITY_LIMIT_COOLDOWN,
         }
     }
 
@@ -243,6 +246,13 @@ impl Builder {
         self
     }
 
+    /// Set the cooldown window between canary probes after a backend `482` capacity refusal.
+    #[must_use]
+    pub const fn capacity_limit_cooldown(mut self, cooldown: std::time::Duration) -> Self {
+        self.capacity_limit_cooldown = cooldown;
+        self
+    }
+
     /// Build the connection provider
     ///
     /// # Errors
@@ -261,6 +271,7 @@ impl Builder {
                 username: self.username,
                 password: self.password,
                 tls_config: self.tls_config,
+                capacity_limit_cooldown: self.capacity_limit_cooldown,
                 ..TcpManagerOptions::default()
             },
         )?;
@@ -815,6 +826,90 @@ impl DeadpoolConnectionProvider {
                             }
                         }
                         continue;
+                    }
+                }
+                Err(deadpool::managed::PoolError::Backend(
+                    conn_err @ ConnectionError::ConnectionLimitExceeded { .. },
+                )) if !self.pool.is_closed() => {
+                    drop(lease);
+                    let capacity_gate = &self.pool.manager().capacity_gate;
+                    let gate_snapshot = capacity_gate.snapshot();
+                    let (live, in_setup, _, _, _) = slot_tracker.snapshot();
+                    let now = tokio::time::Instant::now();
+                    // Fail fast when no healthy leases exist, no canary is running,
+                    // and the cooldown is still active so callers can route elsewhere.
+                    if live == 0
+                        && in_setup == 0
+                        && !gate_snapshot.canary_in_flight
+                        && gate_snapshot.blocked_until.is_some_and(|until| now < until)
+                    {
+                        conn_err
+                    } else {
+                        let deadline = *wait_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + crate::constants::timeout::CONNECTION
+                        });
+                        if tokio::time::Instant::now() >= deadline {
+                            conn_err
+                        } else {
+                            self.checkout_waiters.count.fetch_add(1, Ordering::SeqCst);
+                            let _checkout_wait_guard = CheckoutWaitGuard {
+                                waiters: &self.checkout_waiters,
+                            };
+                            self.checkout_waiters.notify.notify_waiters();
+
+                            loop {
+                                let slot_notified = slot_tracker.notified();
+                                let gate_notified = capacity_gate.notified();
+                                tokio::pin!(slot_notified);
+                                tokio::pin!(gate_notified);
+                                slot_notified.as_mut().enable();
+                                gate_notified.as_mut().enable();
+
+                                if self.pool.is_closed()
+                                    || self.is_shutting_down.load(Ordering::Acquire)
+                                {
+                                    return Err(ConnectionError::PoolClosed {
+                                        backend: self.name.to_string(),
+                                    });
+                                }
+
+                                let now = tokio::time::Instant::now();
+                                let snap = capacity_gate.snapshot();
+                                let (live, in_setup, _, _, _) = slot_tracker.snapshot();
+                                if self.pool.status().available > 0
+                                    || !snap.active
+                                    || (!snap.canary_in_flight
+                                        && snap.blocked_until.is_none_or(|until| now >= until))
+                                {
+                                    break;
+                                }
+                                if live == 0
+                                    && in_setup == 0
+                                    && !snap.canary_in_flight
+                                    && snap.blocked_until.is_some_and(|until| now < until)
+                                {
+                                    return Err(conn_err);
+                                }
+                                if now >= deadline {
+                                    return Err(conn_err);
+                                }
+
+                                let sleep_until = if snap.canary_in_flight {
+                                    deadline
+                                } else {
+                                    snap.blocked_until
+                                        .map_or(deadline, |until| until.min(deadline))
+                                };
+                                let sleep = tokio::time::sleep_until(sleep_until);
+                                tokio::pin!(sleep);
+                                tokio::select! {
+                                    () = &mut slot_notified => {}
+                                    () = &mut gate_notified => {}
+                                    () = &mut sleep => {}
+                                }
+                            }
+                            continue;
+                        }
                     }
                 }
                 Err(error) => {
@@ -1382,6 +1477,8 @@ impl DeadpoolConnectionProvider {
         if let Some(tx) = &self.shutdown_tx {
             let _ = tx.send(());
         }
+        self.pool.manager().capacity_gate.notify_waiters();
+        self.resize_state.slot_tracker.notify_waiters();
     }
 
     /// Run periodic health checks on idle connections
@@ -3592,5 +3689,403 @@ mod tests {
 
         provider.shutdown();
         server_handle.abort();
+    }
+
+    async fn read_auth_line_until_cr(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncBufReadExt;
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+        line
+    }
+
+    async fn drive_auth_exchange(
+        mut stream: tokio::net::TcpStream,
+        pass_reply: &'static [u8],
+        keep_open: bool,
+    ) {
+        let user = read_auth_line_until_cr(&mut stream).await;
+        assert_eq!(user, "AUTHINFO USER u\r\n", "unexpected cmd: {user}");
+        stream.write_all(b"381 Enter password\r\n").await.unwrap();
+        let pass = read_auth_line_until_cr(&mut stream).await;
+        assert_eq!(pass, "AUTHINFO PASS p\r\n", "unexpected cmd: {pass}");
+        stream.write_all(pass_reply).await.unwrap();
+        if keep_open {
+            let mode = read_auth_line_until_cr(&mut stream).await;
+            if mode == "MODE READER\r\n" {
+                let _ = stream.write_all(b"200 Posting allowed\r\n").await;
+            }
+            let _ = stream.write_all(b"500 Not supported\r\n").await;
+            // Hold healthy socket open until client closes.
+            let mut buf = [0u8; 64];
+            while stream.read(&mut buf).await.unwrap_or(0) > 0 {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_limit_482_coalesces_concurrent_dials_and_admits_single_periodic_canary() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let auth_mode = Arc::new(AtomicUsize::new(0)); // 0 => 482, 1 => stalled 482, 2 => 281 OK
+        let canary_entered = Arc::new(tokio::sync::Notify::new());
+        let canary_release = Arc::new(tokio::sync::Notify::new());
+
+        let server_accepts = Arc::clone(&accept_count);
+        let server_mode = Arc::clone(&auth_mode);
+        let server_entered = Arc::clone(&canary_entered);
+        let server_release = Arc::clone(&canary_release);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                let mode = server_mode.load(Ordering::SeqCst);
+                let entered = Arc::clone(&server_entered);
+                let release = Arc::clone(&server_release);
+                tokio::spawn(async move {
+                    if stream
+                        .write_all(b"200 CapacityMock Ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    match mode {
+                        0 => {
+                            drive_auth_exchange(
+                                stream,
+                                b"482 Connection limit exceeded\r\n",
+                                false,
+                            )
+                            .await;
+                        }
+                        1 => {
+                            let user = read_auth_line_until_cr(&mut stream).await;
+                            assert_eq!(user, "AUTHINFO USER u\r\n");
+                            stream.write_all(b"381 Enter password\r\n").await.unwrap();
+                            let pass = read_auth_line_until_cr(&mut stream).await;
+                            assert_eq!(pass, "AUTHINFO PASS p\r\n");
+                            entered.notify_one();
+                            release.notified().await;
+                            let _ = stream.write_all(b"482 Connection limit exceeded\r\n").await;
+                        }
+                        _ => {
+                            drive_auth_exchange(stream, b"281 Authentication accepted\r\n", true)
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cooldown = std::time::Duration::from_secs(5);
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .max_connections(4)
+            .username("u")
+            .password("p")
+            .capacity_limit_cooldown(cooldown)
+            .build()
+            .unwrap();
+
+        // First dial triggers 482 -> activates cooldown gate.
+        let err = provider.get_pooled_connection().await.unwrap_err();
+        assert!(matches!(
+            err,
+            crate::connection_error::ConnectionError::ConnectionLimitExceeded { .. }
+        ));
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        // During cooldown: repeated non-blocking and pooled checkouts must NOT dial TCP.
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        for _ in 0..3 {
+            let Err(err) = provider.try_checkout_connection_guard().await else {
+                panic!("expected 482 during cooldown");
+            };
+            assert!(matches!(
+                err,
+                crate::connection_error::ConnectionError::ConnectionLimitExceeded { .. }
+            ));
+            let err = provider.get_pooled_connection().await.unwrap_err();
+            assert!(matches!(
+                err,
+                crate::connection_error::ConnectionError::ConnectionLimitExceeded { .. }
+            ));
+        }
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        // Advance past cooldown and spawn 3 concurrent checkouts; only 1 canary must dial.
+        auth_mode.store(1, Ordering::SeqCst);
+        tokio::time::advance(
+            std::time::Duration::from_secs(3) + std::time::Duration::from_millis(1),
+        )
+        .await;
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let p = provider.clone();
+            tasks.push(tokio::spawn(async move { p.get_pooled_connection().await }));
+        }
+        canary_entered.notified().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "excess concurrent checkouts must coalesce behind single canary dial"
+        );
+
+        // Canary gets 482 -> all 3 coalesced callers return ConnectionLimitExceeded without re-dialing.
+        canary_release.notify_waiters();
+        for task in tasks {
+            let err = task.await.unwrap().unwrap_err();
+            assert!(matches!(
+                err,
+                crate::connection_error::ConnectionError::ConnectionLimitExceeded { .. }
+            ));
+        }
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        // Advance past second cooldown; canary succeeds -> full scaling to max_connections resumes.
+        auth_mode.store(2, Ordering::SeqCst);
+        tokio::time::advance(cooldown + std::time::Duration::from_millis(1)).await;
+        let c1 = provider.get_pooled_connection().await.unwrap();
+        let c2 = provider.get_pooled_connection().await.unwrap();
+        let c3 = provider.get_pooled_connection().await.unwrap();
+        let c4 = provider.get_pooled_connection().await.unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 6);
+        drop((c1, c2, c3, c4));
+
+        provider.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_limit_482_keeps_healthy_pooled_and_active_leases_selectable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accept_count);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let idx = server_accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if stream
+                        .write_all(b"200 HealthyLease Ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if idx == 0 {
+                        drive_auth_exchange(stream, b"281 Authentication accepted\r\n", true).await;
+                    } else {
+                        drive_auth_exchange(stream, b"482 Connection limit exceeded\r\n", false)
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .max_connections(3)
+            .username("u")
+            .password("p")
+            .capacity_limit_cooldown(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // Hold 1 healthy lease, then let a second checkout trigger 482.
+        let healthy = provider.get_pooled_connection().await.unwrap();
+        let Err(err) = provider.try_checkout_connection_guard().await else {
+            panic!("expected 482 on second dial");
+        };
+        assert!(matches!(
+            err,
+            crate::connection_error::ConnectionError::ConnectionLimitExceeded { .. }
+        ));
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        // Concurrent caller while healthy lease is busy waits with zero new dials,
+        // then immediately reuses healthy lease upon return.
+        let waiter_provider = provider.clone();
+        let waiter = tokio::spawn(async move { waiter_provider.get_pooled_connection().await });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter.is_finished());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        drop(healthy);
+        let reused = waiter.await.unwrap().unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        // Idle healthy lease also works via non-blocking checkout during active 482 cooldown.
+        drop(reused);
+        let idle_guard = provider.try_checkout_connection_guard().await.unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        idle_guard.release();
+
+        provider.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_limit_482_cancelled_canary_releases_slot_for_next_caller() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let canary_entered = Arc::new(tokio::sync::Notify::new());
+
+        let server_accepts = Arc::clone(&accept_count);
+        let server_entered = Arc::clone(&canary_entered);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let idx = server_accepts.fetch_add(1, Ordering::SeqCst);
+                let entered = Arc::clone(&server_entered);
+                tokio::spawn(async move {
+                    if stream
+                        .write_all(b"200 CancelCanary Ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    match idx {
+                        0 => {
+                            drive_auth_exchange(
+                                stream,
+                                b"482 Connection limit exceeded\r\n",
+                                false,
+                            )
+                            .await;
+                        }
+                        1 => {
+                            let user = read_auth_line_until_cr(&mut stream).await;
+                            assert_eq!(user, "AUTHINFO USER u\r\n");
+                            stream.write_all(b"381 Enter password\r\n").await.unwrap();
+                            let _pass = read_auth_line_until_cr(&mut stream).await;
+                            entered.notify_one();
+                            // Stall until caller cancels this canary task.
+                            let mut buf = [0u8; 16];
+                            let _ = stream.read(&mut buf).await;
+                        }
+                        _ => {
+                            drive_auth_exchange(stream, b"281 Authentication accepted\r\n", true)
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cooldown = std::time::Duration::from_secs(5);
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .max_connections(2)
+            .username("u")
+            .password("p")
+            .capacity_limit_cooldown(cooldown)
+            .build()
+            .unwrap();
+
+        let _ = provider.get_pooled_connection().await.unwrap_err();
+        tokio::time::advance(cooldown + std::time::Duration::from_millis(1)).await;
+
+        let p = provider.clone();
+        let mut canary = tokio::spawn(async move { p.get_pooled_connection().await });
+        canary_entered.notified().await;
+        canary.abort();
+        let _ = (&mut canary).await;
+
+        // Replacement caller immediately gets admitted as canary and succeeds without waiting a second cooldown.
+        let conn = provider.get_pooled_connection().await.unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 3);
+        drop(conn);
+
+        provider.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_482_auth_and_canary_errors_do_not_activate_or_extend_capacity_gate() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(AtomicUsize::new(0)); // 0 => 481, 1 => 482, 2 => 281 OK
+
+        let server_accepts = Arc::clone(&accept_count);
+        let server_mode = Arc::clone(&mode);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                let reply_mode = server_mode.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if stream.write_all(b"200 Non482Mock Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    match reply_mode {
+                        0 => {
+                            drive_auth_exchange(stream, b"481 Authentication rejected\r\n", false)
+                                .await;
+                        }
+                        1 => {
+                            drive_auth_exchange(
+                                stream,
+                                b"482 Connection limit exceeded\r\n",
+                                false,
+                            )
+                            .await;
+                        }
+                        _ => {
+                            drive_auth_exchange(stream, b"281 Authentication accepted\r\n", true)
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cooldown = std::time::Duration::from_secs(5);
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .max_connections(2)
+            .username("u")
+            .password("p")
+            .capacity_limit_cooldown(cooldown)
+            .build()
+            .unwrap();
+
+        // 481 auth failure must NOT trigger capacity gate; consecutive attempts both dial.
+        for _ in 0..2 {
+            let err = provider.get_pooled_connection().await.unwrap_err();
+            assert!(matches!(
+                err,
+                crate::connection_error::ConnectionError::AuthenticationFailed { .. }
+            ));
+        }
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        assert!(!provider.pool.manager().capacity_gate.snapshot().active);
+
+        // Now trigger 482, advance past cooldown, then return 481 on the canary:
+        // gate must not extend cooldown and allows immediate next retry.
+        mode.store(1, Ordering::SeqCst);
+        let err = provider.get_pooled_connection().await.unwrap_err();
+        assert!(matches!(
+            err,
+            crate::connection_error::ConnectionError::ConnectionLimitExceeded { .. }
+        ));
+        tokio::time::advance(cooldown + std::time::Duration::from_millis(1)).await;
+
+        mode.store(0, Ordering::SeqCst);
+        let err = provider.get_pooled_connection().await.unwrap_err();
+        assert!(matches!(
+            err,
+            crate::connection_error::ConnectionError::AuthenticationFailed { .. }
+        ));
+
+        mode.store(2, Ordering::SeqCst);
+        let conn = provider.get_pooled_connection().await.unwrap();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 5);
+        drop(conn);
+
+        provider.shutdown();
+        server.abort();
     }
 }

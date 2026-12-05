@@ -280,6 +280,154 @@ impl Drop for LiveConnectionRelease {
 struct LiveConnectionGuard(Arc<LiveConnectionRelease>);
 
 const DEFAULT_ADDR_COOLDOWN: Duration = Duration::from_secs(30);
+/// Default cooldown window between canary reconnect probes after a backend `482`
+/// capacity refusal. Keeps excess concurrent dials coalesced without starving
+/// existing healthy pooled connections.
+pub(crate) const DEFAULT_CAPACITY_LIMIT_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapacityGateSnapshot {
+    pub(crate) active: bool,
+    pub(crate) blocked_until: Option<tokio::time::Instant>,
+    pub(crate) canary_in_flight: bool,
+}
+
+#[derive(Debug)]
+struct CapacityLimitState {
+    blocked_until: Option<tokio::time::Instant>,
+    canary_in_flight: bool,
+    last_response: String,
+}
+
+/// Coalesces excess dial attempts after a backend `482` connection-limit error
+/// into one bounded periodic canary probe while preserving idle/healthy leases.
+#[derive(Debug)]
+pub(crate) struct CapacityLimitGate {
+    active: AtomicBool,
+    cooldown: Duration,
+    state: Mutex<CapacityLimitState>,
+    notify: tokio::sync::Notify,
+}
+
+impl CapacityLimitGate {
+    pub(crate) fn new(cooldown: Duration) -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            cooldown,
+            state: Mutex::new(CapacityLimitState {
+                blocked_until: None,
+                canary_in_flight: false,
+                last_response: String::new(),
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CapacityLimitState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn snapshot(&self) -> CapacityGateSnapshot {
+        if !self.active.load(Ordering::Acquire) {
+            return CapacityGateSnapshot {
+                active: false,
+                blocked_until: None,
+                canary_in_flight: false,
+            };
+        }
+        let state = self.lock_state();
+        CapacityGateSnapshot {
+            active: self.active.load(Ordering::Acquire),
+            blocked_until: state.blocked_until,
+            canary_in_flight: state.canary_in_flight,
+        }
+    }
+
+    pub(crate) fn begin_setup(
+        self: &Arc<Self>,
+        backend: &str,
+    ) -> Result<Option<CapacityCanaryGuard>, ConnectionError> {
+        // Fast path avoids locking when no backend 482 refusal is active.
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let now = tokio::time::Instant::now();
+        let mut state = self.lock_state();
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if state.canary_in_flight || state.blocked_until.is_some_and(|until| now < until) {
+            return Err(ConnectionError::ConnectionLimitExceeded {
+                backend: backend.to_string(),
+                response: state.last_response.clone(),
+            });
+        }
+        state.canary_in_flight = true;
+        Ok(Some(CapacityCanaryGuard {
+            gate: Arc::clone(self),
+            armed: true,
+        }))
+    }
+
+    pub(crate) fn record_limit_exceeded(&self, response: String) {
+        let now = tokio::time::Instant::now();
+        {
+            let mut state = self.lock_state();
+            state.blocked_until = Some(now + self.cooldown);
+            state.canary_in_flight = false;
+            state.last_response = response;
+            self.active.store(true, Ordering::Release);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CapacityCanaryGuard {
+    gate: Arc<CapacityLimitGate>,
+    armed: bool,
+}
+
+impl CapacityCanaryGuard {
+    fn succeed(mut self) {
+        self.armed = false;
+        {
+            let mut state = self.gate.lock_state();
+            state.blocked_until = None;
+            state.canary_in_flight = false;
+            state.last_response.clear();
+            self.gate.active.store(false, Ordering::Release);
+        }
+        self.gate.notify.notify_waiters();
+    }
+
+    fn fail_limit_exceeded(mut self, response: String) {
+        self.armed = false;
+        self.gate.record_limit_exceeded(response);
+    }
+}
+
+impl Drop for CapacityCanaryGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            {
+                let mut state = self.gate.lock_state();
+                state.canary_in_flight = false;
+            }
+            self.gate.notify.notify_waiters();
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AddrLoad {
@@ -942,6 +1090,8 @@ pub struct TcpManagerOptions {
     /// RFC 3977 §5.3: MODE READER switches a transit server to reading mode.
     /// Defaults to `true` — required for reader-capable backends.
     pub send_mode_reader: bool,
+    /// Cooldown duration between canary dials after a `482` capacity refusal.
+    pub capacity_limit_cooldown: Duration,
 }
 
 impl std::fmt::Debug for TcpManagerOptions {
@@ -955,6 +1105,7 @@ impl std::fmt::Debug for TcpManagerOptions {
             .field("compress", &self.compress)
             .field("compress_level", &self.compress_level)
             .field("send_mode_reader", &self.send_mode_reader)
+            .field("capacity_limit_cooldown", &self.capacity_limit_cooldown)
             .finish()
     }
 }
@@ -970,6 +1121,7 @@ impl Default for TcpManagerOptions {
             compress: None,
             compress_level: None,
             send_mode_reader: true,
+            capacity_limit_cooldown: DEFAULT_CAPACITY_LIMIT_COOLDOWN,
         }
     }
 }
@@ -993,6 +1145,7 @@ pub struct TcpManager {
     pub(crate) send_mode_reader: bool,
     pub(crate) slot_tracker: Arc<PoolSlotTracker>,
     pub(crate) address_balancer: Arc<AddressBalancer>,
+    pub(crate) capacity_gate: Arc<CapacityLimitGate>,
 }
 
 impl std::fmt::Debug for TcpManager {
@@ -1012,6 +1165,7 @@ impl std::fmt::Debug for TcpManager {
             .field("send_mode_reader", &self.send_mode_reader)
             .field("slot_tracker", &self.slot_tracker)
             .field("address_balancer", &self.address_balancer)
+            .field("capacity_gate", &self.capacity_gate)
             .finish()
     }
 }
@@ -1118,6 +1272,7 @@ impl TcpManager {
             send_mode_reader: options.send_mode_reader,
             slot_tracker: Arc::new(PoolSlotTracker::new(usize::MAX)),
             address_balancer: Arc::new(AddressBalancer::new(DEFAULT_ADDR_COOLDOWN)),
+            capacity_gate: Arc::new(CapacityLimitGate::new(options.capacity_limit_cooldown)),
         })
     }
 
@@ -1610,7 +1765,8 @@ impl managed::Manager for TcpManager {
                 max_size: self.slot_tracker.effective_max_size(),
             });
         };
-        tokio::time::timeout(crate::constants::timeout::CONNECTION, async {
+        let canary_guard = self.capacity_gate.begin_setup(&self.name)?;
+        let setup_result = tokio::time::timeout(crate::constants::timeout::CONNECTION, async {
             let (mut stream, addr_guard) = self.create_optimized_stream().await?;
             let mut buffer = [0u8; 4096];
 
@@ -1638,7 +1794,26 @@ impl managed::Manager for TcpManager {
                 std::io::ErrorKind::TimedOut,
                 format!("Backend '{}' connection setup timed out", self.name),
             ))
-        })?
+        })
+        .and_then(|res| res);
+
+        match &setup_result {
+            Ok(_) => {
+                if let Some(canary) = canary_guard {
+                    canary.succeed();
+                }
+            }
+            Err(ConnectionError::ConnectionLimitExceeded { response, .. }) => {
+                if let Some(canary) = canary_guard {
+                    canary.fail_limit_exceeded(response.clone());
+                } else {
+                    self.capacity_gate.record_limit_exceeded(response.clone());
+                }
+            }
+            Err(_) => {}
+        }
+
+        setup_result
     }
 
     async fn recycle(
