@@ -17,8 +17,9 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::{Duration, timeout};
 
 use crate::test_helpers::{
-    MockNntpServer, RfcTestClient, connect_and_read_greeting,
-    create_test_server_config_with_max_connections, spawn_proxy_with_config,
+    MockNntpServer, RfcTestClient, connect_and_read_greeting, create_test_server_config,
+    create_test_server_config_with_max_connections, independent_provider_host,
+    spawn_proxy_with_config,
 };
 use nntp_proxy::{Config, RoutingMode, config::Cache};
 
@@ -2601,6 +2602,307 @@ async fn test_per_command_direct_body_reuses_backend_connection_after_buffered_c
         1,
         "authenticated buffered direct BODY completions should still reuse the same clean backend connection"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_per_command_body_window_retries_on_backend_eof_before_first_reply() -> Result<()> {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_port = backend_listener.local_addr()?.port();
+    let connection_count = Arc::new(AtomicUsize::new(0));
+    let conn_counter = Arc::clone(&connection_count);
+
+    let backend = tokio::spawn(async move {
+        // Attempt 1: accept the 2-command pipelined window and close immediately BEFORE any reply.
+        let (stream, _) = backend_listener.accept().await?;
+        conn_counter.fetch_add(1, Ordering::SeqCst);
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .write_all(b"200 PreReplyEof Ready\r\n")
+            .await?;
+        let mode_reader = read_line(&mut reader, "first backend MODE READER").await?;
+        assert_eq!(mode_reader, "MODE READER\r\n");
+        reader
+            .get_mut()
+            .write_all(b"200 Posting prohibited\r\n")
+            .await?;
+
+        for index in 0..2 {
+            let cmd = read_line(&mut reader, "initial pipelined BODY before EOF").await?;
+            assert_eq!(cmd, format!("BODY <eof-before-reply-{index}@example>\r\n"));
+        }
+        drop(reader);
+
+        // Attempt 2: fresh connection completes both retried requests cleanly.
+        let (stream, _) = timeout(Duration::from_secs(2), backend_listener.accept()).await??;
+        conn_counter.fetch_add(1, Ordering::SeqCst);
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .write_all(b"200 FreshRetry Ready\r\n")
+            .await?;
+        let mode_reader = read_line(&mut reader, "retry backend MODE READER").await?;
+        assert_eq!(mode_reader, "MODE READER\r\n");
+        reader
+            .get_mut()
+            .write_all(b"200 Posting prohibited\r\n")
+            .await?;
+
+        for index in 0..2 {
+            let cmd = read_line(&mut reader, "retried BODY after pre-reply EOF").await?;
+            assert_eq!(cmd, format!("BODY <eof-before-reply-{index}@example>\r\n"));
+            let reply = format!(
+                "222 {index} <eof-before-reply-{index}@example>\r\nfresh-body-{index}\r\n.\r\n"
+            );
+            reader.get_mut().write_all(reply.as_bytes()).await?;
+        }
+        anyhow::Ok(())
+    });
+
+    let mut config = pipeline_backend_config_with_max_connections(backend_port, "PreReplyEof", 1);
+    config.servers[0].compress = Some(false);
+    let proxy_port = spawn_proxy_with_config(config, RoutingMode::PerCommand).await?;
+    let client = connect_and_read_greeting(proxy_port).await?;
+    let (read_half, mut write_half) = client.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    write_commands(
+        &mut write_half,
+        &[
+            "BODY <eof-before-reply-0@example>\r\n",
+            "BODY <eof-before-reply-1@example>\r\n",
+        ],
+    )
+    .await?;
+
+    let responses = timeout(
+        Duration::from_secs(5),
+        read_multiline_responses(&mut reader, 2),
+    )
+    .await??;
+    assert_eq!(
+        responses,
+        vec![
+            (
+                "222 0 <eof-before-reply-0@example>\r\n".to_string(),
+                vec!["fresh-body-0\r\n".to_string()],
+            ),
+            (
+                "222 1 <eof-before-reply-1@example>\r\n".to_string(),
+                vec!["fresh-body-1\r\n".to_string()],
+            ),
+        ]
+    );
+    backend.await??;
+    assert_eq!(connection_count.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_per_command_body_window_preserves_two_tier_430_failover() -> Result<()> {
+    async fn spawn_tier_backend(
+        tag: &'static str,
+        has_article: fn(&str) -> bool,
+    ) -> Result<(u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let req_count = Arc::clone(&reqs);
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let req_count = Arc::clone(&req_count);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    if w.write_all(b"200 TierBackend Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let trimmed = line.trim();
+                        if trimmed.eq_ignore_ascii_case("COMPRESS DEFLATE") {
+                            let _ = w.write_all(b"500 Not supported\r\n").await;
+                        } else if trimmed.eq_ignore_ascii_case("MODE READER") {
+                            let _ = w.write_all(b"200 Posting allowed\r\n").await;
+                        } else if trimmed.eq_ignore_ascii_case("DATE") {
+                            let _ = w.write_all(b"111 20261205000000\r\n").await;
+                        } else if trimmed.eq_ignore_ascii_case("QUIT") {
+                            let _ = w.write_all(b"205 Goodbye\r\n").await;
+                            break;
+                        } else if trimmed.starts_with("BODY ")
+                            && let Some(msg_id) = trimmed.split_whitespace().nth(1)
+                        {
+                            req_count.fetch_add(1, Ordering::SeqCst);
+                            let resp = if has_article(msg_id) {
+                                format!("222 0 {msg_id}\r\n{tag}-{msg_id}\r\n.\r\n").into_bytes()
+                            } else {
+                                b"430 No such article\r\n".to_vec()
+                            };
+                            if w.write_all(&resp).await.is_err() {
+                                break;
+                            }
+                        } else if w.write_all(b"500 Unknown\r\n").await.is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        Ok((port, reqs, handle))
+    }
+
+    let (tier0_a_port, _t0a_reqs, _h0a) = spawn_tier_backend("tier0a", |_| false).await?;
+    let (tier0_b_port, _t0b_reqs, _h0b) =
+        spawn_tier_backend("tier0b", |id| id.contains("tier0")).await?;
+    let (tier1_c_port, tier1_c_reqs, _h1c) = spawn_tier_backend("tier1c", |_| true).await?;
+
+    let mut t0_a = create_test_server_config(&independent_provider_host(0), tier0_a_port, "Tier0A");
+    t0_a.tier = 0;
+    t0_a.compress = Some(false);
+    let mut t0_b = create_test_server_config(&independent_provider_host(1), tier0_b_port, "Tier0B");
+    t0_b.tier = 0;
+    t0_b.compress = Some(false);
+    let mut t1_c = create_test_server_config(&independent_provider_host(2), tier1_c_port, "Tier1C");
+    t1_c.tier = 1;
+    t1_c.compress = Some(false);
+
+    let config = Config {
+        servers: vec![t0_a, t0_b, t1_c],
+        cache: Some(Cache {
+            adaptive_precheck: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let proxy_port = spawn_proxy_with_config(config, RoutingMode::PerCommand).await?;
+    let client = connect_and_read_greeting(proxy_port).await?;
+    let (read_half, mut write_half) = client.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // Burst 1: all Tier 0 articles — Tier 1 must never be touched.
+    write_commands(
+        &mut write_half,
+        &["BODY <tier0-0@example>\r\n", "BODY <tier0-1@example>\r\n"],
+    )
+    .await?;
+    let r1 = timeout(
+        Duration::from_secs(5),
+        read_multiline_responses(&mut reader, 2),
+    )
+    .await??;
+    assert_eq!(r1[0].1, vec!["tier0b-<tier0-0@example>\r\n".to_string()]);
+    assert_eq!(r1[1].1, vec!["tier0b-<tier0-1@example>\r\n".to_string()]);
+    assert_eq!(
+        tier1_c_reqs.load(Ordering::SeqCst),
+        0,
+        "Tier 1 must receive 0 requests while Tier 0 has all articles"
+    );
+
+    // Burst 2: all Tier 1 articles — both Tier 0 backends return 430 first, then Tier 1 serves all.
+    write_commands(
+        &mut write_half,
+        &["BODY <tier1-0@example>\r\n", "BODY <tier1-1@example>\r\n"],
+    )
+    .await?;
+    let r2 = timeout(
+        Duration::from_secs(5),
+        read_multiline_responses(&mut reader, 2),
+    )
+    .await??;
+    assert_eq!(r2[0].1, vec!["tier1c-<tier1-0@example>\r\n".to_string()]);
+    assert_eq!(r2[1].1, vec!["tier1c-<tier1-1@example>\r\n".to_string()]);
+    assert_eq!(
+        tier1_c_reqs.load(Ordering::SeqCst),
+        2,
+        "Tier 1 must receive exactly the 2 articles after both Tier 0 peers return 430"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_hybrid_body_window_drains_before_group_and_article_handoff() -> Result<()> {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend_port = backend_listener.local_addr()?.port();
+    let (connection_count, seen_commands) = spawn_delayed_pipeline_backend(
+        backend_listener,
+        &[],
+        &[
+            ("BODY <h-1@example>", "222 1 <h-1@example>\r\nh-1\r\n.\r\n"),
+            ("BODY <h-2@example>", "222 2 <h-2@example>\r\nh-2\r\n.\r\n"),
+            ("GROUP alt.test", "211 5 1 5 alt.test\r\n"),
+            (
+                "ARTICLE 1",
+                "220 1 <num-1@example>\r\nSubject: N1\r\n\r\nnum-body-1\r\n.\r\n",
+            ),
+        ],
+    );
+
+    let proxy_port = spawn_proxy_with_config(
+        pipeline_backend_config(backend_port, "HybridWindowToArticle"),
+        RoutingMode::Hybrid,
+    )
+    .await?;
+    let client = connect_and_read_greeting(proxy_port).await?;
+    let (read_half, mut write_half) = client.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    write_commands(
+        &mut write_half,
+        &[
+            "BODY <h-1@example>\r\n",
+            "BODY <h-2@example>\r\n",
+            "GROUP alt.test\r\n",
+            "ARTICLE 1\r\n",
+        ],
+    )
+    .await?;
+
+    let bodies = timeout(
+        Duration::from_secs(5),
+        read_multiline_responses(&mut reader, 2),
+    )
+    .await??;
+    assert_eq!(bodies[0].1, vec!["h-1\r\n".to_string()]);
+    assert_eq!(bodies[1].1, vec!["h-2\r\n".to_string()]);
+    assert_eq!(
+        read_line(&mut reader, "GROUP reply after drained window").await?,
+        "211 5 1 5 alt.test\r\n"
+    );
+    let article = read_multiline_response(&mut reader).await?;
+    assert_eq!(article.0, "220 1 <num-1@example>\r\n");
+    assert_eq!(
+        article.1,
+        vec![
+            "Subject: N1\r\n".to_string(),
+            "\r\n".to_string(),
+            "num-body-1\r\n".to_string(),
+        ]
+    );
+
+    let cmds: Vec<String> = seen_commands
+        .lock()
+        .await
+        .iter()
+        .filter(|c| {
+            !c.starts_with("MODE ") && !c.starts_with("COMPRESS ") && !c.starts_with("DATE")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        cmds,
+        vec![
+            "BODY <h-1@example>",
+            "BODY <h-2@example>",
+            "GROUP alt.test",
+            "ARTICLE 1",
+        ]
+    );
+    assert_eq!(connection_count.load(Ordering::SeqCst), 1);
 
     Ok(())
 }
