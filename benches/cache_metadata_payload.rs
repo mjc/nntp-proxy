@@ -131,3 +131,58 @@ fn mixed_metadata_and_payload_updates(bencher: Bencher) {
         .block_on(cache.close())
         .expect("close benchmark cache");
 }
+
+#[divan::bench(sample_count = 10, sample_size = 1)]
+fn concurrent_interleaved_16_tasks(bencher: Bencher) {
+    let (runtime, _directory, cache) = benchmark_cache();
+    let cache = std::sync::Arc::new(cache);
+    let sequence = std::sync::Arc::new(AtomicU64::new(0));
+
+    bencher.bench(|| {
+        runtime.block_on(async {
+            let mut handles = Vec::with_capacity(16);
+            for task_idx in 0..16 {
+                let cache = std::sync::Arc::clone(&cache);
+                let seq = std::sync::Arc::clone(&sequence);
+                handles.push(tokio::spawn(async move {
+                    let n = seq.fetch_add(1, Ordering::Relaxed);
+                    // Hot collision key every 8th op + cold metadata + cold payload ingest.
+                    let key_id = if task_idx % 4 == 0 {
+                        message_id(n % 4)
+                    } else {
+                        message_id(n)
+                    };
+                    if task_idx % 3 == 0 {
+                        let response = article_response(n);
+                        let framed =
+                            benchmark_framed_cache_response(&response, RequestKind::Article, 4096);
+                        cache
+                            .upsert_framed_ingest(
+                                key_id,
+                                framed,
+                                BackendId::from_index(0),
+                                0.into(),
+                            )
+                            .await;
+                    } else {
+                        cache
+                            .record_backend_has_status(
+                                key_id,
+                                StatusCode::new(223),
+                                BackendId::from_index(0),
+                                0.into(),
+                            )
+                            .await;
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.await.expect("concurrent worker");
+            }
+        });
+    });
+
+    runtime
+        .block_on(cache.close())
+        .expect("close benchmark cache");
+}
