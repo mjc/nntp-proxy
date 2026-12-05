@@ -42,6 +42,8 @@ See [../../config.full.toml](../../config.full.toml) for a complete example.
 | `response_write_metrics_secs` | unset | Optional interval for response write metrics logging |
 | `stats_file` | unset | If unset, metrics persistence defaults to `stats.json` next to the config file |
 
+A single `nntp-proxy` process serves all configured `[[servers]]` behind one NNTP listener (`host` and `port`). If you want a separate listener port per upstream provider, run multiple `nntp-proxy` processes with distinct `--config` files and non-overlapping `port`, `stats_file`, and `availability_index_path` (or `[cache.disk].path`) settings.
+
 ### `[routing]`
 
 | Field | Default | Notes |
