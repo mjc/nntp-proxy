@@ -832,3 +832,198 @@ async fn cross_client_pipelining_splices_large_768k_bodies_with_exact_payloads()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn stalled_pipelined_client_bounds_retained_buffers_without_starving_fast_client()
+-> Result<()> {
+    fn one_mib_body_for(msg_id: &str) -> Vec<u8> {
+        let seed = msg_id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+        let fill = b'A'.wrapping_add(seed % 26);
+        let mut out = format!("222 0 {msg_id} body follows\r\n").into_bytes();
+        let line = [fill; 126];
+        for _ in 0..(1024 * 1024 / 128) {
+            out.extend_from_slice(&line);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b".\r\n");
+        out
+    }
+
+    fn resident_rss_bytes() -> u64 {
+        let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+            return 0;
+        };
+        let pages: u64 = statm
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        pages.saturating_mul(4096)
+    }
+
+    async fn measure_stalled_window(
+        depth: usize,
+        backend_pipelining: bool,
+        one_mib_body_for: fn(&str) -> Vec<u8>,
+        resident_rss_bytes: fn() -> u64,
+    ) -> Result<()> {
+        let listener = TcpListener::bind("0.0.0.0:0").await?;
+        let backend_port = listener.local_addr()?.port();
+        let backend_responses = Arc::new(AtomicUsize::new(0));
+        let backend_responses_counter = Arc::clone(&backend_responses);
+
+        let backend_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&backend_responses_counter);
+                tokio::spawn(async move {
+                    if stream
+                        .write_all(b"200 BoundedRetention Ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let trimmed = line.trim();
+                        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                        let writer = reader.get_mut();
+                        match parts.as_slice() {
+                            ["COMPRESS", "DEFLATE"] => {
+                                if writer.write_all(b"500 Not supported\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                            ["MODE", "READER"] => {
+                                if writer.write_all(b"200 Posting allowed\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                            ["DATE"] => {
+                                if writer.write_all(b"111 20261205000000\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                            ["QUIT"] => {
+                                let _ = writer.write_all(b"205 Goodbye\r\n").await;
+                                break;
+                            }
+                            ["BODY", msg_id] => {
+                                let body = one_mib_body_for(msg_id);
+                                if writer.write_all(&body).await.is_err() {
+                                    break;
+                                }
+                                counter.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {
+                                if writer.write_all(b"500 Unknown\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let mut server = pipeline_server(
+            "BoundedRetentionBackend",
+            &independent_provider_host(0),
+            backend_port,
+            2,
+            0,
+        );
+        server.backend_pipelining = backend_pipelining;
+        server.pipeline_batch_size = depth.max(2);
+        let config = Config {
+            servers: vec![server],
+            cache: Some(Cache {
+                adaptive_precheck: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+        let buffer_pool = proxy.buffer_pool().clone();
+        let rss_before = resident_rss_bytes();
+        let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+
+        // Shrink stalled client's TCP recv window so 1 MiB responses quickly
+        // backpressure proxy writes even at d=1.
+        let mut stalled_client = connect_and_read_greeting(proxy_port).await?;
+        let _ = socket2::SockRef::from(&stalled_client).set_recv_buffer_size(64 * 1024);
+
+        let mut burst = String::new();
+        for i in 0..depth {
+            burst.push_str(&format!("BODY <stalled-d{depth}-{i}@example.com>\r\n"));
+        }
+        stalled_client.write_all(burst.as_bytes()).await?;
+        stalled_client.flush().await?;
+
+        let mut peak_buffers_in_use = 0usize;
+        let mut peak_rss = resident_rss_bytes();
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let (_, in_use, _) = buffer_pool.stats();
+            peak_buffers_in_use = peak_buffers_in_use.max(in_use);
+            peak_rss = peak_rss.max(resident_rss_bytes());
+        }
+
+        // Fast active client on same proxy/backend completes 4 x 1 MiB bodies cleanly
+        // while `stalled_client` stops calling read().
+        let fast_start = std::time::Instant::now();
+        let mut fast_client = connect_and_read_greeting(proxy_port).await?;
+        let mut fast_reader = TestResponseReader::new();
+        for idx in 0..4 {
+            let (_, in_use, _) = buffer_pool.stats();
+            peak_buffers_in_use = peak_buffers_in_use.max(in_use);
+            let msg_id = format!("<fast-d{depth}-{idx}@example.com>");
+            let cmd = format!("BODY {msg_id}\r\n");
+            fast_client.write_all(cmd.as_bytes()).await?;
+            let resp = tokio::time::timeout(
+                Duration::from_secs(5),
+                fast_reader.read_response(&mut fast_client, RequestKind::Body),
+            )
+            .await??;
+            assert_eq!(parse_status(&resp), StatusCode::new(222));
+            assert_eq!(resp.as_bytes(), one_mib_body_for(&msg_id).as_slice());
+        }
+        let fast_elapsed = fast_start.elapsed();
+        peak_rss = peak_rss.max(resident_rss_bytes());
+
+        drop(fast_client);
+        drop(stalled_client);
+
+        for _ in 0..50 {
+            if buffer_pool.buffers_in_use() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let leaked_buffers = buffer_pool.buffers_in_use();
+        let _rss_delta_kib = peak_rss.saturating_sub(rss_before) / 1024;
+
+        assert!(
+            peak_buffers_in_use <= 2,
+            "stalled window depth={depth} must stay bounded to single active PooledBuffer per connection (peak_in_use={peak_buffers_in_use})"
+        );
+        assert_eq!(
+            leaked_buffers, 0,
+            "dropping stalled client must release all pooled buffers"
+        );
+        assert!(
+            fast_elapsed < Duration::from_secs(3),
+            "fast client stalled behind slow client: {fast_elapsed:?}"
+        );
+
+        backend_task.abort();
+        Ok(())
+    }
+
+    measure_stalled_window(1, false, one_mib_body_for, resident_rss_bytes).await?;
+    measure_stalled_window(16, false, one_mib_body_for, resident_rss_bytes).await?;
+    measure_stalled_window(16, true, one_mib_body_for, resident_rss_bytes).await?;
+    Ok(())
+}
