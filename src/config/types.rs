@@ -1467,4 +1467,112 @@ mod tests {
         let disk_cache: DiskCache = toml::from_str(toml).unwrap();
         assert_eq!(disk_cache.compression, CompressionCodec::None);
     }
+
+    #[test]
+    fn config_and_server_debug_redact_hostile_credentials() {
+        let server_user = "hostile-backend-user!@#=$%";
+        let server_pass = "hostile-backend-pass!@#=$%";
+        let client_user = "hostile-client-user!@#=$%";
+        let client_pass = "hostile-client-pass!@#=$%";
+
+        let server = Server::builder("news.example.com", Port::try_new(563).unwrap())
+            .name("PrimaryBackend")
+            .username(server_user)
+            .password(server_pass)
+            .build()
+            .unwrap();
+        let user_creds = UserCredentials {
+            username: client_user.to_string(),
+            password: client_pass.to_string(),
+        };
+        let client_auth = ClientAuth {
+            greeting: Some("200 proxy ready".to_string()),
+            users: vec![user_creds.clone()],
+        };
+        let config = Config {
+            servers: vec![server.clone()],
+            client_auth: client_auth.clone(),
+            ..Default::default()
+        };
+
+        let samples: [(&str, String); 8] = [
+            ("UserCredentials compact", format!("{user_creds:?}")),
+            ("UserCredentials pretty", format!("{user_creds:#?}")),
+            ("ClientAuth compact", format!("{client_auth:?}")),
+            ("ClientAuth pretty", format!("{client_auth:#?}")),
+            ("Server compact", format!("{server:?}")),
+            ("Server pretty", format!("{server:#?}")),
+            ("Config compact", format!("{config:?}")),
+            ("Config pretty", format!("{config:#?}")),
+        ];
+
+        for (label, rendered) in samples {
+            for secret in [server_user, server_pass, client_user, client_pass] {
+                assert!(
+                    !rendered.contains(secret),
+                    "{label} leaked hostile credential {secret:?}: {rendered}"
+                );
+            }
+            assert!(
+                rendered.contains("[redacted]"),
+                "{label} missing redaction marker: {rendered}"
+            );
+        }
+
+        let server_dbg = format!("{server:?}");
+        assert!(server_dbg.contains("news.example.com"));
+        assert!(server_dbg.contains("563"));
+        assert!(server_dbg.contains("PrimaryBackend"));
+    }
+
+    #[test]
+    fn config_and_credentials_preserve_serde_roundtrip_and_equality() {
+        let server = Server::builder("news.example.com", Port::try_new(563).unwrap())
+            .name("PrimaryBackend")
+            .username("exact-backend-user")
+            .password("exact-backend-pass")
+            .health_check_pool_timeout(Duration::from_secs(1))
+            .use_tls(true)
+            .build()
+            .unwrap();
+        let user_creds = UserCredentials {
+            username: "exact-client-user".to_string(),
+            password: "exact-client-pass".to_string(),
+        };
+        let client_auth = ClientAuth {
+            greeting: Some("200 ready".to_string()),
+            users: vec![user_creds.clone()],
+        };
+        let config = Config {
+            servers: vec![server.clone()],
+            client_auth,
+            ..Default::default()
+        };
+
+        let server_toml = toml::to_string_pretty(&server).unwrap();
+        let server_from_toml: Server = toml::from_str(&server_toml).unwrap();
+        assert_eq!(server_from_toml, server);
+
+        let server_json = serde_json::to_string(&server).unwrap();
+        let server_from_json: Server = serde_json::from_str(&server_json).unwrap();
+        assert_eq!(server_from_json, server);
+
+        let creds_toml = toml::to_string_pretty(&user_creds).unwrap();
+        let creds_from_toml: UserCredentials = toml::from_str(&creds_toml).unwrap();
+        assert_eq!(creds_from_toml, user_creds);
+
+        let creds_json = serde_json::to_string(&user_creds).unwrap();
+        let creds_from_json: UserCredentials = serde_json::from_str(&creds_json).unwrap();
+        assert_eq!(creds_from_json, user_creds);
+
+        let toml_text = toml::to_string_pretty(&config).unwrap();
+        let from_toml: Config = toml::from_str(&toml_text).unwrap();
+        assert_eq!(from_toml.servers, config.servers);
+        assert_eq!(from_toml.client_auth, config.client_auth);
+
+        let json_text = serde_json::to_string(&config).unwrap();
+        let from_json: Config = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(from_json.servers, config.servers);
+        assert_eq!(from_json.client_auth, config.client_auth);
+    }
 }

@@ -65,11 +65,50 @@ fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+fn line_and_column(content: &str, byte_offset: usize) -> (usize, usize) {
+    let mut start = byte_offset.min(content.len());
+    while start > 0 && !content.is_char_boundary(start) {
+        start -= 1;
+    }
+    let prefix = content.get(..start).unwrap_or("");
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix
+        .rsplit_once('\n')
+        .map_or(prefix, |(_, tail)| tail)
+        .chars()
+        .count()
+        + 1;
+    (line, col)
+}
+
+fn format_toml_parse_error(
+    kind: &str,
+    path: &str,
+    content: &str,
+    err: &toml::de::Error,
+) -> anyhow::Error {
+    match err.span() {
+        Some(span) => {
+            let (line, col) = line_and_column(content, span.start);
+            anyhow::anyhow!(
+                "Failed to parse {kind} '{path}' at line {line}, column {col} (invalid TOML or schema)"
+            )
+        }
+        None => anyhow::anyhow!("Failed to parse {kind} '{path}' (invalid TOML or schema)"),
+    }
+}
+
 fn apply_credentials_overlay(config: &mut Config, overlay_path: &str) -> Result<()> {
     let overlay_content = fs::read_to_string(overlay_path)
         .with_context(|| format!("Failed to read credentials overlay file '{overlay_path}'"))?;
-    let overlay: CredentialsOverlay = toml::from_str(&overlay_content)
-        .with_context(|| format!("Failed to parse credentials overlay file '{overlay_path}'"))?;
+    let overlay: CredentialsOverlay = toml::from_str(&overlay_content).map_err(|err| {
+        format_toml_parse_error(
+            "credentials overlay file",
+            overlay_path,
+            &overlay_content,
+            &err,
+        )
+    })?;
 
     let mut seen_servers = std::collections::HashSet::with_capacity(overlay.servers.len());
     for server_overlay in overlay.servers {
@@ -532,11 +571,13 @@ fn load_config_with_env_provider<E: EnvProvider>(config_path: &str, env: &E) -> 
     let config_content = std::fs::read_to_string(config_path)
         .with_context(|| format!("Failed to read config file '{config_path}'"))?;
 
-    let raw_config: toml::Value = toml::from_str(&config_content)
-        .with_context(|| format!("Failed to parse config file '{config_path}'"))?;
+    let raw_config: toml::Value = toml::from_str(&config_content).map_err(|err| {
+        format_toml_parse_error("config file", config_path, &config_content, &err)
+    })?;
 
-    let mut config: Config = toml::from_str(&config_content)
-        .with_context(|| format!("Failed to parse config file '{config_path}'"))?;
+    let mut config: Config = toml::from_str(&config_content).map_err(|err| {
+        format_toml_parse_error("config file", config_path, &config_content, &err)
+    })?;
 
     let mut file_config = config.clone();
     let migrated_file_config = if migrate_legacy_config(&mut file_config, &raw_config) {
@@ -1165,6 +1206,90 @@ username = "backend-user"
     }
 
     #[test]
+    fn test_load_config_overlay_and_config_parse_errors_redact_credentials() {
+        let mut config_file = NamedTempFile::new().unwrap();
+        writeln!(
+            config_file,
+            "[[servers]]\nhost = \"news.example.com\"\nport = 563\nname = \"Primary\""
+        )
+        .unwrap();
+        config_file.flush().unwrap();
+
+        let hostile_user = "hostile-overlay-parse-user";
+        let hostile_pass = "hostile-overlay-parse-pass";
+
+        // Inline table type mismatch + string-value type mismatch where serde's
+        // default error message would otherwise echo the offending string value.
+        for bad_overlay in [
+            format!(
+                "servers = [{{ name = 123, username = \"{hostile_user}\", password = \"{hostile_pass}\" }}]\n"
+            ),
+            format!("servers = [\"{hostile_pass}\"]\n"),
+            format!("[client_auth]\nusers = \"{hostile_user}\"\n"),
+            format!(
+                "[[servers]]\nname = \"Primary\"\nusername = \"{hostile_user}\"\npassword = \"unclosed-{hostile_pass}\n"
+            ),
+        ] {
+            let mut credentials_file = NamedTempFile::new().unwrap();
+            credentials_file.write_all(bad_overlay.as_bytes()).unwrap();
+            credentials_file.flush().unwrap();
+
+            let mut env = MockEnv::new();
+            env.set(
+                CREDENTIALS_FILE_ENV,
+                credentials_file.path().to_str().unwrap(),
+            );
+
+            let error = load_config_with_env_provider(config_file.path().to_str().unwrap(), &env)
+                .unwrap_err();
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains("Failed to parse credentials overlay file"),
+                "unexpected overlay parse error: {rendered}"
+            );
+            assert!(
+                !rendered.contains(hostile_user),
+                "overlay parse error leaked username: {rendered}"
+            );
+            assert!(
+                !rendered.contains(hostile_pass),
+                "overlay parse error leaked password: {rendered}"
+            );
+        }
+
+        // Main config parse errors with inline credentials must also omit secrets.
+        for bad_config in [
+            format!(
+                "servers = [{{ host = \"news.example.com\", port = \"bad\", name = \"Primary\", username = \"{hostile_user}\", password = \"{hostile_pass}\" }}]\n"
+            ),
+            format!("servers = \"{hostile_pass}\"\n"),
+        ] {
+            let mut bad_cfg_file = NamedTempFile::new().unwrap();
+            bad_cfg_file.write_all(bad_config.as_bytes()).unwrap();
+            bad_cfg_file.flush().unwrap();
+
+            let error = load_config_with_env_provider(
+                bad_cfg_file.path().to_str().unwrap(),
+                &MockEnv::new(),
+            )
+            .unwrap_err();
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains("Failed to parse config file"),
+                "unexpected config parse error: {rendered}"
+            );
+            assert!(
+                !rendered.contains(hostile_user),
+                "config parse error leaked username: {rendered}"
+            );
+            assert!(
+                !rendered.contains(hostile_pass),
+                "config parse error leaked password: {rendered}"
+            );
+        }
+    }
+
+    #[test]
     fn test_create_default_config() {
         let config = create_default_config();
         assert_eq!(config.servers.len(), 1);
@@ -1732,6 +1857,10 @@ backend_selection = "least-loaded"
                 let err = load_config_with_env_provider(base_file.path().to_str().unwrap(), &env)
                     .unwrap_err();
                 let rendered_err = format!("{err:#}");
+                prop_assert!(
+                    !rendered_err.contains(&username),
+                    "invalid overlay server name leaked inline username: {rendered_err}"
+                );
                 prop_assert!(
                     !rendered_err.contains(&password),
                     "invalid overlay server name leaked inline password: {rendered_err}"
