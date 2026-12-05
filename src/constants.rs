@@ -125,6 +125,15 @@ pub mod timeout {
     /// Timeout for reading responses from backend servers
     pub const BACKEND_READ: Duration = Duration::from_secs(30);
 
+    /// Active upstream body-read window in which at least
+    /// [`BACKEND_BODY_MIN_PROGRESS_BYTES`] must arrive before retiring a
+    /// stalled or trickling backend socket. Never advances during client writes.
+    pub const BACKEND_BODY_PROGRESS_WINDOW: Duration = BACKEND_READ;
+
+    /// Minimum bytes required within [`BACKEND_BODY_PROGRESS_WINDOW`] during
+    /// chunked backend body reads so 1-byte trickles cannot hold sockets open.
+    pub const BACKEND_BODY_MIN_PROGRESS_BYTES: u64 = 1024;
+
     /// Timeout for executing a command on backend
     pub const COMMAND_EXECUTION: Duration = Duration::from_secs(60);
 

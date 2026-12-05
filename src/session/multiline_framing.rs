@@ -80,6 +80,93 @@ struct BodyTransferTiming {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BodyReadProgress {
+    active_read_wait_in_window: std::time::Duration,
+    bytes_in_window: u64,
+}
+
+impl BodyReadProgress {
+    fn stalled_error(message: String) -> crate::session::response_transfer::ResponseTransferError {
+        crate::session::response_transfer::ResponseTransferError::Io(anyhow::Error::from(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, message),
+        ))
+    }
+
+    async fn read_with_timeout<F, T, E>(
+        &mut self,
+        timing: &mut BodyTransferTiming,
+        fut: F,
+        backend_id: crate::types::BackendId,
+        bytes_received: u64,
+    ) -> Result<T, crate::session::response_transfer::ResponseTransferError>
+    where
+        F: std::future::Future<Output = Result<T, E>>,
+        anyhow::Error: From<E>,
+    {
+        let window = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW;
+        let remaining = window.saturating_sub(self.active_read_wait_in_window);
+        let started = tokio::time::Instant::now();
+        let timed = tokio::time::timeout(remaining, fut).await;
+        let elapsed = started.elapsed();
+        timing.upstream_body_read_wait += elapsed;
+        self.active_read_wait_in_window += elapsed;
+
+        match timed {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(
+                crate::session::response_transfer::ResponseTransferError::Io(
+                    anyhow::Error::from(error).context("Failed to read remaining response body"),
+                ),
+            ),
+            Err(_) => {
+                tracing::debug!(
+                    backend = backend_id.as_index(),
+                    bytes_received,
+                    window_bytes = self.bytes_in_window,
+                    ?window,
+                    "Backend stalled during buffered body read"
+                );
+                Err(Self::stalled_error(format!(
+                    "Backend stalled reading response body after {window:?} ({} bytes in window)",
+                    self.bytes_in_window
+                )))
+            }
+        }
+    }
+
+    fn record_chunk_progress(
+        &mut self,
+        read_bytes: usize,
+        completed: bool,
+        backend_id: crate::types::BackendId,
+        bytes_received: u64,
+    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+        self.bytes_in_window += read_bytes as u64;
+        if self.bytes_in_window >= crate::constants::timeout::BACKEND_BODY_MIN_PROGRESS_BYTES {
+            self.active_read_wait_in_window = std::time::Duration::ZERO;
+            self.bytes_in_window = 0;
+            return Ok(());
+        }
+        let window = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW;
+        if !completed && self.active_read_wait_in_window >= window {
+            tracing::debug!(
+                backend = backend_id.as_index(),
+                bytes_received,
+                window_bytes = self.bytes_in_window,
+                ?window,
+                "Backend trickled below minimum body-read progress threshold"
+            );
+            return Err(Self::stalled_error(format!(
+                "Backend trickled {} bytes in {window:?} (minimum {} bytes)",
+                self.bytes_in_window,
+                crate::constants::timeout::BACKEND_BODY_MIN_PROGRESS_BYTES,
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ResponseWriteStats {
     chunk_count: usize,
     bytes_written: usize,
@@ -2411,6 +2498,7 @@ struct StreamingResponse<'a> {
     bytes_received: u64,
     retained_append_attempted: bool,
     timing: BodyTransferTiming,
+    progress: BodyReadProgress,
 }
 
 #[derive(Clone, Copy)]
@@ -2523,6 +2611,7 @@ impl<'a> StreamingResponse<'a> {
             bytes_received,
             retained_append_attempted,
             timing: BodyTransferTiming::default(),
+            progress: BodyReadProgress::default(),
         })
     }
 
@@ -2542,14 +2631,16 @@ impl<'a> StreamingResponse<'a> {
             return Ok(());
         };
         self.retained_append_attempted = true;
-        let read_started = tokio::time::Instant::now();
-        let read_result = permit.read(self.cursor.conn).await;
-        self.timing.upstream_body_read_wait += read_started.elapsed();
-        let appended = match read_result.map_err(|error| {
-            crate::session::response_transfer::ResponseTransferError::Io(
-                anyhow::Error::from(error).context("Failed to read remaining response body"),
+        let appended = match self
+            .progress
+            .read_with_timeout(
+                &mut self.timing,
+                permit.read(self.cursor.conn),
+                self.backend_id,
+                self.bytes_received,
             )
-        })? {
+            .await?
+        {
             crate::pool::AppendOutcome::Data(appended) => appended,
             crate::pool::AppendOutcome::Eof(buffer) => {
                 let _ = buffer;
@@ -2568,20 +2659,27 @@ impl<'a> StreamingResponse<'a> {
             .framer
             .split_appended(appended, self.cursor.packed_policy)
             .expect("pending bytes policy cannot reject trailing bytes");
+        self.progress.record_chunk_progress(
+            new_len,
+            self.is_complete(),
+            self.backend_id,
+            self.bytes_received,
+        )?;
         Ok(())
     }
 
     async fn read_next_chunk(
         &mut self,
     ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-        let read_started = tokio::time::Instant::now();
-        let read_result = self.cursor.io_buffer.read_from(self.cursor.conn).await;
-        self.timing.upstream_body_read_wait += read_started.elapsed();
-        let read = read_result.map_err(|error| {
-            crate::session::response_transfer::ResponseTransferError::Io(
-                anyhow::Error::from(error).context("Failed to read remaining response body"),
+        let read = self
+            .progress
+            .read_with_timeout(
+                &mut self.timing,
+                self.cursor.io_buffer.read_from(self.cursor.conn),
+                self.backend_id,
+                self.bytes_received,
             )
-        })?;
+            .await?;
         if read == 0 {
             return Err(
                 crate::session::response_transfer::ResponseTransferError::BackendEof {
@@ -2595,7 +2693,14 @@ impl<'a> StreamingResponse<'a> {
             crate::session::response_transfer::ResponseTransferError::Io(isolated_multiline_error(
                 error,
             ))
-        })
+        })?;
+        self.progress.record_chunk_progress(
+            read,
+            self.is_complete(),
+            self.backend_id,
+            self.bytes_received,
+        )?;
+        Ok(())
     }
 
     async fn drain(
@@ -13256,6 +13361,244 @@ mod tests {
                 std::time::Duration::from_secs(25)
             );
             assert_eq!(stats.timing.client_write_wait, std::time::Duration::ZERO);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn steady_upstream_progress_resets_window_across_long_transfers() {
+            let pool = make_pool();
+            let request = crate::protocol::RequestContext::parse(b"BODY <steady@example>\r\n")
+                .expect("valid request");
+            let initial = b"222 0 <steady@example>\r\n";
+            let mut io_buffer = pool.acquire();
+            io_buffer.copy_from_slice(initial);
+
+            let min_bytes =
+                usize::try_from(crate::constants::timeout::BACKEND_BODY_MIN_PROGRESS_BYTES)
+                    .unwrap();
+            let chunk_1 = vec![b'a'; min_bytes];
+            let mut chunk_2 = vec![b'b'; min_bytes];
+            chunk_2.extend_from_slice(b"\r\n.\r\n");
+
+            let gap = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW * 2 / 3;
+            let mut conn =
+                spawn_timed_backend(vec![(gap, chunk_1.clone()), (gap, chunk_2.clone())], None)
+                    .await;
+            let mut writer = DelayedWriter::new(std::time::Duration::ZERO);
+
+            let stats = write_response_with_stats(
+                &request,
+                io_buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .expect("steady progress meeting byte minimum must reset window and succeed");
+
+            assert!(
+                stats.timing.upstream_body_read_wait
+                    > crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW
+            );
+            let mut expected = initial.to_vec();
+            expected.extend_from_slice(&chunk_1);
+            expected.extend_from_slice(&chunk_2);
+            assert_eq!(writer.written, expected);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn upstream_silence_mid_body_times_out_at_progress_window() {
+            let pool = make_pool();
+            let request = crate::protocol::RequestContext::parse(b"BODY <silent-mid@example>\r\n")
+                .expect("valid request");
+            // Fill buffer past retained_append_permit or write an incomplete prefix so timeout hits mid-body.
+            let prefix = b"222 0 <silent-mid@example>\r\npartial-line\r\n";
+            let mut io_buffer = pool.acquire();
+            io_buffer.copy_from_slice(prefix);
+
+            // Backend stays silent for 2x progress window without sending terminator.
+            let mut conn = spawn_timed_backend(
+                vec![(
+                    crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW * 2,
+                    b"too-late\r\n.\r\n".to_vec(),
+                )],
+                None,
+            )
+            .await;
+            let mut writer = DelayedWriter::new(std::time::Duration::ZERO);
+
+            let started = tokio::time::Instant::now();
+            let err = write_response_with_stats(
+                &request,
+                io_buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                started.elapsed(),
+                crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW
+            );
+            assert!(!err.is_client_write_error());
+            assert!(matches!(
+                err,
+                crate::session::response_transfer::ResponseTransferError::Io(_)
+                    | crate::session::response_transfer::ResponseTransferError::DeliveredPrefix(_)
+            ));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_byte_trickle_below_threshold_fails_at_progress_window() {
+            let pool = make_pool();
+            let request =
+                crate::protocol::RequestContext::parse(b"BODY <trickle-fail@example>\r\n")
+                    .expect("valid request");
+            let initial = b"222 0 <trickle-fail@example>\r\n";
+            let mut io_buffer = pool.acquire();
+            io_buffer.copy_from_slice(initial);
+
+            // 35 x 950ms 1-byte trickles complete reads inside the 30s boundary so
+            // cumulative read progress trips the minimum-rate "trickled" threshold
+            // instead of only hitting the final read timeout.
+            let interval = std::time::Duration::from_millis(950);
+            let chunks = (0..35).map(|_| (interval, b"x".to_vec())).collect();
+            let mut conn = spawn_timed_backend(chunks, None).await;
+            let mut writer = DelayedWriter::new(std::time::Duration::ZERO);
+
+            let started = tokio::time::Instant::now();
+            let err = write_response_with_stats(
+                &request,
+                io_buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                started.elapsed(),
+                crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW
+            );
+            assert!(
+                writer.written.len() > initial.len() + 20,
+                "trickled chunks must be delivered yet still fail at the progress window without resetting it (written={})",
+                writer.written.len()
+            );
+            assert!(
+                err.to_string().contains("bytes in window") || err.to_string().contains("trickled"),
+                "unexpected trickle timeout error: {err}"
+            );
+            assert!(!err.is_client_write_error());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn stalled_downstream_client_with_long_write_delay_does_not_trigger_upstream_timeout()
+        {
+            let pool = make_pool();
+            let request =
+                crate::protocol::RequestContext::parse(b"BODY <stalled-down@example>\r\n")
+                    .expect("valid request");
+            let initial = b"222 0 <stalled-down@example>\r\nchunk-a\r\n";
+            let mut io_buffer = pool.acquire();
+            io_buffer.copy_from_slice(initial);
+
+            // Even 1-byte chunks well below BACKEND_BODY_MIN_PROGRESS_BYTES finish instantaneously
+            // upstream, so client stalls >= progress window must NOT charge upstream budget.
+            let mut conn = spawn_timed_backend(
+                vec![(std::time::Duration::ZERO, b"chunk-b\r\n.\r\n".to_vec())],
+                None,
+            )
+            .await;
+            let write_stall = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW
+                + std::time::Duration::from_secs(15);
+            let mut writer = DelayedWriter::new(write_stall);
+
+            let stats = write_response_with_stats(
+                &request,
+                io_buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .expect("slow client must never trigger upstream body stall timeout");
+
+            assert!(stats.timing.client_write_wait >= write_stall);
+            assert_eq!(
+                stats.timing.upstream_body_read_wait,
+                std::time::Duration::ZERO
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn client_disconnect_mid_chunk_maps_to_client_disconnect_without_timeout() {
+            struct DisconnectingWriter;
+            impl AsyncWrite for DisconnectingWriter {
+                fn poll_write(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    _buf: &[u8],
+                ) -> Poll<std::io::Result<usize>> {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "client closed socket",
+                    )))
+                }
+                fn poll_flush(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+                fn poll_shutdown(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+
+            let pool = make_pool();
+            let request = crate::protocol::RequestContext::parse(b"BODY <disc@example>\r\n")
+                .expect("valid request");
+            let initial = b"222 0 <disc@example>\r\n";
+            let mut io_buffer = pool.acquire();
+            io_buffer.copy_from_slice(initial);
+
+            let mut conn = spawn_timed_backend(
+                vec![(std::time::Duration::ZERO, b"rest-of-body\r\n.\r\n".to_vec())],
+                None,
+            )
+            .await;
+            let mut writer = DisconnectingWriter;
+
+            let err = write_response_with_stats(
+                &request,
+                io_buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap_err();
+
+            assert!(matches!(
+                err,
+                crate::session::response_transfer::ResponseTransferError::ClientDisconnect(_)
+            ));
+            let session_err = crate::session::SessionError::from(err);
+            assert!(matches!(
+                session_err,
+                crate::session::SessionError::ClientDisconnect(_)
+            ));
         }
     }
 }
