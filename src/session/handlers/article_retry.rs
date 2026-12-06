@@ -1146,14 +1146,8 @@ mod tests {
                             attempt_counters[idx].load(Ordering::SeqCst) > 0
                                 && s.outcome == AttemptOutcome::Hit
                         });
-                        let any_451 = specs.iter().enumerate().any(|(idx, s)| {
-                            attempt_counters[idx].load(Ordering::SeqCst) > 0
-                                && s.outcome == AttemptOutcome::Refusal451
-                        });
                         if any_hit {
                             assert_eq!(reply_status.as_u16(), 222);
-                        } else if any_451 {
-                            assert_eq!(reply_status.as_u16(), 451);
                         } else {
                             assert_eq!(
                                 reply_status.as_u16(),
@@ -2619,6 +2613,655 @@ mod tests {
                 0,
                 "deadline-expired STAT probes must never record 430 misses"
             );
+        }
+
+        async fn spawn_fixed_reply_server(
+            reply: &'static [u8],
+        ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let commands = Arc::new(AtomicUsize::new(0));
+            let accepts_clone = Arc::clone(&accepts);
+            let commands_clone = Arc::clone(&commands);
+
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    accepts_clone.fetch_add(1, Ordering::SeqCst);
+                    let commands_clone = Arc::clone(&commands_clone);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        if w.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
+                                Some(crate::protocol::RequestKind::Quit) => {
+                                    let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                    break;
+                                }
+                                Some(
+                                    crate::protocol::RequestKind::Article
+                                    | crate::protocol::RequestKind::Body
+                                    | crate::protocol::RequestKind::Head
+                                    | crate::protocol::RequestKind::Stat,
+                                ) => {
+                                    commands_clone.fetch_add(1, Ordering::SeqCst);
+                                    if w.write_all(reply).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(crate::protocol::RequestKind::Date) => {
+                                    if reply == b"500 Date refused\r\n" {
+                                        commands_clone.fetch_add(1, Ordering::SeqCst);
+                                        if w.write_all(reply).await.is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        let _ = w.write_all(b"111 20261206120000\r\n").await;
+                                    }
+                                }
+                                _ => {
+                                    let _ = w.write_all(b"200 OK\r\n").await;
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+
+            (port, accepts, commands)
+        }
+
+        #[tokio::test]
+        async fn direct_lookup_refusal_fails_over_within_tier_across_verbs_and_reuses_clean_conn() {
+            struct RefusalCase {
+                raw_cmd: &'static [u8],
+                refusal_reply: &'static [u8],
+                success_reply: &'static [u8],
+                expected_status: u16,
+            }
+
+            let cases = [
+                RefusalCase {
+                    raw_cmd: b"ARTICLE <refusal-art@example.com>\r\n",
+                    refusal_reply: b"451 Local error in processing\r\n",
+                    success_reply:
+                        b"220 0 <refusal-art@example.com> article\r\nSubject: ok\r\n\r\nbody\r\n.\r\n",
+                    expected_status: 220,
+                },
+                RefusalCase {
+                    raw_cmd: b"HEAD <refusal-head@example.com>\r\n",
+                    refusal_reply: b"500 Temporary backend error\r\n",
+                    success_reply: b"221 0 <refusal-head@example.com> head\r\nSubject: ok\r\n.\r\n",
+                    expected_status: 221,
+                },
+                RefusalCase {
+                    raw_cmd: b"BODY <refusal-body@example.com>\r\n",
+                    refusal_reply: b"503 Feature unavailable\r\n",
+                    success_reply: b"222 0 <refusal-body@example.com> body\r\nbody\r\n.\r\n",
+                    expected_status: 222,
+                },
+                RefusalCase {
+                    raw_cmd: b"STAT <refusal-stat@example.com>\r\n",
+                    refusal_reply: b"451 Local error in processing\r\n",
+                    success_reply: b"223 0 <refusal-stat@example.com> status\r\n",
+                    expected_status: 223,
+                },
+            ];
+
+            for RefusalCase {
+                raw_cmd,
+                refusal_reply,
+                success_reply,
+                expected_status,
+            } in cases
+            {
+                let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                let (p0, b0_accepts, b0_cmds) = spawn_fixed_reply_server(refusal_reply).await;
+                let (p1, _b1_accepts, b1_cmds) = spawn_fixed_reply_server(success_reply).await;
+
+                let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let prov1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                // Warm backend 0 connection so we can verify clean refusal reuses it.
+                prov0.checkout_connection_guard().await.unwrap().release();
+                assert_eq!(b0_accepts.load(Ordering::SeqCst), 1);
+
+                let mut router =
+                    BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+                router.add_backend_with_slot(
+                    ServerName::try_new("tier0-refuse".to_string()).unwrap(),
+                    prov0.clone(),
+                    0,
+                    AvailabilitySlot::new(0).unwrap(),
+                );
+                router.add_backend_with_slot(
+                    ServerName::try_new("tier0-hit".to_string()).unwrap(),
+                    prov1,
+                    0,
+                    AvailabilitySlot::new(1).unwrap(),
+                );
+                let router = Arc::new(router);
+
+                let addr: SocketAddr = "127.0.0.1:19410".parse().unwrap();
+                let session = ClientSession::builder(
+                    ClientAddress::from(addr),
+                    BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                    Arc::new(AuthHandler::new(None, None).unwrap()),
+                    MetricsCollector::new(2),
+                )
+                .with_cache(Arc::clone(&cache))
+                .build();
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client_stream = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (proxy_side, _) = listener.accept().await.unwrap();
+                let (_proxy_read, proxy_write) = proxy_side.into_split();
+                let (client_read, _client_write) = client_stream.into_split();
+                let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+                let mut request = RequestContext::parse(raw_cmd).unwrap();
+                let msg_id = request.message_id_value().unwrap().to_owned();
+                let mut backend_connection = None;
+                let mut c2b = ClientToBackendBytes::zero();
+                let mut b2c = BackendToClientBytes::zero();
+                let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                session
+                    .route_and_execute_request(
+                        Arc::clone(&router),
+                        &mut request,
+                        RequestExecutionIo {
+                            client_writer: &mut client_writer,
+                            backend_connection: &mut backend_connection,
+                            client_to_backend_bytes: &mut c2b,
+                            backend_to_client_bytes: &mut b2c,
+                            transfer_mode: &mut transfer_mode,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                if let Some(lease) = backend_connection.take() {
+                    lease.complete_success();
+                }
+                drop(client_writer);
+
+                let mut client_reader = BufReader::new(client_read);
+                let mut line = String::new();
+                client_reader.read_line(&mut line).await.unwrap();
+                let got_status = StatusCode::parse(line.as_bytes()).unwrap().as_u16();
+                assert_eq!(
+                    got_status,
+                    expected_status,
+                    "refusal must fail over to same-tier peer for {:?}",
+                    std::str::from_utf8(raw_cmd)
+                );
+                assert_eq!(b0_cmds.load(Ordering::SeqCst), 1);
+                assert_eq!(b1_cmds.load(Ordering::SeqCst), 1);
+
+                cache.sync().await;
+                let missing_bits = cache
+                    .get(&msg_id)
+                    .await
+                    .map_or(0usize, |entry| entry.availability().missing_bits());
+                assert_eq!(
+                    missing_bits & AvailabilitySlot::new(0).unwrap().bit(),
+                    0,
+                    "lookup refusal must never record a 430 missing bit"
+                );
+
+                // Clean single-line refusal must return the healthy connection to the pool.
+                prov0.checkout_connection_guard().await.unwrap().release();
+                assert_eq!(
+                    b0_accepts.load(Ordering::SeqCst),
+                    1,
+                    "clean refusal must reuse backend connection"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_lookup_session_fatal_refusal_retires_conn_and_fails_over() {
+            for refusal_reply in [
+                b"400 Service temporarily unavailable\r\n".as_slice(),
+                b"480 Authentication required\r\n".as_slice(),
+                b"502 Access denied\r\n".as_slice(),
+            ] {
+                let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                let (p0, b0_accepts, b0_cmds) = spawn_fixed_reply_server(refusal_reply).await;
+                let (p1, _b1_accepts, b1_cmds) = spawn_fixed_reply_server(
+                    b"222 0 <fatal-failover@example.com> body\r\npayload\r\n.\r\n",
+                )
+                .await;
+
+                let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let prov1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                prov0.checkout_connection_guard().await.unwrap().release();
+                assert_eq!(b0_accepts.load(Ordering::SeqCst), 1);
+
+                let mut router =
+                    BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+                router.add_backend_with_slot(
+                    ServerName::try_new("tier0-fatal".to_string()).unwrap(),
+                    prov0.clone(),
+                    0,
+                    AvailabilitySlot::new(0).unwrap(),
+                );
+                router.add_backend_with_slot(
+                    ServerName::try_new("tier0-peer".to_string()).unwrap(),
+                    prov1,
+                    0,
+                    AvailabilitySlot::new(1).unwrap(),
+                );
+                let router = Arc::new(router);
+
+                let addr: SocketAddr = "127.0.0.1:19411".parse().unwrap();
+                let session = ClientSession::builder(
+                    ClientAddress::from(addr),
+                    BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                    Arc::new(AuthHandler::new(None, None).unwrap()),
+                    MetricsCollector::new(2),
+                )
+                .with_cache(Arc::clone(&cache))
+                .build();
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client_stream = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (proxy_side, _) = listener.accept().await.unwrap();
+                let (_proxy_read, proxy_write) = proxy_side.into_split();
+                let (client_read, _client_write) = client_stream.into_split();
+                let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+                let mut request =
+                    RequestContext::parse(b"BODY <fatal-failover@example.com>\r\n").unwrap();
+                let msg_id = request.message_id_value().unwrap().to_owned();
+                let mut backend_connection = None;
+                let mut c2b = ClientToBackendBytes::zero();
+                let mut b2c = BackendToClientBytes::zero();
+                let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                session
+                    .route_and_execute_request(
+                        Arc::clone(&router),
+                        &mut request,
+                        RequestExecutionIo {
+                            client_writer: &mut client_writer,
+                            backend_connection: &mut backend_connection,
+                            client_to_backend_bytes: &mut c2b,
+                            backend_to_client_bytes: &mut b2c,
+                            transfer_mode: &mut transfer_mode,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                if let Some(lease) = backend_connection.take() {
+                    lease.complete_success();
+                }
+                drop(client_writer);
+
+                let mut client_reader = BufReader::new(client_read);
+                let mut line = String::new();
+                client_reader.read_line(&mut line).await.unwrap();
+                assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 222);
+                assert_eq!(b0_cmds.load(Ordering::SeqCst), 1);
+                assert_eq!(b1_cmds.load(Ordering::SeqCst), 1);
+
+                cache.sync().await;
+                let missing_bits = cache
+                    .get(&msg_id)
+                    .await
+                    .map_or(0usize, |entry| entry.availability().missing_bits());
+                assert_eq!(missing_bits, 0);
+
+                // Session-fatal refusal must retire the connection so next checkout dials fresh.
+                prov0.checkout_connection_guard().await.unwrap().release();
+                assert_eq!(
+                    b0_accepts.load(Ordering::SeqCst),
+                    2,
+                    "session-fatal refusal {:?} must retire backend connection",
+                    std::str::from_utf8(refusal_reply)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_lookup_refusal_replies_503_without_escalating_or_recording_430() {
+            let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+            let (p0, _, b0_cmds) = spawn_fixed_reply_server(b"451 Local error\r\n").await;
+            let (p1, _, b1_cmds) = spawn_fixed_reply_server(b"430 No such article\r\n").await;
+            let (p2, _, b2_cmds) =
+                spawn_fixed_reply_server(b"222 0 <tier-block@example.com> body\r\nok\r\n.\r\n")
+                    .await;
+
+            let mut router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            router.add_backend_with_slot(
+                ServerName::try_new("t0-refuse".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("t0-missing".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("t1-backup".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", p2)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                1,
+                AvailabilitySlot::new(2).unwrap(),
+            );
+            let router = Arc::new(router);
+
+            let addr: SocketAddr = "127.0.0.1:19412".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(3),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+            let mut request = RequestContext::parse(b"BODY <tier-block@example.com>\r\n").unwrap();
+            let msg_id = request.message_id_value().unwrap().to_owned();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+            drop(client_writer);
+
+            let mut client_reader = BufReader::new(client_read);
+            let mut line = String::new();
+            client_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
+                crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                "tier blocked by 451 + 430 must reply 503, got: {line}"
+            );
+            assert_eq!(b0_cmds.load(Ordering::SeqCst), 1);
+            assert_eq!(b1_cmds.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                b2_cmds.load(Ordering::SeqCst),
+                0,
+                "refusal in tier 0 must not escalate to tier 1"
+            );
+
+            cache.sync().await;
+            let missing_bits = cache
+                .get(&msg_id)
+                .await
+                .map_or(0usize, |entry| entry.availability().missing_bits());
+            assert_eq!(missing_bits & AvailabilitySlot::new(0).unwrap().bit(), 0);
+            assert_ne!(missing_bits & AvailabilitySlot::new(1).unwrap().bit(), 0);
+        }
+
+        #[tokio::test]
+        async fn direct_non_message_id_and_malformed_lines_keep_existing_semantics() {
+            // 1. Stateless command (DATE) returning 500 is forwarded directly without failover.
+            let (p0, _, b0_cmds) = spawn_fixed_reply_server(b"500 Date refused\r\n").await;
+            let (p1, _, b1_cmds) = spawn_fixed_reply_server(b"111 20261206120000\r\n").await;
+            let mut router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            router.add_backend_with_slot(
+                ServerName::try_new("b0".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("b1".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            let router = Arc::new(router);
+
+            let addr: SocketAddr = "127.0.0.1:19413".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(2),
+            )
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+            let mut request = RequestContext::parse(b"DATE\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let mut client_reader = BufReader::new(client_read);
+            let mut line = String::new();
+            client_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 500);
+            assert_eq!(b0_cmds.load(Ordering::SeqCst), 1);
+            assert_eq!(b1_cmds.load(Ordering::SeqCst), 0);
+
+            // 2. Numeric ARTICLE 999 returning 423 is preserved without lookup refusal failover.
+            let (n0, _, n0_cmds) =
+                spawn_fixed_reply_server(b"423 No article with that number\r\n").await;
+            let (n1, _, n1_cmds) =
+                spawn_fixed_reply_server(b"220 999 <num@example.com>\r\nbody\r\n.\r\n").await;
+            let mut num_router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            num_router.add_backend_with_slot(
+                ServerName::try_new("n0".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", n0)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            num_router.add_backend_with_slot(
+                ServerName::try_new("n1".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", n1)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            let num_router = Arc::new(num_router);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+            let mut request = RequestContext::parse(b"ARTICLE 999\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .route_and_execute_request(
+                    Arc::clone(&num_router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let mut client_reader = BufReader::new(client_read);
+            let mut line = String::new();
+            client_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 423);
+            assert_eq!(n0_cmds.load(Ordering::SeqCst), 1);
+            assert_eq!(n1_cmds.load(Ordering::SeqCst), 0);
+
+            // 3. Malformed backend response still fails over cleanly via invalid-response handling.
+            let (m0, _, m0_cmds) = spawn_fixed_reply_server(b"NOT_AN_NNTP_STATUS\r\n").await;
+            let (m1, _, m1_cmds) =
+                spawn_fixed_reply_server(b"222 0 <malformed@example.com> body\r\nok\r\n.\r\n")
+                    .await;
+            let mut mal_router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            mal_router.add_backend_with_slot(
+                ServerName::try_new("m0".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", m0)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            mal_router.add_backend_with_slot(
+                ServerName::try_new("m1".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", m1)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            let mal_router = Arc::new(mal_router);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+            let mut request = RequestContext::parse(b"BODY <malformed@example.com>\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .route_and_execute_request(
+                    Arc::clone(&mal_router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let mut client_reader = BufReader::new(client_read);
+            let mut line = String::new();
+            client_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 222);
+            assert_eq!(m0_cmds.load(Ordering::SeqCst), 1);
+            assert_eq!(m1_cmds.load(Ordering::SeqCst), 1);
         }
     }
 }

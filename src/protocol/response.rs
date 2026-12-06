@@ -141,6 +141,18 @@ impl StatusCode {
         self.into_inner() == 430
     }
 
+    /// Well-formed non-430 4xx/5xx refusal on a message-ID lookup.
+    ///
+    /// Authoritative `430` missing replies update negative availability; other
+    /// `4xx`/`5xx` replies received before client delivery suppress only the
+    /// refusing backend for same-tier failover.
+    #[inline]
+    #[must_use]
+    pub const fn is_lookup_refusal(self) -> bool {
+        let code = self.into_inner();
+        code >= 400 && code < 600 && code != crate::protocol::codes::NO_SUCH_ARTICLE_ID
+    }
+
     /// Response codes meaning the backend will not accept further commands on
     /// this connection, so it must be retired instead of returned to the pool.
     #[inline]
@@ -271,6 +283,16 @@ mod tests {
 
         assert!(StatusCode::new(430).is_article_missing());
         assert!(!StatusCode::new(400).is_article_missing());
+
+        assert!(!StatusCode::new(220).is_lookup_refusal());
+        assert!(!StatusCode::new(381).is_lookup_refusal());
+        assert!(!StatusCode::new(430).is_lookup_refusal());
+        assert!(StatusCode::new(400).is_lookup_refusal());
+        assert!(StatusCode::new(451).is_lookup_refusal());
+        assert!(StatusCode::new(480).is_lookup_refusal());
+        assert!(StatusCode::new(500).is_lookup_refusal());
+        assert!(StatusCode::new(502).is_lookup_refusal());
+        assert!(StatusCode::new(503).is_lookup_refusal());
     }
 
     #[test]

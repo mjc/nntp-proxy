@@ -684,6 +684,38 @@ impl ClientSession {
             return Ok(BackendAttemptResult::ArticleNotFound { missing });
         }
 
+        if crate::command::CommandHandler::article_lookup_request(request).is_some()
+            && status_code.is_lookup_refusal()
+        {
+            debug!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                msg_id = ?request.message_id_value(),
+                status_code = status_code.as_u16(),
+                "Direct message-ID lookup received refusal before client delivery; suppressing backend"
+            );
+            state.unavailable_backends.suppress(backend_id);
+            let received_len = attempt.exchange.received_len() as u64;
+            let conn = attempt.observe().await?;
+            super::record_backend_response_metrics(
+                &self.metrics,
+                backend_id,
+                request,
+                status_code,
+                request.request_wire_len().as_u64(),
+                received_len,
+            );
+            self.release_or_reuse_connection_for_status(
+                conn,
+                backend_id,
+                request,
+                status_code,
+                None,
+            );
+            return Ok(BackendAttemptResult::BackendUnavailable);
+        }
+
         let service_start = attempt.service_start;
         let response = match self
             .write_successful_retry_response(
