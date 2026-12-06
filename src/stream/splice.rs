@@ -1123,4 +1123,135 @@ mod tests {
             assert!(default_pair.capacity() >= MIN_USEFUL_PIPE_SIZE);
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_select_target_pipe_size_is_bounded_and_monotonic(
+            max_live_bytes in 0usize..=(128 * 1024 * 1024),
+            rem_a in 0usize..=(128 * 1024 * 1024),
+            rem_b in 0usize..=(128 * 1024 * 1024),
+        ) {
+            let max_live = max_live_bytes.max(1);
+            let lo = rem_a.min(rem_b).min(max_live);
+            let hi = rem_a.max(rem_b).min(max_live);
+
+            let res_lo = select_target_pipe_size(lo, max_live);
+            let res_hi = select_target_pipe_size(hi, max_live);
+
+            for (rem, res) in [(lo, res_lo), (hi, res_hi)] {
+                if rem < 2 * MIN_USEFUL_PIPE_SIZE {
+                    proptest::prop_assert_eq!(res, None);
+                } else {
+                    let size = res.expect("sufficient remaining budget must select a pipe size");
+                    proptest::prop_assert!(PREFERRED_PIPE_SIZES.contains(&size));
+                    proptest::prop_assert!(size >= MIN_USEFUL_PIPE_SIZE);
+                    proptest::prop_assert!(size.saturating_mul(2) <= rem);
+                }
+            }
+
+            if let Some(sz_lo) = res_lo {
+                let sz_hi = res_hi.expect("higher remaining budget must also select a pipe size");
+                proptest::prop_assert!(sz_lo <= sz_hi);
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn prop_splice_pipe_pair_conserves_bytes_across_arbitrary_tee_and_splice_chunks(
+            payload in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..=8192),
+            splice_chunk in 64usize..=4096usize,
+            out_chunk in 17usize..=2048usize,
+            use_discard_path in proptest::prelude::any::<bool>(),
+        ) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let Some(mut pipe) = try_new_test_pipe() else {
+                    return;
+                };
+
+                let src_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let dst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (src_client, src_accept) = tokio::join!(
+                    TcpStream::connect(src_listener.local_addr().unwrap()),
+                    src_listener.accept(),
+                );
+                let (dst_client, dst_accept) = tokio::join!(
+                    TcpStream::connect(dst_listener.local_addr().unwrap()),
+                    dst_listener.accept(),
+                );
+                let mut sender = src_client.unwrap();
+                let (src_tcp, _) = src_accept.unwrap();
+                let mut receiver = dst_client.unwrap();
+                let (mut dst_tcp, _) = dst_accept.unwrap();
+
+                let expected = payload.clone();
+                let expected_len = expected.len();
+                let send_task = tokio::spawn(async move {
+                    sender.write_all(&payload).await.unwrap();
+                    sender.shutdown().await.unwrap();
+                });
+
+                let recv_task = tokio::spawn(async move {
+                    let mut out = Vec::with_capacity(expected_len);
+                    receiver.read_to_end(&mut out).await.unwrap();
+                    out
+                });
+
+                let mut teed_all = Vec::with_capacity(expected_len);
+                let mut scratch = vec![0u8; out_chunk];
+                loop {
+                    src_tcp.readable().await.unwrap();
+                    match pipe.try_splice_from_tcp(&src_tcp, splice_chunk) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(err) if is_splice_syscall_unsupported(&err) => return,
+                        Err(err) => panic!("unexpected splice_from_tcp error: {err}"),
+                    }
+
+                    while !pipe.is_empty() {
+                        let n = match pipe.tee_and_read_into(&mut scratch) {
+                            Ok(n) => n,
+                            Err(err) if is_splice_syscall_unsupported(&err) => return,
+                            Err(err) => panic!("unexpected tee error: {err}"),
+                        };
+                        assert!(n > 0);
+                        teed_all.extend_from_slice(&scratch[..n]);
+
+                        let before = pipe.buffered();
+                        if use_discard_path {
+                            pipe.discard_from_p1(n).unwrap();
+                            assert_eq!(pipe.buffered(), before - n);
+                            dst_tcp.write_all(&scratch[..n]).await.unwrap();
+                        } else {
+                            let moved = pipe.splice_to_tcp(&dst_tcp, n).await.unwrap();
+                            assert_eq!(moved, n);
+                            assert_eq!(pipe.buffered(), before - n);
+                        }
+                    }
+                    assert_eq!(pipe.buffered(), 0);
+                }
+
+                drop(dst_tcp);
+                send_task.await.unwrap();
+                let received = recv_task.await.unwrap();
+
+                assert_eq!(teed_all, expected);
+                assert_eq!(received, expected);
+                assert!(pipe.is_empty());
+            });
+        }
+    }
 }
