@@ -1630,6 +1630,15 @@ impl InvalidBackendResponse {
     }
 }
 
+/// Result of cleanly observing a framed backend response off its connection.
+///
+/// `wire_len` is the exact byte length of the observed response frame,
+/// excluding any queued bytes belonging to subsequent pipelined responses.
+pub(crate) struct ObservedExchange {
+    pub(crate) conn: crate::pool::ConnectionGuard,
+    pub(crate) wire_len: u64,
+}
+
 impl<'pool> BackendResponseExchange<'pool> {
     /// Read initial bytes from `conn` under `status_deadline` and bind the
     /// resulting response exchange to the same guard and pool.
@@ -1830,14 +1839,16 @@ impl<'pool> BackendResponseExchange<'pool> {
         Ok(captured)
     }
 
-    /// Drain the framed response and return its completed connection to the
-    /// caller's routing policy. The exchange owns failure cleanup; only a
-    /// response proven complete can produce the returned guard.
-    pub(crate) async fn observe_and_reuse(
-        mut self,
-    ) -> anyhow::Result<crate::pool::ConnectionGuard> {
-        self.receiving()?.observe().await?;
-        Ok(self.into_connection())
+    /// Drain the framed response and return its completed connection and exact
+    /// framed byte length to the caller's routing policy. The exchange owns
+    /// failure cleanup; only a response proven complete can produce the
+    /// returned guard.
+    pub(crate) async fn observe_and_reuse(mut self) -> anyhow::Result<ObservedExchange> {
+        let wire_len = self.receiving()?.observe().await?;
+        Ok(ObservedExchange {
+            conn: self.into_connection(),
+            wire_len,
+        })
     }
 }
 
@@ -2319,11 +2330,11 @@ impl Receiving<'_> {
 
     pub(crate) async fn observe(
         self,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+    ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
         let mut receiving = self;
-        receiving.stream()?.observe().await?;
+        let wire_len = receiving.stream()?.observe().await?;
         receiving.conn.mark_response_complete();
-        Ok(())
+        Ok(wire_len)
     }
 
     pub(crate) async fn capture_and_write<W: AsyncWrite + Unpin>(
@@ -2830,12 +2841,32 @@ impl<'a> StreamingResponse<'a> {
 
     async fn observe(
         &mut self,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+    ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
         match &self.cursor.frame {
             ResponseWindow::Complete(chunk) => {
-                chunk.observe_from_buffer(self.cursor.io_buffer, self.cursor.conn, self.pool)
+                let wire_len = chunk.response.len() as u64;
+                chunk.observe_from_buffer(self.cursor.io_buffer, self.cursor.conn, self.pool)?;
+                Ok(wire_len)
             }
-            ResponseWindow::Incomplete(_) => self.drain().await,
+            ResponseWindow::Incomplete(_) => {
+                let mut total_bytes = 0u64;
+                loop {
+                    match &self.cursor.frame {
+                        ResponseWindow::Complete(chunk) => {
+                            total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
+                            chunk.queue_next_response_input(
+                                self.cursor.io_buffer,
+                                self.cursor.conn,
+                            )?;
+                            return Ok(total_bytes);
+                        }
+                        ResponseWindow::Incomplete(chunk) => {
+                            total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
+                            self.read_next_chunk().await?;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2915,7 +2946,7 @@ impl<'a> StreamingResponse<'a> {
                 let mut stats = ResponseWriteStats::default();
                 stats.add_buffered_response(response);
                 if let Err(error) = response.write_all_to_recording(writer).await {
-                    let cleanup = self.observe().await;
+                    let cleanup = self.observe().await.map(|_| ());
                     return Err(
                         crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
                             error, cleanup,

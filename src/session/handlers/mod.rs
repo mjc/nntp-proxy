@@ -36,6 +36,31 @@ pub(super) fn record_backend_response_metrics(
     metrics.record_backend_transfer_bytes(backend_id, cmd_bytes, resp_bytes);
 }
 
+/// Record a complete backend command execution (command count, transfer bytes,
+/// and status classification) without attributing work to a client user.
+pub(super) fn record_backend_command_execution_metrics(
+    metrics: &MetricsCollector,
+    backend_id: BackendId,
+    request: &RequestContext,
+    status_code: Option<StatusCode>,
+    cmd_bytes: u64,
+    resp_bytes: u64,
+) {
+    let _ = metrics.record_command_execution(
+        backend_id,
+        crate::types::MetricsBytes::new(cmd_bytes),
+        crate::types::MetricsBytes::new(resp_bytes),
+    );
+    if let Some(status_code) = status_code {
+        match determine_metrics_action_for_request(request, status_code) {
+            MetricsAction::Error4xx => metrics.record_error_4xx(backend_id),
+            MetricsAction::Error5xx => metrics.record_error_5xx(backend_id),
+            MetricsAction::Article => metrics.record_article(backend_id, resp_bytes),
+            MetricsAction::None => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BatchLeaseReuse {
     PreferRetained,

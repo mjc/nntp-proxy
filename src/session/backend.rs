@@ -24,6 +24,7 @@ pub(crate) use crate::session::multiline_framing::BackendResponseOrder;
 pub(crate) use crate::session::multiline_framing::BackendResponseExchange;
 #[cfg(test)]
 pub(crate) use crate::session::multiline_framing::ClassifiedResponse;
+pub(crate) use crate::session::multiline_framing::ObservedExchange;
 pub(crate) use crate::session::multiline_framing::Receiving;
 pub(crate) use crate::session::multiline_framing::{
     PackedWindowBatch, PackedWindowReadOutcome, PackedWindowWriteError,

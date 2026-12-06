@@ -930,7 +930,6 @@ async fn complete_in_flight_response(
     // backend without writing to client_writer so the client session suppresses
     // only this backend and fails over within the tier (or replies 503).
     if article_request.is_some() && status_code.is_lookup_refusal() {
-        let received_len = exchange.received_len() as u64;
         let Ok(receiving) = exchange.receiving() else {
             state.in_flight_counter.resolve(1);
             front.queued.fail_backend_retryable(
@@ -939,7 +938,7 @@ async fn complete_in_flight_response(
             );
             return None;
         };
-        if receiving.observe().await.is_err() {
+        let Ok(received_len) = receiving.observe().await else {
             exchange.into_connection_after_failure().fail_backend();
             state.in_flight_counter.resolve(1);
             front.queued.fail_backend_retryable(
@@ -947,7 +946,7 @@ async fn complete_in_flight_response(
                 "backend lookup refusal observe failed",
             );
             return None;
-        }
+        };
         let mut next_conn = exchange.into_connection();
         state.last_activity_at = std::time::Instant::now();
         record_backend_response_metrics(
