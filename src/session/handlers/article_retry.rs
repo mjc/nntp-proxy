@@ -676,7 +676,6 @@ impl ClientSession {
                 *request = returned_req;
                 io.client_writer.restore_detached(client_writer);
                 self.record_user_command();
-                self.record_user_bytes_transferred(sent_wire_len, 0);
                 *io.client_to_backend_bytes = io
                     .client_to_backend_bytes
                     .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
@@ -703,7 +702,6 @@ impl ClientSession {
                 *request = returned_req;
                 io.client_writer.restore_detached(client_writer);
                 self.record_user_command();
-                self.record_user_bytes_transferred(sent_wire_len, 0);
                 *io.client_to_backend_bytes = io
                     .client_to_backend_bytes
                     .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
@@ -4207,6 +4205,147 @@ mod tests {
                         );
                     }
                 });
+            }
+        }
+
+        #[tokio::test]
+        async fn withheld_430_records_backend_bytes_without_charging_user_on_direct_and_pipeline_retry()
+         {
+            let reply_430 = b"430 No such article on primary\r\n";
+            let reply_222 = b"222 0 <withheld-430@example.com> body\r\npayload\r\n.\r\n";
+            let raw_cmd = b"BODY <withheld-430@example.com>\r\n";
+
+            for use_pipeline in [false, true] {
+                let (p0, _, _) = spawn_fixed_reply_server(reply_430).await;
+                let (p1, _, _) = spawn_fixed_reply_server(reply_222).await;
+
+                let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let prov1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+
+                let mut router =
+                    BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+                let q0 = use_pipeline
+                    .then(|| Arc::new(crate::router::backend_queue::BackendQueue::new(1, 4, 16)));
+                let q1 = use_pipeline
+                    .then(|| Arc::new(crate::router::backend_queue::BackendQueue::new(1, 4, 16)));
+                router.add_backend_with_slot_and_queue(
+                    ServerName::try_new("b0-miss".to_string()).unwrap(),
+                    prov0,
+                    0,
+                    AvailabilitySlot::new(0).unwrap(),
+                    q0,
+                );
+                router.add_backend_with_slot_and_queue(
+                    ServerName::try_new("b1-hit".to_string()).unwrap(),
+                    prov1,
+                    0,
+                    AvailabilitySlot::new(1).unwrap(),
+                    q1,
+                );
+                let router = Arc::new(router);
+
+                let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                let metrics = MetricsCollector::new(2);
+                let active_clients = Arc::new(AtomicUsize::new(if use_pipeline { 8 } else { 1 }));
+                let session = ClientSession::builder(
+                    ClientAddress::from("127.0.0.1:19810".parse::<SocketAddr>().unwrap()),
+                    BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                    Arc::new(AuthHandler::new(None, None).unwrap()),
+                    metrics.clone(),
+                )
+                .with_cache(Arc::clone(&cache))
+                .with_active_clients(active_clients)
+                .build();
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client_stream = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (proxy_side, _) = listener.accept().await.unwrap();
+                let (_pr, pw) = proxy_side.into_split();
+                let (cr, _cw) = client_stream.into_split();
+                let mut client_writer = crate::session::ClientWriter::new(pw);
+
+                let mut request = RequestContext::parse(raw_cmd).unwrap();
+                let mut backend_connection = None;
+                let mut c2b = ClientToBackendBytes::zero();
+                let mut b2c = BackendToClientBytes::zero();
+                let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                session
+                    .route_and_execute_request(
+                        Arc::clone(&router),
+                        &mut request,
+                        RequestExecutionIo {
+                            client_writer: &mut client_writer,
+                            backend_connection: &mut backend_connection,
+                            client_to_backend_bytes: &mut c2b,
+                            backend_to_client_bytes: &mut b2c,
+                            transfer_mode: &mut transfer_mode,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                if let Some(lease) = backend_connection.take() {
+                    lease.complete_success();
+                }
+                drop(client_writer);
+
+                let mut reader = BufReader::new(cr);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 222);
+
+                let snapshot = metrics.snapshot(None);
+                // Backend 0 returned withheld 430: 1 command, exact request + 430 reply bytes, 1 4xx.
+                assert_eq!(snapshot.backend_stats[0].total_commands.get(), 1);
+                assert_eq!(
+                    snapshot.backend_stats[0].bytes_sent.as_u64(),
+                    raw_cmd.len() as u64,
+                    "use_pipeline={use_pipeline}"
+                );
+                assert_eq!(
+                    snapshot.backend_stats[0].bytes_received.as_u64(),
+                    reply_430.len() as u64,
+                    "use_pipeline={use_pipeline}"
+                );
+                assert_eq!(snapshot.backend_stats[0].errors_4xx.get(), 1);
+
+                // Backend 1 served 222: 1 command, exact request + 222 reply bytes.
+                assert_eq!(snapshot.backend_stats[1].total_commands.get(), 1);
+                assert_eq!(
+                    snapshot.backend_stats[1].bytes_sent.as_u64(),
+                    raw_cmd.len() as u64
+                );
+                assert_eq!(
+                    snapshot.backend_stats[1].bytes_received.as_u64(),
+                    reply_222.len() as u64
+                );
+
+                // User receives only the delivered 222 exchange bytes, zero bytes for the withheld 430.
+                let anon = snapshot
+                    .user_stats
+                    .iter()
+                    .find(|u| u.username == crate::constants::user::ANONYMOUS)
+                    .expect("anonymous user stats present");
+                assert_eq!(
+                    anon.bytes_sent.as_u64(),
+                    raw_cmd.len() as u64,
+                    "withheld 430 must not charge user sent bytes (use_pipeline={use_pipeline})"
+                );
+                assert_eq!(
+                    anon.bytes_received.as_u64(),
+                    reply_222.len() as u64,
+                    "withheld 430 must not charge user received bytes (use_pipeline={use_pipeline})"
+                );
+
+                router.shutdown_pipeline_queues();
             }
         }
     }

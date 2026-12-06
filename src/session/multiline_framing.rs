@@ -5953,6 +5953,7 @@ pub(crate) enum TlsForwardOutcome<'pool> {
     ArticleNotFound {
         conn: crate::pool::ConnectionGuard,
         status_code: crate::protocol::StatusCode,
+        bytes_read: u64,
     },
     /// Status line was incomplete, invalid, other non-2xx, single-line, or required
     /// borrowed-stateful rewriting; caller should continue with the standard buffered exchange.
@@ -6447,9 +6448,15 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     first_read_at: progress.first_read_at,
                 });
             }
-            TlsRecordAction::ArticleNotFound { status_code, .. } => {
+            TlsRecordAction::ArticleNotFound {
+                status_code, end, ..
+            } => {
                 conn.mark_response_complete();
-                return Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code });
+                return Ok(TlsForwardOutcome::ArticleNotFound {
+                    conn,
+                    status_code,
+                    bytes_read: end as u64,
+                });
             }
             TlsRecordAction::NeedFallback => {
                 return fallback_from_tls_initial(
@@ -6547,7 +6554,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
             let mut need_flush = false;
             let mut batch_done = false;
             let mut response_complete = false;
-            let mut article_not_found: Option<crate::protocol::StatusCode> = None;
+            let mut article_not_found: Option<(crate::protocol::StatusCode, u64)> = None;
             let mut need_fallback = false;
             let mut trailing_plaintext: SmallVec<[Vec<u8>; 2]> = SmallVec::new();
             let mut client_write_err: Option<(std::io::Error, bool)> = None;
@@ -6605,13 +6612,13 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                                 }
                                 TlsRecordAction::ArticleNotFound {
                                     status_code,
+                                    end,
                                     leftover_start,
-                                    ..
                                 } => {
                                     if let Some(start) = leftover_start {
                                         trailing_plaintext.push(rec.payload[start..].to_vec());
                                     }
-                                    article_not_found = Some(status_code);
+                                    article_not_found = Some((status_code, end as u64));
                                 }
                                 TlsRecordAction::NeedFallback => {
                                     trailing_plaintext.push(rec.payload.to_vec());
@@ -6752,7 +6759,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     ));
                 }
             }
-            if let Some(status_code) = article_not_found {
+            if let Some((status_code, bytes_read)) = article_not_found {
                 {
                     let tls = conn
                         .stream_mut()
@@ -6764,7 +6771,11 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     );
                 }
                 conn.mark_response_complete();
-                return Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code });
+                return Ok(TlsForwardOutcome::ArticleNotFound {
+                    conn,
+                    status_code,
+                    bytes_read,
+                });
             }
             if need_fallback {
                 let tls = conn
@@ -13385,10 +13396,16 @@ mod tests {
             .expect("430 should fall back cleanly");
 
             assert!(client_out.is_empty(), "430 must not write to client");
-            let TlsForwardOutcome::ArticleNotFound { conn, status_code } = outcome else {
+            let TlsForwardOutcome::ArticleNotFound {
+                conn,
+                status_code,
+                bytes_read,
+            } = outcome
+            else {
                 panic!("expected direct ArticleNotFound for 430");
             };
             assert_eq!(status_code, StatusCode::new(430));
+            assert_eq!(bytes_read, b"430 No such article\r\n".len() as u64);
             assert!(conn.response_is_complete());
             conn.complete_success();
             let _server = send_task.await.unwrap();
@@ -13446,7 +13463,11 @@ mod tests {
 
             let req2 = RequestContext::parse(b"BODY <two@example>\r\n").unwrap();
             let mut out2 = Vec::new();
-            let TlsForwardOutcome::ArticleNotFound { conn, status_code } = tokio::time::timeout(
+            let TlsForwardOutcome::ArticleNotFound {
+                conn,
+                status_code,
+                bytes_read,
+            } = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 forward_tls_passthrough_response(TlsForwardRequest {
                     conn,
@@ -13460,17 +13481,20 @@ mod tests {
             )
             .await
             .expect("second pipelined short TLS record in rx_partial must not deadlock")
-            .expect("second pipelined 430 should complete directly") else {
+            .expect("second pipelined 430 should complete directly")
+            else {
                 panic!("expected direct ArticleNotFound for second response (430)");
             };
             assert!(out2.is_empty());
             assert_eq!(status_code, StatusCode::new(430));
+            assert_eq!(bytes_read, resp2.len() as u64);
 
             let req3 = RequestContext::parse(b"BODY <three@example>\r\n").unwrap();
             let mut out3 = Vec::new();
             let TlsForwardOutcome::ArticleNotFound {
                 mut conn,
                 status_code,
+                bytes_read,
             } = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 forward_tls_passthrough_response(TlsForwardRequest {
@@ -13491,6 +13515,7 @@ mod tests {
             };
             assert!(out3.is_empty());
             assert_eq!(status_code, StatusCode::new(430));
+            assert_eq!(bytes_read, resp3.len() as u64);
             assert!(!conn.has_tls_buffered_plaintext());
             conn.complete_success();
             drop(server);

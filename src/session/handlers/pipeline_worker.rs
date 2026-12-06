@@ -541,8 +541,14 @@ async fn complete_tls_in_flight_response(
         Ok(TlsForwardOutcome::ArticleNotFound {
             conn: next_conn,
             status_code,
+            bytes_read,
         }) => {
             state.last_activity_at = std::time::Instant::now();
+            state.ctx.metrics.record_backend_transfer_bytes(
+                backend_id,
+                front.sent_wire_len,
+                bytes_read,
+            );
             state.in_flight_counter.resolve(1);
             state.ctx.metrics.record_pipeline_complete();
             state.burst_pipelined_responses += 1;
@@ -884,12 +890,20 @@ async fn complete_in_flight_response(
             state.in_flight_counter.resolve(1);
             return None;
         };
-        if receiving.observe().await.is_err() {
+        let Ok(reply_bytes) = receiving.observe().await else {
             state.in_flight_counter.resolve(1);
             return None;
-        }
+        };
         let next_conn = exchange.into_connection();
         state.last_activity_at = std::time::Instant::now();
+        record_backend_response_metrics(
+            &state.ctx.metrics,
+            backend_id,
+            &front.queued.request,
+            status_code,
+            front.sent_wire_len,
+            reply_bytes,
+        );
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;
@@ -906,15 +920,20 @@ async fn complete_in_flight_response(
                 .fail_backend_retryable(front.sent_wire_len, "backend 430 receive failed");
             return None;
         };
-        if receiving.observe().await.is_err() {
+        let Ok(reply_bytes) = receiving.observe().await else {
             state.in_flight_counter.resolve(1);
             front
                 .queued
                 .fail_backend_retryable(front.sent_wire_len, "backend 430 observe failed");
             return None;
-        }
+        };
         let next_conn = exchange.into_connection();
         state.last_activity_at = std::time::Instant::now();
+        state.ctx.metrics.record_backend_transfer_bytes(
+            backend_id,
+            front.sent_wire_len,
+            reply_bytes,
+        );
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;

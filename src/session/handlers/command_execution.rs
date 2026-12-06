@@ -683,6 +683,11 @@ impl ClientSession {
                     return Err(error);
                 }
             };
+            self.metrics.record_backend_transfer_bytes(
+                backend_id,
+                request.request_wire_len().as_u64(),
+                observed.wire_len,
+            );
             self.record_authoritative_missing_for_request(&missing, request, state.availability)
                 .await;
             self.release_or_reuse_connection(
@@ -1201,12 +1206,21 @@ impl ClientSession {
                     service_duration: service_start.elapsed(),
                 }))
             }
-            Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code }) => {
+            Ok(TlsForwardOutcome::ArticleNotFound {
+                conn,
+                status_code,
+                bytes_read,
+            }) => {
                 if let (Some(start), Some(after_send)) = (start, after_send) {
                     let (ttfb, send, recv) =
                         compute_timings(start, after_send, std::time::Instant::now());
                     self.record_timing_metrics(backend_id, ttfb, send, recv);
                 }
+                self.metrics.record_backend_transfer_bytes(
+                    backend_id,
+                    request.request_wire_len().as_u64(),
+                    bytes_read,
+                );
                 self.release_or_reuse_connection_for_status(
                     conn,
                     backend_id,
@@ -2693,7 +2707,16 @@ impl ClientSession {
                     );
                     Ok(conn)
                 }
-                Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code }) => {
+                Ok(TlsForwardOutcome::ArticleNotFound {
+                    conn,
+                    status_code,
+                    bytes_read,
+                }) => {
+                    self.metrics.record_backend_transfer_bytes(
+                        backend_id,
+                        context.request.request_wire_len().as_u64(),
+                        bytes_read,
+                    );
                     if let Ok(missing) =
                         AuthoritativeArticleMissing::from_status_code(*context.backend, status_code)
                     {
@@ -2870,15 +2893,23 @@ impl ClientSession {
             let response = exchange
                 .receiving()
                 .map_err(AlreadySentResponseError::Read)?;
-            if let Err(error) = response.observe().await {
-                return Err(self.already_sent_transfer_error(
-                    exchange.into_connection_after_failure(),
-                    backend_id,
-                    request,
-                    error,
-                    reuse_policy,
-                ));
-            }
+            let reply_bytes = match response.observe().await {
+                Ok(wire_len) => wire_len,
+                Err(error) => {
+                    return Err(self.already_sent_transfer_error(
+                        exchange.into_connection_after_failure(),
+                        backend_id,
+                        request,
+                        error,
+                        reuse_policy,
+                    ));
+                }
+            };
+            self.metrics.record_backend_transfer_bytes(
+                backend_id,
+                request.request_wire_len().as_u64(),
+                reply_bytes,
+            );
             self.record_authoritative_missing_for_request(&missing, request, availability)
                 .await;
             let conn = exchange.into_connection();
