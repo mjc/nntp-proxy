@@ -371,15 +371,27 @@ async fn execute_checked_out_backend_query(
             return Err(crate::session::SessionError::Backend(err));
         }
     };
-    let response = match response {
-        Ok(response) => response,
+    let (response, reply_bytes) = match response {
+        Ok(pair) => pair,
         Err(err) => {
             exchange.into_connection_after_failure().fail_backend();
             return Err(err);
         }
     };
 
+    let cmd_bytes = request.request_wire_len().as_u64();
     if status_code.is_continuation() || status_code.is_session_fatal() {
+        let _ = classify_precheck_result(
+            deps,
+            backend,
+            PrecheckResultMeta {
+                status_code,
+                cmd_bytes,
+                reply_bytes,
+                timings,
+            },
+            response,
+        );
         exchange.into_connection_after_failure().fail_backend();
         return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
             "adaptive precheck received session-fatal or continuation status {}",
@@ -387,10 +399,28 @@ async fn execute_checked_out_backend_query(
         )));
     }
 
-    let result = classify_precheck_result(deps, backend, status_code, timings, response);
+    let result = classify_precheck_result(
+        deps,
+        backend,
+        PrecheckResultMeta {
+            status_code,
+            cmd_bytes,
+            reply_bytes,
+            timings,
+        },
+        response,
+    );
 
     exchange.into_connection().complete_success();
     Ok(result)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PrecheckResultMeta {
+    status_code: StatusCode,
+    cmd_bytes: u64,
+    reply_bytes: u64,
+    timings: Option<(u64, u64, u64)>,
 }
 
 async fn build_precheck_hit(
@@ -399,12 +429,12 @@ async fn build_precheck_hit(
     status_code: StatusCode,
     single_line_payload: Option<Box<[u8]>>,
     response: crate::session::backend::Receiving<'_>,
-) -> Result<PrecheckHit, crate::session::SessionError> {
+) -> Result<(PrecheckHit, u64), crate::session::SessionError> {
     if request.has_response_body(status_code) {
         return read_complete_precheck_hit(deps, status_code, response).await;
     }
 
-    response
+    let wire_len = response
         .complete_single_line()
         .map_err(crate::session::SessionError::Backend)?;
     let hit = if let Some(payload) = single_line_payload {
@@ -412,52 +442,54 @@ async fn build_precheck_hit(
     } else {
         PrecheckHit::Availability(status_code)
     };
-    Ok(hit)
+    Ok((hit, wire_len))
 }
 
 async fn read_complete_precheck_hit(
     deps: &OwnedDeps,
     status_code: StatusCode,
     response: crate::session::backend::Receiving<'_>,
-) -> Result<PrecheckHit, crate::session::SessionError> {
+) -> Result<(PrecheckHit, u64), crate::session::SessionError> {
     let mut captured = deps
         .cache
         .stores_payload_responses()
         .then(crate::pool::ChunkedResponse::default);
 
     if let Some(captured) = &mut captured {
-        let captured = response
+        let (wire_len, captured) = response
             .capture_isolated_chunked_optional(captured)
             .await
             .map_err(crate::session::SessionError::from)?;
         let Some(captured) = captured else {
-            return Ok(PrecheckHit::Availability(status_code));
+            return Ok((PrecheckHit::Availability(status_code), wire_len));
         };
-        return Ok(PrecheckHit::Payload(captured.into_cache_ingest()));
-    } else {
-        response
-            .observe_isolated()
-            .await
-            .map_err(crate::session::SessionError::from)?;
-    };
+        return Ok((PrecheckHit::Payload(captured.into_cache_ingest()), wire_len));
+    }
+    let wire_len = response
+        .observe_isolated()
+        .await
+        .map_err(crate::session::SessionError::from)?;
 
-    Ok(PrecheckHit::Availability(status_code))
+    Ok((PrecheckHit::Availability(status_code), wire_len))
 }
 
 fn classify_precheck_result(
     deps: &OwnedDeps,
     backend: &ArticleBackend,
-    status_code: StatusCode,
-    timings: Option<(u64, u64, u64)>,
+    meta: PrecheckResultMeta,
     response: PrecheckHit,
 ) -> QueryAttemptResult {
     let backend_id = backend.backend_id();
-    deps.metrics.record_command(backend_id);
-    if let Some((ttfb, send, recv)) = timings {
+    let _ = deps.metrics.record_command_execution(
+        backend_id,
+        crate::types::MetricsBytes::new(meta.cmd_bytes),
+        crate::types::MetricsBytes::new(meta.reply_bytes),
+    );
+    if let Some((ttfb, send, recv)) = meta.timings {
         deps.metrics.record_timing(backend_id, ttfb, send, recv);
     }
 
-    match status_code.as_u16() {
+    match meta.status_code.as_u16() {
         220..=223 => {
             tracing::debug!(
                 backend = backend_id.as_index(),
@@ -935,8 +967,12 @@ mod tests {
         let result = classify_precheck_result(
             &deps,
             &eligible(backend_id),
-            StatusCode::new(412),
-            Some((11, 22, 33)),
+            PrecheckResultMeta {
+                status_code: StatusCode::new(412),
+                cmd_bytes: 25,
+                reply_bytes: 31,
+                timings: Some((11, 22, 33)),
+            },
             PrecheckHit::Availability(StatusCode::new(412)),
         );
 
@@ -944,6 +980,8 @@ mod tests {
         let snapshot = deps.metrics.snapshot(None);
         let backend = &snapshot.backend_stats[0];
         assert_eq!(backend.total_commands.get(), 1);
+        assert_eq!(backend.bytes_sent.as_u64(), 25);
+        assert_eq!(backend.bytes_received.as_u64(), 31);
         assert_eq!(backend.ttfb_count.get(), 1);
         assert_eq!(backend.errors_4xx.get(), 1);
         assert_eq!(backend.errors_5xx.get(), 0);
@@ -958,8 +996,12 @@ mod tests {
         let result = classify_precheck_result(
             &deps,
             &eligible(backend_id),
-            StatusCode::new(502),
-            None,
+            PrecheckResultMeta {
+                status_code: StatusCode::new(502),
+                cmd_bytes: 24,
+                reply_bytes: 20,
+                timings: None,
+            },
             PrecheckHit::Availability(StatusCode::new(502)),
         );
 
@@ -967,6 +1009,8 @@ mod tests {
         let snapshot = deps.metrics.snapshot(None);
         let backend = &snapshot.backend_stats[0];
         assert_eq!(backend.total_commands.get(), 1);
+        assert_eq!(backend.bytes_sent.as_u64(), 24);
+        assert_eq!(backend.bytes_received.as_u64(), 20);
         assert_eq!(backend.errors_4xx.get(), 0);
         assert_eq!(backend.errors_5xx.get(), 1);
         assert_eq!(backend.errors.get(), 1);
@@ -1845,5 +1889,181 @@ mod tests {
                 server_task.abort();
             });
         }
+    }
+
+    #[tokio::test]
+    async fn adaptive_precheck_accounts_exact_wire_bytes_for_stat_head_and_checkout_failure() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let stat_hit_reply = b"223 0 <pc-hit@example.com> status\r\n";
+        let stat_miss_reply = b"430 No such article\r\n";
+        let head_hit_reply =
+            b"221 0 <pc-head@example.com> head\r\nSubject: Precheck\r\nMessage-ID: <pc-head@example.com>\r\n.\r\n";
+        let fatal_480_reply = b"480 Authentication required\r\n";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    if w.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let parsed = RequestContext::parse(line.as_bytes());
+                        let msg_id = parsed
+                            .as_ref()
+                            .and_then(RequestContext::message_id)
+                            .unwrap_or("");
+                        let reply: &[u8] = match parsed.as_ref().map(RequestContext::kind) {
+                            Some(crate::protocol::RequestKind::Quit) => {
+                                let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                break;
+                            }
+                            Some(crate::protocol::RequestKind::Stat) => match msg_id {
+                                "<pc-hit@example.com>" => stat_hit_reply,
+                                "<pc-miss@example.com>" => stat_miss_reply,
+                                "<pc-fatal@example.com>" => fatal_480_reply,
+                                _ => stat_miss_reply,
+                            },
+                            Some(crate::protocol::RequestKind::Head) => head_hit_reply,
+                            _ => b"200 OK\r\n",
+                        };
+                        if w.write_all(reply).await.is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut router = BackendSelector::new();
+        let backend_id = router.add_backend(
+            crate::types::ServerName::try_new("pc-b0").unwrap(),
+            provider.clone(),
+            0,
+        );
+        let deps = OwnedDeps {
+            router: Arc::new(router),
+            cache: Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60))),
+            buffer_pool: BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+            metrics: MetricsCollector::new(1),
+        };
+
+        // 1. STAT hit (223)
+        let stat_hit_cmd = b"STAT <pc-hit@example.com>\r\n";
+        let req_hit = RequestContext::parse(stat_hit_cmd).unwrap();
+        assert!(matches!(
+            query_backend(&deps, eligible(backend_id), &req_hit).await,
+            QueryResult::Found(_, _)
+        ));
+        let snap1 = deps.metrics.snapshot(None);
+        assert_eq!(snap1.backend_stats[0].total_commands.get(), 1);
+        assert_eq!(
+            snap1.backend_stats[0].bytes_sent.as_u64(),
+            stat_hit_cmd.len() as u64
+        );
+        assert_eq!(
+            snap1.backend_stats[0].bytes_received.as_u64(),
+            stat_hit_reply.len() as u64
+        );
+
+        // 2. STAT miss (430)
+        let stat_miss_cmd = b"STAT <pc-miss@example.com>\r\n";
+        let req_miss = RequestContext::parse(stat_miss_cmd).unwrap();
+        assert!(matches!(
+            query_backend(&deps, eligible(backend_id), &req_miss).await,
+            QueryResult::Missing(_)
+        ));
+        let snap2 = deps.metrics.snapshot(None);
+        assert_eq!(snap2.backend_stats[0].total_commands.get(), 2);
+        assert_eq!(
+            snap2.backend_stats[0].bytes_sent.as_u64(),
+            (stat_hit_cmd.len() + stat_miss_cmd.len()) as u64
+        );
+        assert_eq!(
+            snap2.backend_stats[0].bytes_received.as_u64(),
+            (stat_hit_reply.len() + stat_miss_reply.len()) as u64
+        );
+
+        // 3. HEAD multiline hit (221) with payload capture
+        let head_cmd = b"HEAD <pc-head@example.com>\r\n";
+        let req_head = RequestContext::parse(head_cmd).unwrap();
+        assert!(matches!(
+            query_backend(&deps, eligible(backend_id), &req_head).await,
+            QueryResult::Found(_, PrecheckHit::Payload(_))
+        ));
+        let snap3 = deps.metrics.snapshot(None);
+        assert_eq!(snap3.backend_stats[0].total_commands.get(), 3);
+        assert_eq!(
+            snap3.backend_stats[0].bytes_sent.as_u64(),
+            (stat_hit_cmd.len() + stat_miss_cmd.len() + head_cmd.len()) as u64
+        );
+        assert_eq!(
+            snap3.backend_stats[0].bytes_received.as_u64(),
+            (stat_hit_reply.len() + stat_miss_reply.len() + head_hit_reply.len()) as u64
+        );
+
+        // 4. Session-fatal 480 retires the connection and retries once via retry_once!,
+        //    so two wire exchanges are sent and counted without returning Missing.
+        let fatal_cmd = b"STAT <pc-fatal@example.com>\r\n";
+        let req_fatal = RequestContext::parse(fatal_cmd).unwrap();
+        assert!(matches!(
+            query_backend(&deps, eligible(backend_id), &req_fatal).await,
+            QueryResult::Error
+        ));
+        let snap4 = deps.metrics.snapshot(None);
+        assert_eq!(snap4.backend_stats[0].total_commands.get(), 5);
+        assert_eq!(
+            snap4.backend_stats[0].bytes_sent.as_u64(),
+            (stat_hit_cmd.len() + stat_miss_cmd.len() + head_cmd.len() + 2 * fatal_cmd.len())
+                as u64
+        );
+        assert_eq!(
+            snap4.backend_stats[0].bytes_received.as_u64(),
+            (stat_hit_reply.len()
+                + stat_miss_reply.len()
+                + head_hit_reply.len()
+                + 2 * fatal_480_reply.len()) as u64
+        );
+
+        // 5. Checkout failure adds zero commands and zero wire bytes.
+        let held = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        tokio::time::pause();
+        assert!(matches!(
+            query_backend(&deps, eligible(backend_id), &req_hit).await,
+            QueryResult::Error
+        ));
+        tokio::time::resume();
+        drop(held);
+
+        let snap5 = deps.metrics.snapshot(None);
+        assert_eq!(
+            snap5.backend_stats[0].total_commands.get(),
+            snap4.backend_stats[0].total_commands.get()
+        );
+        assert_eq!(
+            snap5.backend_stats[0].bytes_sent.as_u64(),
+            snap4.backend_stats[0].bytes_sent.as_u64()
+        );
+        assert_eq!(
+            snap5.backend_stats[0].bytes_received.as_u64(),
+            snap4.backend_stats[0].bytes_received.as_u64()
+        );
+
+        server_task.abort();
     }
 }

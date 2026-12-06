@@ -2432,8 +2432,29 @@ impl ClientSession {
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
             let probe_status = probe.exchange.status_code();
             let crate::session::backend::ObservedExchange {
-                conn: mut guard, ..
+                conn: mut guard,
+                wire_len: probe_reply_bytes,
             } = probe.observe().await?;
+            let stat_cmd_bytes = stat_request.request_wire_len().as_u64();
+            match probe_status {
+                Some(status) => {
+                    super::record_backend_response_metrics(
+                        &self.metrics,
+                        backend_id,
+                        &stat_request,
+                        status,
+                        stat_cmd_bytes,
+                        probe_reply_bytes,
+                    );
+                }
+                None => {
+                    self.metrics.record_backend_transfer_bytes(
+                        backend_id,
+                        stat_cmd_bytes,
+                        probe_reply_bytes,
+                    );
+                }
+            }
             if guard.has_pending_bytes() || guard.has_tls_buffered_plaintext() {
                 guard.fail_backend();
                 anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
@@ -6814,6 +6835,121 @@ mod tests {
                         && u.bytes_received.as_u64() == 0),
                 "background STAT sweep must never charge user command or byte totals"
             );
+        }
+
+        #[tokio::test]
+        async fn foreground_stat_missing_probe_records_exact_upstream_wire_bytes() {
+            let stat_223 = b"223 0 <fg-hit@example.com> status\r\n";
+            let stat_430 = b"430 No such article\r\n";
+            let body_reply = b"222 0 <probe@example.com> body follows\r\npayload\r\n.\r\n";
+
+            let (p_hit, _, _, _) = spawn_custom_stat_server(stat_223, false).await;
+            let (p_miss, _, _, _) = spawn_custom_stat_server(stat_430, false).await;
+
+            // Server 1: STAT -> 223 followed by BODY -> 222.
+            let prov_hit = DeadpoolConnectionProvider::builder("127.0.0.1", p_hit)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let prov_miss = DeadpoolConnectionProvider::builder("127.0.0.1", p_miss)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+
+            let metrics = MetricsCollector::new(2);
+            let session = crate::session::ClientSession::builder(
+                ClientAddress::from("127.0.0.1:19802".parse::<std::net::SocketAddr>().unwrap()),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                metrics.clone(),
+            )
+            .build();
+            let router = router_with_tiered_backends([(prov_hit, 0), (prov_miss, 0)]);
+
+            // 1. Selected STAT -> 223 then BODY -> 222 on backend 0 (is_retry_attempt = true enables stat_missing probe).
+            let body_hit_cmd = b"BODY <fg-hit@example.com>\r\n";
+            let stat_hit_cmd = b"STAT <fg-hit@example.com>\r\n";
+            let mut req_hit = request_context(body_hit_cmd);
+            let mut availability = ArticleAvailability::new();
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut backend_connection = None;
+            let mut suppressed = SuppressedBackends::empty();
+            suppressed.suppress(BackendId::from_index(1));
+            let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
+            let res = session
+                .try_backend_for_article_with_transfer_mode(
+                    &router,
+                    &mut req_hit,
+                    &mut client_writer,
+                    &mut ArticleAttemptState {
+                        availability: &mut availability,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_connection: &mut backend_connection,
+                        unavailable_backends: &mut suppressed,
+                        lookup_budget: None,
+                    },
+                    true,
+                    super::super::super::PassthroughTransferMode::Buffered,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(res, BackendAttemptResult::Success));
+            super::super::release_backend_lease(&mut backend_connection);
+
+            let snap_hit = metrics.snapshot(None);
+            assert_eq!(snap_hit.backend_stats[0].total_commands.get(), 2);
+            assert_eq!(
+                snap_hit.backend_stats[0].bytes_sent.as_u64(),
+                (stat_hit_cmd.len() + body_hit_cmd.len()) as u64
+            );
+            assert_eq!(
+                snap_hit.backend_stats[0].bytes_received.as_u64(),
+                (stat_223.len() + body_reply.len()) as u64
+            );
+
+            // 2. Selected STAT -> 430 short-circuits before BODY on backend 1.
+            let body_miss_cmd = b"BODY <fg-miss@example.com>\r\n";
+            let stat_miss_cmd = b"STAT <fg-miss@example.com>\r\n";
+            let mut req_miss = request_context(body_miss_cmd);
+            let mut availability_miss = ArticleAvailability::new();
+            let mut suppressed_miss = SuppressedBackends::empty();
+            suppressed_miss.suppress(BackendId::from_index(0));
+            let res_miss = session
+                .try_backend_for_article_with_transfer_mode(
+                    &router,
+                    &mut req_miss,
+                    &mut client_writer,
+                    &mut ArticleAttemptState {
+                        availability: &mut availability_miss,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_connection: &mut backend_connection,
+                        unavailable_backends: &mut suppressed_miss,
+                        lookup_budget: None,
+                    },
+                    true,
+                    super::super::super::PassthroughTransferMode::Buffered,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                res_miss,
+                BackendAttemptResult::ArticleNotFound { .. }
+            ));
+            super::super::release_backend_lease(&mut backend_connection);
+
+            let snap_miss = metrics.snapshot(None);
+            assert_eq!(snap_miss.backend_stats[1].total_commands.get(), 1);
+            assert_eq!(
+                snap_miss.backend_stats[1].bytes_sent.as_u64(),
+                stat_miss_cmd.len() as u64
+            );
+            assert_eq!(
+                snap_miss.backend_stats[1].bytes_received.as_u64(),
+                stat_430.len() as u64
+            );
+            assert_eq!(snap_miss.backend_stats[1].errors_4xx.get(), 1);
         }
     }
 }

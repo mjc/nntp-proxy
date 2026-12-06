@@ -2013,7 +2013,7 @@ impl ClassifiedResponse {
         conn: &mut crate::pool::ConnectionGuard,
         pool: &crate::pool::BufferPool,
         captured: &mut crate::pool::ChunkedResponse,
-    ) -> anyhow::Result<Option<CapturedChunkedResponse>> {
+    ) -> anyhow::Result<(u64, Option<CapturedChunkedResponse>)> {
         let (kind, status, status_line_end) = match self.frame {
             Ok(
                 ResponseFrame::Multiline {
@@ -2028,7 +2028,7 @@ impl ClassifiedResponse {
             ) => (self.kind, status, status_line_end),
             _ => anyhow::bail!("isolated multiline capture requires a multiline response"),
         };
-        let retained = capture_isolated_multiline_response_chunked_optional(
+        let (wire_len, retained) = capture_isolated_multiline_response_chunked_optional(
             conn.stream_mut(),
             &mut self.buffer,
             pool,
@@ -2037,23 +2037,29 @@ impl ClassifiedResponse {
         .await
         .map_err(|error| anyhow::anyhow!("backend multiline response capture failed: {error:?}"))?;
         conn.mark_response_complete();
-        Ok(retained.map(|payload_end| {
-            CapturedChunkedResponse::from_capture(
-                kind,
-                status,
-                status_line_end,
-                std::mem::take(captured),
-                payload_end,
-            )
-        }))
+        Ok((
+            wire_len,
+            retained.map(|payload_end| {
+                CapturedChunkedResponse::from_capture(
+                    kind,
+                    status,
+                    status_line_end,
+                    std::mem::take(captured),
+                    payload_end,
+                )
+            }),
+        ))
     }
 
     async fn observe_isolated(
         mut self,
         conn: &mut crate::pool::ConnectionGuard,
-    ) -> anyhow::Result<()> {
-        match self.frame {
-            Ok(ResponseFrame::SingleLine { framed, .. }) => framed.require_isolated()?,
+    ) -> anyhow::Result<u64> {
+        let wire_len = match self.frame {
+            Ok(ResponseFrame::SingleLine { framed, .. }) => {
+                framed.require_isolated()?;
+                framed.response.len() as u64
+            }
             Ok(ResponseFrame::Multiline { .. } | ResponseFrame::PreframedMultiline { .. }) => {
                 observe_isolated_multiline_response(conn.stream_mut(), &mut self.buffer)
                     .await
@@ -2062,9 +2068,9 @@ impl ClassifiedResponse {
                     })?
             }
             Err(error) => anyhow::bail!("cannot observe invalid backend response: {error:?}"),
-        }
+        };
         conn.mark_response_complete();
-        Ok(())
+        Ok(wire_len)
     }
 
     async fn read_for_guard_with_deadline(
@@ -2152,11 +2158,11 @@ impl ClassifiedResponse {
         }
     }
 
-    pub(crate) fn require_isolated_single_line(&self) -> anyhow::Result<()> {
+    pub(crate) fn require_isolated_single_line(&self) -> anyhow::Result<u64> {
         match &self.frame {
             Ok(ResponseFrame::SingleLine { framed, .. }) => {
                 framed.require_isolated()?;
-                Ok(())
+                Ok(framed.response.len() as u64)
             }
             Ok(ResponseFrame::Multiline { .. } | ResponseFrame::PreframedMultiline { .. }) => {
                 anyhow::bail!("multiline response requires framer-owned completion")
@@ -2168,10 +2174,10 @@ impl ClassifiedResponse {
     /// Complete a successfully isolated single-line response on its owning
     /// connection. Keeping the isolation check and guard transition together
     /// prevents callers from pairing an independent proof with a connection.
-    fn complete_single_line(self, conn: &mut crate::pool::ConnectionGuard) -> anyhow::Result<()> {
-        self.require_isolated_single_line()?;
+    fn complete_single_line(self, conn: &mut crate::pool::ConnectionGuard) -> anyhow::Result<u64> {
+        let wire_len = self.require_isolated_single_line()?;
         conn.mark_response_complete();
-        Ok(())
+        Ok(wire_len)
     }
 
     #[cfg(any(test, response_contract))]
@@ -2287,7 +2293,7 @@ impl Receiving<'_> {
     pub(crate) async fn capture_isolated_chunked_optional(
         self,
         captured: &mut crate::pool::ChunkedResponse,
-    ) -> anyhow::Result<Option<CapturedChunkedResponse>> {
+    ) -> anyhow::Result<(u64, Option<CapturedChunkedResponse>)> {
         let Self {
             response,
             conn,
@@ -2299,12 +2305,12 @@ impl Receiving<'_> {
             .await
     }
 
-    pub(crate) async fn observe_isolated(self) -> anyhow::Result<()> {
+    pub(crate) async fn observe_isolated(self) -> anyhow::Result<u64> {
         let Self { response, conn, .. } = self;
         response.observe_isolated(conn).await
     }
 
-    pub(crate) fn complete_single_line(self) -> anyhow::Result<()> {
+    pub(crate) fn complete_single_line(self) -> anyhow::Result<u64> {
         let Self { response, conn, .. } = self;
         response.complete_single_line(conn)
     }
@@ -2451,7 +2457,7 @@ pub(crate) async fn capture_isolated_multiline_response(
 pub(crate) async fn observe_isolated_multiline_response(
     conn: &mut crate::stream::ConnectionStream,
     io_buffer: &mut crate::pool::PooledBuffer,
-) -> Result<(), FramingError> {
+) -> Result<u64, FramingError> {
     IsolatedMultilineResponse::begin(conn, io_buffer)?
         .observe()
         .await
@@ -2462,7 +2468,7 @@ pub(crate) async fn capture_isolated_multiline_response_chunked_optional(
     io_buffer: &mut crate::pool::PooledBuffer,
     pool: &crate::pool::BufferPool,
     response: &mut crate::pool::ChunkedResponse,
-) -> Result<Option<crate::cache::CachePayloadEnd>, FramingError> {
+) -> Result<(u64, Option<crate::cache::CachePayloadEnd>), FramingError> {
     IsolatedMultilineResponse::begin(conn, io_buffer)?
         .capture_chunked_optional(pool, response, MAX_CAPTURED_MULTILINE_RESPONSE_BYTES)
         .await
@@ -2546,11 +2552,18 @@ impl<'a> IsolatedMultilineResponse<'a> {
         self.cursor.frame_next_chunk()
     }
 
-    async fn observe(mut self) -> Result<(), FramingError> {
+    async fn observe(mut self) -> Result<u64, FramingError> {
+        let mut total_bytes = 0u64;
         loop {
             match &self.cursor.frame {
-                ResponseWindow::Complete(_) => return Ok(()),
-                ResponseWindow::Incomplete(_) => self.read_next_chunk().await?,
+                ResponseWindow::Complete(chunk) => {
+                    total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
+                    return Ok(total_bytes);
+                }
+                ResponseWindow::Incomplete(chunk) => {
+                    total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
+                    self.read_next_chunk().await?;
+                }
             }
         }
     }
@@ -2560,27 +2573,29 @@ impl<'a> IsolatedMultilineResponse<'a> {
         pool: &crate::pool::BufferPool,
         response: &mut crate::pool::ChunkedResponse,
         retention_limit: usize,
-    ) -> Result<Option<crate::cache::CachePayloadEnd>, FramingError> {
+    ) -> Result<(u64, Option<crate::cache::CachePayloadEnd>), FramingError> {
         loop {
             let chunk_len = match &self.cursor.frame {
                 ResponseWindow::Complete(chunk) => chunk.response.len(),
                 ResponseWindow::Incomplete(chunk) => chunk.response.len(),
             };
             if capture_would_exceed_limit(response.len(), chunk_len, retention_limit) {
+                let retained_before_overflow = response.len() as u64;
                 response.clear();
-                self.observe().await?;
-                return Ok(None);
+                let remaining = self.observe().await?;
+                return Ok((retained_before_overflow.saturating_add(remaining), None));
             }
             match &self.cursor.frame {
                 ResponseWindow::Complete(chunk) => {
                     chunk.push_isolated_buffer_to(response, pool, self.cursor.io_buffer);
+                    let wire_len = response.len() as u64;
                     let payload_end = response
                         .len()
                         .checked_sub(DOT_TERMINATOR.len())
                         .expect("a complete multiline capture includes its terminator");
-                    return Ok(crate::cache::CachePayloadEnd::new(
-                        payload_end,
-                        response.len(),
+                    return Ok((
+                        wire_len,
+                        crate::cache::CachePayloadEnd::new(payload_end, response.len()),
                     ));
                 }
                 ResponseWindow::Incomplete(chunk) => {
@@ -7752,7 +7767,8 @@ mod tests {
                         let mut conn = crate::stream::ConnectionStream::for_test(ScriptedBackend::new(&wire[first_len..], &[chunk]));
                         let mut buffer = pool.acquire(); buffer.copy_from_slice(&wire[..first_len]);
                         let mut captured = crate::pool::ChunkedResponse::default();
-                        let retained = IsolatedMultilineResponse::begin(&mut conn, &mut buffer).unwrap().capture_chunked_optional(&pool, &mut captured, limit).await.unwrap();
+                        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut buffer).unwrap().capture_chunked_optional(&pool, &mut captured, limit).await.unwrap();
+                        assert_eq!(wire_len as usize, wire.len());
                         assert_eq!(retained.is_some(), wire.len() <= limit);
                         if retained.is_some() { assert_eq!(captured.to_vec(), wire); } else { assert!(captured.is_empty()); }
                         assert_backend_eof(&mut conn).await;
@@ -8768,12 +8784,13 @@ mod tests {
         io_buffer.copy_from_slice(first);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let retained = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
+        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
             .expect("valid initial response")
             .capture_chunked_optional(&pool, &mut captured, first.len() - 1)
             .await
             .expect("oversized isolated response should drain cleanly");
 
+        assert_eq!(wire_len as usize, first.len() + rest.len());
         assert!(retained.is_none());
         assert!(captured.is_empty());
         assert!(!conn.has_pending_bytes());
@@ -8802,12 +8819,13 @@ mod tests {
         io_buffer.copy_from_slice(response);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let retained = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
+        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
             .expect("valid initial response")
             .capture_chunked_optional(&pool, &mut captured, response.len())
             .await
             .expect("boundary-sized isolated response should capture cleanly");
 
+        assert_eq!(wire_len as usize, response.len());
         assert!(retained.is_some());
         assert_eq!(captured.to_vec(), response);
         assert!(!conn.has_pending_bytes());
@@ -8822,12 +8840,13 @@ mod tests {
         io_buffer.copy_from_slice(response);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let retained = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
+        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
             .expect("valid initial response")
             .capture_chunked_optional(&pool, &mut captured, response.len() - 1)
             .await
             .expect("complete oversized isolated response should drain cleanly");
 
+        assert_eq!(wire_len as usize, response.len());
         assert!(retained.is_none());
         assert!(captured.is_empty());
         assert!(!conn.has_pending_bytes());
