@@ -5131,4 +5131,188 @@ mod tests {
         );
         backend_task.abort();
     }
+
+    #[tokio::test]
+    async fn stateful_loop_classifies_completed_replies_into_article_430_4xx_and_5xx_metrics() {
+        let session = test_session();
+        let metrics = session.metrics.clone();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let article_reply = b"220 1 <art@example>\r\nSubject: a\r\n\r\npayload\r\n.\r\n";
+        let head_reply = b"221 2 <head@example>\r\nSubject: h\r\n.\r\n";
+        let body_reply = b"222 3 <body@example>\r\nbody-bytes\r\n.\r\n";
+        let stat_reply = b"223 4 <stat@example>\r\n";
+        let group_reply = b"211 10 1 10 alt.test\r\n";
+        let missing_reply = b"430 no such article\r\n";
+        let no_group_reply = b"411 no such newsgroup\r\n";
+        let no_artnum_reply = b"423 no such article number\r\n";
+        let server_err_reply = b"500 internal error\r\n";
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(8192);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(8192);
+
+        let backend_task = tokio::spawn(async move {
+            let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+            let mut reader = BufReader::new(backend_read);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        match line.as_slice() {
+                            b"GROUP alt.test\r\n" => {
+                                backend_write.write_all(group_reply).await.unwrap();
+                            }
+                            b"ARTICLE <art@example>\r\n" => {
+                                // Split across multiple writes to exercise multi-chunk framing.
+                                backend_write.write_all(&article_reply[..10]).await.unwrap();
+                                backend_write.flush().await.unwrap();
+                                tokio::task::yield_now().await;
+                                backend_write.write_all(&article_reply[10..]).await.unwrap();
+                            }
+                            b"HEAD <head@example>\r\n" => {
+                                backend_write.write_all(head_reply).await.unwrap();
+                            }
+                            b"BODY <body@example>\r\n" => {
+                                backend_write.write_all(body_reply).await.unwrap();
+                            }
+                            b"STAT <stat@example>\r\n" => {
+                                backend_write.write_all(stat_reply).await.unwrap();
+                            }
+                            b"ARTICLE <missing@example>\r\n" => {
+                                backend_write.write_all(missing_reply).await.unwrap();
+                            }
+                            b"GROUP alt.missing\r\n" => {
+                                backend_write.write_all(no_group_reply).await.unwrap();
+                            }
+                            b"ARTICLE 999\r\n" => {
+                                backend_write.write_all(no_artnum_reply).await.unwrap();
+                            }
+                            b"BODY <boom@example>\r\n" => {
+                                backend_write.write_all(server_err_reply).await.unwrap();
+                            }
+                            b"ARTICLE <truncated@example>\r\n" => {
+                                // Incomplete multiline reply followed by backend disconnect must not tally.
+                                backend_write
+                                    .write_all(b"220 9 <truncated@example>\r\npartial")
+                                    .await
+                                    .unwrap();
+                                backend_write.flush().await.unwrap();
+                                break;
+                            }
+                            other => {
+                                panic!("unexpected command: {:?}", String::from_utf8_lossy(other))
+                            }
+                        }
+                        backend_write.flush().await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (proxy_backend_read, proxy_backend_write) = tokio::io::split(proxy_backend_end);
+        let proxy_task = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    proxy_backend_read,
+                    proxy_backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        let mut response_reader = crate::session::multiline_framing::TestResponseReader::new();
+        let commands = [
+            (
+                &b"GROUP alt.test\r\n"[..],
+                crate::protocol::RequestKind::Group,
+            ),
+            (
+                &b"ARTICLE <art@example>\r\n"[..],
+                crate::protocol::RequestKind::Article,
+            ),
+            (
+                &b"HEAD <head@example>\r\n"[..],
+                crate::protocol::RequestKind::Head,
+            ),
+            (
+                &b"BODY <body@example>\r\n"[..],
+                crate::protocol::RequestKind::Body,
+            ),
+            (
+                &b"STAT <stat@example>\r\n"[..],
+                crate::protocol::RequestKind::Stat,
+            ),
+            (
+                &b"ARTICLE <missing@example>\r\n"[..],
+                crate::protocol::RequestKind::Article,
+            ),
+            (
+                &b"GROUP alt.missing\r\n"[..],
+                crate::protocol::RequestKind::Group,
+            ),
+            (
+                &b"ARTICLE 999\r\n"[..],
+                crate::protocol::RequestKind::Article,
+            ),
+            (
+                &b"BODY <boom@example>\r\n"[..],
+                crate::protocol::RequestKind::Body,
+            ),
+        ];
+        for (cmd, kind) in commands {
+            client_end.write_all(cmd).await.unwrap();
+            client_end.flush().await.unwrap();
+            let _ = response_reader
+                .read_response(&mut client_end, kind)
+                .await
+                .unwrap();
+        }
+
+        // Send a final command whose reply is truncated when the backend disconnects.
+        client_end
+            .write_all(b"ARTICLE <truncated@example>\r\n")
+            .await
+            .unwrap();
+        client_end.flush().await.unwrap();
+        let mut partial = vec![0u8; b"220 9 <truncated@example>\r\npartial".len()];
+        tokio::io::AsyncReadExt::read_exact(&mut client_end, &mut partial)
+            .await
+            .unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            tokio::io::AsyncReadExt::read(&mut client_end, &mut eof)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let outcome = proxy_task.await.unwrap().unwrap();
+        backend_task.await.unwrap();
+        assert_eq!(
+            outcome.disposition(),
+            super::StatefulExitDisposition::RetireBackend
+        );
+
+        let stats = &metrics.snapshot(None).backend_stats[0];
+        assert_eq!(stats.total_commands.get(), 10);
+        assert_eq!(
+            stats.article_count.get(),
+            3,
+            "ARTICLE 220 + HEAD 221 + BODY 222 counted; truncated ARTICLE excluded"
+        );
+        assert_eq!(
+            stats.article_bytes_total.get(),
+            (article_reply.len() + head_reply.len() + body_reply.len()) as u64
+        );
+        assert_eq!(stats.errors_4xx.get(), 2, "430 + 411 counted; 423 excluded");
+        assert_eq!(stats.errors_5xx.get(), 1, "500 counted");
+        assert_eq!(stats.errors.get(), 3, "430 + 411 + 500 total errors");
+    }
 }

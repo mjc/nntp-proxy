@@ -1054,7 +1054,10 @@ impl FramedSingleLineChunk {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplyFramingValidity {
-    Valid,
+    Valid {
+        status: crate::protocol::StatusCode,
+        total_bytes: u64,
+    },
     Malformed,
 }
 
@@ -1250,6 +1253,12 @@ impl BackendResponseOrder {
         self.inner.has_malformed_reply()
     }
 
+    /// Take accumulated classification counts for completed backend replies.
+    #[inline]
+    pub(crate) fn take_reply_tally(&mut self) -> ResponseTally {
+        self.inner.take_reply_tally()
+    }
+
     /// Convert raw backend bytes into ordered client writes.
     ///
     /// Returned backend slices borrow from `backend_read` in exact wire order;
@@ -1422,11 +1431,60 @@ enum StreamFramingHealth {
     Malformed,
 }
 
+/// Per-reply classification deltas accumulated by `BackendReplyTracker` for
+/// completed stateful backend replies.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResponseTally {
+    pub(crate) articles: u64,
+    pub(crate) article_bytes: u64,
+    pub(crate) article_missing: u64,
+    pub(crate) errors_4xx: u64,
+    pub(crate) errors_5xx: u64,
+}
+
+impl ResponseTally {
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.articles == 0
+            && self.article_bytes == 0
+            && self.article_missing == 0
+            && self.errors_4xx == 0
+            && self.errors_5xx == 0
+    }
+
+    #[inline]
+    fn record_reply(
+        &mut self,
+        kind: crate::protocol::RequestKind,
+        status: crate::protocol::StatusCode,
+        total_bytes: u64,
+    ) {
+        if status.is_article_missing() {
+            self.article_missing = self.article_missing.saturating_add(1);
+            return;
+        }
+        match crate::session::routing::determine_metrics_action_for_kind(kind, status) {
+            crate::session::routing::MetricsAction::Article => {
+                self.articles = self.articles.saturating_add(1);
+                self.article_bytes = self.article_bytes.saturating_add(total_bytes);
+            }
+            crate::session::routing::MetricsAction::Error4xx => {
+                self.errors_4xx = self.errors_4xx.saturating_add(1);
+            }
+            crate::session::routing::MetricsAction::Error5xx => {
+                self.errors_5xx = self.errors_5xx.saturating_add(1);
+            }
+            crate::session::routing::MetricsAction::None => {}
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct BackendReplyTracker {
     pending: VecDeque<PendingRequestFrame>,
     next_reply_id: u64,
     framing_health: StreamFramingHealth,
+    tally: ResponseTally,
 }
 
 impl BackendReplyTracker {
@@ -1438,6 +1496,11 @@ impl BackendReplyTracker {
     #[inline]
     const fn total_requests_pushed(&self) -> u64 {
         self.next_reply_id
+    }
+
+    #[inline]
+    fn take_reply_tally(&mut self) -> ResponseTally {
+        std::mem::take(&mut self.tally)
     }
 
     #[inline]
@@ -1458,13 +1521,17 @@ struct PendingRequestFrame {
     kind: crate::protocol::RequestKind,
     state: PendingRequestFrameState,
     status_line: smallvec::SmallVec<[u8; crate::constants::buffer::COMMAND]>,
+    reply_bytes: u64,
 }
 
 #[derive(Debug)]
 enum PendingRequestFrameState {
     AwaitingStatusLine,
     DiscardingOverlongStatusLine,
-    ReadingMultiline { framer: MultilineFramer },
+    ReadingMultiline {
+        status: crate::protocol::StatusCode,
+        framer: MultilineFramer,
+    },
 }
 
 #[derive(Default, Debug)]
@@ -3264,6 +3331,7 @@ impl BackendReplyTracker {
             kind,
             state: PendingRequestFrameState::AwaitingStatusLine,
             status_line: smallvec::SmallVec::new(),
+            reply_bytes: 0,
         });
     }
 
@@ -3280,14 +3348,23 @@ impl BackendReplyTracker {
                 output.push(BackendReplyBytes::ForwardUntracked(&chunk[offset.get()..]));
                 break;
             };
+            let front_kind = front.kind;
             let Some(framed) = front.consume(chunk, offset) else {
                 output.push(BackendReplyBytes::ForwardUntracked(&chunk[offset.get()..]));
                 break;
             };
 
             offset = framed.end();
-            if framed.validity == ReplyFramingValidity::Malformed {
-                self.framing_health = StreamFramingHealth::Malformed;
+            match framed.validity {
+                ReplyFramingValidity::Valid {
+                    status,
+                    total_bytes,
+                } => {
+                    self.tally.record_reply(front_kind, status, total_bytes);
+                }
+                ReplyFramingValidity::Malformed => {
+                    self.framing_health = StreamFramingHealth::Malformed;
+                }
             }
             output.push(BackendReplyBytes::CompletedTrackedReply(
                 framed.backend_bytes(chunk),
@@ -3320,6 +3397,7 @@ impl PendingRequestFrame {
                         return None;
                     }
                     self.status_line.extend_from_slice(offset_bytes);
+                    self.reply_bytes = self.status_line.len() as u64;
                     return None;
                 };
                 let end = offset.after(ChunkConsumed(pos + 1));
@@ -3333,6 +3411,7 @@ impl PendingRequestFrame {
                 }
                 self.status_line
                     .extend_from_slice(&chunk[offset.get()..end.get()]);
+                self.reply_bytes = self.status_line.len() as u64;
                 let has_valid_separator =
                     has_valid_status_line_separator(self.status_line.as_slice());
                 let Some(status) = crate::protocol::StatusCode::parse(self.status_line.as_slice())
@@ -3346,24 +3425,35 @@ impl PendingRequestFrame {
                 if !crate::protocol::request_kind_has_response_body(self.kind, status) {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
-                        validity: ReplyFramingValidity::Valid,
+                        validity: ReplyFramingValidity::Valid {
+                            status,
+                            total_bytes: self.reply_bytes,
+                        },
                     });
                 }
 
                 let mut framer = MultilineFramer::default();
                 framer.update(self.status_line.as_slice());
                 self.status_line.clear();
+                let body_tail = &chunk[end.get()..];
                 // The next tracked request owns even an invalid status line.
-                match framer.advance_to_next_terminator_end(&chunk[end.get()..]) {
-                    Some(consumed) => Some(FramedResponseForRequest {
-                        response: BackendChunkRange::new(
-                            offset,
-                            end.after(ChunkConsumed(consumed)),
-                        ),
-                        validity: ReplyFramingValidity::Valid,
-                    }),
+                match framer.advance_to_next_terminator_end(body_tail) {
+                    Some(consumed) => {
+                        let total_bytes = self.reply_bytes.saturating_add(consumed as u64);
+                        Some(FramedResponseForRequest {
+                            response: BackendChunkRange::new(
+                                offset,
+                                end.after(ChunkConsumed(consumed)),
+                            ),
+                            validity: ReplyFramingValidity::Valid {
+                                status,
+                                total_bytes,
+                            },
+                        })
+                    }
                     None => {
-                        self.state = PendingRequestFrameState::ReadingMultiline { framer };
+                        self.reply_bytes = self.reply_bytes.saturating_add(body_tail.len() as u64);
+                        self.state = PendingRequestFrameState::ReadingMultiline { status, framer };
                         None
                     }
                 }
@@ -3374,12 +3464,29 @@ impl PendingRequestFrame {
                     validity: ReplyFramingValidity::Malformed,
                 })
             }
-            PendingRequestFrameState::ReadingMultiline { framer } => framer
-                .advance_to_next_terminator_end(offset_bytes)
-                .map(|consumed| FramedResponseForRequest {
-                    response: BackendChunkRange::new(offset, offset.after(ChunkConsumed(consumed))),
-                    validity: ReplyFramingValidity::Valid,
-                }),
+            PendingRequestFrameState::ReadingMultiline { status, framer } => {
+                match framer.advance_to_next_terminator_end(offset_bytes) {
+                    Some(consumed) => {
+                        let status = *status;
+                        let total_bytes = self.reply_bytes.saturating_add(consumed as u64);
+                        Some(FramedResponseForRequest {
+                            response: BackendChunkRange::new(
+                                offset,
+                                offset.after(ChunkConsumed(consumed)),
+                            ),
+                            validity: ReplyFramingValidity::Valid {
+                                status,
+                                total_bytes,
+                            },
+                        })
+                    }
+                    None => {
+                        self.reply_bytes =
+                            self.reply_bytes.saturating_add(offset_bytes.len() as u64);
+                        None
+                    }
+                }
+            }
         }
     }
 }
@@ -4809,6 +4916,7 @@ impl DrainedFramingHarness {
             pending: VecDeque::with_capacity(kinds.len()),
             next_reply_id: 0,
             framing_health: StreamFramingHealth::Clean,
+            tally: ResponseTally::default(),
         };
         for &kind in kinds {
             tracker.push_request(kind);
@@ -4910,6 +5018,7 @@ pub fn benchmark_drain_stream_chunks(
         pending: VecDeque::with_capacity(kinds.len()),
         next_reply_id: 0,
         framing_health: StreamFramingHealth::Clean,
+        tally: ResponseTally::default(),
     };
     for &kind in kinds {
         tracker.push_request(kind);
@@ -14430,6 +14539,155 @@ mod tests {
                 session_err,
                 crate::session::SessionError::ClientDisconnect(_)
             ));
+        }
+
+        #[test]
+        fn backend_reply_tracker_does_not_tally_malformed_or_incomplete_replies() {
+            let mut order = BackendResponseOrder::default();
+            order.push_request(crate::protocol::RequestKind::Article);
+            order.push_request(crate::protocol::RequestKind::Article);
+
+            // First reply is malformed (missing separator after 3-digit code).
+            let _ = order.client_writes_for_backend_read(b"220malformed\r\n");
+            assert!(order.has_malformed_reply());
+            // Second reply is incomplete (missing multiline terminator).
+            let _ = order.client_writes_for_backend_read(b"220 0 <part@example>\r\npartial");
+
+            assert_eq!(order.take_reply_tally(), ResponseTally::default());
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_backend_reply_tracker_classifies_completed_replies_across_arbitrary_chunks(
+                specs in proptest::collection::vec((0u8..12u8, 0usize..128usize), 1..=20),
+                chunk_sizes in proptest::collection::vec(1usize..=64usize, 1..=32),
+                include_trailing_incomplete in proptest::prelude::any::<bool>(),
+            ) {
+                use crate::protocol::RequestKind;
+
+                let mut order = BackendResponseOrder::default();
+                let mut wire = Vec::new();
+                let mut expected = ResponseTally::default();
+
+                for (variant, body_len) in specs {
+                    let body: String = std::iter::repeat_n('x', body_len).collect();
+                    let (kind, reply, tally_kind) = match variant {
+                        0 => (
+                            RequestKind::Article,
+                            format!("220 1 <a@example>\r\nSubject: s\r\n\r\n{body}\r\n.\r\n"),
+                            0u8,
+                        ),
+                        1 => (
+                            RequestKind::Head,
+                            format!("221 1 <h@example>\r\nSubject: {body}\r\n.\r\n"),
+                            0u8,
+                        ),
+                        2 => (
+                            RequestKind::Body,
+                            format!("222 1 <b@example>\r\n{body}\r\n.\r\n"),
+                            0u8,
+                        ),
+                        3 => (
+                            RequestKind::Stat,
+                            "223 1 <s@example>\r\n".to_string(),
+                            4u8,
+                        ),
+                        4 => (
+                            RequestKind::Group,
+                            "211 10 1 10 alt.test\r\n".to_string(),
+                            4u8,
+                        ),
+                        5 => (
+                            RequestKind::ListGroup,
+                            format!("211 2 1 2 alt.test\r\n1\r\n2\r\n{body}\r\n.\r\n"),
+                            4u8,
+                        ),
+                        6 => (
+                            RequestKind::Article,
+                            "430 no such article\r\n".to_string(),
+                            1u8,
+                        ),
+                        7 => (
+                            RequestKind::Article,
+                            "423 no such article number\r\n".to_string(),
+                            4u8,
+                        ),
+                        8 => (
+                            RequestKind::Group,
+                            "411 no such newsgroup\r\n".to_string(),
+                            2u8,
+                        ),
+                        9 => (
+                            RequestKind::Article,
+                            "480 authentication required\r\n".to_string(),
+                            2u8,
+                        ),
+                        10 => (
+                            RequestKind::Article,
+                            "500 unknown command\r\n".to_string(),
+                            3u8,
+                        ),
+                        _ => (
+                            RequestKind::Body,
+                            "502 service unavailable\r\n".to_string(),
+                            3u8,
+                        ),
+                    };
+
+                    order.push_request(kind);
+                    let reply_len = reply.len() as u64;
+                    wire.extend_from_slice(reply.as_bytes());
+                    match tally_kind {
+                        0 => {
+                            expected.articles += 1;
+                            expected.article_bytes += reply_len;
+                        }
+                        1 => expected.article_missing += 1,
+                        2 => expected.errors_4xx += 1,
+                        3 => expected.errors_5xx += 1,
+                        _ => {}
+                    }
+                }
+
+                if include_trailing_incomplete {
+                    order.push_request(RequestKind::Article);
+                    wire.extend_from_slice(b"220 9 <incomplete@example>\r\nnot terminated");
+                }
+
+                let mut pos = 0usize;
+                let mut size_idx = 0usize;
+                let mut accumulated = ResponseTally::default();
+                while pos < wire.len() {
+                    let step = chunk_sizes[size_idx % chunk_sizes.len()];
+                    size_idx += 1;
+                    let end = (pos + step).min(wire.len());
+                    let _ = order.client_writes_for_backend_read(&wire[pos..end]);
+                    pos = end;
+
+                    // Drain mid-stream periodically to verify incremental tallies sum cleanly.
+                    if size_idx.is_multiple_of(3) {
+                        let delta = order.take_reply_tally();
+                        accumulated.articles += delta.articles;
+                        accumulated.article_bytes += delta.article_bytes;
+                        accumulated.article_missing += delta.article_missing;
+                        accumulated.errors_4xx += delta.errors_4xx;
+                        accumulated.errors_5xx += delta.errors_5xx;
+                    }
+                }
+
+                let final_delta = order.take_reply_tally();
+                accumulated.articles += final_delta.articles;
+                accumulated.article_bytes += final_delta.article_bytes;
+                accumulated.article_missing += final_delta.article_missing;
+                accumulated.errors_4xx += final_delta.errors_4xx;
+                accumulated.errors_5xx += final_delta.errors_5xx;
+
+                proptest::prop_assert_eq!(accumulated, expected);
+                proptest::prop_assert_eq!(order.take_reply_tally(), ResponseTally::default());
+                proptest::prop_assert!(!order.has_malformed_reply());
+            }
         }
     }
 }

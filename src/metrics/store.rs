@@ -300,16 +300,32 @@ impl BackendStore {
 
     #[inline]
     pub fn record_error_4xx(&self) {
+        self.record_errors_4xx(1);
+    }
+
+    #[inline]
+    pub fn record_errors_4xx(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
         let stripe = self.current();
-        stripe.errors_4xx.fetch_add(1, Ordering::Relaxed);
-        stripe.errors.fetch_add(1, Ordering::Relaxed);
+        stripe.errors_4xx.fetch_add(count, Ordering::Relaxed);
+        stripe.errors.fetch_add(count, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn record_error_5xx(&self) {
+        self.record_errors_5xx(1);
+    }
+
+    #[inline]
+    pub fn record_errors_5xx(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
         let stripe = self.current();
-        stripe.errors_5xx.fetch_add(1, Ordering::Relaxed);
-        stripe.errors.fetch_add(1, Ordering::Relaxed);
+        stripe.errors_5xx.fetch_add(count, Ordering::Relaxed);
+        stripe.errors.fetch_add(count, Ordering::Relaxed);
     }
 
     #[inline]

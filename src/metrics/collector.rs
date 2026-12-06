@@ -379,8 +379,28 @@ impl MetricsCollector {
     }
 
     #[inline]
+    pub fn record_errors_4xx(&self, backend_id: BackendId, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.with_backend_store(backend_id, |store| {
+            store.record_errors_4xx(count);
+        });
+    }
+
+    #[inline]
     pub fn record_error_5xx(&self, backend_id: BackendId) {
         self.with_backend_store(backend_id, BackendStore::record_error_5xx);
+    }
+
+    #[inline]
+    pub fn record_errors_5xx(&self, backend_id: BackendId, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.with_backend_store(backend_id, |store| {
+            store.record_errors_5xx(count);
+        });
     }
 
     #[inline]
@@ -397,6 +417,32 @@ impl MetricsCollector {
         }
         self.with_backend_store(backend_id, |store| {
             store.record_articles(count, total_bytes);
+        });
+    }
+
+    /// Record classified stateful reply deltas from the session response framer.
+    #[inline]
+    pub(crate) fn record_response_tally(
+        &self,
+        backend_id: BackendId,
+        tally: crate::session::multiline_framing::ResponseTally,
+    ) {
+        if tally.is_empty() {
+            return;
+        }
+        self.with_backend_store(backend_id, |store| {
+            if tally.articles > 0 || tally.article_bytes > 0 {
+                store.record_articles(tally.articles, tally.article_bytes);
+            }
+            // Authoritative 430s remain visible in 4xx/error totals alongside
+            // other non-423 4xx replies until a separate 430 counter exists.
+            let errors_4xx = tally.errors_4xx.saturating_add(tally.article_missing);
+            if errors_4xx > 0 {
+                store.record_errors_4xx(errors_4xx);
+            }
+            if tally.errors_5xx > 0 {
+                store.record_errors_5xx(tally.errors_5xx);
+            }
         });
     }
 

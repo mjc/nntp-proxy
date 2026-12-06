@@ -681,4 +681,121 @@ mod tests {
             .unwrap();
         backend.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn pinned_hybrid_session_classifies_stateful_article_430_4xx_and_5xx_metrics() {
+        let article_reply = b"220 1 <hybrid-art@example>\r\nSubject: h\r\n\r\nbody\r\n.\r\n";
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = backend_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (read, mut write) = tokio::io::split(stream);
+                    if write
+                        .write_all(b"200 test backend ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut reader = BufReader::new(read);
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply: &[u8] = match line.as_slice() {
+                                    b"MODE READER\r\n" => b"200 reader mode\r\n",
+                                    b"COMPRESS DEFLATE\r\n" => b"500 compression unavailable\r\n",
+                                    b"DATE\r\n" => b"111 20260520120000\r\n",
+                                    b"GROUP alt.test\r\n" => b"211 10 1 10 alt.test\r\n",
+                                    b"ARTICLE 1\r\n" => article_reply,
+                                    b"BODY <missing@example>\r\n" => b"430 no such article\r\n",
+                                    b"GROUP alt.missing\r\n" => b"411 no such newsgroup\r\n",
+                                    b"ARTICLE 999\r\n" => b"423 no such article number\r\n",
+                                    b"BODY <boom@example>\r\n" => b"502 service unavailable\r\n",
+                                    _ => b"500 unexpected\r\n",
+                                };
+                                if write.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                                let _ = write.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let router = test_router(backend_port, 2);
+        let mut session = test_hybrid_session(router);
+        let metrics_collector = session.metrics.clone();
+
+        let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let (client_res, accept_res) = tokio::join!(
+            tokio::net::TcpStream::connect(client_addr),
+            client_listener.accept()
+        );
+        let mut client_stream = client_res.unwrap();
+        let (proxy_stream, _) = accept_res.unwrap();
+
+        let proxy_task =
+            tokio::spawn(async move { session.handle_per_command_routing(proxy_stream).await });
+
+        let mut reader = crate::session::multiline_framing::TestResponseReader::new();
+        let commands = [
+            (&b"DATE\r\n"[..], crate::protocol::RequestKind::Date),
+            (
+                &b"GROUP alt.test\r\n"[..],
+                crate::protocol::RequestKind::Group,
+            ),
+            (&b"ARTICLE 1\r\n"[..], crate::protocol::RequestKind::Article),
+            (
+                &b"BODY <missing@example>\r\n"[..],
+                crate::protocol::RequestKind::Body,
+            ),
+            (
+                &b"GROUP alt.missing\r\n"[..],
+                crate::protocol::RequestKind::Group,
+            ),
+            (
+                &b"ARTICLE 999\r\n"[..],
+                crate::protocol::RequestKind::Article,
+            ),
+            (
+                &b"BODY <boom@example>\r\n"[..],
+                crate::protocol::RequestKind::Body,
+            ),
+            (&b"QUIT\r\n"[..], crate::protocol::RequestKind::Quit),
+        ];
+        for (cmd, kind) in commands {
+            client_stream.write_all(cmd).await.unwrap();
+            client_stream.flush().await.unwrap();
+            let _ = reader
+                .read_response(&mut client_stream, kind)
+                .await
+                .unwrap();
+        }
+        drop(client_stream);
+
+        let _transfer = proxy_task.await.unwrap().unwrap();
+        backend.abort();
+
+        let stats = &metrics_collector.snapshot(None).backend_stats[0];
+        assert_eq!(
+            stats.total_commands.get(),
+            7,
+            "DATE + 6 forwarded stateful commands"
+        );
+        assert_eq!(stats.article_count.get(), 1, "ARTICLE 1 counted");
+        assert_eq!(stats.article_bytes_total.get(), article_reply.len() as u64);
+        assert_eq!(stats.errors_4xx.get(), 2, "430 + 411 counted; 423 excluded");
+        assert_eq!(stats.errors_5xx.get(), 1, "502 counted");
+        assert_eq!(stats.errors.get(), 3, "430 + 411 + 502 total errors");
+    }
 }
