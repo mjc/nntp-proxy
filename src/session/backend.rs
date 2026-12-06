@@ -87,11 +87,23 @@ where
 
 /// Capabilities response for the local proxy capability command.
 #[must_use]
-pub(crate) const fn capabilities_response(auth_enabled: bool) -> &'static [u8] {
-    if auth_enabled {
-        crate::session::multiline_framing::CAPABILITIES_WITH_AUTHINFO_RESPONSE
-    } else {
-        crate::session::multiline_framing::CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE
+pub(crate) const fn capabilities_response(
+    routing_mode: crate::config::RoutingMode,
+    auth_enabled: bool,
+) -> &'static [u8] {
+    match (routing_mode, auth_enabled) {
+        (crate::config::RoutingMode::PerCommand, true) => {
+            crate::session::multiline_framing::PER_COMMAND_CAPABILITIES_WITH_AUTHINFO_RESPONSE
+        }
+        (crate::config::RoutingMode::PerCommand, false) => {
+            crate::session::multiline_framing::PER_COMMAND_CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE
+        }
+        (crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid, true) => {
+            crate::session::multiline_framing::CAPABILITIES_WITH_AUTHINFO_RESPONSE
+        }
+        (crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid, false) => {
+            crate::session::multiline_framing::CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE
+        }
     }
 }
 

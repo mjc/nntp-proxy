@@ -17,7 +17,11 @@ fn capabilities_body(lines: &[String]) -> String {
     lines.concat()
 }
 
-fn assert_proxy_capabilities_are_synthetic(body: &str, expect_authinfo: bool) {
+fn assert_proxy_capabilities_are_synthetic(
+    body: &str,
+    routing_mode: RoutingMode,
+    expect_authinfo: bool,
+) {
     assert_eq!(
         body.contains("AUTHINFO USER PASS\r\n"),
         expect_authinfo,
@@ -31,8 +35,9 @@ fn assert_proxy_capabilities_are_synthetic(body: &str, expect_authinfo: bool) {
     );
     assert!(body.contains("VERSION 2\r\n"));
     assert!(body.contains("READER\r\n"));
-    assert!(body.contains("OVER\r\n"));
-    assert!(body.contains("HDR\r\n"));
+    let expect_over_hdr = !matches!(routing_mode, RoutingMode::PerCommand);
+    assert_eq!(body.contains("OVER\r\n"), expect_over_hdr, "{body:?}");
+    assert_eq!(body.contains("HDR\r\n"), expect_over_hdr, "{body:?}");
 }
 
 #[tokio::test]
@@ -51,7 +56,7 @@ async fn test_capabilities_before_auth_advertises_authinfo_not_backend_extension
     .await?;
 
     let body = capabilities_body(&client.expect_multiline("CAPABILITIES", "101").await?);
-    assert_proxy_capabilities_are_synthetic(&body, true);
+    assert_proxy_capabilities_are_synthetic(&body, RoutingMode::PerCommand, true);
 
     Ok(())
 }
@@ -74,7 +79,7 @@ async fn test_capabilities_after_auth_omits_authinfo() -> Result<()> {
     client.authenticate("alice", "wonderland").await?;
 
     let body = capabilities_body(&client.expect_multiline("CAPABILITIES", "101").await?);
-    assert_proxy_capabilities_are_synthetic(&body, false);
+    assert_proxy_capabilities_are_synthetic(&body, RoutingMode::Stateful, false);
 
     Ok(())
 }

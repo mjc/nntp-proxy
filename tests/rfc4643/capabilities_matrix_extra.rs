@@ -367,3 +367,87 @@ async fn test_stateful_capabilities_stays_ordered_between_backend_replies() -> R
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_capabilities_in_per_command_omits_over_and_hdr_with_and_without_auth() -> Result<()> {
+    // Without auth: READER present, AUTHINFO/OVER/HDR omitted.
+    let mut no_auth =
+        spawn_caps_client_with_mode_and_config(RoutingMode::PerCommand, false).await?;
+    let lines = no_auth.expect_multiline("CAPABILITIES", "101").await?;
+    assert!(lines.iter().any(|l| l.trim() == "VERSION 2"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.trim() == "READER"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.trim() == "OVER"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.trim() == "HDR"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("AUTHINFO")), "{lines:?}");
+
+    // With auth enabled: before auth includes AUTHINFO USER PASS, still omits OVER/HDR.
+    let mut with_auth =
+        spawn_caps_client_with_mode_and_config(RoutingMode::PerCommand, true).await?;
+    let pre_auth = with_auth.expect_multiline("CAPABILITIES", "101").await?;
+    assert!(
+        pre_auth.iter().any(|l| l.trim() == "READER"),
+        "{pre_auth:?}"
+    );
+    assert!(
+        pre_auth.iter().any(|l| l.trim() == "AUTHINFO USER PASS"),
+        "{pre_auth:?}"
+    );
+    assert!(!pre_auth.iter().any(|l| l.trim() == "OVER"), "{pre_auth:?}");
+    assert!(!pre_auth.iter().any(|l| l.trim() == "HDR"), "{pre_auth:?}");
+
+    // After auth: omits AUTHINFO, OVER, and HDR while keeping READER.
+    with_auth.authenticate("alice", "wonderland").await?;
+    let post_auth = with_auth.expect_multiline("CAPABILITIES", "101").await?;
+    assert!(
+        post_auth.iter().any(|l| l.trim() == "READER"),
+        "{post_auth:?}"
+    );
+    assert!(
+        !post_auth.iter().any(|l| l.contains("AUTHINFO")),
+        "{post_auth:?}"
+    );
+    assert!(
+        !post_auth.iter().any(|l| l.trim() == "OVER"),
+        "{post_auth:?}"
+    );
+    assert!(
+        !post_auth.iter().any(|l| l.trim() == "HDR"),
+        "{post_auth:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_capabilities_in_hybrid_and_stateful_retain_over_and_hdr() -> Result<()> {
+    for mode in [RoutingMode::Hybrid, RoutingMode::Stateful] {
+        for auth in [false, true] {
+            let mut client = spawn_caps_client_with_mode_and_config(mode, auth).await?;
+            let pre = client.expect_multiline("CAPABILITIES", "101").await?;
+            assert!(pre.iter().any(|l| l.trim() == "READER"), "{mode:?} {pre:?}");
+            assert!(pre.iter().any(|l| l.trim() == "OVER"), "{mode:?} {pre:?}");
+            assert!(pre.iter().any(|l| l.trim() == "HDR"), "{mode:?} {pre:?}");
+            assert_eq!(
+                pre.iter().any(|l| l.trim() == "AUTHINFO USER PASS"),
+                auth,
+                "{mode:?} auth={auth} {pre:?}"
+            );
+
+            if auth {
+                client.authenticate("alice", "wonderland").await?;
+                let post = client.expect_multiline("CAPABILITIES", "101").await?;
+                assert!(
+                    post.iter().any(|l| l.trim() == "READER"),
+                    "{mode:?} {post:?}"
+                );
+                assert!(post.iter().any(|l| l.trim() == "OVER"), "{mode:?} {post:?}");
+                assert!(post.iter().any(|l| l.trim() == "HDR"), "{mode:?} {post:?}");
+                assert!(
+                    !post.iter().any(|l| l.contains("AUTHINFO")),
+                    "{mode:?} {post:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
