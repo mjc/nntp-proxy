@@ -925,6 +925,58 @@ async fn complete_in_flight_response(
     }
 
     let article_request = CommandHandler::article_lookup_request(&front.queued.request);
+
+    // Well-formed non-430 4xx/5xx refusal on a message-ID lookup: consume from
+    // backend without writing to client_writer so the client session suppresses
+    // only this backend and fails over within the tier (or replies 503).
+    if article_request.is_some() && status_code.is_lookup_refusal() {
+        let received_len = exchange.received_len() as u64;
+        let Ok(receiving) = exchange.receiving() else {
+            state.in_flight_counter.resolve(1);
+            front.queued.fail_backend_retryable(
+                front.sent_wire_len,
+                "backend lookup refusal receive failed",
+            );
+            return None;
+        };
+        if receiving.observe().await.is_err() {
+            exchange.into_connection_after_failure().fail_backend();
+            state.in_flight_counter.resolve(1);
+            front.queued.fail_backend_retryable(
+                front.sent_wire_len,
+                "backend lookup refusal observe failed",
+            );
+            return None;
+        }
+        let mut next_conn = exchange.into_connection();
+        state.last_activity_at = std::time::Instant::now();
+        record_backend_response_metrics(
+            &state.ctx.metrics,
+            backend_id,
+            &front.queued.request,
+            status_code,
+            front.sent_wire_len,
+            received_len,
+        );
+        state.in_flight_counter.resolve(1);
+        state.ctx.metrics.record_pipeline_complete();
+        state.burst_pipelined_responses += 1;
+        front
+            .queued
+            .complete_lookup_refused(status_code, front.sent_wire_len);
+        if status_code.is_session_fatal() {
+            next_conn.fail_backend();
+            return None;
+        }
+        if state.in_flight.is_empty()
+            && (next_conn.has_pending_bytes() || next_conn.has_tls_buffered_plaintext())
+        {
+            next_conn.fail_client();
+            return None;
+        }
+        return Some(next_conn);
+    }
+
     let cache_action = determine_cache_action_for_request(
         article_request,
         status_code,

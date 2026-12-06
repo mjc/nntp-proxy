@@ -32,6 +32,16 @@ pub(crate) enum PipelineRequestOutcome {
         status_code: StatusCode,
         sent_wire_len: u64,
     },
+    /// The backend returned a well-formed non-430 4xx/5xx refusal for a
+    /// message-ID lookup before any bytes reached `client_writer`, so the
+    /// client session should suppress only this backend and fail over within
+    /// the same tier (or reply 503 if the tier cannot finish).
+    LookupRefused {
+        request: RequestContext,
+        client_writer: ClientWriter,
+        status_code: StatusCode,
+        sent_wire_len: u64,
+    },
     /// The backend failed before any bytes were written to `client_writer`, so
     /// the client session can retry another backend cleanly.
     BackendRetryable {
@@ -118,6 +128,21 @@ impl QueuedPipelineRequest {
             ..
         } = self;
         let _ = return_tx.send(PipelineRequestOutcome::ArticleNotFound {
+            request,
+            client_writer,
+            status_code,
+            sent_wire_len,
+        });
+    }
+
+    pub(crate) fn complete_lookup_refused(self, status_code: StatusCode, sent_wire_len: u64) {
+        let Self {
+            request,
+            client_writer,
+            return_tx,
+            ..
+        } = self;
+        let _ = return_tx.send(PipelineRequestOutcome::LookupRefused {
             request,
             client_writer,
             status_code,
