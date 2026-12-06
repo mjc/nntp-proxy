@@ -59,6 +59,49 @@ pub(super) enum BackendAttemptResult {
     NoRetryableBackend,
 }
 
+/// Shared pre-delivery deadline for one message-ID lookup across dispatch
+/// waits, backpressure delays, retries, and status-line reads.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ArticleLookupBudget {
+    deadline: tokio::time::Instant,
+}
+
+impl ArticleLookupBudget {
+    pub(super) fn start() -> Self {
+        Self::from_duration(crate::constants::timeout::ARTICLE_LOOKUP)
+    }
+
+    pub(super) fn from_duration(duration: std::time::Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + duration,
+        }
+    }
+
+    pub(super) const fn deadline(self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    pub(super) fn remaining(self) -> std::time::Duration {
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    pub(super) fn is_exhausted(self) -> bool {
+        tokio::time::Instant::now() >= self.deadline
+    }
+
+    /// Sleep up to `delay`, clamped by the remaining lookup budget.
+    /// Returns `false` if the budget has elapsed.
+    pub(super) async fn sleep_capped(self, delay: std::time::Duration) -> bool {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(delay.min(remaining)).await;
+        !self.is_exhausted()
+    }
+}
+
 /// Mutable state for an article backend attempt loop
 ///
 /// Groups the mutable parameters that track retry state across
@@ -68,6 +111,7 @@ pub(super) struct ArticleAttemptState<'a> {
     pub client_to_backend_bytes: &'a mut ClientToBackendBytes,
     pub backend_connection: &'a mut Option<BackendLease>,
     pub unavailable_backends: &'a mut SuppressedBackends,
+    pub lookup_budget: Option<ArticleLookupBudget>,
 }
 
 #[derive(Clone, Copy)]
@@ -370,12 +414,22 @@ impl ClientSession {
             Ok(crate::router::ArticleDispatchDecision::Selected(backend)) => backend,
             Ok(crate::router::ArticleDispatchDecision::WaitForTierSlot) => {
                 release_backend_lease(state.backend_connection);
-                let wait_deadline =
+                let local_deadline =
                     tokio::time::Instant::now() + crate::constants::timeout::CONNECTION;
+                let wait_deadline = match state.lookup_budget {
+                    Some(budget) => local_deadline.min(budget.deadline()),
+                    None => local_deadline,
+                };
                 loop {
                     let notified = router.slot_available_notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
+                    if state
+                        .lookup_budget
+                        .is_some_and(ArticleLookupBudget::is_exhausted)
+                    {
+                        return Ok(BackendAttemptResult::NoRetryableBackend);
+                    }
                     match router.route_article_or_wait(&route_request) {
                         Ok(crate::router::ArticleDispatchDecision::Selected(backend)) => {
                             break backend;
@@ -383,6 +437,12 @@ impl ClientSession {
                         Ok(crate::router::ArticleDispatchDecision::WaitForTierSlot) => {
                             let now = tokio::time::Instant::now();
                             if now >= wait_deadline {
+                                if state
+                                    .lookup_budget
+                                    .is_some_and(ArticleLookupBudget::is_exhausted)
+                                {
+                                    return Ok(BackendAttemptResult::NoRetryableBackend);
+                                }
                                 match router.route(route_request.clone()) {
                                     Ok(backend) => break backend,
                                     Err(err) => {
@@ -400,7 +460,13 @@ impl ClientSession {
                             let _ = tokio::time::timeout(slice, notified).await;
                         }
                         Ok(crate::router::ArticleDispatchDecision::BackpressureDelay(delay)) => {
-                            tokio::time::sleep(delay).await;
+                            if let Some(budget) = state.lookup_budget {
+                                if !budget.sleep_capped(delay).await {
+                                    return Ok(BackendAttemptResult::NoRetryableBackend);
+                                }
+                            } else {
+                                tokio::time::sleep(delay).await;
+                            }
                             match router.route(route_request.clone()) {
                                 Ok(backend) => break backend,
                                 Err(err) => {
@@ -426,7 +492,13 @@ impl ClientSession {
             }
             Ok(crate::router::ArticleDispatchDecision::BackpressureDelay(delay)) => {
                 release_backend_lease(state.backend_connection);
-                tokio::time::sleep(delay).await;
+                if let Some(budget) = state.lookup_budget {
+                    if !budget.sleep_capped(delay).await {
+                        return Ok(BackendAttemptResult::NoRetryableBackend);
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
                 match router.route(route_request) {
                     Ok(backend) => backend,
                     Err(err) => {
@@ -927,6 +999,7 @@ impl ClientSession {
         state: &mut ArticleAttemptState<'_>,
     ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
         let backend_id = backend.backend_id();
+        let wait_deadline = state.lookup_budget.map(ArticleLookupBudget::deadline);
         let retry_result = retry_once!(
             self.execute_tls_backend_attempt(
                 provider,
@@ -934,6 +1007,7 @@ impl ClientSession {
                 request,
                 client_writer.get_mut(),
                 state.backend_connection,
+                wait_deadline,
             )
             .await,
             client = self.client_addr,
@@ -955,6 +1029,7 @@ impl ClientSession {
         request: &RequestContext,
         client_write: &mut W,
         backend_connection: &mut Option<BackendLease>,
+        wait_deadline: Option<tokio::time::Instant>,
     ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
         use crate::session::multiline_framing::{
             StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
@@ -963,7 +1038,13 @@ impl ClientSession {
 
         let backend_id = backend.backend_id();
         let mut conn = self
-            .checkout_direct_backend_connection(provider, backend_id, request, backend_connection)
+            .checkout_direct_backend_connection_with_wait_deadline(
+                provider,
+                backend_id,
+                request,
+                backend_connection,
+                wait_deadline,
+            )
             .await?;
 
         if conn.get().as_tls_stream().is_none()
@@ -1100,6 +1181,7 @@ impl ClientSession {
         state: &mut ArticleAttemptState<'_>,
     ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
         let backend_id = backend.backend_id();
+        let wait_deadline = state.lookup_budget.map(ArticleLookupBudget::deadline);
         let client_tcp = client_writer.as_tcp_stream();
         let retry_result = retry_once!(
             self.execute_spliced_backend_attempt(
@@ -1108,6 +1190,7 @@ impl ClientSession {
                 request,
                 client_tcp,
                 state.backend_connection,
+                wait_deadline,
             )
             .await,
             client = self.client_addr,
@@ -1124,6 +1207,7 @@ impl ClientSession {
         request: &RequestContext,
         client_tcp: &tokio::net::TcpStream,
         backend_connection: &mut Option<BackendLease>,
+        wait_deadline: Option<tokio::time::Instant>,
     ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
         use crate::session::multiline_framing::{
             SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome,
@@ -1132,7 +1216,13 @@ impl ClientSession {
 
         let backend_id = backend.backend_id();
         let mut conn = self
-            .checkout_direct_backend_connection(provider, backend_id, request, backend_connection)
+            .checkout_direct_backend_connection_with_wait_deadline(
+                provider,
+                backend_id,
+                request,
+                backend_connection,
+                wait_deadline,
+            )
             .await?;
 
         let splice_pipe = if conn.get().as_tcp_stream().is_some() && !conn.has_pending_bytes() {
@@ -1389,6 +1479,7 @@ impl ClientSession {
             request_wire_len,
             "Preparing direct backend attempt"
         );
+        let wait_deadline = state.lookup_budget.map(ArticleLookupBudget::deadline);
         let outcome = match retry_once!(
             self.execute_backend_attempt(
                 provider,
@@ -1396,6 +1487,7 @@ impl ClientSession {
                 request,
                 state.backend_connection,
                 is_retry_attempt,
+                wait_deadline,
             )
             .await,
             client = self.client_addr,
@@ -1922,6 +2014,7 @@ impl ClientSession {
         backend_id: crate::types::BackendId,
         request: &RequestContext,
         reason: &'static str,
+        wait_deadline: Option<tokio::time::Instant>,
     ) -> Result<crate::pool::ConnectionGuard> {
         if tracing::enabled!(tracing::Level::TRACE) {
             let checkout_status = provider.status_counts();
@@ -1939,7 +2032,7 @@ impl ClientSession {
             );
         }
         let conn = provider
-            .checkout_connection_guard_for_request(request)
+            .checkout_connection_guard_for_request_with_wait_deadline(request, wait_deadline)
             .await?
             .activate();
         if tracing::enabled!(tracing::Level::TRACE) {
@@ -1969,6 +2062,24 @@ impl ClientSession {
         request: &RequestContext,
         backend_connection: &mut Option<BackendLease>,
     ) -> Result<crate::pool::ConnectionGuard> {
+        self.checkout_direct_backend_connection_with_wait_deadline(
+            provider,
+            backend_id,
+            request,
+            backend_connection,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn checkout_direct_backend_connection_with_wait_deadline(
+        &self,
+        provider: &crate::pool::DeadpoolConnectionProvider,
+        backend_id: crate::types::BackendId,
+        request: &RequestContext,
+        backend_connection: &mut Option<BackendLease>,
+        wait_deadline: Option<tokio::time::Instant>,
+    ) -> Result<crate::pool::ConnectionGuard> {
         if tracing::enabled!(tracing::Level::DEBUG) {
             let checkout_status = provider.status_counts();
             debug!(
@@ -1997,6 +2108,7 @@ impl ClientSession {
                         backend_id,
                         request,
                         "Requesting pooled connection after retiring unhealthy cached batch connection",
+                        wait_deadline,
                     )
                     .await?
                 } else if reuse == super::BatchLeaseReuse::PreferIdlePool && {
@@ -2018,7 +2130,13 @@ impl ClientSession {
                         connection: guard,
                         reuse,
                     });
-                    match provider.checkout_connection_guard().await {
+                    match provider
+                        .checkout_connection_guard_for_request_with_wait_deadline(
+                            request,
+                            wait_deadline,
+                        )
+                        .await
+                    {
                         Ok(conn) => conn.activate(),
                         Err(err) => {
                             debug!(
@@ -2078,6 +2196,7 @@ impl ClientSession {
                     backend_id,
                     request,
                     "Requesting pooled connection after backend switch",
+                    wait_deadline,
                 )
                 .await?
             }
@@ -2087,6 +2206,7 @@ impl ClientSession {
                     backend_id,
                     request,
                     "Requesting pooled connection",
+                    wait_deadline,
                 )
                 .await?
             }
@@ -2107,10 +2227,17 @@ impl ClientSession {
         request: &RequestContext,
         backend_connection: &mut Option<BackendLease>,
         stat_probe_retry_only: bool,
+        wait_deadline: Option<tokio::time::Instant>,
     ) -> Result<BackendAttemptOutcome<'_>> {
         let backend_id = backend.backend_id();
         let guard = self
-            .checkout_direct_backend_connection(provider, backend_id, request, backend_connection)
+            .checkout_direct_backend_connection_with_wait_deadline(
+                provider,
+                backend_id,
+                request,
+                backend_connection,
+                wait_deadline,
+            )
             .await?;
         trace!(
             client = %self.client_addr,
@@ -3402,6 +3529,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let result = tokio::time::timeout(
@@ -3450,6 +3578,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let result = session
@@ -3501,6 +3630,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         session
@@ -3550,6 +3680,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         session
@@ -3608,6 +3739,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         tokio::time::timeout(
@@ -4044,6 +4176,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let result = session
@@ -4120,6 +4253,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let result = tokio::time::timeout(
@@ -4164,6 +4298,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let result = tokio::time::timeout(
@@ -4221,6 +4356,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let first = session
@@ -4287,6 +4423,7 @@ mod tests {
                 client_to_backend_bytes: &mut client_to_backend_bytes,
                 backend_connection: &mut backend_connection,
                 unavailable_backends: &mut unavailable_backends,
+                lookup_budget: None,
             };
             let first = session
                 .try_backend_for_article(
@@ -4427,6 +4564,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let first = session
@@ -4542,6 +4680,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         for (index, expected_mask) in [0b0000_0001, 0b0000_0011].into_iter().enumerate() {
@@ -5095,7 +5234,14 @@ mod tests {
         let mut backend_connection = None;
 
         let err = session
-            .execute_backend_attempt(&provider, &backend, &request, &mut backend_connection, true)
+            .execute_backend_attempt(
+                &provider,
+                &backend,
+                &request,
+                &mut backend_connection,
+                true,
+                None,
+            )
             .await
             .err()
             .expect("340 STAT probe reply must fail before sending BODY");
@@ -5137,6 +5283,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let result = session
@@ -5215,6 +5362,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let first = session
@@ -5340,6 +5488,7 @@ mod tests {
             client_to_backend_bytes: &mut client_to_backend_bytes,
             backend_connection: &mut backend_connection,
             unavailable_backends: &mut unavailable_backends,
+            lookup_budget: None,
         };
 
         let killer = tokio::spawn(async move {
@@ -5896,6 +6045,7 @@ mod tests {
                         client_to_backend_bytes: &mut client_to_backend_bytes,
                         backend_connection: &mut backend_connection,
                         unavailable_backends: &mut unavailable_backends,
+                        lookup_budget: None,
                     };
 
                     tokio::time::pause();
@@ -6041,6 +6191,7 @@ mod tests {
                         client_to_backend_bytes: &mut client_to_backend_bytes,
                         backend_connection: &mut backend_connection,
                         unavailable_backends: &mut unavailable_backends,
+                        lookup_budget: None,
                     };
 
                     tokio::time::pause();

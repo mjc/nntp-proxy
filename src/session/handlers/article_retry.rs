@@ -16,7 +16,7 @@ use crate::session::handlers::cache_operations::{
     CacheLookupResult, write_cached_article_response,
 };
 use crate::session::handlers::command_execution::{
-    ArticleAttemptState, AuthoritativeArticleMissing, BackendAttemptResult,
+    ArticleAttemptState, ArticleLookupBudget, AuthoritativeArticleMissing, BackendAttemptResult,
 };
 use crate::session::handlers::pipeline_worker::{
     PipelineWorkerContext, spawn_backend_pipeline_worker,
@@ -278,6 +278,24 @@ impl ClientSession {
         availability: Option<ArticleAvailability>,
         io: &mut RequestExecutionIo<'_>,
     ) -> Result<(), SessionError> {
+        self.execute_article_retry_loop_with_budget(
+            router,
+            request,
+            availability,
+            io,
+            ArticleLookupBudget::start(),
+        )
+        .await
+    }
+
+    async fn execute_article_retry_loop_with_budget(
+        &self,
+        router: &Arc<BackendSelector>,
+        request: &mut RequestContext,
+        availability: Option<ArticleAvailability>,
+        io: &mut RequestExecutionIo<'_>,
+        budget: ArticleLookupBudget,
+    ) -> Result<(), SessionError> {
         trace!(
             "Client {} starting availability routing for request kind={:?}, verb={:?}",
             self.client_addr,
@@ -299,6 +317,21 @@ impl ClientSession {
         );
 
         while !availability.all_exhausted(router.availability_mask()) {
+            if budget.is_exhausted() {
+                debug!(
+                    client = %self.client_addr,
+                    msg_id = ?request.message_id_value(),
+                    "Article lookup budget expired before client delivery; returning 503"
+                );
+                release_backend_lease(io.backend_connection);
+                let bytes_written = {
+                    let client_write = io.client_writer.get_mut();
+                    Self::write_backend_error_response(client_write).await?
+                };
+                *io.backend_to_client_bytes = io.backend_to_client_bytes.add(bytes_written);
+                return Ok(());
+            }
+
             if !has_confirmed_430 && !non_primary_tier_prefetch_started {
                 self.spawn_non_primary_tier_stat_prefetch(
                     router,
@@ -318,12 +351,16 @@ impl ClientSession {
                         client_to_backend_bytes: io.client_to_backend_bytes,
                         backend_connection: io.backend_connection,
                         unavailable_backends: &mut unavailable_backends,
+                        lookup_budget: Some(budget),
                     },
                 )
                 .await?;
                 retry_stat_sweep_done = true;
                 if availability.all_exhausted(router.availability_mask()) {
                     break;
+                }
+                if budget.is_exhausted() {
+                    continue;
                 }
             }
 
@@ -340,6 +377,7 @@ impl ClientSession {
                         io,
                         &mut availability,
                         &mut unavailable_backends,
+                        budget,
                     )
                     .await?
                 {
@@ -379,6 +417,7 @@ impl ClientSession {
                         client_to_backend_bytes: io.client_to_backend_bytes,
                         backend_connection: io.backend_connection,
                         unavailable_backends: &mut unavailable_backends,
+                        lookup_budget: Some(budget),
                     },
                     has_confirmed_430,
                     *io.transfer_mode,
@@ -491,6 +530,7 @@ impl ClientSession {
         io: &mut RequestExecutionIo<'_>,
         availability: &mut ArticleAvailability,
         unavailable_backends: &mut SuppressedBackends,
+        budget: ArticleLookupBudget,
     ) -> Result<PipelineAttemptDecision, SessionError> {
         // Release any direct-path retained lease so pipeline workers can use the full pool.
         release_backend_lease(io.backend_connection);
@@ -502,7 +542,9 @@ impl ClientSession {
         let article_backend = match router.route_article_or_delay(&route_request) {
             Ok(ArticleRouteDecision::Selected(backend)) => backend,
             Ok(ArticleRouteDecision::BackpressureDelay(delay)) => {
-                tokio::time::sleep(delay).await;
+                if !budget.sleep_capped(delay).await {
+                    return Ok(PipelineAttemptDecision::NoRetryableBackend);
+                }
                 return Ok(PipelineAttemptDecision::RetryNext {
                     confirmed_430: false,
                     recorded_command: false,
@@ -773,11 +815,13 @@ mod tests {
         use crate::router::BackendSelector;
         use crate::session::ClientSession;
         use crate::session::handlers::PassthroughTransferMode;
+        use crate::session::handlers::command_execution::ArticleLookupBudget;
         use crate::types::{
-            BackendToClientBytes, BufferSize, ClientAddress, ClientToBackendBytes, MessageId,
-            ServerName,
+            BackendId, BackendToClientBytes, BufferSize, ClientAddress, ClientToBackendBytes,
+            MessageId, ServerName,
         };
         use proptest::prelude::*;
+        use std::net::SocketAddr;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
@@ -1990,6 +2034,341 @@ mod tests {
                 "pipeline 480 must retire the session-fatal connection instead of returning it to the pool"
             );
             p_router.shutdown_pipeline_queues();
+        }
+
+        #[tokio::test]
+        async fn article_retry_budget_bounds_wait_for_tier_slot_and_recovers_when_freed() {
+            let tier0_stat = Arc::new(AtomicUsize::new(0));
+            let tier0_body = Arc::new(AtomicUsize::new(0));
+            let tier0_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <budget@example.com> status\r\n",
+                Arc::clone(&tier0_stat),
+                Arc::clone(&tier0_body),
+            )
+            .await;
+            let tier1_stat = Arc::new(AtomicUsize::new(0));
+            let tier1_body = Arc::new(AtomicUsize::new(0));
+            let tier1_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <budget@example.com> status\r\n",
+                Arc::clone(&tier1_stat),
+                Arc::clone(&tier1_body),
+            )
+            .await;
+
+            let tier0_provider = DeadpoolConnectionProvider::builder("127.0.0.1", tier0_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let tier1_provider = DeadpoolConnectionProvider::builder("127.0.0.1", tier1_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+
+            // Pre-open tier0's single connection before pausing virtual time so
+            // TCP setup does not race with paused-time auto-advance.
+            let held_conn = tier0_provider.checkout_connection_guard().await.unwrap();
+
+            let mut router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            router.add_backend_with_slot(
+                ServerName::try_new("tier0".to_string()).unwrap(),
+                tier0_provider.clone(),
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("tier1".to_string()).unwrap(),
+                tier1_provider,
+                1,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            let router = Arc::new(router);
+            // Hold a pending command guard on tier0 so route_article_or_wait returns WaitForTierSlot.
+            let held_pending = BackendSelector::guard_for_manual_backend(
+                Arc::clone(&router),
+                BackendId::from_index(0),
+            );
+
+            let cache = Arc::new(UnifiedCache::availability(std::time::Duration::from_secs(
+                60,
+            )));
+            let addr: SocketAddr = "127.0.0.1:19400".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(2),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (proxy_stream, _) = listener.accept().await.unwrap();
+            let (_pr, pw) = proxy_stream.into_split();
+            let (cr, _cw) = client.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(pw);
+            let mut request = RequestContext::parse(b"BODY <budget-wait@example.com>\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            tokio::time::pause();
+
+            let budget_duration = std::time::Duration::from_secs(3);
+            let started = tokio::time::Instant::now();
+            session
+                .execute_article_retry_loop_with_budget(
+                    &router,
+                    &mut request,
+                    None,
+                    &mut RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                    ArticleLookupBudget::from_duration(budget_duration),
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed >= budget_duration
+                    && elapsed < budget_duration + std::time::Duration::from_secs(1),
+                "WaitForTierSlot must stop at the shared lookup budget, elapsed={elapsed:?}"
+            );
+            assert_eq!(
+                tier1_body.load(Ordering::SeqCst),
+                0,
+                "strict tier ordering must not touch tier 1 when tier 0 is saturated"
+            );
+            let msg_id = MessageId::new("<budget-wait@example.com>".to_string()).unwrap();
+            assert!(
+                cache.get(&msg_id).await.is_none(),
+                "budget expiry must never record a synthetic 430 miss"
+            );
+
+            drop(client_writer);
+            let mut reader = BufReader::new(cr);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
+                503,
+                "budget expiry with unconfirmed providers must return 503, got: {line}"
+            );
+
+            // Now verify releasing the held slot lets a subsequent lookup succeed within budget.
+            tokio::time::resume();
+            let client2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (proxy_stream2, _) = listener.accept().await.unwrap();
+            let (_pr2, pw2) = proxy_stream2.into_split();
+            let (cr2, _cw2) = client2.into_split();
+            let mut client_writer2 = crate::session::ClientWriter::new(pw2);
+            let mut request2 =
+                RequestContext::parse(b"BODY <budget-wait@example.com>\r\n").unwrap();
+            let mut backend_connection2 = None;
+            let mut c2b2 = ClientToBackendBytes::zero();
+            let mut b2c2 = BackendToClientBytes::zero();
+            let mut transfer_mode2 = PassthroughTransferMode::Buffered;
+
+            let releaser = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                held_conn.release();
+                held_pending.complete();
+            });
+
+            session
+                .execute_article_retry_loop_with_budget(
+                    &router,
+                    &mut request2,
+                    None,
+                    &mut RequestExecutionIo {
+                        client_writer: &mut client_writer2,
+                        backend_connection: &mut backend_connection2,
+                        client_to_backend_bytes: &mut c2b2,
+                        backend_to_client_bytes: &mut b2c2,
+                        transfer_mode: &mut transfer_mode2,
+                    },
+                    ArticleLookupBudget::from_duration(std::time::Duration::from_secs(5)),
+                )
+                .await
+                .unwrap();
+            releaser.await.unwrap();
+            if let Some(lease) = backend_connection2.take() {
+                lease.connection.complete_success();
+            }
+
+            drop(client_writer2);
+            let mut reader2 = BufReader::new(cr2);
+            let mut line2 = String::new();
+            reader2.read_line(&mut line2).await.unwrap();
+            assert_eq!(
+                StatusCode::parse(line2.as_bytes()).unwrap().as_u16(),
+                222,
+                "lookup should succeed once tier 0 slot frees before budget expires, got: {line2}"
+            );
+        }
+
+        #[tokio::test]
+        async fn article_retry_budget_bounds_repeated_pipeline_backpressure_delay() {
+            let backend_stat = Arc::new(AtomicUsize::new(0));
+            let backend_body = Arc::new(AtomicUsize::new(0));
+            let backend_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <bp@example.com> status\r\n",
+                Arc::clone(&backend_stat),
+                Arc::clone(&backend_body),
+            )
+            .await;
+
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", backend_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let queue = Arc::new(crate::router::backend_queue::BackendQueue::new(1, 1, 8));
+            let mut router = BackendSelector::new();
+            router.add_backend_with_slot_and_queue(
+                ServerName::try_new("bp-backend".to_string()).unwrap(),
+                provider,
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+                Some(queue),
+            );
+            let router = Arc::new(router);
+            // Hold pending guards above pipeline_window + hard_limit (1 + 1 = 2)
+            // so route_article_or_delay returns BackpressureDelay on every iteration.
+            let _held_guards: Vec<_> = (0..4)
+                .map(|_| {
+                    BackendSelector::guard_for_manual_backend(
+                        Arc::clone(&router),
+                        BackendId::from_index(0),
+                    )
+                })
+                .collect();
+
+            let cache = Arc::new(UnifiedCache::availability(std::time::Duration::from_secs(
+                60,
+            )));
+            let addr: SocketAddr = "127.0.0.1:19401".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(1),
+            )
+            .with_cache(Arc::clone(&cache))
+            .with_active_clients(Arc::new(AtomicUsize::new(8)))
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (proxy_stream, _) = listener.accept().await.unwrap();
+            let (_pr, pw) = proxy_stream.into_split();
+            let (cr, _cw) = client.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(pw);
+            let mut request = RequestContext::parse(b"BODY <bp@example.com>\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            tokio::time::pause();
+
+            let budget_duration = std::time::Duration::from_secs(2);
+            let started = tokio::time::Instant::now();
+            session
+                .execute_article_retry_loop_with_budget(
+                    &router,
+                    &mut request,
+                    None,
+                    &mut RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                    ArticleLookupBudget::from_duration(budget_duration),
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed >= budget_duration
+                    && elapsed < budget_duration + std::time::Duration::from_secs(1),
+                "repeated pipeline BackpressureDelay must settle at lookup budget, elapsed={elapsed:?}"
+            );
+
+            drop(client_writer);
+            let mut reader = BufReader::new(cr);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
+                503,
+                "backpressure budget expiry must return 503, got: {line}"
+            );
+            router.shutdown_pipeline_queues();
+        }
+
+        #[tokio::test]
+        async fn checkout_with_wait_deadline_bounds_stateful_loan_and_cleans_waiters() {
+            let backend_stat = Arc::new(AtomicUsize::new(0));
+            let backend_body = Arc::new(AtomicUsize::new(0));
+            let backend_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <loan@example.com> status\r\n",
+                Arc::clone(&backend_stat),
+                Arc::clone(&backend_body),
+            )
+            .await;
+
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", backend_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let held = provider.checkout_connection_guard().await.unwrap();
+            let request = RequestContext::parse(b"ARTICLE <loan@example.com>\r\n").unwrap();
+
+            tokio::time::pause();
+            let wait = std::time::Duration::from_millis(500);
+            let started = tokio::time::Instant::now();
+            let err = provider
+                .checkout_connection_guard_for_request_with_wait_deadline(
+                    &request,
+                    Some(started + wait),
+                )
+                .await
+                .err()
+                .expect("saturated pool must respect bounded wait deadline");
+            let elapsed = started.elapsed();
+
+            assert!(
+                matches!(
+                    err,
+                    crate::connection_error::ConnectionError::PoolExhausted { .. }
+                ),
+                "expected PoolExhausted, got {err:?}"
+            );
+            assert!(
+                elapsed >= wait && elapsed < wait + std::time::Duration::from_millis(200),
+                "checkout wait should expire at outer deadline ({wait:?}), elapsed={elapsed:?}"
+            );
+            assert!(
+                !provider.has_checkout_waiters(),
+                "checkout waiter count must return to zero after deadline expiry"
+            );
+            held.release();
         }
     }
 }

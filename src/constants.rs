@@ -140,6 +140,12 @@ pub mod timeout {
     /// Connection timeout for backend connections
     pub const CONNECTION: Duration = Duration::from_secs(10);
 
+    /// Shared pre-delivery budget for one message-ID article lookup across
+    /// dispatch waits, backpressure delays, retries, and status-line waits.
+    /// Exchanges that have already started client delivery remain under normal
+    /// transfer and body progress rules.
+    pub const ARTICLE_LOOKUP: Duration = Duration::from_secs(20);
+
     /// Timeout for adaptive precheck exchanges (STAT/HEAD) after connection checkout.
     /// If a backend exchange does not complete within this time, retire the lease
     /// and treat the probe as inconclusive without recording a 430 miss.

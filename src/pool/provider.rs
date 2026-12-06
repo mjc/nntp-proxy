@@ -663,6 +663,13 @@ impl DeadpoolConnectionProvider {
     pub(in crate::pool) async fn get_pooled_connection(
         &self,
     ) -> Result<PooledConnection, crate::connection_error::ConnectionError> {
+        self.get_pooled_connection_with_wait_deadline(None).await
+    }
+
+    pub(in crate::pool) async fn get_pooled_connection_with_wait_deadline(
+        &self,
+        outer_wait_deadline: Option<tokio::time::Instant>,
+    ) -> Result<PooledConnection, crate::connection_error::ConnectionError> {
         use crate::connection_error::ConnectionError;
 
         struct StatefulLoanWakeGuard<'a> {
@@ -706,7 +713,9 @@ impl DeadpoolConnectionProvider {
         }
 
         let slot_tracker = &self.resize_state.slot_tracker;
-        let mut wait_deadline: Option<tokio::time::Instant> = None;
+        let mut wait_deadline: Option<tokio::time::Instant> = outer_wait_deadline.map(|outer| {
+            outer.min(tokio::time::Instant::now() + crate::constants::timeout::CONNECTION)
+        });
 
         loop {
             let lease = match slot_tracker.try_acquire_lease() {
@@ -715,6 +724,12 @@ impl DeadpoolConnectionProvider {
                     let deadline = *wait_deadline.get_or_insert_with(|| {
                         tokio::time::Instant::now() + crate::constants::timeout::CONNECTION
                     });
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(ConnectionError::PoolExhausted {
+                            backend: self.name.to_string(),
+                            max_size: self.max_size(),
+                        });
+                    }
                     self.checkout_waiters.count.fetch_add(1, Ordering::SeqCst);
                     let _checkout_wait_guard = CheckoutWaitGuard {
                         waiters: &self.checkout_waiters,
@@ -1111,7 +1126,7 @@ impl DeadpoolConnectionProvider {
         crate::pool::connection_guard::IdleConnection,
         crate::connection_error::ConnectionError,
     > {
-        self.checkout_connection_guard_with_policy(CheckoutPolicy::Standard)
+        self.checkout_connection_guard_with_policy(CheckoutPolicy::Standard, None)
             .await
     }
 
@@ -1130,24 +1145,43 @@ impl DeadpoolConnectionProvider {
         crate::pool::connection_guard::IdleConnection,
         crate::connection_error::ConnectionError,
     > {
+        self.checkout_connection_guard_for_request_with_wait_deadline(request, None)
+            .await
+    }
+
+    /// Checkout a connection guard for `request`, bounding slot and stateful-loan
+    /// wait time by `outer_wait_deadline` while leaving connection setup under its
+    /// own timeout.
+    pub async fn checkout_connection_guard_for_request_with_wait_deadline(
+        &self,
+        request: &crate::protocol::RequestContext,
+        outer_wait_deadline: Option<tokio::time::Instant>,
+    ) -> Result<
+        crate::pool::connection_guard::IdleConnection,
+        crate::connection_error::ConnectionError,
+    > {
         let policy = if request.is_cursor_preserving_pooled() {
             CheckoutPolicy::AllowIdleStatefulBorrow
         } else {
             CheckoutPolicy::Standard
         };
-        self.checkout_connection_guard_with_policy(policy).await
+        self.checkout_connection_guard_with_policy(policy, outer_wait_deadline)
+            .await
     }
 
     async fn checkout_connection_guard_with_policy(
         &self,
         policy: CheckoutPolicy,
+        outer_wait_deadline: Option<tokio::time::Instant>,
     ) -> Result<
         crate::pool::connection_guard::IdleConnection,
         crate::connection_error::ConnectionError,
     > {
         match policy {
             CheckoutPolicy::Standard => {
-                let conn = self.get_pooled_connection().await?;
+                let conn = self
+                    .get_pooled_connection_with_wait_deadline(outer_wait_deadline)
+                    .await?;
                 Ok(crate::pool::connection_guard::IdleConnection::new(
                     conn,
                     self.clone(),
@@ -1161,7 +1195,7 @@ impl DeadpoolConnectionProvider {
                     return Ok(borrowed);
                 }
 
-                let pooled_fut = self.get_pooled_connection();
+                let pooled_fut = self.get_pooled_connection_with_wait_deadline(outer_wait_deadline);
                 let borrow_fut = self.stateful_loans.wait_and_borrow(self);
                 tokio::pin!(pooled_fut);
                 tokio::pin!(borrow_fut);
