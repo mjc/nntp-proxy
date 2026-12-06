@@ -7034,5 +7034,211 @@ mod tests {
                 });
             }
         }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn prop_background_stat_probes_account_exact_backend_bytes_without_user_stats(
+                outcomes in proptest::collection::vec((0u8..4u8, 0u8..4u8), 1..=8),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+
+                rt.block_on(async move {
+                    let reply_223: &'static [u8] = b"223 0 <probe@example.com> status\r\n";
+                    let reply_430: &'static [u8] = b"430 No such article\r\n";
+                    let reply_480: &'static [u8] = b"480 Authentication required\r\n";
+                    let reply_502: &'static [u8] = b"502 Service unavailable\r\n";
+
+                    let spawn_stat_server = |is_second: bool| async move {
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let port = listener.local_addr().unwrap().port();
+                        let handle = tokio::spawn(async move {
+                            while let Ok((stream, _)) = listener.accept().await {
+                                tokio::spawn(async move {
+                                    let (r, mut w) = stream.into_split();
+                                    let mut reader = tokio::io::BufReader::new(r);
+                                    if tokio::io::AsyncWriteExt::write_all(&mut w, b"200 Ready\r\n")
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    let mut line = String::new();
+                                    while tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                                        .await
+                                        .unwrap_or(0)
+                                        > 0
+                                    {
+                                        let parsed = RequestContext::parse(line.as_bytes());
+                                        let msg_id = parsed
+                                            .as_ref()
+                                            .and_then(RequestContext::message_id)
+                                            .unwrap_or("");
+                                        let reply: &[u8] =
+                                            match parsed.as_ref().map(RequestContext::kind) {
+                                                Some(crate::protocol::RequestKind::Quit) => {
+                                                    let _ = tokio::io::AsyncWriteExt::write_all(
+                                                        &mut w,
+                                                        b"205 Bye\r\n",
+                                                    )
+                                                    .await;
+                                                    break;
+                                                }
+                                                Some(crate::protocol::RequestKind::Stat) => {
+                                                    let mut parts = msg_id.split('-');
+                                                    let b0_tag = parts.next();
+                                                    let b1_tag = parts.next();
+                                                    let tag = if is_second { b1_tag } else { b0_tag };
+                                                    match tag {
+                                                        Some("<ok" | "ok") => reply_223,
+                                                        Some("<miss" | "miss") => reply_430,
+                                                        Some("<fatal480" | "fatal480") => reply_480,
+                                                        _ => reply_502,
+                                                    }
+                                                }
+                                                _ => b"200 OK\r\n",
+                                            };
+                                        if tokio::io::AsyncWriteExt::write_all(&mut w, reply)
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        line.clear();
+                                    }
+                                });
+                            }
+                        });
+                        (port, handle)
+                    };
+
+                    let (p0, s0) = spawn_stat_server(false).await;
+                    let (p1, s1) = spawn_stat_server(true).await;
+
+                    let prov0 = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                        .max_connections(2)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let prov1 = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                        .max_connections(2)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let mut router = BackendSelector::new();
+                    router.add_backend_with_slot(
+                        crate::types::ServerName::try_new("bg-stat-0".to_string()).unwrap(),
+                        prov0,
+                        0,
+                        crate::cache::AvailabilitySlot::new(0).unwrap(),
+                    );
+                    router.add_backend_with_slot(
+                        crate::types::ServerName::try_new("bg-stat-1".to_string()).unwrap(),
+                        prov1,
+                        0,
+                        crate::cache::AvailabilitySlot::new(1).unwrap(),
+                    );
+                    let router = Arc::new(router);
+                    let cache = Arc::new(UnifiedCache::memory(
+                        1_000_000,
+                        std::time::Duration::from_secs(60),
+                    ));
+                    let metrics = MetricsCollector::new(2);
+                    let session = crate::session::ClientSession::builder(
+                        crate::types::ClientAddress::from(
+                            "127.0.0.1:19822".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
+                        BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4),
+                        Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+                        metrics.clone(),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
+
+                    let mut exp = [(0u64, 0u64, 0u64, 0u64, 0u64); 2];
+
+                    for (idx, (tag0, tag1)) in outcomes.into_iter().enumerate() {
+                        let (p0_name, r0, d4_0, d5_0) = match tag0 {
+                            0 => ("ok", reply_223, 0u64, 0u64),
+                            1 => ("miss", reply_430, 1u64, 0u64),
+                            2 => ("fatal480", reply_480, 1u64, 0u64),
+                            _ => ("err502", reply_502, 0u64, 1u64),
+                        };
+                        let (p1_name, r1, d4_1, d5_1) = match tag1 {
+                            0 => ("ok", reply_223, 0u64, 0u64),
+                            1 => ("miss", reply_430, 1u64, 0u64),
+                            2 => ("fatal480", reply_480, 1u64, 0u64),
+                            _ => ("err502", reply_502, 0u64, 1u64),
+                        };
+                        let msg_id = format!("<{p0_name}-{p1_name}-{idx}@example.com>");
+                        let body_cmd = format!("BODY {msg_id}\r\n");
+                        let stat_cmd = format!("STAT {msg_id}\r\n");
+                        let request = RequestContext::parse(body_cmd.as_bytes()).unwrap();
+                        let mut availability = ArticleAvailability::new();
+                        let mut c2b = crate::types::ClientToBackendBytes::zero();
+                        let mut backend_connection = None;
+                        let mut suppressed = SuppressedBackends::empty();
+                        session
+                            .parallel_retry_stat_sweep(
+                                &router,
+                                &request,
+                                &mut ArticleAttemptState {
+                                    availability: &mut availability,
+                                    client_to_backend_bytes: &mut c2b,
+                                    backend_connection: &mut backend_connection,
+                                    unavailable_backends: &mut suppressed,
+                                    lookup_budget: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+
+                        exp[0].0 += 1;
+                        exp[0].1 += stat_cmd.len() as u64;
+                        exp[0].2 += r0.len() as u64;
+                        exp[0].3 += d4_0;
+                        exp[0].4 += d5_0;
+                        exp[1].0 += 1;
+                        exp[1].1 += stat_cmd.len() as u64;
+                        exp[1].2 += r1.len() as u64;
+                        exp[1].3 += d4_1;
+                        exp[1].4 += d5_1;
+                    }
+
+                    let snap = metrics.snapshot(None);
+                    for (idx, (cmds, sent, recv, e4, e5)) in exp.into_iter().enumerate() {
+                        assert_eq!(snap.backend_stats[idx].total_commands.get(), cmds);
+                        assert_eq!(snap.backend_stats[idx].bytes_sent.as_u64(), sent);
+                        assert_eq!(snap.backend_stats[idx].bytes_received.as_u64(), recv);
+                        assert_eq!(snap.backend_stats[idx].errors_4xx.get(), e4);
+                        assert_eq!(snap.backend_stats[idx].errors_5xx.get(), e5);
+                    }
+                    for user in &snap.user_stats {
+                        assert_eq!(
+                            user.total_commands.get(),
+                            0,
+                            "background STAT probes must never charge user commands"
+                        );
+                        assert_eq!(
+                            user.bytes_sent.as_u64(),
+                            0,
+                            "background STAT probes must never charge user sent bytes"
+                        );
+                        assert_eq!(
+                            user.bytes_received.as_u64(),
+                            0,
+                            "background STAT probes must never charge user received bytes"
+                        );
+                    }
+
+                    s0.abort();
+                    s1.abort();
+                });
+            }
+        }
     }
 }

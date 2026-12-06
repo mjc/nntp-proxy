@@ -2066,4 +2066,181 @@ mod tests {
 
         server_task.abort();
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn prop_adaptive_precheck_accounts_exact_wire_bytes_and_errors_across_outcomes(
+            ops in proptest::collection::vec((0u8..5u8, 0usize..64usize), 1..=12),
+        ) {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::TcpListener;
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let stat_hit = b"223 0 <hit@example.com> status\r\n";
+                let stat_miss = b"430 No such article\r\n";
+                let fatal_480 = b"480 Authentication required\r\n";
+                let err_502 = b"502 Service unavailable\r\n";
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server_task = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            if w.write_all(b"200 Ready\r\n").await.is_err() {
+                                return;
+                            }
+                            let mut line = String::new();
+                            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                                let parsed = RequestContext::parse(line.as_bytes());
+                                let msg_id = parsed
+                                    .as_ref()
+                                    .and_then(RequestContext::message_id)
+                                    .unwrap_or("");
+                                let reply: Vec<u8> = match parsed.as_ref().map(RequestContext::kind) {
+                                    Some(crate::protocol::RequestKind::Quit) => {
+                                        let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                        break;
+                                    }
+                                    Some(crate::protocol::RequestKind::Head) => {
+                                        let pad_len = msg_id
+                                            .strip_prefix("<head-")
+                                            .and_then(|s| s.split('-').next())
+                                            .and_then(|n| n.parse::<usize>().ok())
+                                            .unwrap_or(0);
+                                        let pad: String = std::iter::repeat_n('h', pad_len).collect();
+                                        format!("221 0 {msg_id} head\r\nSubject: {pad}\r\n.\r\n")
+                                            .into_bytes()
+                                    }
+                                    Some(crate::protocol::RequestKind::Stat) => {
+                                        match msg_id.split('-').next() {
+                                            Some("<hit") => stat_hit.to_vec(),
+                                            Some("<miss") => stat_miss.to_vec(),
+                                            Some("<fatal480") => fatal_480.to_vec(),
+                                            _ => err_502.to_vec(),
+                                        }
+                                    }
+                                    _ => b"200 OK\r\n".to_vec(),
+                                };
+                                if w.write_all(&reply).await.is_err() {
+                                    break;
+                                }
+                                line.clear();
+                            }
+                        });
+                    }
+                });
+
+                let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(2)
+                    .build()
+                    .unwrap();
+                let mut router = BackendSelector::new();
+                let backend_id = router.add_backend(
+                    crate::types::ServerName::try_new("pc-prop").unwrap(),
+                    provider,
+                    0,
+                );
+                let deps = OwnedDeps {
+                    router: Arc::new(router),
+                    cache: Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60))),
+                    buffer_pool: BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                    metrics: MetricsCollector::new(1),
+                };
+
+                let mut exp_cmds = 0u64;
+                let mut exp_sent = 0u64;
+                let mut exp_recv = 0u64;
+                let mut exp_4xx = 0u64;
+                let mut exp_5xx = 0u64;
+
+                for (idx, (variant, pad_len)) in ops.into_iter().enumerate() {
+                    match variant {
+                        0 => {
+                            let cmd = format!("STAT <hit-{idx}@example.com>\r\n");
+                            let req = RequestContext::parse(cmd.as_bytes()).unwrap();
+                            assert!(matches!(
+                                query_backend(&deps, eligible(backend_id), &req).await,
+                                QueryResult::Found(_, _)
+                            ));
+                            exp_cmds += 1;
+                            exp_sent += cmd.len() as u64;
+                            exp_recv += stat_hit.len() as u64;
+                        }
+                        1 => {
+                            let cmd = format!("STAT <miss-{idx}@example.com>\r\n");
+                            let req = RequestContext::parse(cmd.as_bytes()).unwrap();
+                            assert!(matches!(
+                                query_backend(&deps, eligible(backend_id), &req).await,
+                                QueryResult::Missing(_)
+                            ));
+                            exp_cmds += 1;
+                            exp_sent += cmd.len() as u64;
+                            exp_recv += stat_miss.len() as u64;
+                            exp_4xx += 1;
+                        }
+                        2 => {
+                            let msg_id = format!("<head-{pad_len}-{idx}@example.com>");
+                            let cmd = format!("HEAD {msg_id}\r\n");
+                            let pad: String = std::iter::repeat_n('h', pad_len).collect();
+                            let expected_reply =
+                                format!("221 0 {msg_id} head\r\nSubject: {pad}\r\n.\r\n");
+                            let req = RequestContext::parse(cmd.as_bytes()).unwrap();
+                            assert!(matches!(
+                                query_backend(&deps, eligible(backend_id), &req).await,
+                                QueryResult::Found(_, _)
+                            ));
+                            exp_cmds += 1;
+                            exp_sent += cmd.len() as u64;
+                            exp_recv += expected_reply.len() as u64;
+                        }
+                        3 => {
+                            // Session-fatal 480 retries once inside query_backend.
+                            let cmd = format!("STAT <fatal480-{idx}@example.com>\r\n");
+                            let req = RequestContext::parse(cmd.as_bytes()).unwrap();
+                            assert!(matches!(
+                                query_backend(&deps, eligible(backend_id), &req).await,
+                                QueryResult::Error
+                            ));
+                            exp_cmds += 2;
+                            exp_sent += 2 * cmd.len() as u64;
+                            exp_recv += 2 * fatal_480.len() as u64;
+                            exp_4xx += 2;
+                        }
+                        _ => {
+                            // Session-fatal 502 retries once inside query_backend.
+                            let cmd = format!("STAT <err502-{idx}@example.com>\r\n");
+                            let req = RequestContext::parse(cmd.as_bytes()).unwrap();
+                            assert!(matches!(
+                                query_backend(&deps, eligible(backend_id), &req).await,
+                                QueryResult::Error
+                            ));
+                            exp_cmds += 2;
+                            exp_sent += 2 * cmd.len() as u64;
+                            exp_recv += 2 * err_502.len() as u64;
+                            exp_5xx += 2;
+                        }
+                    }
+                }
+
+                let snap = deps.metrics.snapshot(None);
+                assert_eq!(snap.backend_stats[0].total_commands.get(), exp_cmds);
+                assert_eq!(snap.backend_stats[0].bytes_sent.as_u64(), exp_sent);
+                assert_eq!(snap.backend_stats[0].bytes_received.as_u64(), exp_recv);
+                assert_eq!(snap.backend_stats[0].errors_4xx.get(), exp_4xx);
+                assert_eq!(snap.backend_stats[0].errors_5xx.get(), exp_5xx);
+                assert!(snap.user_stats.is_empty());
+
+                server_task.abort();
+            });
+        }
+    }
 }
