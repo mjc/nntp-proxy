@@ -1145,7 +1145,6 @@ impl ClientSession {
         let sample_timing = should_sample_backend_timing();
         let start = sample_timing.then_some(service_start);
         self.metrics.record_command(backend_id);
-        self.record_user_command();
 
         if let Err(error) = request.send_to(conn.stream_mut()).await {
             conn.fail_backend();
@@ -1193,6 +1192,7 @@ impl ClientSession {
                     status_code,
                     bytes_written,
                 );
+                self.record_user_command();
                 self.release_or_reuse_connection_for_status(
                     conn,
                     backend_id,
@@ -1341,7 +1341,6 @@ impl ClientSession {
         let sample_timing = should_sample_backend_timing();
         let start = sample_timing.then_some(service_start);
         self.metrics.record_command(backend_id);
-        self.record_user_command();
 
         if let Err(error) = request.send_to(conn.stream_mut()).await {
             self.buffer_pool.release_splice_pipe(pipe);
@@ -1384,6 +1383,7 @@ impl ClientSession {
                     status_code,
                     bytes_written,
                 );
+                self.record_user_command();
                 if cursor.is_empty() {
                     cursor.release_or_drop(&self.buffer_pool);
                     self.release_or_reuse_connection_for_status(
@@ -1769,6 +1769,7 @@ impl ClientSession {
             bytes_written,
             "Backend response write complete"
         );
+        self.record_user_command();
         self.record_response_metrics(
             backend_id,
             context.request,
@@ -2538,7 +2539,6 @@ impl ClientSession {
         let backend_id = backend.backend_id();
         let service_start = std::time::Instant::now();
         self.metrics.record_command(backend_id);
-        self.record_user_command();
 
         let buffer = self.buffer_pool.acquire();
         let result = if should_sample_backend_timing() {
@@ -2743,6 +2743,10 @@ impl ClientSession {
                             reuse_policy,
                         ));
                     }
+                    self.record_user_bytes_transferred(
+                        context.request.request_wire_len().as_u64(),
+                        crate::protocol::NO_SUCH_ARTICLE.len() as u64,
+                    );
                     Ok(conn)
                 }
                 Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
@@ -2929,6 +2933,10 @@ impl ClientSession {
                     reuse_policy,
                 ));
             }
+            self.record_user_bytes_transferred(
+                request.request_wire_len().as_u64(),
+                crate::protocol::NO_SUCH_ARTICLE.len() as u64,
+            );
             return Ok(conn);
         }
 

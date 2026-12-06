@@ -454,7 +454,7 @@ struct RoutedArticleWindow<'a> {
     reason = "routing keeps its bounded request window inline on the forwarding hot path"
 )]
 enum ArticleWindowRouting<'a> {
-    AllKnownMissing { request_count: usize },
+    AllKnownMissing,
     SendUpstream(RoutedArticleWindow<'a>),
 }
 
@@ -1322,9 +1322,7 @@ impl ClientSession {
             .position(ArticleWindowRequest::needs_upstream_request)
             .map(UpstreamRequestIndex)
         else {
-            return Ok(ArticleWindowRouting::AllKnownMissing {
-                request_count: requests.len(),
-            });
+            return Ok(ArticleWindowRouting::AllKnownMissing);
         };
         Ok(ArticleWindowRouting::SendUpstream(RoutedArticleWindow {
             target,
@@ -1365,7 +1363,6 @@ impl ClientSession {
             |i| batch.context(i).request(),
             |count| {
                 self.metrics.record_commands(backend_id, count);
-                self.record_user_commands(count);
             },
         )
         .await
@@ -1386,16 +1383,23 @@ impl ClientSession {
         &self,
         client_writer: &mut crate::session::ClientWriter,
         backend_to_client_bytes: &mut BackendToClientBytes,
-        request_count: usize,
+        batch: &crate::session::handlers::pipeline::RequestBatch,
     ) -> Result<(), SessionError> {
-        self.write_known_missing_responses_to_writer(
-            client_writer.get_mut(),
-            backend_to_client_bytes,
-            request_count,
-        )
-        .await
+        let client_write = client_writer.get_mut();
+        for i in 0..batch.len() {
+            self.send_430_to_client(client_write, backend_to_client_bytes)
+                .await?;
+            self.record_user_command();
+            self.record_user_bytes_transferred(
+                batch.context(i).request().request_wire_len().as_u64(),
+                crate::protocol::NO_SUCH_ARTICLE.len() as u64,
+            );
+        }
+        client_write.flush().await?;
+        Ok(())
     }
 
+    #[cfg(test)]
     async fn write_known_missing_responses_to_writer<W>(
         &self,
         client_write: &mut W,
@@ -1458,13 +1462,13 @@ impl ClientSession {
             .load_cached_availability_and_route_article_window_requests(router, batch, target)
             .await?;
         let routed = match routing {
-            ArticleWindowRouting::AllKnownMissing { request_count } => {
+            ArticleWindowRouting::AllKnownMissing => {
                 backend_connection.complete_success();
                 Self::record_article_window_request_bytes(state, batch);
                 self.write_known_missing_responses_for_entire_window(
                     client_writer,
                     &mut state.backend_to_client_bytes,
-                    request_count,
+                    batch,
                 )
                 .await?;
                 return Ok(ArticleWindowExecution::ForwardedAllResponses);
@@ -1757,6 +1761,15 @@ impl ClientSession {
                     )
                     .await?;
                     self.record_user_command();
+                    self.record_user_bytes_transferred(
+                        params
+                            .batch
+                            .context(i)
+                            .request()
+                            .request_wire_len()
+                            .as_u64(),
+                        crate::protocol::NO_SUCH_ARTICLE.len() as u64,
+                    );
                     has_unflushed_known_missing = true;
                     (1usize, false)
                 }
@@ -1808,7 +1821,6 @@ impl ClientSession {
                                 .await;
                         }
                         self.metrics.record_command(backend_id);
-                        self.record_user_command();
                         if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
                             *sent = true;
                         }
@@ -1940,6 +1952,7 @@ impl ClientSession {
                                         .complete();
                                 }
                                 in_flight -= completed_count;
+                                self.record_user_commands(completed_count as u64);
                                 (completed_count, true)
                             }
                             Err(
@@ -2078,6 +2091,7 @@ impl ClientSession {
                                     .expect("sent request retains its command guard")
                                     .complete();
                                 in_flight -= 1;
+                                self.record_user_command();
                                 (1usize, true)
                             }
                             Err(
@@ -2158,7 +2172,6 @@ impl ClientSession {
                     |idx| params.batch.context(idx).request(),
                     |count| {
                         self.metrics.record_commands(backend_id, count);
-                        self.record_user_commands(count);
                     },
                 )
                 .await;
@@ -2901,12 +2914,13 @@ mod tests {
         assert_eq!(in_flight, 3);
         let snapshot = session.metrics.snapshot(None);
         assert_eq!(snapshot.backend_stats[0].total_commands.get(), 3);
-        let anon = snapshot
-            .user_stats
-            .iter()
-            .find(|u| u.username == crate::constants::user::ANONYMOUS)
-            .expect("anonymous user stats present");
-        assert_eq!(anon.total_commands.get(), 3);
+        assert!(
+            snapshot
+                .user_stats
+                .iter()
+                .all(|u| u.total_commands.get() == 0),
+            "upstream window dispatch must not count user commands before client delivery"
+        );
     }
 
     struct PendingAfterFirstCommandWriter {
@@ -3529,6 +3543,17 @@ mod tests {
             accepts.load(Ordering::SeqCst),
             1,
             "clean 451 refusal mid-window must keep the healthy backend connection"
+        );
+        let snapshot = session.metrics.snapshot(None);
+        let anon = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == crate::constants::user::ANONYMOUS)
+            .expect("anonymous user stats present");
+        assert_eq!(
+            anon.total_commands.get(),
+            6,
+            "6-command window with mid-window 451 -> 503 must count exactly 6 user commands"
         );
         cache.sync().await;
         let refused_id =
