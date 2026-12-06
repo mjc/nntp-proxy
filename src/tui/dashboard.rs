@@ -162,7 +162,11 @@ fn u64_to_usize_saturating(value: u64) -> usize {
 }
 
 fn clamp_percent(value: f64) -> f64 {
-    value.clamp(0.0, 100.0)
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 100.0)
+    }
 }
 
 fn cap_error_count(count: ErrorCount, limit: CommandCount) -> ErrorCount {
@@ -369,9 +373,10 @@ pub struct RemoteDashboardState {
 }
 
 impl DashboardState {
-    /// Normalize backend error counters and cap user active counts to the global budget.
+    /// Normalize top-level metrics, backend error counters, and user active counts.
     #[must_use]
     pub fn normalized(mut self) -> Self {
+        self.metrics = self.metrics.normalized();
         normalize_backend_views(&mut self.backend_views);
         normalize_user_active_counts(&mut self.top_users, self.metrics.active_connections);
         self
@@ -430,9 +435,10 @@ impl DashboardState {
 }
 
 impl RemoteDashboardState {
-    /// Normalize backend error counters and cap user active counts to the global budget.
+    /// Normalize top-level metrics, backend error counters, and user active counts.
     #[must_use]
     pub fn normalized(mut self) -> Self {
+        self.metrics = self.metrics.normalized();
         normalize_backend_views(&mut self.backend_views);
         normalize_user_active_counts(&mut self.top_users, self.metrics.active_connections);
         self
@@ -506,7 +512,8 @@ fn normalize_user_active_counts(
 ) {
     let mut budget = ActiveConnectionBudget::new(global_active);
     users.iter_mut().for_each(|user| {
-        user.active_connections = budget.take_user(user.active_connections);
+        let bounded = cap_user_active_connections(user.active_connections, user.total_connections);
+        user.active_connections = budget.take_user(bounded);
         user.errors = cap_error_count(user.errors, user.total_commands);
     });
 }
@@ -618,5 +625,144 @@ mod tests {
 
         assert_eq!(dashboard.active_connections.get(), 2);
         assert_eq!(dashboard.total_connections.get(), 9);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_dashboard_state_normalization_enforces_all_counter_bounds(
+            total_conns in 0u64..=1_000u64,
+            active_conns in 0usize..=2_000usize,
+            stateful_sessions in 0usize..=2_000usize,
+            cache_hit_rate in proptest::prop_oneof![
+                -500.0f64..=500.0f64,
+                proptest::strategy::Just(f64::NAN),
+                proptest::strategy::Just(f64::INFINITY),
+                proptest::strategy::Just(f64::NEG_INFINITY),
+            ],
+            pipe_batches in 0u64..=1_000u64,
+            pipe_cmds in 0u64..=1_000u64,
+            pipe_queued in 0u64..=1_000u64,
+            pipe_completed in 0u64..=1_000u64,
+            backends_raw in proptest::collection::vec(
+                (0u64..=500u64, 0u64..=800u64, 0u64..=800u64, 0u64..=800u64),
+                0..=6,
+            ),
+            users_raw in proptest::collection::vec(
+                (0usize..=500usize, 0u64..=500u64, 0u64..=500u64, 0u64..=800u64),
+                0..=8,
+            ),
+        ) {
+            let backend_views: Vec<BackendView> = backends_raw
+                .into_iter()
+                .map(|(cmds, errs, e4, e5)| {
+                    let mut view = sample_backend_view();
+                    view.stats.total_commands = CommandCount::new(cmds);
+                    view.stats.errors = ErrorCount::new(errs);
+                    view.stats.errors_4xx = ErrorCount::new(e4);
+                    view.stats.errors_5xx = ErrorCount::new(e5);
+                    view
+                })
+                .collect();
+
+            let top_users: Vec<DashboardUserStats> = users_raw
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (u_active, u_total, u_cmds, u_errs))| DashboardUserStats {
+                    username: format!("u{idx}"),
+                    active_connections: UserActiveConnections::new(u_active),
+                    total_connections: TotalConnections::new(u_total),
+                    bytes_sent: BytesSent::ZERO,
+                    bytes_received: BytesReceived::ZERO,
+                    bytes_sent_per_sec: BytesPerSecondRate::ZERO,
+                    bytes_received_per_sec: BytesPerSecondRate::ZERO,
+                    total_commands: CommandCount::new(u_cmds),
+                    errors: ErrorCount::new(u_errs),
+                })
+                .collect();
+
+            let raw_state = DashboardState {
+                metrics: DashboardMetrics {
+                    total_connections: TotalConnections::new(total_conns),
+                    active_connections: ActiveConnections::new(active_conns),
+                    stateful_sessions: StatefulSessions::new(stateful_sessions),
+                    cache_hit_rate,
+                    pipeline_batches: PipelineBatches::new(pipe_batches),
+                    pipeline_commands: PipelineCommands::new(pipe_cmds),
+                    pipeline_requests_queued: PipelineRequestsQueued::new(pipe_queued),
+                    pipeline_requests_completed: PipelineRequestsCompleted::new(pipe_completed),
+                    ..DashboardMetrics::default()
+                },
+                backend_views,
+                top_users,
+                client_history: Vec::new(),
+                system_stats: SystemStats::default(),
+                view_mode: ViewMode::Normal,
+                show_details: false,
+                log_lines: Vec::new(),
+                buffer_pool: None,
+            };
+
+            let state = raw_state.normalized();
+
+            proptest::prop_assert!(
+                state.metrics.active_connections.get() as u64 <= state.metrics.total_connections.get()
+            );
+            proptest::prop_assert!(
+                state.metrics.stateful_sessions.get() <= state.metrics.active_connections.get()
+            );
+            proptest::prop_assert!(
+                state.metrics.pipeline_batches.get() <= state.metrics.pipeline_commands.get()
+            );
+            proptest::prop_assert!(
+                state.metrics.pipeline_requests_completed.get()
+                    <= state.metrics.pipeline_requests_queued.get()
+            );
+            proptest::prop_assert!(state.metrics.cache_hit_rate.is_finite());
+            proptest::prop_assert!(
+                (0.0..=100.0).contains(&state.metrics.cache_hit_rate)
+            );
+
+            for view in &state.backend_views {
+                proptest::prop_assert!(view.stats.errors_4xx.get() <= view.stats.errors.get());
+                proptest::prop_assert!(
+                    view.stats
+                        .errors_4xx
+                        .get()
+                        .saturating_add(view.stats.errors_5xx.get())
+                        <= view.stats.errors.get()
+                );
+            }
+
+            // Normalization must be idempotent.
+            let again = state.clone().normalized();
+            proptest::prop_assert_eq!(
+                again.metrics.active_connections,
+                state.metrics.active_connections
+            );
+            proptest::prop_assert_eq!(
+                again.metrics.stateful_sessions,
+                state.metrics.stateful_sessions
+            );
+            proptest::prop_assert_eq!(
+                again.metrics.pipeline_batches,
+                state.metrics.pipeline_batches
+            );
+            proptest::prop_assert_eq!(
+                again.metrics.pipeline_requests_completed,
+                state.metrics.pipeline_requests_completed
+            );
+
+            let mut total_user_active = 0usize;
+            for user in &state.top_users {
+                proptest::prop_assert!(user.errors.get() <= user.total_commands.get());
+                proptest::prop_assert!(
+                    user.active_connections.get() as u64 <= user.total_connections.get()
+                );
+                total_user_active += user.active_connections.get();
+            }
+            proptest::prop_assert!(total_user_active <= state.metrics.active_connections.get());
+        }
     }
 }
