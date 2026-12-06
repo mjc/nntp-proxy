@@ -246,20 +246,30 @@ fn queue_close_notify_into_vec(
     }
 }
 
-fn try_drain_alert_records(conn: &mut UnbufferedClientConnection, tx_buf: &mut Vec<u8>) {
+fn try_drain_alert_records(
+    conn: &mut UnbufferedClientConnection,
+    mut incoming: &mut [u8],
+    tx_buf: &mut Vec<u8>,
+) {
     for _ in 0..4 {
-        let UnbufferedStatus { state, .. } = conn.process_tls_records(&mut []);
-        match state {
-            Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                if encode_into_vec(&mut enc, tx_buf).is_err() {
-                    break;
+        let (discard, should_continue) = {
+            let UnbufferedStatus { discard, state } = conn.process_tls_records(incoming);
+            let should_continue = match state {
+                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                    encode_into_vec(&mut enc, tx_buf).is_ok()
                 }
-            }
-            Ok(ConnectionState::TransmitTlsData(tx)) => {
-                tx.done();
-                break;
-            }
-            _ => break,
+                Ok(ConnectionState::TransmitTlsData(tx)) => {
+                    tx.done();
+                    false
+                }
+                _ => false,
+            };
+            (discard, should_continue)
+        };
+        let discard = discard.min(incoming.len());
+        incoming = &mut incoming[discard..];
+        if !should_continue {
+            break;
         }
     }
 }
@@ -332,7 +342,8 @@ impl UnbufferedTlsStream {
                     need_read = true;
                 }
                 Err(err) => {
-                    try_drain_alert_records(&mut conn, &mut tx_buf);
+                    let discard = discard.min(rx_used);
+                    try_drain_alert_records(&mut conn, &mut rx_buf[discard..rx_used], &mut tx_buf);
                     if !tx_buf.is_empty() {
                         let _ = io.write_all(&tx_buf).await;
                     }
@@ -488,8 +499,12 @@ impl UnbufferedTlsStream {
     }
 
     /// Best-effort alert flush after a TLS protocol error.
-    pub(crate) async fn send_pending_alert(&mut self) {
-        try_drain_alert_records(&mut self.conn, &mut self.tx_buf);
+    ///
+    /// `remaining_incoming` must be the unconsumed slice left in the buffer
+    /// after advancing past the failing `UnbufferedStatus::discard` so rustls's
+    /// handshake deframer retains valid byte spans while draining queued alerts.
+    pub(crate) async fn send_pending_alert(&mut self, remaining_incoming: &mut [u8]) {
+        try_drain_alert_records(&mut self.conn, remaining_incoming, &mut self.tx_buf);
         if self.tx_pos < self.tx_buf.len() {
             let _ = self.io.write_all(&self.tx_buf[self.tx_pos..]).await;
             self.tx_buf.clear();
@@ -792,7 +807,12 @@ impl AsyncRead for UnbufferedTlsStream {
                         need_socket_read = true;
                     }
                     Err(err) => {
-                        try_drain_alert_records(&mut this.conn, &mut this.tx_buf);
+                        let start = (this.rx_partial_pos + discard).min(this.rx_partial.len());
+                        try_drain_alert_records(
+                            &mut this.conn,
+                            &mut this.rx_partial[start..],
+                            &mut this.tx_buf,
+                        );
                         let _ = this.poll_flush_tx(cx);
                         return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
                     }
@@ -996,5 +1016,216 @@ impl AsyncWrite for UnbufferedTlsStream {
         }
 
         Pin::new(&mut this.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+
+    const TEST_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x7f, 0x30, 0x82, 0x01, 0x25, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14,
+        0x3b, 0x93, 0xbd, 0xe9, 0x0e, 0x0a, 0x66, 0x8c, 0x89, 0xa5, 0x12, 0x33, 0x8b, 0x13, 0x6b,
+        0xb8, 0xc0, 0x2f, 0x71, 0xdf, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+        0x03, 0x02, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09,
+        0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36,
+        0x31, 0x32, 0x30, 0x34, 0x30, 0x31, 0x31, 0x37, 0x30, 0x34, 0x5a, 0x18, 0x0f, 0x32, 0x31,
+        0x32, 0x36, 0x31, 0x31, 0x31, 0x30, 0x30, 0x31, 0x31, 0x37, 0x30, 0x34, 0x5a, 0x30, 0x14,
+        0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x6c, 0x6f, 0x63, 0x61,
+        0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+        0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42,
+        0x00, 0x04, 0x06, 0x1f, 0x2b, 0xbb, 0xaa, 0xda, 0x90, 0x76, 0x00, 0xe9, 0x04, 0xe8, 0x0a,
+        0xbf, 0x24, 0x65, 0xac, 0x7f, 0xef, 0x80, 0x19, 0x8e, 0x14, 0x0e, 0xe4, 0x47, 0x6e, 0x0d,
+        0x9e, 0x72, 0x41, 0xb6, 0x1a, 0xc6, 0x90, 0x7c, 0x09, 0x10, 0x43, 0x72, 0x04, 0x74, 0xc5,
+        0xde, 0xe0, 0x6e, 0x3e, 0xda, 0x08, 0x53, 0x8e, 0xa1, 0xc6, 0x0d, 0xeb, 0x10, 0x3b, 0x74,
+        0x8d, 0x18, 0x94, 0xf4, 0xcd, 0xe6, 0xa3, 0x53, 0x30, 0x51, 0x30, 0x1d, 0x06, 0x03, 0x55,
+        0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0x4a, 0xf5, 0xbe, 0x2b, 0x10, 0xcc, 0x5d, 0x17, 0x76,
+        0xc0, 0x0b, 0xa6, 0x9c, 0xf2, 0x25, 0x5e, 0x4b, 0x40, 0x85, 0x26, 0x30, 0x1f, 0x06, 0x03,
+        0x55, 0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0x4a, 0xf5, 0xbe, 0x2b, 0x10, 0xcc,
+        0x5d, 0x17, 0x76, 0xc0, 0x0b, 0xa6, 0x9c, 0xf2, 0x25, 0x5e, 0x4b, 0x40, 0x85, 0x26, 0x30,
+        0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01,
+        0xff, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48,
+        0x00, 0x30, 0x45, 0x02, 0x20, 0x7a, 0xab, 0xdb, 0x2d, 0x83, 0x23, 0x15, 0x19, 0x0e, 0x10,
+        0xbe, 0xf9, 0x1f, 0x66, 0x5d, 0x89, 0xac, 0xa7, 0x63, 0x6b, 0xb5, 0x96, 0x10, 0x2e, 0xd5,
+        0x85, 0xb1, 0x15, 0xe8, 0xe4, 0xaa, 0x22, 0x02, 0x21, 0x00, 0x92, 0xf3, 0xb4, 0x92, 0x8c,
+        0xd3, 0xdf, 0xa9, 0x87, 0xae, 0x78, 0x6f, 0xc5, 0x99, 0x14, 0x61, 0xb7, 0xc2, 0x7d, 0x83,
+        0xbf, 0xe4, 0x75, 0x10, 0xab, 0xd5, 0x14, 0x22, 0xb9, 0xad, 0x00, 0x89,
+    ];
+
+    const TEST_KEY_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
+        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0xce, 0x64, 0x49, 0xe0, 0xe4, 0xdc, 0xba, 0xe4, 0xcd,
+        0xe8, 0xed, 0xb4, 0x7e, 0x13, 0x69, 0x3c, 0xcf, 0xab, 0x50, 0x2b, 0x43, 0xd0, 0x6e, 0x52,
+        0x7f, 0x3b, 0xcb, 0x07, 0xf0, 0x48, 0x54, 0xb9, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x06,
+        0x1f, 0x2b, 0xbb, 0xaa, 0xda, 0x90, 0x76, 0x00, 0xe9, 0x04, 0xe8, 0x0a, 0xbf, 0x24, 0x65,
+        0xac, 0x7f, 0xef, 0x80, 0x19, 0x8e, 0x14, 0x0e, 0xe4, 0x47, 0x6e, 0x0d, 0x9e, 0x72, 0x41,
+        0xb6, 0x1a, 0xc6, 0x90, 0x7c, 0x09, 0x10, 0x43, 0x72, 0x04, 0x74, 0xc5, 0xde, 0xe0, 0x6e,
+        0x3e, 0xda, 0x08, 0x53, 0x8e, 0xa1, 0xc6, 0x0d, 0xeb, 0x10, 0x3b, 0x74, 0x8d, 0x18, 0x94,
+        0xf4, 0xcd, 0xe6,
+    ];
+
+    fn test_tls_configs() -> (
+        TlsAcceptor,
+        crate::tls::TlsManager,
+        Arc<rustls::ClientConfig>,
+    ) {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("server tls versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(TEST_CERT_DER)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER)),
+            )
+            .expect("server config");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(TEST_CERT_DER))
+            .expect("add test root");
+        let strict_client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("client tls versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let insecure_manager = crate::tls::TlsManager::new(
+            crate::tls::TlsConfig::builder()
+                .enabled(true)
+                .verify_cert(false)
+                .build(),
+        )
+        .expect("insecure test tls manager");
+
+        (
+            TlsAcceptor::from(Arc::new(server_cfg)),
+            insecure_manager,
+            Arc::new(strict_client_cfg),
+        )
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_untrusted_certificate_without_panicking() {
+        let (acceptor, _manager, strict_client_cfg) = test_tls_configs();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(tcp).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let domain = ServerName::try_from("localhost").unwrap().to_owned();
+        let err = UnbufferedTlsStream::connect(tcp, strict_client_cfg, domain)
+            .await
+            .expect_err("cert without SAN must fail handshake cleanly");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        server_task.await.unwrap();
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_plaintext_chunk_and_wire_batch_advance_preserve_exact_bytes(
+            data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=512),
+            steps in proptest::collection::vec(0usize..=128usize, 1..=20),
+        ) {
+            let mut chunk = PlaintextChunk::new(data.clone());
+            let mut batch = WireBatch::SmallPoolScratch {
+                bytes: data.clone(),
+                pos: 0,
+                end: data.len(),
+            };
+            let mut offset = 0usize;
+
+            for step in steps {
+                proptest::prop_assert_eq!(chunk.as_slice(), &data[offset..]);
+                proptest::prop_assert_eq!(chunk.remaining(), data.len() - offset);
+                proptest::prop_assert_eq!(chunk.is_empty(), offset == data.len());
+                proptest::prop_assert_eq!(batch.remaining_len(), data.len() - offset);
+                proptest::prop_assert_eq!(batch.remaining_mut(), &data[offset..]);
+
+                chunk.advance(step);
+                batch.advance(step);
+                offset = (offset + step).min(data.len());
+            }
+
+            proptest::prop_assert_eq!(chunk.as_slice(), &data[offset..]);
+            proptest::prop_assert_eq!(batch.remaining_mut(), &data[offset..]);
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn prop_unbuffered_tls_stream_conserves_arbitrary_bidirectional_bytes(
+            client_payload in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..=24_576),
+            server_payload in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..=24_576),
+            write_chunk in 17usize..=4096usize,
+            read_chunk in 13usize..=4096usize,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let (acceptor, tls_manager, _strict_cfg) = test_tls_configs();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+
+                let expected_from_client = client_payload.clone();
+                let server_reply = server_payload.clone();
+                let server_task = tokio::spawn(async move {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(tcp).await.unwrap();
+
+                    let mut received = vec![0u8; expected_from_client.len()];
+                    tls.read_exact(&mut received).await.unwrap();
+                    assert_eq!(received, expected_from_client);
+
+                    for chunk in server_reply.chunks(write_chunk) {
+                        tls.write_all(chunk).await.unwrap();
+                    }
+                    tls.flush().await.unwrap();
+                    tls.shutdown().await.unwrap();
+                });
+
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut stream = tls_manager
+                    .handshake(tcp, "localhost", "prop-tls-backend")
+                    .await
+                    .unwrap();
+
+                for chunk in client_payload.chunks(write_chunk) {
+                    stream.write_all(chunk).await.unwrap();
+                }
+                stream.flush().await.unwrap();
+
+                let mut received = Vec::with_capacity(server_payload.len());
+                let mut buf = vec![0u8; read_chunk];
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&buf[..n]);
+                }
+
+                assert_eq!(received, server_payload);
+                assert!(!stream.has_buffered_input());
+                server_task.await.unwrap();
+            });
+        }
     }
 }

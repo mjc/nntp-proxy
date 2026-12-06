@@ -6231,7 +6231,7 @@ async fn drain_tls_multiline(
             }
 
             if let Some(err) = tls_error {
-                tls.send_pending_alert().await;
+                tls.send_pending_alert(batch.remaining_mut()).await;
                 return Err(ResponseTransferError::Io(
                     anyhow::Error::from(err).context("TLS error while draining response body"),
                 ));
@@ -6800,7 +6800,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     .stream_mut()
                     .as_tls_stream_mut()
                     .expect("verified uncompressed TLS stream");
-                tls.send_pending_alert().await;
+                tls.send_pending_alert(batch.remaining_mut()).await;
                 return Err(finish_tls_transfer_error(
                     conn,
                     &progress,
