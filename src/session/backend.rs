@@ -156,25 +156,54 @@ where
 /// that supplied it.  The exchange owns both values until a consuming
 /// forwarding, capture, or observation operation is selected.
 pub(crate) async fn execute_request_exchange<'pool>(
-    mut conn: crate::pool::ConnectionGuard,
+    conn: crate::pool::ConnectionGuard,
     request: &RequestContext,
     buffer: PooledBuffer,
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
 ) -> Result<BackendResponseExchange<'pool>> {
-    request.send_to(conn.stream_mut()).await?;
-
-    BackendResponseExchange::read_from_stream(conn, request, buffer, pool, backend_id).await
+    execute_request_exchange_with_deadline(
+        conn,
+        request,
+        buffer,
+        pool,
+        backend_id,
+        crate::session::multiline_framing::StatusLineDeadline::default_backend_read(),
+    )
+    .await
 }
 
-/// Timed variant of [`execute_request_exchange`] used by the direct backend
-/// attempt sampler.
-pub(crate) async fn execute_request_exchange_timed<'pool>(
+/// Variant of [`execute_request_exchange`] bounding the status-line read by
+/// `status_deadline`.
+pub(crate) async fn execute_request_exchange_with_deadline<'pool>(
     mut conn: crate::pool::ConnectionGuard,
     request: &RequestContext,
     buffer: PooledBuffer,
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
+    status_deadline: crate::session::multiline_framing::StatusLineDeadline,
+) -> Result<BackendResponseExchange<'pool>> {
+    request.send_to(conn.stream_mut()).await?;
+
+    BackendResponseExchange::read_from_stream_with_status_deadline(
+        conn,
+        request,
+        buffer,
+        pool,
+        backend_id,
+        status_deadline,
+    )
+    .await
+}
+
+/// Timed variant of [`execute_request_exchange_with_deadline`].
+pub(crate) async fn execute_request_exchange_timed_with_deadline<'pool>(
+    mut conn: crate::pool::ConnectionGuard,
+    request: &RequestContext,
+    buffer: PooledBuffer,
+    pool: &'pool crate::pool::BufferPool,
+    backend_id: crate::types::BackendId,
+    status_deadline: crate::session::multiline_framing::StatusLineDeadline,
 ) -> Result<(BackendResponseExchange<'pool>, u64, u64, u64)> {
     use std::time::Instant;
 
@@ -182,8 +211,15 @@ pub(crate) async fn execute_request_exchange_timed<'pool>(
     request.send_to(conn.stream_mut()).await?;
     let after_send = Instant::now();
 
-    let exchange =
-        BackendResponseExchange::read_from_stream(conn, request, buffer, pool, backend_id).await?;
+    let exchange = BackendResponseExchange::read_from_stream_with_status_deadline(
+        conn,
+        request,
+        buffer,
+        pool,
+        backend_id,
+        status_deadline,
+    )
+    .await?;
     let after_recv = Instant::now();
     Ok((
         exchange,

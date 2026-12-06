@@ -2370,5 +2370,255 @@ mod tests {
             );
             held.release();
         }
+
+        #[tokio::test]
+        async fn silent_backend_article_lookup_settles_at_article_deadline_without_fresh_retry() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body_attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_for_server = Arc::clone(&body_attempts);
+
+            let server_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let attempts = Arc::clone(&attempts_for_server);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        if w.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            if let Some(req) = RequestContext::parse(line.as_bytes()) {
+                                match req.kind() {
+                                    crate::protocol::RequestKind::Compress => {
+                                        let _ = w.write_all(b"500 Not supported\r\n").await;
+                                    }
+                                    crate::protocol::RequestKind::Mode => {
+                                        let _ = w.write_all(b"200 Posting allowed\r\n").await;
+                                    }
+                                    crate::protocol::RequestKind::Date => {
+                                        let _ = w.write_all(b"111 20261206120000\r\n").await;
+                                    }
+                                    crate::protocol::RequestKind::Body
+                                    | crate::protocol::RequestKind::Article => {
+                                        attempts.fetch_add(1, Ordering::SeqCst);
+                                        std::future::pending::<()>().await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(2)
+                .build()
+                .unwrap();
+            // Warm one pooled connection before pausing virtual time so TCP connect
+            // does not race with virtual-time auto-advance.
+            let warm = provider.checkout_connection_guard().await.unwrap();
+            warm.release();
+
+            let mut router = BackendSelector::new();
+            router.add_backend_with_slot(
+                ServerName::try_new("silent-backend".to_string()).unwrap(),
+                provider,
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            let router = Arc::new(router);
+
+            let cache = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
+            let addr: SocketAddr = "127.0.0.1:19402".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(1),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_port = client_listener.local_addr().unwrap().port();
+            let client = TcpStream::connect(("127.0.0.1", client_port))
+                .await
+                .unwrap();
+            let (proxy_stream, _) = client_listener.accept().await.unwrap();
+            let (_pr, pw) = proxy_stream.into_split();
+            let (cr, _cw) = client.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(pw);
+            let mut request =
+                RequestContext::parse(b"BODY <silent-deadline@example.com>\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            tokio::time::pause();
+
+            let started = tokio::time::Instant::now();
+            session
+                .execute_article_retry_loop(
+                    &router,
+                    &mut request,
+                    None,
+                    &mut RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed >= crate::constants::timeout::ARTICLE_LOOKUP
+                    && elapsed < crate::constants::timeout::ARTICLE_LOOKUP + Duration::from_secs(1),
+                "silent backend must settle at ARTICLE_LOOKUP ({:?}) instead of 2*BACKEND_READ, elapsed={elapsed:?}",
+                crate::constants::timeout::ARTICLE_LOOKUP
+            );
+            assert_eq!(
+                body_attempts.load(Ordering::SeqCst),
+                1,
+                "fresh retry must be skipped when remaining lookup budget < MIN_FRESH_RETRY_BUDGET"
+            );
+
+            drop(client_writer);
+            let mut reader = BufReader::new(cr);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
+                503,
+                "silent lookup settling at article deadline must return 503, got: {line}"
+            );
+            server_task.abort();
+        }
+
+        #[tokio::test]
+        async fn parallel_retry_stat_sweep_keeps_deadline_expired_backends_unsuppressed() {
+            async fn spawn_silent_stat_server() -> u16 {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            if w.write_all(b"200 Ready\r\n").await.is_err() {
+                                return;
+                            }
+                            let mut reader = BufReader::new(r);
+                            let mut line = String::new();
+                            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                                if let Some(req) = RequestContext::parse(line.as_bytes()) {
+                                    match req.kind() {
+                                        crate::protocol::RequestKind::Compress => {
+                                            let _ = w.write_all(b"500 Not supported\r\n").await;
+                                        }
+                                        crate::protocol::RequestKind::Mode => {
+                                            let _ = w.write_all(b"200 Posting allowed\r\n").await;
+                                        }
+                                        crate::protocol::RequestKind::Stat => {
+                                            std::future::pending::<()>().await;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                line.clear();
+                            }
+                        });
+                    }
+                });
+                port
+            }
+
+            let port1 = spawn_silent_stat_server().await;
+            let port2 = spawn_silent_stat_server().await;
+            let p1 = DeadpoolConnectionProvider::builder("127.0.0.1", port1)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let p2 = DeadpoolConnectionProvider::builder("127.0.0.1", port2)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            // Warm connections before pausing virtual time.
+            p1.checkout_connection_guard().await.unwrap().release();
+            p2.checkout_connection_guard().await.unwrap().release();
+
+            let mut router = BackendSelector::new();
+            router.add_backend_with_slot(
+                ServerName::try_new("sweep-silent-1".to_string()).unwrap(),
+                p1,
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("sweep-silent-2".to_string()).unwrap(),
+                p2,
+                0,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            let router = Arc::new(router);
+
+            let addr: SocketAddr = "127.0.0.1:19403".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(2),
+            )
+            .build();
+
+            let request = RequestContext::parse(b"BODY <sweep-timeout@example.com>\r\n").unwrap();
+            let mut availability = ArticleAvailability::new();
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut backend_connection = None;
+            let mut unavailable_backends = SuppressedBackends::empty();
+
+            tokio::time::pause();
+            let sweep_budget = Duration::from_secs(2);
+            let started = tokio::time::Instant::now();
+            session
+                .parallel_retry_stat_sweep(
+                    &router,
+                    &request,
+                    &mut crate::session::handlers::command_execution::ArticleAttemptState {
+                        availability: &mut availability,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_connection: &mut backend_connection,
+                        unavailable_backends: &mut unavailable_backends,
+                        lookup_budget: Some(ArticleLookupBudget::from_duration(sweep_budget)),
+                    },
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed >= sweep_budget && elapsed < sweep_budget + Duration::from_secs(1),
+                "parallel STAT sweep must bound silent probes by lookup deadline, elapsed={elapsed:?}"
+            );
+            assert_eq!(
+                unavailable_backends.bits(),
+                0,
+                "deadline-expired backends in parallel_retry_stat_sweep must stay unsuppressed"
+            );
+            assert_eq!(
+                availability.missing_bits(),
+                0,
+                "deadline-expired STAT probes must never record 430 misses"
+            );
+        }
     }
 }

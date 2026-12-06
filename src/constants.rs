@@ -146,6 +146,10 @@ pub mod timeout {
     /// transfer and body progress rules.
     pub const ARTICLE_LOOKUP: Duration = Duration::from_secs(20);
 
+    /// Minimum remaining article-lookup budget required to start a fresh
+    /// same-backend retry after an initial backend failure.
+    pub const MIN_FRESH_RETRY_BUDGET: Duration = Duration::from_millis(250);
+
     /// Timeout for adaptive precheck exchanges (STAT/HEAD) after connection checkout.
     /// If a backend exchange does not complete within this time, retire the lease
     /// and treat the probe as inconclusive without recording a 430 miss.

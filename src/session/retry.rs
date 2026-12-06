@@ -23,29 +23,52 @@
 /// # Usage
 ///
 /// This internal example is compiled and run by `tests::documented_retry_example`.
+#[cfg(test)]
 #[doc = "```text"]
 #[doc = include_str!("retry_example.rs")]
 #[doc = "```"]
 macro_rules! retry_once {
     ($expr:expr $(, $key:ident = $val:expr)* $(,)?) => {{
+        $crate::session::retry::retry_once_if!($expr, true $(, $key = $val)*)
+    }};
+}
+
+/// Retry an async expression once on failure only when `$allow_retry` evaluates
+/// to `true` after the first failure (for example, when enough lookup budget
+/// remains for a fresh retry).
+macro_rules! retry_once_if {
+    ($expr:expr, $allow_retry:expr $(, $key:ident = $val:expr)* $(,)?) => {{
         match $expr {
             Ok(val) => Ok(val),
             Err(first_error) => {
-                tracing::warn!($($key = %$val,)* error = ?first_error, "Backend error, retrying once");
+                if !($allow_retry) {
+                    tracing::debug!(
+                        $($key = %$val,)*
+                        error = ?first_error,
+                        "Backend error; skipping fresh retry because remaining lookup budget is exhausted"
+                    );
+                    Err(first_error)
+                } else {
+                    tracing::warn!($($key = %$val,)* error = ?first_error, "Backend error, retrying once");
 
-                // Jittered backoff: 1–9ms prevents thundering-herd retries
-                let jitter_ms = {
-                    use rand::RngExt as _;
-                    let mut rng = rand::rng();
-                    rng.random_range(1..10)
-                };
-                tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
+                    // Jittered backoff: 1–9ms prevents thundering-herd retries
+                    let jitter_ms = {
+                        use rand::RngExt as _;
+                        let mut rng = rand::rng();
+                        rng.random_range(1..10)
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
 
-                match $expr {
-                    Ok(val) => Ok(val),
-                    Err(_retry_error) => {
-                        tracing::warn!($($key = %$val,)* retry_error = ?_retry_error, "Retry also failed");
+                    if !($allow_retry) {
                         Err(first_error)
+                    } else {
+                        match $expr {
+                            Ok(val) => Ok(val),
+                            Err(_retry_error) => {
+                                tracing::warn!($($key = %$val,)* retry_error = ?_retry_error, "Retry also failed");
+                                Err(first_error)
+                            }
+                        }
                     }
                 }
             }
@@ -53,7 +76,9 @@ macro_rules! retry_once {
     }};
 }
 
+#[cfg(test)]
 pub(crate) use retry_once;
+pub(crate) use retry_once_if;
 
 #[cfg(test)]
 #[path = "retry_example.rs"]
@@ -104,6 +129,14 @@ mod tests {
         let result = retry_once!(numbered_fail(&counter));
         assert_eq!(result, Err("error 0".to_string()));
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_once_if_skips_second_attempt_when_disallowed() {
+        let counter = AtomicU32::new(0);
+        let result = super::retry_once_if!(numbered_fail(&counter), false);
+        assert_eq!(result, Err("error 0".to_string()));
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 
     #[test]

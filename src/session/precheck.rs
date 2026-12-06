@@ -207,6 +207,9 @@ fn is_precheck_timeout(err: &crate::session::SessionError) -> bool {
         err,
         crate::session::SessionError::Backend(inner)
             if inner.downcast_ref::<PrecheckExchangeTimeout>().is_some()
+                || inner
+                    .downcast_ref::<crate::session::multiline_framing::StatusLineTimeout>()
+                    .is_some()
     )
 }
 
@@ -293,9 +296,12 @@ async fn execute_backend_query(
     let conn = conn.activate();
 
     let timeout = crate::constants::timeout::PRECHECK_QUERY;
+    let status_deadline = crate::session::multiline_framing::StatusLineDeadline::from_now_within(
+        Some(tokio::time::Instant::now() + timeout),
+    );
     match tokio::time::timeout(
         timeout,
-        execute_checked_out_backend_query(deps, conn, backend, request),
+        execute_checked_out_backend_query(deps, conn, backend, request, status_deadline),
     )
     .await
     {
@@ -314,24 +320,33 @@ async fn execute_checked_out_backend_query(
     conn: crate::pool::ConnectionGuard,
     backend: &ArticleBackend,
     request: &RequestContext,
+    status_deadline: crate::session::multiline_framing::StatusLineDeadline,
 ) -> Result<QueryAttemptResult, crate::session::SessionError> {
     let backend_id = backend.backend_id();
     let buffer = deps.buffer_pool.acquire();
 
     let response = if should_sample_backend_timing() {
-        backend::execute_request_exchange_timed(
+        backend::execute_request_exchange_timed_with_deadline(
             conn,
             request,
             buffer,
             &deps.buffer_pool,
             backend_id,
+            status_deadline,
         )
         .await
         .map(|(response, ttfb, send, recv)| (response, Some((ttfb, send, recv))))
     } else {
-        backend::execute_request_exchange(conn, request, buffer, &deps.buffer_pool, backend_id)
-            .await
-            .map(|response| (response, None))
+        backend::execute_request_exchange_with_deadline(
+            conn,
+            request,
+            buffer,
+            &deps.buffer_pool,
+            backend_id,
+            status_deadline,
+        )
+        .await
+        .map(|response| (response, None))
     };
 
     // Use shared backend request execution with sampled timing

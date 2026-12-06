@@ -356,6 +356,25 @@ pub(crate) fn take_queued_input_or_acquire_empty(
     buffer
 }
 
+/// Typed timeout error returned when a backend fails to deliver a complete
+/// NNTP status line before its active [`StatusLineDeadline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatusLineTimeout {
+    pub(crate) buffered_bytes: usize,
+}
+
+impl std::fmt::Display for StatusLineTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Backend timed out reading status line ({} bytes buffered)",
+            self.buffered_bytes
+        )
+    }
+}
+
+impl std::error::Error for StatusLineTimeout {}
+
 /// Shared deadline for receiving a complete backend NNTP status line.
 ///
 /// Lazily armed to `now + BACKEND_READ` on the first blocking socket wait when
@@ -373,7 +392,6 @@ impl StatusLineDeadline {
     }
 
     /// Pin a deadline at `min(now + BACKEND_READ, outer_deadline)`.
-    #[allow(dead_code)] // Used by bounded article lookup deadlines.
     pub(crate) fn from_now_within(outer_deadline: Option<tokio::time::Instant>) -> Self {
         let backend_deadline =
             tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
@@ -421,11 +439,9 @@ async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
     };
     match read {
         Ok(result) => Ok(result?),
-        Err(_) => anyhow::bail!(
-            "Backend timed out reading status line after {:?} ({} bytes)",
-            crate::constants::timeout::BACKEND_READ,
-            buffer.initialized()
-        ),
+        Err(_) => Err(anyhow::Error::new(StatusLineTimeout {
+            buffered_bytes: buffer.initialized(),
+        })),
     }
 }
 
@@ -1609,27 +1625,35 @@ impl InvalidBackendResponse {
 }
 
 impl<'pool> BackendResponseExchange<'pool> {
-    /// Read initial bytes from `conn` under the shared status-line deadline
-    /// and bind the resulting response exchange to the same guard and pool.
-    pub(crate) async fn read_from_stream(
+    /// Read initial bytes from `conn` under `status_deadline` and bind the
+    /// resulting response exchange to the same guard and pool.
+    pub(crate) async fn read_from_stream_with_status_deadline(
         mut conn: crate::pool::ConnectionGuard,
         request: &crate::protocol::RequestContext,
         mut buffer: crate::pool::PooledBuffer,
         pool: &'pool crate::pool::BufferPool,
         backend_id: crate::types::BackendId,
+        mut status_deadline: StatusLineDeadline,
     ) -> anyhow::Result<Self> {
-        let mut deadline = None;
         let n = read_with_status_deadline(
             conn.stream_mut(),
             &mut buffer,
-            &mut deadline,
+            status_deadline.as_mut_option(),
             StatusReadMode::Initial,
         )
         .await?;
         if n == 0 {
             anyhow::bail!("Backend connection closed unexpectedly");
         }
-        Self::read_with_deadline(conn, request, buffer, pool, backend_id, &mut deadline).await
+        Self::read_with_status_deadline(
+            conn,
+            request,
+            buffer,
+            pool,
+            backend_id,
+            &mut status_deadline,
+        )
+        .await
     }
 
     /// Read one response using a shared status-line deadline and bind it to

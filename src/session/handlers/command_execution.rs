@@ -13,7 +13,7 @@ use crate::session::SessionError;
 use crate::session::response_transfer::{
     BackendConnectionOutcome, ResponseConnectionReuse, ResponseTransferError,
 };
-use crate::session::retry::retry_once;
+use crate::session::retry::retry_once_if;
 use crate::session::routing::{
     CacheAction, MetricsAction, determine_cache_action_for_request,
     determine_metrics_action_for_request,
@@ -88,6 +88,10 @@ impl ArticleLookupBudget {
 
     pub(super) fn is_exhausted(self) -> bool {
         tokio::time::Instant::now() >= self.deadline
+    }
+
+    pub(super) fn allows_fresh_retry(self) -> bool {
+        self.remaining() >= crate::constants::timeout::MIN_FRESH_RETRY_BUDGET
     }
 
     /// Sleep up to `delay`, clamped by the remaining lookup budget.
@@ -756,6 +760,7 @@ impl ClientSession {
         }
 
         release_backend_lease(state.backend_connection);
+        let sweep_deadline = state.lookup_budget.map(ArticleLookupBudget::deadline);
         let mut probes = FuturesUnordered::new();
         for (backend_id, provider) in candidates {
             let router = Arc::clone(router);
@@ -763,7 +768,10 @@ impl ClientSession {
             probes.push(async move {
                 let _guard = BackendSelector::guard_for_manual_backend(router, backend_id);
                 let conn = match provider
-                    .checkout_connection_guard_for_request(&stat_request)
+                    .checkout_connection_guard_for_request_with_wait_deadline(
+                        &stat_request,
+                        sweep_deadline,
+                    )
                     .await
                 {
                     Ok(conn) => conn.activate(),
@@ -773,16 +781,29 @@ impl ClientSession {
                     Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
                 };
                 let buffer = self.buffer_pool.acquire();
-                let exchange = match backend::execute_request_exchange(
+                let status_deadline =
+                    crate::session::multiline_framing::StatusLineDeadline::from_now_within(
+                        sweep_deadline,
+                    );
+                let exchange = match backend::execute_request_exchange_with_deadline(
                     conn,
                     &stat_request,
                     buffer,
                     &self.buffer_pool,
                     backend_id,
+                    status_deadline,
                 )
                 .await
                 {
                     Ok(exchange) => exchange,
+                    Err(err)
+                        if err
+                            .downcast_ref::<crate::session::multiline_framing::StatusLineTimeout>()
+                            .is_some()
+                            || sweep_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) =>
+                    {
+                        return RetryStatProbeOutcome::Inconclusive;
+                    }
                     Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
                 };
 
@@ -999,8 +1020,9 @@ impl ClientSession {
         state: &mut ArticleAttemptState<'_>,
     ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
         let backend_id = backend.backend_id();
-        let wait_deadline = state.lookup_budget.map(ArticleLookupBudget::deadline);
-        let retry_result = retry_once!(
+        let lookup_budget = state.lookup_budget;
+        let wait_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
+        let retry_result = retry_once_if!(
             self.execute_tls_backend_attempt(
                 provider,
                 backend,
@@ -1010,6 +1032,7 @@ impl ClientSession {
                 wait_deadline,
             )
             .await,
+            lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
             client = self.client_addr,
             backend = backend_id.as_index()
         );
@@ -1052,7 +1075,12 @@ impl ClientSession {
             || conn.is_borrowed_stateful()
         {
             let attempt = self
-                .execute_and_read_response(conn, backend, request)
+                .execute_and_read_response_with_deadline(
+                    conn,
+                    backend,
+                    request,
+                    StatusLineDeadline::from_now_within(wait_deadline),
+                )
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
             return Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
@@ -1079,7 +1107,7 @@ impl ClientSession {
             pool: &self.buffer_pool,
             backend_id,
             sample_timing,
-            status_deadline: StatusLineDeadline::default_backend_read(),
+            status_deadline: StatusLineDeadline::from_now_within(wait_deadline),
         })
         .await
         {
@@ -1181,9 +1209,10 @@ impl ClientSession {
         state: &mut ArticleAttemptState<'_>,
     ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
         let backend_id = backend.backend_id();
-        let wait_deadline = state.lookup_budget.map(ArticleLookupBudget::deadline);
+        let lookup_budget = state.lookup_budget;
+        let wait_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
         let client_tcp = client_writer.as_tcp_stream();
-        let retry_result = retry_once!(
+        let retry_result = retry_once_if!(
             self.execute_spliced_backend_attempt(
                 provider,
                 backend,
@@ -1193,6 +1222,7 @@ impl ClientSession {
                 wait_deadline,
             )
             .await,
+            lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
             client = self.client_addr,
             backend = backend_id.as_index()
         );
@@ -1232,7 +1262,12 @@ impl ClientSession {
         };
         let Some(pipe) = splice_pipe else {
             let attempt = self
-                .execute_and_read_response(conn, backend, request)
+                .execute_and_read_response_with_deadline(
+                    conn,
+                    backend,
+                    request,
+                    StatusLineDeadline::from_now_within(wait_deadline),
+                )
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
             return Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
@@ -1262,7 +1297,7 @@ impl ClientSession {
             backend_id,
             cursor,
             sample_timing,
-            status_deadline: StatusLineDeadline::default_backend_read(),
+            status_deadline: StatusLineDeadline::from_now_within(wait_deadline),
         })
         .await
         {
@@ -1479,8 +1514,9 @@ impl ClientSession {
             request_wire_len,
             "Preparing direct backend attempt"
         );
-        let wait_deadline = state.lookup_budget.map(ArticleLookupBudget::deadline);
-        let outcome = match retry_once!(
+        let lookup_budget = state.lookup_budget;
+        let wait_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
+        let outcome = match retry_once_if!(
             self.execute_backend_attempt(
                 provider,
                 backend,
@@ -1490,6 +1526,7 @@ impl ClientSession {
                 wait_deadline,
             )
             .await,
+            lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
             client = self.client_addr,
             backend = backend_id.as_index()
         ) {
@@ -2260,7 +2297,14 @@ impl ClientSession {
             );
 
             let probe = self
-                .execute_and_read_response(guard, backend, &stat_request)
+                .execute_and_read_response_with_deadline(
+                    guard,
+                    backend,
+                    &stat_request,
+                    crate::session::multiline_framing::StatusLineDeadline::from_now_within(
+                        wait_deadline,
+                    ),
+                )
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
             let probe_status = probe.exchange.status_code();
@@ -2294,26 +2338,42 @@ impl ClientSession {
                 return Ok(BackendAttemptOutcome::StatProbeMissing(missing));
             }
             let attempt = self
-                .execute_and_read_response(guard, backend, request)
+                .execute_and_read_response_with_deadline(
+                    guard,
+                    backend,
+                    request,
+                    crate::session::multiline_framing::StatusLineDeadline::from_now_within(
+                        wait_deadline,
+                    ),
+                )
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
             return Ok(BackendAttemptOutcome::Prepared(Box::new(attempt)));
         }
 
         let attempt = self
-            .execute_and_read_response(guard, backend, request)
+            .execute_and_read_response_with_deadline(
+                guard,
+                backend,
+                request,
+                crate::session::multiline_framing::StatusLineDeadline::from_now_within(
+                    wait_deadline,
+                ),
+            )
             .await
             .map_err(|BackendReadAttemptError::Backend(e)| e)?;
         Ok(BackendAttemptOutcome::Prepared(Box::new(attempt)))
     }
 
     /// Execute a command and classify its response while retaining the guard
-    /// that supplied the bytes in the same owner.
-    async fn execute_and_read_response(
+    /// that supplied the bytes in the same owner, bounding the status-line read
+    /// by `status_deadline`.
+    async fn execute_and_read_response_with_deadline(
         &self,
         conn: crate::pool::ConnectionGuard,
         backend: &ArticleBackend,
         request: &RequestContext,
+        status_deadline: crate::session::multiline_framing::StatusLineDeadline,
     ) -> Result<PreparedBackendAttempt<'_>, BackendReadAttemptError> {
         let backend_id = backend.backend_id();
         let service_start = std::time::Instant::now();
@@ -2322,23 +2382,26 @@ impl ClientSession {
 
         let buffer = self.buffer_pool.acquire();
         let result = if should_sample_backend_timing() {
-            let (exchange, ttfb, send, recv) = backend::execute_request_exchange_timed(
-                conn,
-                request,
-                buffer,
-                &self.buffer_pool,
-                backend_id,
-            )
-            .await
-            .map_err(BackendReadAttemptError::Backend)?;
+            let (exchange, ttfb, send, recv) =
+                backend::execute_request_exchange_timed_with_deadline(
+                    conn,
+                    request,
+                    buffer,
+                    &self.buffer_pool,
+                    backend_id,
+                    status_deadline,
+                )
+                .await
+                .map_err(BackendReadAttemptError::Backend)?;
             (exchange, Some((ttfb, send, recv)))
         } else {
-            let exchange = backend::execute_request_exchange(
+            let exchange = backend::execute_request_exchange_with_deadline(
                 conn,
                 request,
                 buffer,
                 &self.buffer_pool,
                 backend_id,
+                status_deadline,
             )
             .await
             .map_err(BackendReadAttemptError::Backend)?;
