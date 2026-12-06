@@ -5315,4 +5315,75 @@ mod tests {
         assert_eq!(stats.errors_5xx.get(), 1, "500 counted");
         assert_eq!(stats.errors.get(), 3, "430 + 411 + 500 total errors");
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_stateful_status_budget_tracks_per_reply_wait_and_resets_on_progress(
+            ops in proptest::collection::vec(
+                (0u8..4u8, proptest::option::of(0u64..=4u64), 0u64..=20_000u64),
+                1..=40,
+            ),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("paused runtime");
+
+            rt.block_on(async move {
+                let full = crate::constants::timeout::BACKEND_READ;
+                let mut budget = super::StatefulStatusBudget::default();
+                let mut model: Option<(u64, std::time::Duration)> = None;
+
+                for (op, reply_id, wait_ms) in ops {
+                    match op {
+                        // Query deadline for current front reply ID.
+                        0 => {
+                            let now = tokio::time::Instant::now();
+                            let got = budget.deadline_for(reply_id);
+                            match reply_id {
+                                None => assert!(got.is_none()),
+                                Some(id) => {
+                                    let expected_rem = match model {
+                                        Some((active_id, rem)) if active_id == id => rem,
+                                        _ => {
+                                            model = Some((id, full));
+                                            full
+                                        }
+                                    };
+                                    assert_eq!(got, Some((id, now + expected_rem)));
+                                }
+                            }
+                        }
+                        // Record elapsed status wait for a reply ID.
+                        1 => {
+                            if let Some(id) = reply_id {
+                                let elapsed = std::time::Duration::from_millis(wait_ms);
+                                budget.record_wait_elapsed(id, elapsed);
+                                if let Some((active_id, rem)) = &mut model
+                                    && *active_id == id
+                                {
+                                    *rem = rem.saturating_sub(elapsed);
+                                }
+                            }
+                        }
+                        // Sync after backend read progress.
+                        2 => {
+                            budget.sync_after_progress(reply_id);
+                            match (model, reply_id) {
+                                (Some((active_id, _)), Some(curr)) if active_id == curr => {}
+                                _ => model = None,
+                            }
+                        }
+                        // Advance Tokio clock without affecting stored remaining duration.
+                        _ => {
+                            tokio::time::advance(std::time::Duration::from_millis(wait_ms)).await;
+                        }
+                    }
+                }
+            });
+        }
+    }
 }

@@ -14688,6 +14688,103 @@ mod tests {
                 proptest::prop_assert_eq!(order.take_reply_tally(), ResponseTally::default());
                 proptest::prop_assert!(!order.has_malformed_reply());
             }
+
+            #[test]
+            fn prop_status_line_deadline_clamps_to_outer_budget_and_never_extends(
+                outer_ms in 0u64..=120_000u64,
+                advance_before_resolve_ms in 0u64..=10_000u64,
+                advance_after_resolve_ms in 0u64..=10_000u64,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .expect("paused runtime");
+
+                rt.block_on(async move {
+                    let start = tokio::time::Instant::now();
+                    let outer = start + std::time::Duration::from_millis(outer_ms);
+                    let mut clamped = StatusLineDeadline::from_now_within(Some(outer));
+                    let expected_clamped =
+                        (start + crate::constants::timeout::BACKEND_READ).min(outer);
+                    assert_eq!(clamped.resolve(), expected_clamped);
+
+                    tokio::time::advance(std::time::Duration::from_millis(
+                        advance_before_resolve_ms,
+                    ))
+                    .await;
+                    assert_eq!(
+                        clamped.resolve(),
+                        expected_clamped,
+                        "clamped deadline must never extend after advancing time"
+                    );
+
+                    let mut lazy = StatusLineDeadline::default_backend_read();
+                    let lazy_anchor = tokio::time::Instant::now();
+                    let expected_lazy = lazy_anchor + crate::constants::timeout::BACKEND_READ;
+                    assert_eq!(lazy.resolve(), expected_lazy);
+
+                    tokio::time::advance(std::time::Duration::from_millis(
+                        advance_after_resolve_ms,
+                    ))
+                    .await;
+                    assert_eq!(
+                        lazy.resolve(),
+                        expected_lazy,
+                        "lazily armed deadline must stay pinned after first resolve"
+                    );
+                });
+            }
+
+            #[test]
+            fn prop_body_read_progress_window_resets_on_threshold_and_rejects_trickle(
+                steps in proptest::collection::vec(
+                    (0u64..=20_000u64, 0usize..=131_072usize, proptest::prelude::any::<bool>()),
+                    1..=25,
+                ),
+            ) {
+                let window = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW;
+                let min_bytes = crate::constants::timeout::BACKEND_BODY_MIN_PROGRESS_BYTES;
+                let backend_id = crate::types::BackendId::from_index(0);
+
+                let mut progress = BodyReadProgress::default();
+                let mut model_wait = std::time::Duration::ZERO;
+                let mut model_bytes = 0u64;
+                let mut total_bytes = 0u64;
+
+                for (wait_ms, read_bytes, completed) in steps {
+                    let delta = std::time::Duration::from_millis(wait_ms);
+                    progress.active_read_wait_in_window += delta;
+                    model_wait += delta;
+                    total_bytes += read_bytes as u64;
+                    model_bytes += read_bytes as u64;
+
+                    let res = progress.record_chunk_progress(
+                        read_bytes,
+                        completed,
+                        backend_id,
+                        total_bytes,
+                    );
+
+                    if model_bytes >= min_bytes {
+                        proptest::prop_assert!(res.is_ok());
+                        model_wait = std::time::Duration::ZERO;
+                        model_bytes = 0;
+                        proptest::prop_assert_eq!(progress.bytes_in_window, 0);
+                        proptest::prop_assert_eq!(
+                            progress.active_read_wait_in_window,
+                            std::time::Duration::ZERO
+                        );
+                    } else if !completed && model_wait >= window {
+                        proptest::prop_assert!(res.is_err());
+                        break;
+                    } else {
+                        proptest::prop_assert!(res.is_ok());
+                        proptest::prop_assert_eq!(progress.bytes_in_window, model_bytes);
+                        proptest::prop_assert_eq!(progress.active_read_wait_in_window, model_wait);
+                    }
+                }
+            }
         }
     }
 }

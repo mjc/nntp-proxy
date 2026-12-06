@@ -6990,5 +6990,49 @@ mod tests {
             );
             assert_eq!(snap_miss.backend_stats[1].errors_4xx.get(), 1);
         }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_article_lookup_budget_caps_sleeps_and_gates_fresh_retries(
+                total_ms in 0u64..=60_000u64,
+                delays_ms in proptest::collection::vec(0u64..=15_000u64, 1..=20),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .expect("paused runtime");
+
+                rt.block_on(async move {
+                    let start = tokio::time::Instant::now();
+                    let total = std::time::Duration::from_millis(total_ms);
+                    let budget = super::super::ArticleLookupBudget::from_duration(total);
+                    assert_eq!(budget.deadline(), start + total);
+
+                    for delay_ms in delays_ms {
+                        let before_rem = budget.remaining();
+                        assert_eq!(
+                            budget.allows_fresh_retry(),
+                            before_rem >= crate::constants::timeout::MIN_FRESH_RETRY_BUDGET
+                        );
+                        let still_alive = budget
+                            .sleep_capped(std::time::Duration::from_millis(delay_ms))
+                            .await;
+                        let elapsed = start.elapsed();
+                        assert!(
+                            elapsed <= total,
+                            "sleep_capped exceeded budget: elapsed={elapsed:?} total={total:?}"
+                        );
+                        assert_eq!(still_alive, !budget.is_exhausted());
+                        if !still_alive {
+                            assert_eq!(budget.remaining(), std::time::Duration::ZERO);
+                            assert!(!budget.allows_fresh_retry());
+                        }
+                    }
+                });
+            }
+        }
     }
 }
