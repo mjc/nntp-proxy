@@ -906,4 +906,148 @@ mod tests {
         assert_eq!(trailing.kind(), RequestKind::Group);
         assert_eq!(trailing.args(), b"alt.test");
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_read_command_batch_preserves_order_wire_bytes_and_tail_classification(
+            cmds in proptest::collection::vec(0u8..9u8, 1..=24),
+            chunk_sizes in proptest::collection::vec(1usize..=64usize, 1..=16),
+        ) {
+            #[derive(Debug, Clone, PartialEq, Eq)]
+            enum ExpectedItem {
+                Valid(RequestKind, usize),
+                Invalid,
+                Oversized,
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let session = test_session();
+                let mut wire = Vec::new();
+                let mut expected = Vec::with_capacity(cmds.len());
+
+                for (idx, tag) in cmds.into_iter().enumerate() {
+                    match tag {
+                        0 => {
+                            let line = format!("ARTICLE <a{idx}@example>\r\n");
+                            expected.push(ExpectedItem::Valid(RequestKind::Article, line.len()));
+                            wire.extend_from_slice(line.as_bytes());
+                        }
+                        1 => {
+                            let line = format!("BODY <b{idx}@example>\r\n");
+                            expected.push(ExpectedItem::Valid(RequestKind::Body, line.len()));
+                            wire.extend_from_slice(line.as_bytes());
+                        }
+                        2 => {
+                            let line = format!("HEAD <h{idx}@example>\r\n");
+                            expected.push(ExpectedItem::Valid(RequestKind::Head, line.len()));
+                            wire.extend_from_slice(line.as_bytes());
+                        }
+                        3 => {
+                            let line = format!("STAT <s{idx}@example>\r\n");
+                            expected.push(ExpectedItem::Valid(RequestKind::Stat, line.len()));
+                            wire.extend_from_slice(line.as_bytes());
+                        }
+                        4 => {
+                            let line = format!("GROUP alt.test.{idx}\r\n");
+                            expected.push(ExpectedItem::Valid(RequestKind::Group, line.len()));
+                            wire.extend_from_slice(line.as_bytes());
+                        }
+                        5 => {
+                            let line = b"DATE\r\n";
+                            expected.push(ExpectedItem::Valid(RequestKind::Date, line.len()));
+                            wire.extend_from_slice(line);
+                        }
+                        6 => {
+                            let line = b"CAPABILITIES\r\n";
+                            expected.push(ExpectedItem::Valid(RequestKind::Capabilities, line.len()));
+                            wire.extend_from_slice(line);
+                        }
+                        7 => {
+                            let line = b"\r\n";
+                            expected.push(ExpectedItem::Invalid);
+                            wire.extend_from_slice(line);
+                        }
+                        _ => {
+                            let mut line = b"XOVER ".to_vec();
+                            line.extend(std::iter::repeat_n(b'z', 520));
+                            line.extend_from_slice(b"\r\n");
+                            expected.push(ExpectedItem::Oversized);
+                            wire.extend_from_slice(&line);
+                        }
+                    }
+                }
+
+                let (mut client, server) = tokio::io::duplex(4096);
+                let writer_task = tokio::spawn(async move {
+                    let mut pos = 0usize;
+                    let mut cidx = 0usize;
+                    while pos < wire.len() {
+                        let step = chunk_sizes[cidx % chunk_sizes.len()];
+                        cidx += 1;
+                        let end = (pos + step).min(wire.len());
+                        client.write_all(&wire[pos..end]).await.unwrap();
+                        pos = end;
+                    }
+                    drop(client);
+                });
+
+                let mut reader = BufReader::new(server);
+                let mut command_buf = command_line_buf();
+                let mut batch = RequestBatch::new();
+                let mut observed = Vec::new();
+
+                loop {
+                    session
+                        .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+                        .await
+                        .unwrap();
+
+                    if batch.is_empty()
+                        && batch.trailing_context().is_none()
+                        && !batch.is_first_invalid()
+                        && !batch.is_first_oversized()
+                        && !batch.is_trailing_invalid()
+                        && !batch.is_trailing_oversized()
+                    {
+                        break;
+                    }
+
+                    if batch.is_first_invalid() {
+                        observed.push(ExpectedItem::Invalid);
+                    } else if batch.is_first_oversized() {
+                        observed.push(ExpectedItem::Oversized);
+                    } else {
+                        for idx in 0..batch.len() {
+                            let req = batch.context(idx).request();
+                            observed.push(ExpectedItem::Valid(
+                                req.kind(),
+                                req.request_wire_len().get(),
+                            ));
+                        }
+                        if let Some(trailing) = batch.trailing_context() {
+                            observed.push(ExpectedItem::Valid(
+                                trailing.kind(),
+                                trailing.request_wire_len().get(),
+                            ));
+                        } else if batch.is_trailing_invalid() {
+                            observed.push(ExpectedItem::Invalid);
+                        } else if batch.is_trailing_oversized() {
+                            assert!(batch.trailing_wire_len() > 512);
+                            observed.push(ExpectedItem::Oversized);
+                        }
+                    }
+                }
+
+                writer_task.await.unwrap();
+                assert_eq!(observed, expected);
+            });
+        }
+    }
 }

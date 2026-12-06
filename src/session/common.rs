@@ -456,6 +456,76 @@ mod tests {
             assert!(output.contains("authenticated=false"), "{output}");
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_on_authentication_success_redacts_arbitrary_usernames_in_logs(
+            username in "clientuser-[a-zA-Z0-9_@.-]{6,24}",
+            mode_idx in 0u8..3u8,
+            compact in proptest::prelude::any::<bool>(),
+        ) {
+            let mode = match mode_idx {
+                0 => crate::config::RoutingMode::PerCommand,
+                1 => crate::config::RoutingMode::Stateful,
+                _ => crate::config::RoutingMode::Hybrid,
+            };
+            let client_id = crate::types::ClientId::new();
+            let client_addr = "192.0.2.99:41000";
+            let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured_user = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let captured_clone = std::sync::Arc::clone(&captured_user);
+            let username_for_call = username.clone();
+
+            let run = move || {
+                on_authentication_success(
+                    client_id,
+                    client_addr,
+                    Some(username_for_call),
+                    mode,
+                    None,
+                    move |u| {
+                        *captured_clone
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(u);
+                        crate::session::AuthenticationTransition::NewlyAuthenticated
+                    },
+                );
+            };
+
+            if compact {
+                let subscriber = tracing_subscriber::fmt()
+                    .compact()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(TestLogBuffer(std::sync::Arc::clone(&logs)))
+                    .finish();
+                tracing::subscriber::with_default(subscriber, run);
+            } else {
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(TestLogBuffer(std::sync::Arc::clone(&logs)))
+                    .finish();
+                tracing::subscriber::with_default(subscriber, run);
+            }
+
+            let recorded = captured_user
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            proptest::prop_assert_eq!(recorded.as_deref(), Some(username.as_str()));
+            let output = String::from_utf8(
+                logs.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            )
+            .expect("valid UTF-8 logs");
+            proptest::prop_assert!(!output.contains(&username));
+            proptest::prop_assert!(output.contains("authenticated=true"));
+        }
+    }
 }
 
 // ============================================================================

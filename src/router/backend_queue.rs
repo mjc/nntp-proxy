@@ -622,4 +622,166 @@ mod tests {
             Ok(PipelineRequestOutcome::BackendRetryable { .. })
         ));
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_backend_queue_preserves_fifo_depth_bounds_and_worker_fairness(
+            max_workers in 1usize..=4usize,
+            max_pipeline_depth in 1usize..=4usize,
+            max_queue_depth in 1usize..=10usize,
+            ops in proptest::collection::vec((0u8..7u8, 0usize..8usize), 1..=50),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let queue = BackendQueue::new(max_workers, max_pipeline_depth, max_queue_depth);
+                let addr = ClientAddress::new("127.0.0.1:50099".parse().unwrap());
+                let mut next_id = 1usize;
+                let mut expected_fifo: std::collections::VecDeque<usize> =
+                    std::collections::VecDeque::new();
+                let mut receivers: Vec<oneshot::Receiver<PipelineRequestOutcome>> = Vec::new();
+                let mut busy_guards: Vec<BusyWorkerGuard<'_>> = Vec::new();
+                let mut inflight_guards: Vec<(InFlightCounterGuard<'_>, usize)> = Vec::new();
+
+                for (op, arg) in ops {
+                    match op {
+                        // Enqueue a request and verify capacity enforcement.
+                        0 => {
+                            let id = next_id;
+                            next_id += 1;
+                            let (tx, rx) = oneshot::channel();
+                            let req = QueuedPipelineRequest::new(
+                                dummy_request(id),
+                                dummy_writer().await,
+                                addr,
+                                tx,
+                            );
+                            let was_full = expected_fifo.len() >= max_queue_depth;
+                            match queue.try_enqueue(req) {
+                                EnqueueOutcome::Enqueued { .. } => {
+                                    assert!(!was_full, "enqueue must reject when queue is full");
+                                    expected_fifo.push_back(id);
+                                    receivers.push(rx);
+                                }
+                                EnqueueOutcome::Rejected(returned) => {
+                                    assert!(was_full, "enqueue rejected while queue had capacity");
+                                    assert_eq!(
+                                        returned.request.message_id(),
+                                        Some(format!("<article-{id}@example.com>").as_str())
+                                    );
+                                }
+                            }
+                        }
+                        // Mark a worker busy (up to max_workers).
+                        1 => {
+                            if busy_guards.len() < max_workers {
+                                busy_guards.push(queue.enter_busy());
+                                let mut guard = InFlightCounterGuard::new(&queue);
+                                guard.add(1);
+                                inflight_guards.push((guard, 1));
+                            }
+                        }
+                        // Release a busy worker and its in-flight counter.
+                        2 => {
+                            if !busy_guards.is_empty() {
+                                let idx = arg % busy_guards.len();
+                                drop(busy_guards.remove(idx));
+                                drop(inflight_guards.remove(idx));
+                            }
+                        }
+                        // Attempt busy-worker pipeline pop at an existing worker's current depth.
+                        3 => {
+                            if !inflight_guards.is_empty() {
+                                let idx = arg % inflight_guards.len();
+                                let cur_depth = inflight_guards[idx].1;
+                                let total_in_flight: usize =
+                                    inflight_guards.iter().map(|(_, d)| *d).sum();
+                                let level_ok = cur_depth <= 1
+                                    || total_in_flight >= max_workers.saturating_mul(cur_depth);
+                                let should_allow = busy_guards.len() >= max_workers
+                                    && !expected_fifo.is_empty()
+                                    && level_ok;
+                                assert_eq!(queue.can_busy_worker_pipeline(cur_depth), should_allow);
+                                if cur_depth < max_pipeline_depth {
+                                    let popped = queue.try_pop_for_busy_worker(cur_depth);
+                                    if should_allow {
+                                        let expected_id = expected_fifo.pop_front().unwrap();
+                                        let req = popped
+                                            .expect("eligible busy worker must pop FIFO item");
+                                        assert_eq!(
+                                            req.request.message_id(),
+                                            Some(
+                                                format!("<article-{expected_id}@example.com>")
+                                                    .as_str()
+                                            )
+                                        );
+                                        inflight_guards[idx].0.add(1);
+                                        inflight_guards[idx].1 += 1;
+                                    } else {
+                                        assert!(popped.is_none());
+                                    }
+                                }
+                            }
+                        }
+                        // Complete one in-flight item on a busy worker.
+                        4 => {
+                            if !inflight_guards.is_empty() {
+                                let idx = arg % inflight_guards.len();
+                                if inflight_guards[idx].1 > 1 {
+                                    inflight_guards[idx].0.resolve(1);
+                                    inflight_guards[idx].1 -= 1;
+                                }
+                            }
+                        }
+                        // Pop via idle worker when queue is non-empty.
+                        5 | 6 => {
+                            if !expected_fifo.is_empty() {
+                                let expected_id = expected_fifo.pop_front().unwrap();
+                                let req = queue
+                                    .pop_for_idle_worker()
+                                    .await
+                                    .expect("non-empty queue must yield FIFO item");
+                                assert_eq!(
+                                    req.request.message_id(),
+                                    Some(format!("<article-{expected_id}@example.com>").as_str())
+                                );
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+
+                    assert_eq!(queue.depth(), expected_fifo.len());
+                    assert!(queue.depth() <= max_queue_depth);
+                    assert_eq!(queue.busy_workers.load(Ordering::Relaxed), busy_guards.len());
+                    let expected_in_flight: usize =
+                        inflight_guards.iter().map(|(_, d)| *d).sum();
+                    assert_eq!(queue.in_flight.load(Ordering::Relaxed), expected_in_flight);
+                }
+
+                // Drop all worker guards -> busy_workers and in_flight return to 0.
+                busy_guards.clear();
+                inflight_guards.clear();
+                assert_eq!(queue.busy_workers.load(Ordering::Relaxed), 0);
+                assert_eq!(queue.in_flight.load(Ordering::Relaxed), 0);
+
+                // Shutdown + drain clears every remaining queued request cleanly.
+                let remaining = expected_fifo.len();
+                queue.shutdown();
+                queue.drain_on_shutdown();
+                assert_eq!(queue.depth(), 0);
+                let mut retryable_count = 0usize;
+                for rx in receivers {
+                    if matches!(rx.await, Ok(PipelineRequestOutcome::BackendRetryable { .. })) {
+                        retryable_count += 1;
+                    }
+                }
+                assert_eq!(retryable_count, remaining);
+            });
+        }
+    }
 }

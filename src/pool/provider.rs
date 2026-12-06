@@ -4122,4 +4122,203 @@ mod tests {
         provider.shutdown();
         server.abort();
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20))]
+
+        #[test]
+        fn prop_fail_client_never_applies_cooldown_while_fail_backend_does(
+            ops in proptest::collection::vec(0u8..3u8, 1..=15),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            if w.write_all(b"200 Ready\r\n").await.is_err() {
+                                return;
+                            }
+                            let mut reader = tokio::io::BufReader::new(r);
+                            let mut line = String::new();
+                            while tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                                .await
+                                .unwrap_or(0)
+                                > 0
+                            {
+                                let upper = line.trim().to_ascii_uppercase();
+                                let reply: &[u8] = if upper == "COMPRESS DEFLATE" {
+                                    b"500 Unsupported\r\n"
+                                } else {
+                                    b"200 OK\r\n"
+                                };
+                                if w.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                                line.clear();
+                            }
+                        });
+                    }
+                });
+
+                let server_cfg = crate::config::Server::builder(
+                    addr.ip().to_string(),
+                    crate::types::Port::try_new(addr.port()).unwrap(),
+                )
+                .name("prop-cooldown-srv")
+                .max_connections(crate::types::MaxConnections::try_new(2).unwrap())
+                .replacement_cooldown(std::time::Duration::from_millis(15))
+                .build()
+                .unwrap();
+                let provider =
+                    DeadpoolConnectionProvider::from_server_config(&server_cfg, 65_536, 65_536)
+                        .unwrap();
+
+                for op in ops {
+                    match op {
+                        // Clean release -> immediate reuse, full pool capacity preserved.
+                        0 => {
+                            let guard = provider.checkout_connection_guard().await.unwrap();
+                            guard.release();
+                            assert_eq!(provider.status().max_size.get(), 2);
+                            let next = provider
+                                .try_checkout_connection_guard()
+                                .await
+                                .expect("clean release keeps slot immediately reusable");
+                            next.release();
+                        }
+                        // Client-side retirement -> NO replacement cooldown, max_size stays 2.
+                        1 => {
+                            let guard = provider
+                                .checkout_connection_guard()
+                                .await
+                                .unwrap()
+                                .activate();
+                            guard.fail_client();
+                            assert_eq!(
+                                provider.status().max_size.get(),
+                                2,
+                                "fail_client must never shrink pool max_size for cooldown"
+                            );
+                            let next = provider
+                                .try_checkout_connection_guard()
+                                .await
+                                .expect("fail_client must not impose replacement cooldown");
+                            next.release();
+                        }
+                        // Backend-side failure -> shrinks pool max_size under cooldown, then restores.
+                        _ => {
+                            let guard = provider
+                                .checkout_connection_guard()
+                                .await
+                                .unwrap()
+                                .activate();
+                            guard.fail_backend();
+                            assert_eq!(
+                                provider.status().max_size.get(),
+                                1,
+                                "fail_backend must immediately apply replacement cooldown shrink"
+                            );
+                            let deadline =
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                            while provider.status().max_size.get() < 2 {
+                                assert!(
+                                    tokio::time::Instant::now() < deadline,
+                                    "replacement cooldown failed to restore pool max_size"
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            let next = provider.checkout_connection_guard().await.unwrap();
+                            next.release();
+                        }
+                    }
+                }
+
+                provider.shutdown();
+                server.abort();
+            });
+        }
+
+        #[test]
+        fn prop_concurrent_compression_discovery_stays_consistent_across_checkouts(
+            concurrency in 2usize..=5usize,
+            accept_compress in proptest::prelude::any::<bool>(),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            if w.write_all(b"200 Ready\r\n").await.is_err() {
+                                return;
+                            }
+                            let mut reader = tokio::io::BufReader::new(r);
+                            let mut line = String::new();
+                            while tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                                .await
+                                .unwrap_or(0)
+                                > 0
+                            {
+                                let upper = line.trim().to_ascii_uppercase();
+                                if upper == "COMPRESS DEFLATE" {
+                                    if accept_compress {
+                                        let _ = w.write_all(b"206 Compression active\r\n").await;
+                                        // Hold compressed socket open until peer closes.
+                                        let mut sink = [0u8; 64];
+                                        while reader.read(&mut sink).await.unwrap_or(0) > 0 {}
+                                        return;
+                                    }
+                                    if w.write_all(b"500 Not supported\r\n").await.is_err() {
+                                        break;
+                                    }
+                                } else if w.write_all(b"200 OK\r\n").await.is_err() {
+                                    break;
+                                }
+                                line.clear();
+                            }
+                        });
+                    }
+                });
+
+                let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+                    .max_connections(concurrency)
+                    .build()
+                    .unwrap();
+
+                let mut handles = Vec::with_capacity(concurrency);
+                for _ in 0..concurrency {
+                    let p = provider.clone();
+                    handles.push(tokio::spawn(async move { p.get_pooled_connection().await }));
+                }
+                let mut conns = Vec::with_capacity(concurrency);
+                for handle in handles {
+                    let conn = handle.await.unwrap().expect("concurrent setup must succeed");
+                    assert_eq!(conn.is_compressed(), accept_compress);
+                    conns.push(conn);
+                }
+                drop(conns);
+
+                // Post-discovery checkout must preserve the exact discovered compression state.
+                let reused = provider.get_pooled_connection().await.unwrap();
+                assert_eq!(reused.is_compressed(), accept_compress);
+                drop(reused);
+
+                provider.shutdown();
+                server.abort();
+            });
+        }
+    }
 }

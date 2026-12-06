@@ -1753,4 +1753,194 @@ mod tests {
             provider.stateful_loans().assert_queue_invariants();
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn prop_stateful_loan_registry_preserves_queue_and_slot_invariants(
+            slot_count in 1usize..=4usize,
+            ops in proptest::collection::vec((0u8..7u8, 0usize..8usize), 1..=40),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let port = spawn_greeting_server().await;
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(slot_count)
+                    .build()
+                    .unwrap();
+                let registry = provider.stateful_loans();
+                let article_req = RequestContext::parse(b"ARTICLE <prop@example>\r\n").unwrap();
+
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum OwnerModel {
+                    Active,
+                    Parked,
+                    Borrowed { retired: bool },
+                    Closed,
+                }
+
+                let mut sessions: Vec<Option<StatefulConnectionSession>> = Vec::with_capacity(slot_count);
+                let mut models = vec![OwnerModel::Parked; slot_count];
+                for _ in 0..slot_count {
+                    sessions.push(Some(park_in_provider(&provider).await));
+                }
+                let mut parked_fifo: std::collections::VecDeque<usize> = (0..slot_count).collect();
+                let mut borrowed: Vec<(usize, super::IdleConnection)> = Vec::new();
+
+                let assert_model_matches = |models: &[OwnerModel],
+                                            parked_fifo: &std::collections::VecDeque<usize>| {
+                    let expected_queue = parked_fifo.len();
+                    let expected_live = models
+                        .iter()
+                        .filter(|m| !matches!(m, OwnerModel::Closed))
+                        .count();
+                    assert_eq!(registry.queue_len(), expected_queue);
+                    assert_eq!(registry.live_slot_count(), expected_live);
+                    registry.assert_queue_invariants();
+                };
+                assert_model_matches(&models, &parked_fifo);
+
+                for (op, target) in ops {
+                    match op {
+                        // Borrow the front parked slot when the pool is full, or verify
+                        // regular pool checkout is preferred whenever a pool slot is free.
+                        0 => {
+                            if provider.can_borrow_parked_stateful() {
+                                if let Some(owner_idx) = parked_fifo.pop_front() {
+                                    let guard = provider
+                                        .checkout_connection_guard_for_request(&article_req)
+                                        .await
+                                        .expect("parked slot must be borrowable when pool is full");
+                                    assert!(guard.is_borrowed_stateful());
+                                    models[owner_idx] = OwnerModel::Borrowed { retired: false };
+                                    borrowed.push((owner_idx, guard));
+                                }
+                            } else {
+                                let guard = provider
+                                    .checkout_connection_guard_for_request(&article_req)
+                                    .await
+                                    .expect("free pool slot must satisfy checkout directly");
+                                assert!(
+                                    !guard.is_borrowed_stateful(),
+                                    "must not borrow parked stateful slot while pool has capacity"
+                                );
+                                guard.release();
+                            }
+                        }
+                        // Return a borrowed guard cleanly -> owner slot returns to parked queue.
+                        1 => {
+                            if !borrowed.is_empty() {
+                                let idx = target % borrowed.len();
+                                let (owner_idx, guard) = borrowed.remove(idx);
+                                guard.release();
+                                match models[owner_idx] {
+                                    OwnerModel::Borrowed { retired: false } => {
+                                        models[owner_idx] = OwnerModel::Parked;
+                                        parked_fifo.push_back(owner_idx);
+                                    }
+                                    OwnerModel::Closed => {}
+                                    _ => unreachable!("invalid borrowed owner state"),
+                                }
+                            }
+                        }
+                        // Return a borrowed guard dirty (drop without release) -> retires owner slot.
+                        2 => {
+                            if !borrowed.is_empty() {
+                                let idx = target % borrowed.len();
+                                let (owner_idx, guard) = borrowed.remove(idx);
+                                drop(guard);
+                                match models[owner_idx] {
+                                    OwnerModel::Borrowed { .. } => {
+                                        models[owner_idx] = OwnerModel::Borrowed { retired: true };
+                                    }
+                                    OwnerModel::Closed => {}
+                                    _ => unreachable!("invalid borrowed owner state"),
+                                }
+                            }
+                        }
+                        // Owner reclaims a parked or retired slot.
+                        3 => {
+                            let owner_idx = target % slot_count;
+                            match models[owner_idx] {
+                                OwnerModel::Parked => {
+                                    parked_fifo.retain(|&i| i != owner_idx);
+                                    let session = sessions[owner_idx].as_mut().unwrap();
+                                    session.reclaim().await.expect("unretired parked slot must reclaim");
+                                    models[owner_idx] = OwnerModel::Active;
+                                }
+                                OwnerModel::Borrowed { retired: true } => {
+                                    let session = sessions[owner_idx].as_mut().unwrap();
+                                    assert_eq!(
+                                        session.reclaim().await.err(),
+                                        Some(ReclaimError::Retired)
+                                    );
+                                    sessions[owner_idx] = None;
+                                    models[owner_idx] = OwnerModel::Closed;
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Active owner parks again.
+                        4 => {
+                            let owner_idx = target % slot_count;
+                            if models[owner_idx] == OwnerModel::Active {
+                                sessions[owner_idx].as_mut().unwrap().park();
+                                models[owner_idx] = OwnerModel::Parked;
+                                parked_fifo.push_back(owner_idx);
+                            }
+                        }
+                        // Finish an unborrowed owner (client or backend retirement).
+                        5 | 6 => {
+                            let owner_idx = target % slot_count;
+                            match models[owner_idx] {
+                                OwnerModel::Active | OwnerModel::Parked => {
+                                    parked_fifo.retain(|&i| i != owner_idx);
+                                    let session = sessions[owner_idx].take().unwrap();
+                                    let disp = if op == 5 {
+                                        StatefulExitDisposition::RetireClient
+                                    } else {
+                                        StatefulExitDisposition::RetireBackend
+                                    };
+                                    session.finish(disp);
+                                    models[owner_idx] = OwnerModel::Closed;
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+
+                    let expected_registry_live = models
+                        .iter()
+                        .filter(|m| !matches!(m, OwnerModel::Closed))
+                        .count();
+                    assert_eq!(registry.queue_len(), parked_fifo.len());
+                    assert_eq!(registry.live_slot_count(), expected_registry_live);
+                    registry.assert_queue_invariants();
+                }
+
+                // Tear down all remaining borrows and sessions; registry must drain to zero.
+                for (owner_idx, guard) in borrowed.drain(..) {
+                    guard.release();
+                    if matches!(models[owner_idx], OwnerModel::Borrowed { retired: false }) {
+                        models[owner_idx] = OwnerModel::Parked;
+                    }
+                }
+                for (owner_idx, slot) in sessions.into_iter().enumerate() {
+                    if let Some(session) = slot {
+                        session.finish(StatefulExitDisposition::RetireClient);
+                        models[owner_idx] = OwnerModel::Closed;
+                    }
+                }
+                assert_eq!(registry.queue_len(), 0);
+                assert_eq!(registry.live_slot_count(), 0);
+                registry.assert_queue_invariants();
+            });
+        }
+    }
 }

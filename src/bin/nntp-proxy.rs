@@ -916,4 +916,60 @@ mod tests {
             "dashboard task should still be awaited after TUI task panics"
         );
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_prepare_proxy_launch_cli_overrides_config_otherwise_falls_back(
+            cli_mode in proptest::option::of(0u8..3u8),
+            cfg_mode in 0u8..3u8,
+            cli_host in proptest::option::of("[a-z0-9.-]{3,16}"),
+            cfg_host in "[a-z0-9.-]{3,16}",
+            cli_port in proptest::option::of(1024u16..=65000u16),
+            cfg_port in 1024u16..=65000u16,
+            server_count in 1usize..=4usize,
+        ) {
+            let to_mode = |m: u8| match m {
+                0 => nntp_proxy::RoutingMode::PerCommand,
+                1 => nntp_proxy::RoutingMode::Stateful,
+                _ => nntp_proxy::RoutingMode::Hybrid,
+            };
+
+            let mut config = Config::default();
+            config.routing.routing_mode = to_mode(cfg_mode);
+            config.proxy.host = cfg_host.clone();
+            config.proxy.port = Port::try_new(cfg_port).unwrap();
+            config.servers = (0..server_count)
+                .map(|i| {
+                    nntp_proxy::config::Server::builder(
+                        format!("s{i}.example.com"),
+                        Port::try_new(119 + i as u16).unwrap(),
+                    )
+                    .name(format!("srv-{i}"))
+                    .build()
+                    .unwrap()
+                })
+                .collect();
+
+            let args = Args {
+                common: CommonArgs {
+                    routing_mode: cli_mode.map(to_mode),
+                    host: cli_host.clone(),
+                    port: cli_port.map(|p| Port::try_new(p).unwrap()),
+                    ..test_common_args()
+                },
+            };
+
+            let launch = prepare_proxy_launch(&args, &config);
+
+            proptest::prop_assert_eq!(
+                launch.routing_mode,
+                cli_mode.map_or_else(|| to_mode(cfg_mode), to_mode)
+            );
+            proptest::prop_assert_eq!(launch.host, cli_host.unwrap_or(cfg_host));
+            proptest::prop_assert_eq!(launch.port.get(), cli_port.unwrap_or(cfg_port));
+            proptest::prop_assert_eq!(launch.server_names.len(), server_count);
+        }
+    }
 }

@@ -681,4 +681,383 @@ mod tests {
             .unwrap();
         backend.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn pinned_hybrid_session_classifies_stateful_article_430_4xx_and_5xx_metrics() {
+        let article_reply = b"220 1 <hybrid-art@example>\r\nSubject: h\r\n\r\nbody\r\n.\r\n";
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = backend_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (read, mut write) = tokio::io::split(stream);
+                    if write
+                        .write_all(b"200 test backend ready\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut reader = BufReader::new(read);
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let reply: &[u8] = match line.as_slice() {
+                                    b"MODE READER\r\n" => b"200 reader mode\r\n",
+                                    b"COMPRESS DEFLATE\r\n" => b"500 compression unavailable\r\n",
+                                    b"DATE\r\n" => b"111 20260520120000\r\n",
+                                    b"GROUP alt.test\r\n" => b"211 10 1 10 alt.test\r\n",
+                                    b"ARTICLE 1\r\n" => article_reply,
+                                    b"BODY <missing@example>\r\n" => b"430 no such article\r\n",
+                                    b"GROUP alt.missing\r\n" => b"411 no such newsgroup\r\n",
+                                    b"ARTICLE 999\r\n" => b"423 no such article number\r\n",
+                                    b"BODY <boom@example>\r\n" => b"502 service unavailable\r\n",
+                                    _ => b"500 unexpected\r\n",
+                                };
+                                if write.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                                let _ = write.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let router = test_router(backend_port, 2);
+        let mut session = test_hybrid_session(router);
+        let metrics_collector = session.metrics.clone();
+
+        let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let (client_res, accept_res) = tokio::join!(
+            tokio::net::TcpStream::connect(client_addr),
+            client_listener.accept()
+        );
+        let mut client_stream = client_res.unwrap();
+        let (proxy_stream, _) = accept_res.unwrap();
+
+        let proxy_task =
+            tokio::spawn(async move { session.handle_per_command_routing(proxy_stream).await });
+
+        let mut reader = crate::session::multiline_framing::TestResponseReader::new();
+        let commands = [
+            (&b"DATE\r\n"[..], crate::protocol::RequestKind::Date),
+            (
+                &b"GROUP alt.test\r\n"[..],
+                crate::protocol::RequestKind::Group,
+            ),
+            (&b"ARTICLE 1\r\n"[..], crate::protocol::RequestKind::Article),
+            (
+                &b"BODY <missing@example>\r\n"[..],
+                crate::protocol::RequestKind::Body,
+            ),
+            (
+                &b"GROUP alt.missing\r\n"[..],
+                crate::protocol::RequestKind::Group,
+            ),
+            (
+                &b"ARTICLE 999\r\n"[..],
+                crate::protocol::RequestKind::Article,
+            ),
+            (
+                &b"BODY <boom@example>\r\n"[..],
+                crate::protocol::RequestKind::Body,
+            ),
+            (&b"QUIT\r\n"[..], crate::protocol::RequestKind::Quit),
+        ];
+        for (cmd, kind) in commands {
+            client_stream.write_all(cmd).await.unwrap();
+            client_stream.flush().await.unwrap();
+            let _ = reader
+                .read_response(&mut client_stream, kind)
+                .await
+                .unwrap();
+        }
+        drop(client_stream);
+
+        let _transfer = proxy_task.await.unwrap().unwrap();
+        backend.abort();
+
+        let stats = &metrics_collector.snapshot(None).backend_stats[0];
+        assert_eq!(
+            stats.total_commands.get(),
+            7,
+            "DATE + 6 forwarded stateful commands"
+        );
+        assert_eq!(stats.article_count.get(), 1, "ARTICLE 1 counted");
+        assert_eq!(stats.article_bytes_total.get(), article_reply.len() as u64);
+        assert_eq!(stats.errors_4xx.get(), 2, "430 + 411 counted; 423 excluded");
+        assert_eq!(stats.errors_5xx.get(), 1, "502 counted");
+        assert_eq!(stats.errors.get(), 3, "430 + 411 + 502 total errors");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn prop_hybrid_handoff_preserves_over_xover_hdr_and_listgroup_wire_bytes(
+            cmds in proptest::collection::vec(
+                (
+                    0u8..4u8,
+                    proptest::collection::vec(
+                        prop_oneof![
+                            Just("1\tSubject\tuser@example.com\tDate\t<m1@e>\t\t120\t4"),
+                            Just("..2\t..DotSubject\tuser@example.com\tDate\t<m2@e>\t\t240\t8"),
+                            Just("3\t\t\t\t<m3@e>\t\t0\t0"),
+                            Just(".."),
+                        ],
+                        0..=5,
+                    ),
+                ),
+                1..=5,
+            ),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let mut scripted_requests: Vec<(Vec<u8>, crate::protocol::RequestKind, Vec<u8>)> =
+                    Vec::with_capacity(cmds.len());
+                for (idx, (op, rows)) in cmds.into_iter().enumerate() {
+                    let (cmd_bytes, kind, status_line): (Vec<u8>, crate::protocol::RequestKind, &[u8]) =
+                        match op {
+                            0 => (
+                                format!("OVER {}-{}\r\n", idx + 1, idx + 5).into_bytes(),
+                                crate::protocol::RequestKind::Over,
+                                b"224 Overview information follows\r\n",
+                            ),
+                            1 => (
+                                format!("XOVER {}-{}\r\n", idx + 1, idx + 5).into_bytes(),
+                                crate::protocol::RequestKind::Xover,
+                                b"224 Overview information follows\r\n",
+                            ),
+                            2 => (
+                                format!("HDR Subject {}-{}\r\n", idx + 1, idx + 5).into_bytes(),
+                                crate::protocol::RequestKind::Hdr,
+                                b"225 Headers follow\r\n",
+                            ),
+                            _ => (
+                                format!("LISTGROUP alt.test.{idx}\r\n").into_bytes(),
+                                crate::protocol::RequestKind::ListGroup,
+                                b"211 3 1 3 alt.test list follows\r\n",
+                            ),
+                        };
+                    let mut reply = Vec::from(status_line);
+                    for row in rows {
+                        reply.extend_from_slice(row.as_bytes());
+                        reply.extend_from_slice(b"\r\n");
+                    }
+                    reply.extend_from_slice(b".\r\n");
+                    scripted_requests.push((cmd_bytes, kind, reply));
+                }
+
+                let server_script: Arc<Vec<(Vec<u8>, Vec<u8>)>> = Arc::new(
+                    scripted_requests
+                        .iter()
+                        .map(|(cmd, _, reply)| (cmd.clone(), reply.clone()))
+                        .collect(),
+                );
+                let server_script_clone = Arc::clone(&server_script);
+
+                let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let backend_port = backend_listener.local_addr().unwrap().port();
+                let backend = tokio::spawn(async move {
+                    loop {
+                        let Ok((stream, _)) = backend_listener.accept().await else {
+                            break;
+                        };
+                        let script = Arc::clone(&server_script_clone);
+                        tokio::spawn(async move {
+                            let (read, mut write) = tokio::io::split(stream);
+                            if write
+                                .write_all(b"200 test backend ready\r\n")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let mut reader = BufReader::new(read);
+                            let mut line = Vec::new();
+                            loop {
+                                line.clear();
+                                match reader.read_until(b'\n', &mut line).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        let reply: &[u8] = match line.as_slice() {
+                                            b"MODE READER\r\n" => b"200 reader mode\r\n",
+                                            b"COMPRESS DEFLATE\r\n" => {
+                                                b"500 compression unavailable\r\n"
+                                            }
+                                            b"GROUP alt.test\r\n" => b"211 10 1 10 alt.test\r\n",
+                                            other => script
+                                                .iter()
+                                                .find(|(cmd, _)| cmd.as_slice() == other)
+                                                .map_or(&b"500 unexpected\r\n"[..], |(_, rep)| {
+                                                    rep.as_slice()
+                                                }),
+                                        };
+                                        if write.write_all(reply).await.is_err() {
+                                            break;
+                                        }
+                                        let _ = write.flush().await;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let router = test_router(backend_port, 2);
+                let mut session = test_hybrid_session(router);
+                let metrics_collector = session.metrics.clone();
+
+                let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client_addr = client_listener.local_addr().unwrap();
+                let (client_res, accept_res) = tokio::join!(
+                    tokio::net::TcpStream::connect(client_addr),
+                    client_listener.accept()
+                );
+                let mut client_stream = client_res.unwrap();
+                let (proxy_stream, _) = accept_res.unwrap();
+
+                let proxy_task = tokio::spawn(async move {
+                    session.handle_per_command_routing(proxy_stream).await
+                });
+
+                let mut reader = crate::session::multiline_framing::TestResponseReader::new();
+                let group_cmd = b"GROUP alt.test\r\n";
+                let group_expected = b"211 10 1 10 alt.test\r\n";
+                client_stream.write_all(group_cmd).await.unwrap();
+                client_stream.flush().await.unwrap();
+                let group_got = reader
+                    .read_response(&mut client_stream, crate::protocol::RequestKind::Group)
+                    .await
+                    .unwrap();
+                assert_eq!(group_got.as_bytes(), group_expected);
+
+                let mut expected_c2b = group_cmd.len() as u64;
+                let mut expected_b2c = group_expected.len() as u64;
+                for (cmd, kind, expected_reply) in &scripted_requests {
+                    client_stream.write_all(cmd).await.unwrap();
+                    client_stream.flush().await.unwrap();
+                    let got = reader
+                        .read_response(&mut client_stream, *kind)
+                        .await
+                        .unwrap();
+                    assert_eq!(got.as_bytes(), expected_reply.as_slice());
+                    expected_c2b += cmd.len() as u64;
+                    expected_b2c += expected_reply.len() as u64;
+                }
+
+                client_stream.write_all(b"QUIT\r\n").await.unwrap();
+                client_stream.flush().await.unwrap();
+                let _ = reader
+                    .read_response(&mut client_stream, crate::protocol::RequestKind::Quit)
+                    .await
+                    .unwrap();
+                drop(client_stream);
+
+                let transfer = proxy_task.await.unwrap().unwrap();
+                backend.abort();
+
+                assert_eq!(transfer.client_to_backend.as_u64(), expected_c2b);
+                assert_eq!(transfer.backend_to_client.as_u64(), expected_b2c);
+                let stats = &metrics_collector.snapshot(None).backend_stats[0];
+                assert_eq!(
+                    stats.total_commands.get(),
+                    1 + scripted_requests.len() as u64
+                );
+                assert_eq!(
+                    stats.article_count.get(),
+                    0,
+                    "GROUP/OVER/XOVER/HDR/LISTGROUP must never be counted as articles"
+                );
+                assert_eq!(stats.article_bytes_total.get(), 0);
+                assert_eq!(stats.errors.get(), 0);
+            });
+        }
+
+        #[test]
+        fn prop_failed_hybrid_handoff_preserves_per_command_mode_and_accounting(
+            cmd_idx in 0usize..5usize,
+            pre_c2b in 0u64..100_000u64,
+            pre_b2c in 0u64..100_000u64,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                // Allocate an unused local port so backend connection acquisition fails cleanly.
+                let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let closed_port = closed_listener.local_addr().unwrap().port();
+                drop(closed_listener);
+
+                let trigger_cmd: &[u8] = match cmd_idx {
+                    0 => b"GROUP alt.test\r\n",
+                    1 => b"LISTGROUP alt.test\r\n",
+                    2 => b"OVER 1-10\r\n",
+                    3 => b"XOVER 1-10\r\n",
+                    _ => b"HDR Subject 1-10\r\n",
+                };
+                let parsed = RequestContext::parse(trigger_cmd).expect("valid stateful request");
+                let handoff = CommandHandler::prepare_stateful_handoff(
+                    parsed,
+                    AuthenticationAccess::Unrestricted,
+                    RoutingMode::Hybrid,
+                )
+                .expect("stateful command must prepare hybrid handoff");
+
+                let router = test_router(closed_port, 1);
+                let mut session = test_hybrid_session(Arc::clone(&router));
+                let metrics_collector = session.metrics.clone();
+
+                let (_client, proxy_client) = tokio::io::duplex(1024);
+                let (proxy_read, proxy_write) = tokio::io::split(proxy_client);
+                let res = session
+                    .switch_to_stateful_mode(
+                        BufReader::new(proxy_read),
+                        proxy_write,
+                        handoff,
+                        pre_c2b,
+                        pre_b2c,
+                    )
+                    .await;
+
+                assert!(
+                    res.is_err(),
+                    "unreachable backend must fail hybrid handoff"
+                );
+                assert_eq!(
+                    session.mode_state.mode(),
+                    SessionMode::PerCommand,
+                    "failed hybrid handoff must not transition session mode to Stateful"
+                );
+                assert_eq!(session.mode_state.routing_mode(), RoutingMode::Hybrid);
+
+                let snap = metrics_collector.snapshot(None);
+                assert_eq!(
+                    snap.stateful_sessions,
+                    crate::metrics::StatefulSessions::ZERO,
+                    "failed handoff must not leak active stateful session count"
+                );
+                assert_eq!(
+                    snap.backend_stats[0].total_commands.get(),
+                    0,
+                    "failed handoff must not charge a command to the backend"
+                );
+            });
+        }
+    }
 }

@@ -2931,6 +2931,98 @@ mod tests {
         let cap_second = pool.acquire_capture();
         assert_eq!(cap_second.allocation_ptr(), cap_ptr_a);
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_buffer_pool_preserves_capacity_lifo_and_retained_bytes(
+            pool_size in 1usize..=6usize,
+            page_mult in 1usize..=4usize,
+            ops in proptest::collection::vec(
+                (0u8..6u8, 0usize..16usize, proptest::collection::vec(proptest::prelude::any::<u8>(), 0..=256)),
+                1..=48,
+            ),
+        ) {
+            let buf_bytes = page_mult * 4096;
+            let pool = BufferPool::new(BufferSize::try_new(buf_bytes).unwrap(), pool_size)
+                .with_capture_pool(buf_bytes, pool_size);
+            let mut live_regular: Vec<PooledBuffer> = Vec::new();
+            let mut live_capture: Vec<PooledBuffer> = Vec::new();
+
+            for (op, idx_seed, payload) in ops {
+                match op {
+                    // Acquire regular buffer (pooled or fallback when exhausted).
+                    0 => {
+                        let buf = pool.acquire();
+                        proptest::prop_assert_eq!(buf.initialized(), 0);
+                        proptest::prop_assert_eq!(buf.capacity() % 4096, 0);
+                        proptest::prop_assert!(buf.capacity() >= buf_bytes);
+                        live_regular.push(buf);
+                    }
+                    // Acquire capture buffer (pooled or fallback when exhausted).
+                    1 => {
+                        let buf = pool.acquire_capture();
+                        proptest::prop_assert_eq!(buf.initialized(), 0);
+                        proptest::prop_assert!(buf.capacity() >= buf_bytes);
+                        live_capture.push(buf);
+                    }
+                    // Write payload into a live regular buffer and verify byte fidelity.
+                    2 => {
+                        if !live_regular.is_empty() {
+                            let idx = idx_seed % live_regular.len();
+                            let buf = &mut live_regular[idx];
+                            buf.copy_from_slice(&payload);
+                            proptest::prop_assert_eq!(&buf[..buf.initialized()], payload.as_slice());
+                        }
+                    }
+                    // Write payload into a live capture buffer and grow beyond initial bytes.
+                    3 => {
+                        if !live_capture.is_empty() {
+                            let idx = idx_seed % live_capture.len();
+                            let buf = &mut live_capture[idx];
+                            buf.copy_from_slice(&payload);
+                            proptest::prop_assert_eq!(&buf[..buf.initialized()], payload.as_slice());
+                        }
+                    }
+                    // Drop a regular buffer.
+                    4 => {
+                        if !live_regular.is_empty() {
+                            let idx = idx_seed % live_regular.len();
+                            drop(live_regular.remove(idx));
+                        }
+                    }
+                    // Drop a capture buffer.
+                    _ => {
+                        if !live_capture.is_empty() {
+                            let idx = idx_seed % live_capture.len();
+                            drop(live_capture.remove(idx));
+                        }
+                    }
+                }
+
+                let (available, _in_use, max) = pool.stats();
+                proptest::prop_assert_eq!(max, pool_size);
+                proptest::prop_assert!(available <= pool_size);
+            }
+
+            // Dropping all live buffers must leave pool bounded by pool_size and
+            // subsequent acquisitions must always start cleanly at initialized == 0.
+            live_regular.clear();
+            live_capture.clear();
+            let (available, in_use, max) = pool.stats();
+            proptest::prop_assert_eq!(max, pool_size);
+            proptest::prop_assert_eq!(in_use, 0);
+            proptest::prop_assert!(available <= pool_size);
+
+            for _ in 0..pool_size {
+                let reg = pool.acquire();
+                proptest::prop_assert_eq!(reg.initialized(), 0);
+                let cap = pool.acquire_capture();
+                proptest::prop_assert_eq!(cap.initialized(), 0);
+            }
+        }
+    }
 }
 
 // These snippets compile against the actual private capabilities, not public

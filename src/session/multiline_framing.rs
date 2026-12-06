@@ -1054,7 +1054,10 @@ impl FramedSingleLineChunk {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplyFramingValidity {
-    Valid,
+    Valid {
+        status: crate::protocol::StatusCode,
+        total_bytes: u64,
+    },
     Malformed,
 }
 
@@ -1250,6 +1253,12 @@ impl BackendResponseOrder {
         self.inner.has_malformed_reply()
     }
 
+    /// Take accumulated classification counts for completed backend replies.
+    #[inline]
+    pub(crate) fn take_reply_tally(&mut self) -> ResponseTally {
+        self.inner.take_reply_tally()
+    }
+
     /// Convert raw backend bytes into ordered client writes.
     ///
     /// Returned backend slices borrow from `backend_read` in exact wire order;
@@ -1422,11 +1431,60 @@ enum StreamFramingHealth {
     Malformed,
 }
 
+/// Per-reply classification deltas accumulated by `BackendReplyTracker` for
+/// completed stateful backend replies.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResponseTally {
+    pub(crate) articles: u64,
+    pub(crate) article_bytes: u64,
+    pub(crate) article_missing: u64,
+    pub(crate) errors_4xx: u64,
+    pub(crate) errors_5xx: u64,
+}
+
+impl ResponseTally {
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.articles == 0
+            && self.article_bytes == 0
+            && self.article_missing == 0
+            && self.errors_4xx == 0
+            && self.errors_5xx == 0
+    }
+
+    #[inline]
+    fn record_reply(
+        &mut self,
+        kind: crate::protocol::RequestKind,
+        status: crate::protocol::StatusCode,
+        total_bytes: u64,
+    ) {
+        if status.is_article_missing() {
+            self.article_missing = self.article_missing.saturating_add(1);
+            return;
+        }
+        match crate::session::routing::determine_metrics_action_for_kind(kind, status) {
+            crate::session::routing::MetricsAction::Article => {
+                self.articles = self.articles.saturating_add(1);
+                self.article_bytes = self.article_bytes.saturating_add(total_bytes);
+            }
+            crate::session::routing::MetricsAction::Error4xx => {
+                self.errors_4xx = self.errors_4xx.saturating_add(1);
+            }
+            crate::session::routing::MetricsAction::Error5xx => {
+                self.errors_5xx = self.errors_5xx.saturating_add(1);
+            }
+            crate::session::routing::MetricsAction::None => {}
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct BackendReplyTracker {
     pending: VecDeque<PendingRequestFrame>,
     next_reply_id: u64,
     framing_health: StreamFramingHealth,
+    tally: ResponseTally,
 }
 
 impl BackendReplyTracker {
@@ -1438,6 +1496,11 @@ impl BackendReplyTracker {
     #[inline]
     const fn total_requests_pushed(&self) -> u64 {
         self.next_reply_id
+    }
+
+    #[inline]
+    fn take_reply_tally(&mut self) -> ResponseTally {
+        std::mem::take(&mut self.tally)
     }
 
     #[inline]
@@ -1458,13 +1521,17 @@ struct PendingRequestFrame {
     kind: crate::protocol::RequestKind,
     state: PendingRequestFrameState,
     status_line: smallvec::SmallVec<[u8; crate::constants::buffer::COMMAND]>,
+    reply_bytes: u64,
 }
 
 #[derive(Debug)]
 enum PendingRequestFrameState {
     AwaitingStatusLine,
     DiscardingOverlongStatusLine,
-    ReadingMultiline { framer: MultilineFramer },
+    ReadingMultiline {
+        status: crate::protocol::StatusCode,
+        framer: MultilineFramer,
+    },
 }
 
 #[derive(Default, Debug)]
@@ -1628,6 +1695,15 @@ impl InvalidBackendResponse {
     ) -> crate::pool::deadpool_connection::PooledConnection {
         self.conn.into_connection_for_health_check()
     }
+}
+
+/// Result of cleanly observing a framed backend response off its connection.
+///
+/// `wire_len` is the exact byte length of the observed response frame,
+/// excluding any queued bytes belonging to subsequent pipelined responses.
+pub(crate) struct ObservedExchange {
+    pub(crate) conn: crate::pool::ConnectionGuard,
+    pub(crate) wire_len: u64,
 }
 
 impl<'pool> BackendResponseExchange<'pool> {
@@ -1830,14 +1906,16 @@ impl<'pool> BackendResponseExchange<'pool> {
         Ok(captured)
     }
 
-    /// Drain the framed response and return its completed connection to the
-    /// caller's routing policy. The exchange owns failure cleanup; only a
-    /// response proven complete can produce the returned guard.
-    pub(crate) async fn observe_and_reuse(
-        mut self,
-    ) -> anyhow::Result<crate::pool::ConnectionGuard> {
-        self.receiving()?.observe().await?;
-        Ok(self.into_connection())
+    /// Drain the framed response and return its completed connection and exact
+    /// framed byte length to the caller's routing policy. The exchange owns
+    /// failure cleanup; only a response proven complete can produce the
+    /// returned guard.
+    pub(crate) async fn observe_and_reuse(mut self) -> anyhow::Result<ObservedExchange> {
+        let wire_len = self.receiving()?.observe().await?;
+        Ok(ObservedExchange {
+            conn: self.into_connection(),
+            wire_len,
+        })
     }
 }
 
@@ -2002,7 +2080,7 @@ impl ClassifiedResponse {
         conn: &mut crate::pool::ConnectionGuard,
         pool: &crate::pool::BufferPool,
         captured: &mut crate::pool::ChunkedResponse,
-    ) -> anyhow::Result<Option<CapturedChunkedResponse>> {
+    ) -> anyhow::Result<(u64, Option<CapturedChunkedResponse>)> {
         let (kind, status, status_line_end) = match self.frame {
             Ok(
                 ResponseFrame::Multiline {
@@ -2017,7 +2095,7 @@ impl ClassifiedResponse {
             ) => (self.kind, status, status_line_end),
             _ => anyhow::bail!("isolated multiline capture requires a multiline response"),
         };
-        let retained = capture_isolated_multiline_response_chunked_optional(
+        let (wire_len, retained) = capture_isolated_multiline_response_chunked_optional(
             conn.stream_mut(),
             &mut self.buffer,
             pool,
@@ -2026,23 +2104,29 @@ impl ClassifiedResponse {
         .await
         .map_err(|error| anyhow::anyhow!("backend multiline response capture failed: {error:?}"))?;
         conn.mark_response_complete();
-        Ok(retained.map(|payload_end| {
-            CapturedChunkedResponse::from_capture(
-                kind,
-                status,
-                status_line_end,
-                std::mem::take(captured),
-                payload_end,
-            )
-        }))
+        Ok((
+            wire_len,
+            retained.map(|payload_end| {
+                CapturedChunkedResponse::from_capture(
+                    kind,
+                    status,
+                    status_line_end,
+                    std::mem::take(captured),
+                    payload_end,
+                )
+            }),
+        ))
     }
 
     async fn observe_isolated(
         mut self,
         conn: &mut crate::pool::ConnectionGuard,
-    ) -> anyhow::Result<()> {
-        match self.frame {
-            Ok(ResponseFrame::SingleLine { framed, .. }) => framed.require_isolated()?,
+    ) -> anyhow::Result<u64> {
+        let wire_len = match self.frame {
+            Ok(ResponseFrame::SingleLine { framed, .. }) => {
+                framed.require_isolated()?;
+                framed.response.len() as u64
+            }
             Ok(ResponseFrame::Multiline { .. } | ResponseFrame::PreframedMultiline { .. }) => {
                 observe_isolated_multiline_response(conn.stream_mut(), &mut self.buffer)
                     .await
@@ -2051,9 +2135,9 @@ impl ClassifiedResponse {
                     })?
             }
             Err(error) => anyhow::bail!("cannot observe invalid backend response: {error:?}"),
-        }
+        };
         conn.mark_response_complete();
-        Ok(())
+        Ok(wire_len)
     }
 
     async fn read_for_guard_with_deadline(
@@ -2141,11 +2225,11 @@ impl ClassifiedResponse {
         }
     }
 
-    pub(crate) fn require_isolated_single_line(&self) -> anyhow::Result<()> {
+    pub(crate) fn require_isolated_single_line(&self) -> anyhow::Result<u64> {
         match &self.frame {
             Ok(ResponseFrame::SingleLine { framed, .. }) => {
                 framed.require_isolated()?;
-                Ok(())
+                Ok(framed.response.len() as u64)
             }
             Ok(ResponseFrame::Multiline { .. } | ResponseFrame::PreframedMultiline { .. }) => {
                 anyhow::bail!("multiline response requires framer-owned completion")
@@ -2157,10 +2241,10 @@ impl ClassifiedResponse {
     /// Complete a successfully isolated single-line response on its owning
     /// connection. Keeping the isolation check and guard transition together
     /// prevents callers from pairing an independent proof with a connection.
-    fn complete_single_line(self, conn: &mut crate::pool::ConnectionGuard) -> anyhow::Result<()> {
-        self.require_isolated_single_line()?;
+    fn complete_single_line(self, conn: &mut crate::pool::ConnectionGuard) -> anyhow::Result<u64> {
+        let wire_len = self.require_isolated_single_line()?;
         conn.mark_response_complete();
-        Ok(())
+        Ok(wire_len)
     }
 
     #[cfg(any(test, response_contract))]
@@ -2276,7 +2360,7 @@ impl Receiving<'_> {
     pub(crate) async fn capture_isolated_chunked_optional(
         self,
         captured: &mut crate::pool::ChunkedResponse,
-    ) -> anyhow::Result<Option<CapturedChunkedResponse>> {
+    ) -> anyhow::Result<(u64, Option<CapturedChunkedResponse>)> {
         let Self {
             response,
             conn,
@@ -2288,12 +2372,12 @@ impl Receiving<'_> {
             .await
     }
 
-    pub(crate) async fn observe_isolated(self) -> anyhow::Result<()> {
+    pub(crate) async fn observe_isolated(self) -> anyhow::Result<u64> {
         let Self { response, conn, .. } = self;
         response.observe_isolated(conn).await
     }
 
-    pub(crate) fn complete_single_line(self) -> anyhow::Result<()> {
+    pub(crate) fn complete_single_line(self) -> anyhow::Result<u64> {
         let Self { response, conn, .. } = self;
         response.complete_single_line(conn)
     }
@@ -2319,11 +2403,11 @@ impl Receiving<'_> {
 
     pub(crate) async fn observe(
         self,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+    ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
         let mut receiving = self;
-        receiving.stream()?.observe().await?;
+        let wire_len = receiving.stream()?.observe().await?;
         receiving.conn.mark_response_complete();
-        Ok(())
+        Ok(wire_len)
     }
 
     pub(crate) async fn capture_and_write<W: AsyncWrite + Unpin>(
@@ -2440,7 +2524,7 @@ pub(crate) async fn capture_isolated_multiline_response(
 pub(crate) async fn observe_isolated_multiline_response(
     conn: &mut crate::stream::ConnectionStream,
     io_buffer: &mut crate::pool::PooledBuffer,
-) -> Result<(), FramingError> {
+) -> Result<u64, FramingError> {
     IsolatedMultilineResponse::begin(conn, io_buffer)?
         .observe()
         .await
@@ -2451,7 +2535,7 @@ pub(crate) async fn capture_isolated_multiline_response_chunked_optional(
     io_buffer: &mut crate::pool::PooledBuffer,
     pool: &crate::pool::BufferPool,
     response: &mut crate::pool::ChunkedResponse,
-) -> Result<Option<crate::cache::CachePayloadEnd>, FramingError> {
+) -> Result<(u64, Option<crate::cache::CachePayloadEnd>), FramingError> {
     IsolatedMultilineResponse::begin(conn, io_buffer)?
         .capture_chunked_optional(pool, response, MAX_CAPTURED_MULTILINE_RESPONSE_BYTES)
         .await
@@ -2535,11 +2619,18 @@ impl<'a> IsolatedMultilineResponse<'a> {
         self.cursor.frame_next_chunk()
     }
 
-    async fn observe(mut self) -> Result<(), FramingError> {
+    async fn observe(mut self) -> Result<u64, FramingError> {
+        let mut total_bytes = 0u64;
         loop {
             match &self.cursor.frame {
-                ResponseWindow::Complete(_) => return Ok(()),
-                ResponseWindow::Incomplete(_) => self.read_next_chunk().await?,
+                ResponseWindow::Complete(chunk) => {
+                    total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
+                    return Ok(total_bytes);
+                }
+                ResponseWindow::Incomplete(chunk) => {
+                    total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
+                    self.read_next_chunk().await?;
+                }
             }
         }
     }
@@ -2549,27 +2640,29 @@ impl<'a> IsolatedMultilineResponse<'a> {
         pool: &crate::pool::BufferPool,
         response: &mut crate::pool::ChunkedResponse,
         retention_limit: usize,
-    ) -> Result<Option<crate::cache::CachePayloadEnd>, FramingError> {
+    ) -> Result<(u64, Option<crate::cache::CachePayloadEnd>), FramingError> {
         loop {
             let chunk_len = match &self.cursor.frame {
                 ResponseWindow::Complete(chunk) => chunk.response.len(),
                 ResponseWindow::Incomplete(chunk) => chunk.response.len(),
             };
             if capture_would_exceed_limit(response.len(), chunk_len, retention_limit) {
+                let retained_before_overflow = response.len() as u64;
                 response.clear();
-                self.observe().await?;
-                return Ok(None);
+                let remaining = self.observe().await?;
+                return Ok((retained_before_overflow.saturating_add(remaining), None));
             }
             match &self.cursor.frame {
                 ResponseWindow::Complete(chunk) => {
                     chunk.push_isolated_buffer_to(response, pool, self.cursor.io_buffer);
+                    let wire_len = response.len() as u64;
                     let payload_end = response
                         .len()
                         .checked_sub(DOT_TERMINATOR.len())
                         .expect("a complete multiline capture includes its terminator");
-                    return Ok(crate::cache::CachePayloadEnd::new(
-                        payload_end,
-                        response.len(),
+                    return Ok((
+                        wire_len,
+                        crate::cache::CachePayloadEnd::new(payload_end, response.len()),
                     ));
                 }
                 ResponseWindow::Incomplete(chunk) => {
@@ -2830,12 +2923,32 @@ impl<'a> StreamingResponse<'a> {
 
     async fn observe(
         &mut self,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+    ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
         match &self.cursor.frame {
             ResponseWindow::Complete(chunk) => {
-                chunk.observe_from_buffer(self.cursor.io_buffer, self.cursor.conn, self.pool)
+                let wire_len = chunk.response.len() as u64;
+                chunk.observe_from_buffer(self.cursor.io_buffer, self.cursor.conn, self.pool)?;
+                Ok(wire_len)
             }
-            ResponseWindow::Incomplete(_) => self.drain().await,
+            ResponseWindow::Incomplete(_) => {
+                let mut total_bytes = 0u64;
+                loop {
+                    match &self.cursor.frame {
+                        ResponseWindow::Complete(chunk) => {
+                            total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
+                            chunk.queue_next_response_input(
+                                self.cursor.io_buffer,
+                                self.cursor.conn,
+                            )?;
+                            return Ok(total_bytes);
+                        }
+                        ResponseWindow::Incomplete(chunk) => {
+                            total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
+                            self.read_next_chunk().await?;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2915,7 +3028,7 @@ impl<'a> StreamingResponse<'a> {
                 let mut stats = ResponseWriteStats::default();
                 stats.add_buffered_response(response);
                 if let Err(error) = response.write_all_to_recording(writer).await {
-                    let cleanup = self.observe().await;
+                    let cleanup = self.observe().await.map(|_| ());
                     return Err(
                         crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
                             error, cleanup,
@@ -3218,6 +3331,7 @@ impl BackendReplyTracker {
             kind,
             state: PendingRequestFrameState::AwaitingStatusLine,
             status_line: smallvec::SmallVec::new(),
+            reply_bytes: 0,
         });
     }
 
@@ -3234,14 +3348,23 @@ impl BackendReplyTracker {
                 output.push(BackendReplyBytes::ForwardUntracked(&chunk[offset.get()..]));
                 break;
             };
+            let front_kind = front.kind;
             let Some(framed) = front.consume(chunk, offset) else {
                 output.push(BackendReplyBytes::ForwardUntracked(&chunk[offset.get()..]));
                 break;
             };
 
             offset = framed.end();
-            if framed.validity == ReplyFramingValidity::Malformed {
-                self.framing_health = StreamFramingHealth::Malformed;
+            match framed.validity {
+                ReplyFramingValidity::Valid {
+                    status,
+                    total_bytes,
+                } => {
+                    self.tally.record_reply(front_kind, status, total_bytes);
+                }
+                ReplyFramingValidity::Malformed => {
+                    self.framing_health = StreamFramingHealth::Malformed;
+                }
             }
             output.push(BackendReplyBytes::CompletedTrackedReply(
                 framed.backend_bytes(chunk),
@@ -3274,6 +3397,7 @@ impl PendingRequestFrame {
                         return None;
                     }
                     self.status_line.extend_from_slice(offset_bytes);
+                    self.reply_bytes = self.status_line.len() as u64;
                     return None;
                 };
                 let end = offset.after(ChunkConsumed(pos + 1));
@@ -3287,6 +3411,7 @@ impl PendingRequestFrame {
                 }
                 self.status_line
                     .extend_from_slice(&chunk[offset.get()..end.get()]);
+                self.reply_bytes = self.status_line.len() as u64;
                 let has_valid_separator =
                     has_valid_status_line_separator(self.status_line.as_slice());
                 let Some(status) = crate::protocol::StatusCode::parse(self.status_line.as_slice())
@@ -3300,24 +3425,35 @@ impl PendingRequestFrame {
                 if !crate::protocol::request_kind_has_response_body(self.kind, status) {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
-                        validity: ReplyFramingValidity::Valid,
+                        validity: ReplyFramingValidity::Valid {
+                            status,
+                            total_bytes: self.reply_bytes,
+                        },
                     });
                 }
 
                 let mut framer = MultilineFramer::default();
                 framer.update(self.status_line.as_slice());
                 self.status_line.clear();
+                let body_tail = &chunk[end.get()..];
                 // The next tracked request owns even an invalid status line.
-                match framer.advance_to_next_terminator_end(&chunk[end.get()..]) {
-                    Some(consumed) => Some(FramedResponseForRequest {
-                        response: BackendChunkRange::new(
-                            offset,
-                            end.after(ChunkConsumed(consumed)),
-                        ),
-                        validity: ReplyFramingValidity::Valid,
-                    }),
+                match framer.advance_to_next_terminator_end(body_tail) {
+                    Some(consumed) => {
+                        let total_bytes = self.reply_bytes.saturating_add(consumed as u64);
+                        Some(FramedResponseForRequest {
+                            response: BackendChunkRange::new(
+                                offset,
+                                end.after(ChunkConsumed(consumed)),
+                            ),
+                            validity: ReplyFramingValidity::Valid {
+                                status,
+                                total_bytes,
+                            },
+                        })
+                    }
                     None => {
-                        self.state = PendingRequestFrameState::ReadingMultiline { framer };
+                        self.reply_bytes = self.reply_bytes.saturating_add(body_tail.len() as u64);
+                        self.state = PendingRequestFrameState::ReadingMultiline { status, framer };
                         None
                     }
                 }
@@ -3328,12 +3464,29 @@ impl PendingRequestFrame {
                     validity: ReplyFramingValidity::Malformed,
                 })
             }
-            PendingRequestFrameState::ReadingMultiline { framer } => framer
-                .advance_to_next_terminator_end(offset_bytes)
-                .map(|consumed| FramedResponseForRequest {
-                    response: BackendChunkRange::new(offset, offset.after(ChunkConsumed(consumed))),
-                    validity: ReplyFramingValidity::Valid,
-                }),
+            PendingRequestFrameState::ReadingMultiline { status, framer } => {
+                match framer.advance_to_next_terminator_end(offset_bytes) {
+                    Some(consumed) => {
+                        let status = *status;
+                        let total_bytes = self.reply_bytes.saturating_add(consumed as u64);
+                        Some(FramedResponseForRequest {
+                            response: BackendChunkRange::new(
+                                offset,
+                                offset.after(ChunkConsumed(consumed)),
+                            ),
+                            validity: ReplyFramingValidity::Valid {
+                                status,
+                                total_bytes,
+                            },
+                        })
+                    }
+                    None => {
+                        self.reply_bytes =
+                            self.reply_bytes.saturating_add(offset_bytes.len() as u64);
+                        None
+                    }
+                }
+            }
         }
     }
 }
@@ -4763,6 +4916,7 @@ impl DrainedFramingHarness {
             pending: VecDeque::with_capacity(kinds.len()),
             next_reply_id: 0,
             framing_health: StreamFramingHealth::Clean,
+            tally: ResponseTally::default(),
         };
         for &kind in kinds {
             tracker.push_request(kind);
@@ -4864,6 +5018,7 @@ pub fn benchmark_drain_stream_chunks(
         pending: VecDeque::with_capacity(kinds.len()),
         next_reply_id: 0,
         framing_health: StreamFramingHealth::Clean,
+        tally: ResponseTally::default(),
     };
     for &kind in kinds {
         tracker.push_request(kind);
@@ -5907,6 +6062,7 @@ pub(crate) enum TlsForwardOutcome<'pool> {
     ArticleNotFound {
         conn: crate::pool::ConnectionGuard,
         status_code: crate::protocol::StatusCode,
+        bytes_read: u64,
     },
     /// Status line was incomplete, invalid, other non-2xx, single-line, or required
     /// borrowed-stateful rewriting; caller should continue with the standard buffered exchange.
@@ -6075,7 +6231,7 @@ async fn drain_tls_multiline(
             }
 
             if let Some(err) = tls_error {
-                tls.send_pending_alert().await;
+                tls.send_pending_alert(batch.remaining_mut()).await;
                 return Err(ResponseTransferError::Io(
                     anyhow::Error::from(err).context("TLS error while draining response body"),
                 ));
@@ -6401,9 +6557,15 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     first_read_at: progress.first_read_at,
                 });
             }
-            TlsRecordAction::ArticleNotFound { status_code, .. } => {
+            TlsRecordAction::ArticleNotFound {
+                status_code, end, ..
+            } => {
                 conn.mark_response_complete();
-                return Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code });
+                return Ok(TlsForwardOutcome::ArticleNotFound {
+                    conn,
+                    status_code,
+                    bytes_read: end as u64,
+                });
             }
             TlsRecordAction::NeedFallback => {
                 return fallback_from_tls_initial(
@@ -6501,7 +6663,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
             let mut need_flush = false;
             let mut batch_done = false;
             let mut response_complete = false;
-            let mut article_not_found: Option<crate::protocol::StatusCode> = None;
+            let mut article_not_found: Option<(crate::protocol::StatusCode, u64)> = None;
             let mut need_fallback = false;
             let mut trailing_plaintext: SmallVec<[Vec<u8>; 2]> = SmallVec::new();
             let mut client_write_err: Option<(std::io::Error, bool)> = None;
@@ -6559,13 +6721,13 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                                 }
                                 TlsRecordAction::ArticleNotFound {
                                     status_code,
+                                    end,
                                     leftover_start,
-                                    ..
                                 } => {
                                     if let Some(start) = leftover_start {
                                         trailing_plaintext.push(rec.payload[start..].to_vec());
                                     }
-                                    article_not_found = Some(status_code);
+                                    article_not_found = Some((status_code, end as u64));
                                 }
                                 TlsRecordAction::NeedFallback => {
                                     trailing_plaintext.push(rec.payload.to_vec());
@@ -6638,7 +6800,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     .stream_mut()
                     .as_tls_stream_mut()
                     .expect("verified uncompressed TLS stream");
-                tls.send_pending_alert().await;
+                tls.send_pending_alert(batch.remaining_mut()).await;
                 return Err(finish_tls_transfer_error(
                     conn,
                     &progress,
@@ -6706,7 +6868,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     ));
                 }
             }
-            if let Some(status_code) = article_not_found {
+            if let Some((status_code, bytes_read)) = article_not_found {
                 {
                     let tls = conn
                         .stream_mut()
@@ -6718,7 +6880,11 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     );
                 }
                 conn.mark_response_complete();
-                return Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code });
+                return Ok(TlsForwardOutcome::ArticleNotFound {
+                    conn,
+                    status_code,
+                    bytes_read,
+                });
             }
             if need_fallback {
                 let tls = conn
@@ -7721,7 +7887,8 @@ mod tests {
                         let mut conn = crate::stream::ConnectionStream::for_test(ScriptedBackend::new(&wire[first_len..], &[chunk]));
                         let mut buffer = pool.acquire(); buffer.copy_from_slice(&wire[..first_len]);
                         let mut captured = crate::pool::ChunkedResponse::default();
-                        let retained = IsolatedMultilineResponse::begin(&mut conn, &mut buffer).unwrap().capture_chunked_optional(&pool, &mut captured, limit).await.unwrap();
+                        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut buffer).unwrap().capture_chunked_optional(&pool, &mut captured, limit).await.unwrap();
+                        assert_eq!(wire_len as usize, wire.len());
                         assert_eq!(retained.is_some(), wire.len() <= limit);
                         if retained.is_some() { assert_eq!(captured.to_vec(), wire); } else { assert!(captured.is_empty()); }
                         assert_backend_eof(&mut conn).await;
@@ -8737,12 +8904,13 @@ mod tests {
         io_buffer.copy_from_slice(first);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let retained = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
+        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
             .expect("valid initial response")
             .capture_chunked_optional(&pool, &mut captured, first.len() - 1)
             .await
             .expect("oversized isolated response should drain cleanly");
 
+        assert_eq!(wire_len as usize, first.len() + rest.len());
         assert!(retained.is_none());
         assert!(captured.is_empty());
         assert!(!conn.has_pending_bytes());
@@ -8771,12 +8939,13 @@ mod tests {
         io_buffer.copy_from_slice(response);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let retained = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
+        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
             .expect("valid initial response")
             .capture_chunked_optional(&pool, &mut captured, response.len())
             .await
             .expect("boundary-sized isolated response should capture cleanly");
 
+        assert_eq!(wire_len as usize, response.len());
         assert!(retained.is_some());
         assert_eq!(captured.to_vec(), response);
         assert!(!conn.has_pending_bytes());
@@ -8791,12 +8960,13 @@ mod tests {
         io_buffer.copy_from_slice(response);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let retained = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
+        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
             .expect("valid initial response")
             .capture_chunked_optional(&pool, &mut captured, response.len() - 1)
             .await
             .expect("complete oversized isolated response should drain cleanly");
 
+        assert_eq!(wire_len as usize, response.len());
         assert!(retained.is_none());
         assert!(captured.is_empty());
         assert!(!conn.has_pending_bytes());
@@ -13335,10 +13505,16 @@ mod tests {
             .expect("430 should fall back cleanly");
 
             assert!(client_out.is_empty(), "430 must not write to client");
-            let TlsForwardOutcome::ArticleNotFound { conn, status_code } = outcome else {
+            let TlsForwardOutcome::ArticleNotFound {
+                conn,
+                status_code,
+                bytes_read,
+            } = outcome
+            else {
                 panic!("expected direct ArticleNotFound for 430");
             };
             assert_eq!(status_code, StatusCode::new(430));
+            assert_eq!(bytes_read, b"430 No such article\r\n".len() as u64);
             assert!(conn.response_is_complete());
             conn.complete_success();
             let _server = send_task.await.unwrap();
@@ -13396,7 +13572,11 @@ mod tests {
 
             let req2 = RequestContext::parse(b"BODY <two@example>\r\n").unwrap();
             let mut out2 = Vec::new();
-            let TlsForwardOutcome::ArticleNotFound { conn, status_code } = tokio::time::timeout(
+            let TlsForwardOutcome::ArticleNotFound {
+                conn,
+                status_code,
+                bytes_read,
+            } = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 forward_tls_passthrough_response(TlsForwardRequest {
                     conn,
@@ -13410,17 +13590,20 @@ mod tests {
             )
             .await
             .expect("second pipelined short TLS record in rx_partial must not deadlock")
-            .expect("second pipelined 430 should complete directly") else {
+            .expect("second pipelined 430 should complete directly")
+            else {
                 panic!("expected direct ArticleNotFound for second response (430)");
             };
             assert!(out2.is_empty());
             assert_eq!(status_code, StatusCode::new(430));
+            assert_eq!(bytes_read, resp2.len() as u64);
 
             let req3 = RequestContext::parse(b"BODY <three@example>\r\n").unwrap();
             let mut out3 = Vec::new();
             let TlsForwardOutcome::ArticleNotFound {
                 mut conn,
                 status_code,
+                bytes_read,
             } = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 forward_tls_passthrough_response(TlsForwardRequest {
@@ -13441,6 +13624,7 @@ mod tests {
             };
             assert!(out3.is_empty());
             assert_eq!(status_code, StatusCode::new(430));
+            assert_eq!(bytes_read, resp3.len() as u64);
             assert!(!conn.has_tls_buffered_plaintext());
             conn.complete_success();
             drop(server);
@@ -14355,6 +14539,540 @@ mod tests {
                 session_err,
                 crate::session::SessionError::ClientDisconnect(_)
             ));
+        }
+
+        #[test]
+        fn backend_reply_tracker_does_not_tally_malformed_or_incomplete_replies() {
+            let mut order = BackendResponseOrder::default();
+            order.push_request(crate::protocol::RequestKind::Article);
+            order.push_request(crate::protocol::RequestKind::Article);
+
+            // First reply is malformed (missing separator after 3-digit code).
+            let _ = order.client_writes_for_backend_read(b"220malformed\r\n");
+            assert!(order.has_malformed_reply());
+            // Second reply is incomplete (missing multiline terminator).
+            let _ = order.client_writes_for_backend_read(b"220 0 <part@example>\r\npartial");
+
+            assert_eq!(order.take_reply_tally(), ResponseTally::default());
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_backend_reply_tracker_classifies_completed_replies_across_arbitrary_chunks(
+                specs in proptest::collection::vec((0u8..12u8, 0usize..128usize), 1..=20),
+                chunk_sizes in proptest::collection::vec(1usize..=64usize, 1..=32),
+                include_trailing_incomplete in proptest::prelude::any::<bool>(),
+            ) {
+                use crate::protocol::RequestKind;
+
+                let mut order = BackendResponseOrder::default();
+                let mut wire = Vec::new();
+                let mut expected = ResponseTally::default();
+
+                for (variant, body_len) in specs {
+                    let body: String = std::iter::repeat_n('x', body_len).collect();
+                    let (kind, reply, tally_kind) = match variant {
+                        0 => (
+                            RequestKind::Article,
+                            format!("220 1 <a@example>\r\nSubject: s\r\n\r\n{body}\r\n.\r\n"),
+                            0u8,
+                        ),
+                        1 => (
+                            RequestKind::Head,
+                            format!("221 1 <h@example>\r\nSubject: {body}\r\n.\r\n"),
+                            0u8,
+                        ),
+                        2 => (
+                            RequestKind::Body,
+                            format!("222 1 <b@example>\r\n{body}\r\n.\r\n"),
+                            0u8,
+                        ),
+                        3 => (
+                            RequestKind::Stat,
+                            "223 1 <s@example>\r\n".to_string(),
+                            4u8,
+                        ),
+                        4 => (
+                            RequestKind::Group,
+                            "211 10 1 10 alt.test\r\n".to_string(),
+                            4u8,
+                        ),
+                        5 => (
+                            RequestKind::ListGroup,
+                            format!("211 2 1 2 alt.test\r\n1\r\n2\r\n{body}\r\n.\r\n"),
+                            4u8,
+                        ),
+                        6 => (
+                            RequestKind::Article,
+                            "430 no such article\r\n".to_string(),
+                            1u8,
+                        ),
+                        7 => (
+                            RequestKind::Article,
+                            "423 no such article number\r\n".to_string(),
+                            4u8,
+                        ),
+                        8 => (
+                            RequestKind::Group,
+                            "411 no such newsgroup\r\n".to_string(),
+                            2u8,
+                        ),
+                        9 => (
+                            RequestKind::Article,
+                            "480 authentication required\r\n".to_string(),
+                            2u8,
+                        ),
+                        10 => (
+                            RequestKind::Article,
+                            "500 unknown command\r\n".to_string(),
+                            3u8,
+                        ),
+                        _ => (
+                            RequestKind::Body,
+                            "502 service unavailable\r\n".to_string(),
+                            3u8,
+                        ),
+                    };
+
+                    order.push_request(kind);
+                    let reply_len = reply.len() as u64;
+                    wire.extend_from_slice(reply.as_bytes());
+                    match tally_kind {
+                        0 => {
+                            expected.articles += 1;
+                            expected.article_bytes += reply_len;
+                        }
+                        1 => expected.article_missing += 1,
+                        2 => expected.errors_4xx += 1,
+                        3 => expected.errors_5xx += 1,
+                        _ => {}
+                    }
+                }
+
+                if include_trailing_incomplete {
+                    order.push_request(RequestKind::Article);
+                    wire.extend_from_slice(b"220 9 <incomplete@example>\r\nnot terminated");
+                }
+
+                let mut pos = 0usize;
+                let mut size_idx = 0usize;
+                let mut accumulated = ResponseTally::default();
+                while pos < wire.len() {
+                    let step = chunk_sizes[size_idx % chunk_sizes.len()];
+                    size_idx += 1;
+                    let end = (pos + step).min(wire.len());
+                    let _ = order.client_writes_for_backend_read(&wire[pos..end]);
+                    pos = end;
+
+                    // Drain mid-stream periodically to verify incremental tallies sum cleanly.
+                    if size_idx.is_multiple_of(3) {
+                        let delta = order.take_reply_tally();
+                        accumulated.articles += delta.articles;
+                        accumulated.article_bytes += delta.article_bytes;
+                        accumulated.article_missing += delta.article_missing;
+                        accumulated.errors_4xx += delta.errors_4xx;
+                        accumulated.errors_5xx += delta.errors_5xx;
+                    }
+                }
+
+                let final_delta = order.take_reply_tally();
+                accumulated.articles += final_delta.articles;
+                accumulated.article_bytes += final_delta.article_bytes;
+                accumulated.article_missing += final_delta.article_missing;
+                accumulated.errors_4xx += final_delta.errors_4xx;
+                accumulated.errors_5xx += final_delta.errors_5xx;
+
+                proptest::prop_assert_eq!(accumulated, expected);
+                proptest::prop_assert_eq!(order.take_reply_tally(), ResponseTally::default());
+                proptest::prop_assert!(!order.has_malformed_reply());
+            }
+
+            #[test]
+            fn prop_status_line_deadline_clamps_to_outer_budget_and_never_extends(
+                outer_ms in 0u64..=120_000u64,
+                advance_before_resolve_ms in 0u64..=10_000u64,
+                advance_after_resolve_ms in 0u64..=10_000u64,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .expect("paused runtime");
+
+                rt.block_on(async move {
+                    let start = tokio::time::Instant::now();
+                    let outer = start + std::time::Duration::from_millis(outer_ms);
+                    let mut clamped = StatusLineDeadline::from_now_within(Some(outer));
+                    let expected_clamped =
+                        (start + crate::constants::timeout::BACKEND_READ).min(outer);
+                    assert_eq!(clamped.resolve(), expected_clamped);
+
+                    tokio::time::advance(std::time::Duration::from_millis(
+                        advance_before_resolve_ms,
+                    ))
+                    .await;
+                    assert_eq!(
+                        clamped.resolve(),
+                        expected_clamped,
+                        "clamped deadline must never extend after advancing time"
+                    );
+
+                    let mut lazy = StatusLineDeadline::default_backend_read();
+                    let lazy_anchor = tokio::time::Instant::now();
+                    let expected_lazy = lazy_anchor + crate::constants::timeout::BACKEND_READ;
+                    assert_eq!(lazy.resolve(), expected_lazy);
+
+                    tokio::time::advance(std::time::Duration::from_millis(
+                        advance_after_resolve_ms,
+                    ))
+                    .await;
+                    assert_eq!(
+                        lazy.resolve(),
+                        expected_lazy,
+                        "lazily armed deadline must stay pinned after first resolve"
+                    );
+                });
+            }
+
+            #[test]
+            fn prop_body_read_progress_window_resets_on_threshold_and_rejects_trickle(
+                steps in proptest::collection::vec(
+                    (0u64..=20_000u64, 0usize..=131_072usize, proptest::prelude::any::<bool>()),
+                    1..=25,
+                ),
+            ) {
+                let window = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW;
+                let min_bytes = crate::constants::timeout::BACKEND_BODY_MIN_PROGRESS_BYTES;
+                let backend_id = crate::types::BackendId::from_index(0);
+
+                let mut progress = BodyReadProgress::default();
+                let mut model_wait = std::time::Duration::ZERO;
+                let mut model_bytes = 0u64;
+                let mut total_bytes = 0u64;
+
+                for (wait_ms, read_bytes, completed) in steps {
+                    let delta = std::time::Duration::from_millis(wait_ms);
+                    progress.active_read_wait_in_window += delta;
+                    model_wait += delta;
+                    total_bytes += read_bytes as u64;
+                    model_bytes += read_bytes as u64;
+
+                    let res = progress.record_chunk_progress(
+                        read_bytes,
+                        completed,
+                        backend_id,
+                        total_bytes,
+                    );
+
+                    if model_bytes >= min_bytes {
+                        proptest::prop_assert!(res.is_ok());
+                        model_wait = std::time::Duration::ZERO;
+                        model_bytes = 0;
+                        proptest::prop_assert_eq!(progress.bytes_in_window, 0);
+                        proptest::prop_assert_eq!(
+                            progress.active_read_wait_in_window,
+                            std::time::Duration::ZERO
+                        );
+                    } else if !completed && model_wait >= window {
+                        proptest::prop_assert!(res.is_err());
+                        break;
+                    } else {
+                        proptest::prop_assert!(res.is_ok());
+                        proptest::prop_assert_eq!(progress.bytes_in_window, model_bytes);
+                        proptest::prop_assert_eq!(progress.active_read_wait_in_window, model_wait);
+                    }
+                }
+            }
+
+            #[test]
+            fn prop_head_preserves_folded_headers_and_dot_stuffing_across_chunk_splits(
+                headers in proptest::collection::vec(
+                    (
+                        0usize..5usize,
+                        "[A-Za-z0-9 .,:;/_-]{0,24}",
+                        proptest::collection::vec((0usize..4usize, 0usize..5usize), 0..=3),
+                        proptest::prelude::any::<bool>(),
+                    ),
+                    0..=12,
+                ),
+                chunk_sizes in proptest::collection::vec(1usize..=48usize, 1..=24),
+                trailing_is_430 in proptest::prelude::any::<bool>(),
+            ) {
+                use crate::protocol::RequestKind;
+
+                const HEADER_NAMES: [&str; 5] = [
+                    "Subject",
+                    "From",
+                    "References",
+                    "X-Custom-Fold",
+                    "Newsgroups",
+                ];
+                const FOLD_WS: [&str; 4] = [" ", "\t", "  ", "\t "];
+                const FOLD_CONT: [&str; 5] = [
+                    ".",
+                    "..",
+                    "..folded",
+                    ".single-dot",
+                    "continuation value",
+                ];
+
+                let mut head_wire = Vec::from(&b"221 42 <folded-head@example.com>\r\n"[..]);
+                for (name_idx, value, folds, include_dot_stuffed) in headers {
+                    head_wire.extend_from_slice(HEADER_NAMES[name_idx].as_bytes());
+                    head_wire.extend_from_slice(b": ");
+                    head_wire.extend_from_slice(value.as_bytes());
+                    head_wire.extend_from_slice(b"\r\n");
+                    for (ws_idx, cont_idx) in folds {
+                        head_wire.extend_from_slice(FOLD_WS[ws_idx].as_bytes());
+                        head_wire.extend_from_slice(FOLD_CONT[cont_idx].as_bytes());
+                        head_wire.extend_from_slice(b"\r\n");
+                    }
+                    if include_dot_stuffed {
+                        head_wire.extend_from_slice(b"..dot-stuffed-line\r\n..\r\n");
+                    }
+                }
+                head_wire.extend_from_slice(b".\r\n");
+
+                let trailing: &[u8] = if trailing_is_430 {
+                    b"430 No such article\r\n"
+                } else {
+                    b"223 0 <next-stat@example.com>\r\n"
+                };
+
+                let mut combined = Vec::with_capacity(head_wire.len() + trailing.len());
+                combined.extend_from_slice(&head_wire);
+                combined.extend_from_slice(trailing);
+
+                // 1. MultilineFramer must finish at the exact end of the HEAD response
+                //    despite folded continuations, dot-stuffed lines, and arbitrary chunk splits.
+                let mut framer = MultilineFramer::default();
+                let mut offset = 0usize;
+                let mut size_idx = 0usize;
+                let mut finished_at = None;
+                while offset < combined.len() {
+                    let step = chunk_sizes[size_idx % chunk_sizes.len()];
+                    size_idx += 1;
+                    let end = (offset + step).min(combined.len());
+                    match framer.frame_multiline_chunk(&combined[offset..end]) {
+                        ResponseWindow::Incomplete(_) => offset = end,
+                        ResponseWindow::Complete(chunk) => {
+                            finished_at = Some(offset + chunk.response.end);
+                            break;
+                        }
+                    }
+                }
+                proptest::prop_assert_eq!(finished_at, Some(head_wire.len()));
+
+                // 2. BackendResponseOrder must forward every byte unchanged and count
+                //    the HEAD + trailing reply independently with zero malformed replies.
+                let mut order = BackendResponseOrder::default();
+                order.push_request(RequestKind::Head);
+                order.push_request(RequestKind::Stat);
+                let mut emitted = Vec::new();
+                let mut pos = 0usize;
+                let mut idx = 0usize;
+                while pos < combined.len() {
+                    let step = chunk_sizes[idx % chunk_sizes.len()];
+                    idx += 1;
+                    let end = (pos + step).min(combined.len());
+                    for write in order.client_writes_for_backend_read(&combined[pos..end]) {
+                        match write {
+                            OrderedClientWrite::Local(bytes) => emitted.extend_from_slice(bytes),
+                            OrderedClientWrite::Backend { bytes, .. } => {
+                                emitted.extend_from_slice(bytes);
+                            }
+                        }
+                    }
+                    pos = end;
+                }
+
+                proptest::prop_assert_eq!(emitted, combined);
+                proptest::prop_assert!(!order.has_malformed_reply());
+                let tally = order.take_reply_tally();
+                proptest::prop_assert_eq!(tally.articles, 1);
+                proptest::prop_assert_eq!(tally.article_bytes, head_wire.len() as u64);
+                proptest::prop_assert_eq!(tally.errors_4xx, 0);
+                proptest::prop_assert_eq!(tally.article_missing, u64::from(trailing_is_430));
+                proptest::prop_assert_eq!(tally.errors_5xx, 0);
+            }
+
+            #[test]
+            fn prop_partial_body_eof_and_client_disconnect_report_exact_received_bytes(
+                lines in proptest::collection::vec("[A-Za-z0-9 _-]{1,40}", 1..=16),
+                truncate_after_lines in 0usize..=16usize,
+                fail_mode in 0u8..3u8,
+            ) {
+                // fail_mode:
+                //   0 = backend closes mid-body (EOF before terminator) -> DeliveredPrefix(BackendEof { bytes_received == exact wire sent })
+                //   1 = backend sends complete response, client writer fails with BrokenPipe -> ClientDisconnect (reusable backend)
+                //   2 = backend truncates mid-body AND client writer fails with BrokenPipe -> ClientWriteUnpreserved (failed backend)
+                use crate::session::response_transfer::{
+                    BackendConnectionOutcome, ResponseConnectionReuse, ResponseTransferError,
+                };
+                use std::pin::Pin;
+                use std::task::{Context, Poll};
+                use tokio::io::AsyncWriteExt;
+
+                struct FailingClientWriter {
+                    remaining: usize,
+                    written: Vec<u8>,
+                }
+
+                impl AsyncWrite for FailingClientWriter {
+                    fn poll_write(
+                        mut self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                        buf: &[u8],
+                    ) -> Poll<std::io::Result<usize>> {
+                        if self.remaining == 0 {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "simulated client disconnect",
+                            )));
+                        }
+                        let take = buf.len().min(self.remaining);
+                        self.written.extend_from_slice(&buf[..take]);
+                        self.remaining -= take;
+                        Poll::Ready(Ok(take))
+                    }
+
+                    fn poll_flush(
+                        self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                    ) -> Poll<std::io::Result<()>> {
+                        Poll::Ready(Ok(()))
+                    }
+
+                    fn poll_shutdown(
+                        self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                    ) -> Poll<std::io::Result<()>> {
+                        Poll::Ready(Ok(()))
+                    }
+                }
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+
+                rt.block_on(async move {
+                    let mut wire = Vec::from(&b"222 0 <partial@example.com>\r\n"[..]);
+                    let take_lines = truncate_after_lines.min(lines.len());
+                    for line in &lines[..take_lines] {
+                        wire.extend_from_slice(line.as_bytes());
+                        wire.extend_from_slice(b"\r\n");
+                    }
+                    if fail_mode == 1 {
+                        wire.extend_from_slice(b".\r\n");
+                    } else {
+                        // Ensure partial payload never accidentally ends with terminator.
+                        wire.extend_from_slice(b"partial-tail");
+                    }
+                    let wire_len = wire.len();
+                    let wire_for_server = wire.clone();
+
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let server = tokio::spawn(async move {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        stream.write_all(&wire_for_server).await.unwrap();
+                        let _ = stream.shutdown().await;
+                    });
+
+                    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let mut conn = crate::stream::ConnectionStream::plain(tcp);
+                    let pool = crate::pool::BufferPool::new(
+                        crate::types::BufferSize::try_new(64).unwrap(),
+                        4,
+                    );
+                    let request =
+                        crate::protocol::RequestContext::parse(b"BODY <partial@example.com>\r\n")
+                            .unwrap();
+                    let backend_id = crate::types::BackendId::from_index(0);
+
+                    let buf = pool.acquire();
+                    let mut classified =
+                        ClassifiedResponse::read_for_test(&mut conn, &request, buf)
+                            .await
+                            .expect("status line read");
+                    let mut streaming = classified
+                        .stream_for_test(&mut conn, &pool, backend_id)
+                        .expect("stream start");
+
+                    match fail_mode {
+                        0 => {
+                            let mut client_buf = Vec::new();
+                            let err = streaming
+                                .write(&mut client_buf)
+                                .await
+                                .expect_err("truncated body must fail");
+                            assert_eq!(client_buf, wire);
+                            let inner = match &err {
+                                ResponseTransferError::DeliveredPrefix(inner) => inner.as_ref(),
+                                other => other,
+                            };
+                            match inner {
+                                ResponseTransferError::BackendEof {
+                                    backend_id: err_backend,
+                                    bytes_received,
+                                } => {
+                                    assert_eq!(*err_backend, backend_id);
+                                    assert_eq!(
+                                        *bytes_received, wire_len as u64,
+                                        "BackendEof must report exact received wire bytes"
+                                    );
+                                }
+                                other => panic!("expected BackendEof, got {other:?}"),
+                            }
+                            assert_eq!(
+                                err.pool_fate(ResponseConnectionReuse::Incomplete),
+                                BackendConnectionOutcome::Failed
+                            );
+                        }
+                        1 => {
+                            let mut failing = FailingClientWriter {
+                                remaining: 0,
+                                written: Vec::new(),
+                            };
+                            let err = streaming
+                                .write(&mut failing)
+                                .await
+                                .expect_err("client broken pipe must fail");
+                            assert!(
+                                matches!(err, ResponseTransferError::ClientDisconnect(_)),
+                                "complete backend drain on client BrokenPipe must report ClientDisconnect, got {err:?}"
+                            );
+                            assert_eq!(
+                                err.pool_fate(ResponseConnectionReuse::Reusable),
+                                BackendConnectionOutcome::Healthy
+                            );
+                        }
+                        _ => {
+                            let mut failing = FailingClientWriter {
+                                remaining: 0,
+                                written: Vec::new(),
+                            };
+                            let err = streaming
+                                .write(&mut failing)
+                                .await
+                                .expect_err("client broken pipe + backend EOF must fail");
+                            assert!(
+                                matches!(err, ResponseTransferError::ClientWriteUnpreserved(_)),
+                                "truncated backend during client BrokenPipe cleanup must report ClientWriteUnpreserved, got {err:?}"
+                            );
+                            assert_eq!(
+                                err.pool_fate(ResponseConnectionReuse::Reusable),
+                                BackendConnectionOutcome::Failed
+                            );
+                        }
+                    }
+
+                    server.await.unwrap();
+                });
+            }
         }
     }
 }

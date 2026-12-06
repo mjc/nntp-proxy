@@ -211,7 +211,7 @@ impl PreparedBackendAttempt<'_> {
             .expect("prepared backend attempts contain a classified response")
     }
 
-    async fn observe(self) -> Result<crate::pool::ConnectionGuard, SessionError> {
+    async fn observe(self) -> Result<crate::session::backend::ObservedExchange, SessionError> {
         let Self { exchange, .. } = self;
         exchange
             .observe_and_reuse()
@@ -676,17 +676,22 @@ impl ClientSession {
                 msg_id = ?request.message_id_value(),
                 "Direct backend attempt returned 430 before writing response"
             );
-            let conn = match attempt.observe().await {
-                Ok(conn) => conn,
+            let observed = match attempt.observe().await {
+                Ok(observed) => observed,
                 Err(error) => {
                     state.unavailable_backends.suppress(backend_id);
                     return Err(error);
                 }
             };
+            self.metrics.record_backend_transfer_bytes(
+                backend_id,
+                request.request_wire_len().as_u64(),
+                observed.wire_len,
+            );
             self.record_authoritative_missing_for_request(&missing, request, state.availability)
                 .await;
             self.release_or_reuse_connection(
-                conn,
+                observed.conn,
                 backend_id,
                 request,
                 Some(state.backend_connection),
@@ -706,18 +711,17 @@ impl ClientSession {
                 "Direct message-ID lookup received refusal before client delivery; suppressing backend"
             );
             state.unavailable_backends.suppress(backend_id);
-            let received_len = attempt.exchange.received_len() as u64;
-            let conn = attempt.observe().await?;
+            let observed = attempt.observe().await?;
             super::record_backend_response_metrics(
                 &self.metrics,
                 backend_id,
                 request,
                 status_code,
                 request.request_wire_len().as_u64(),
-                received_len,
+                observed.wire_len,
             );
             self.release_or_reuse_connection_for_status(
-                conn,
+                observed.conn,
                 backend_id,
                 request,
                 status_code,
@@ -849,7 +853,9 @@ impl ClientSession {
                     Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
                 };
 
-                let Some(status_code) = complete_stat_probe(exchange).await else {
+                let completion = complete_stat_probe(exchange).await;
+                completion.record_backend_metrics(&self.metrics, backend_id, &stat_request);
+                let Some(status_code) = completion.clean_status() else {
                     return RetryStatProbeOutcome::Unavailable(backend_id);
                 };
 
@@ -893,13 +899,13 @@ impl ClientSession {
         request: &RequestContext,
         availability: &crate::cache::ArticleAvailability,
         unavailable_backends: SuppressedBackends,
-    ) {
+    ) -> Option<tokio::task::JoinHandle<()>> {
         if !router.has_non_primary_tiers()
             || !matches!(request.kind(), RequestKind::Article | RequestKind::Body)
             || request.is_stat()
             || !request.has_message_id()
         {
-            return;
+            return None;
         }
 
         let mut candidates = Vec::new();
@@ -921,20 +927,17 @@ impl ClientSession {
             }
         }
         if candidates.is_empty() {
-            return;
+            return None;
         }
 
-        let Some(stat_request) = Self::stat_probe_request(request) else {
-            return;
-        };
-        let Some(msg_id_text) = request.message_id().map(str::to_owned) else {
-            return;
-        };
+        let stat_request = Self::stat_probe_request(request)?;
+        let msg_id_text = request.message_id().map(str::to_owned)?;
 
         let router = Arc::clone(router);
         let cache = Arc::clone(&self.cache);
         let buffer_pool = self.buffer_pool.clone();
-        tokio::spawn(async move {
+        let metrics = self.metrics.clone();
+        Some(tokio::spawn(async move {
             let mut probes = FuturesUnordered::new();
             for (backend_id, provider) in candidates {
                 let router = Arc::clone(&router);
@@ -942,6 +945,7 @@ impl ClientSession {
                 let stat_request = stat_request.clone_for_background_probe();
                 let msg_id_text = msg_id_text.clone();
                 let buffer_pool = buffer_pool.clone();
+                let metrics = metrics.clone();
                 probes.push(async move {
                     let availability_slot = router
                         .availability_slot(backend_id)
@@ -967,21 +971,24 @@ impl ClientSession {
                         Ok(exchange) => exchange,
                         Err(_) => return,
                     };
-                    let Some(status_code) = complete_stat_probe(exchange).await else {
+                    let completion = complete_stat_probe(exchange).await;
+                    completion.record_backend_metrics(&metrics, backend_id, &stat_request);
+                    let Some(status_code) = completion.clean_status() else {
                         return;
                     };
 
-                    if status_code.as_u16() == 430
-                        && let Ok(msg_id) = crate::types::MessageId::new(msg_id_text)
-                    {
-                        cache
-                            .record_availability_missing(msg_id, availability_slot)
-                            .await;
+                    if status_code.as_u16() == 430 {
+                        metrics.record_error_4xx(backend_id);
+                        if let Ok(msg_id) = crate::types::MessageId::new(msg_id_text) {
+                            cache
+                                .record_availability_missing(msg_id, availability_slot)
+                                .await;
+                        }
                     }
                 });
             }
             while probes.next().await.is_some() {}
-        });
+        }))
     }
 
     async fn write_successful_retry_response(
@@ -1134,7 +1141,6 @@ impl ClientSession {
         let sample_timing = should_sample_backend_timing();
         let start = sample_timing.then_some(service_start);
         self.metrics.record_command(backend_id);
-        self.record_user_command();
 
         if let Err(error) = request.send_to(conn.stream_mut()).await {
             conn.fail_backend();
@@ -1182,6 +1188,7 @@ impl ClientSession {
                     status_code,
                     bytes_written,
                 );
+                self.record_user_command();
                 self.release_or_reuse_connection_for_status(
                     conn,
                     backend_id,
@@ -1195,12 +1202,21 @@ impl ClientSession {
                     service_duration: service_start.elapsed(),
                 }))
             }
-            Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code }) => {
+            Ok(TlsForwardOutcome::ArticleNotFound {
+                conn,
+                status_code,
+                bytes_read,
+            }) => {
                 if let (Some(start), Some(after_send)) = (start, after_send) {
                     let (ttfb, send, recv) =
                         compute_timings(start, after_send, std::time::Instant::now());
                     self.record_timing_metrics(backend_id, ttfb, send, recv);
                 }
+                self.metrics.record_backend_transfer_bytes(
+                    backend_id,
+                    request.request_wire_len().as_u64(),
+                    bytes_read,
+                );
                 self.release_or_reuse_connection_for_status(
                     conn,
                     backend_id,
@@ -1321,7 +1337,6 @@ impl ClientSession {
         let sample_timing = should_sample_backend_timing();
         let start = sample_timing.then_some(service_start);
         self.metrics.record_command(backend_id);
-        self.record_user_command();
 
         if let Err(error) = request.send_to(conn.stream_mut()).await {
             self.buffer_pool.release_splice_pipe(pipe);
@@ -1364,6 +1379,7 @@ impl ClientSession {
                     status_code,
                     bytes_written,
                 );
+                self.record_user_command();
                 if cursor.is_empty() {
                     cursor.release_or_drop(&self.buffer_pool);
                     self.release_or_reuse_connection_for_status(
@@ -1749,6 +1765,7 @@ impl ClientSession {
             bytes_written,
             "Backend response write complete"
         );
+        self.record_user_command();
         self.record_response_metrics(
             backend_id,
             context.request,
@@ -1796,23 +1813,98 @@ pub(super) struct PackedWindowForwardContext<'a> {
     pub backend_to_client_bytes: &'a mut BackendToClientBytes,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatProbeCompletion {
+    Clean {
+        status_code: StatusCode,
+        reply_bytes: u64,
+    },
+    Retired {
+        status_code: Option<StatusCode>,
+        reply_bytes: u64,
+    },
+    Failed,
+}
+
+impl StatProbeCompletion {
+    const fn clean_status(self) -> Option<StatusCode> {
+        match self {
+            Self::Clean { status_code, .. } => Some(status_code),
+            Self::Retired { .. } | Self::Failed => None,
+        }
+    }
+
+    fn record_backend_metrics(
+        self,
+        metrics: &crate::metrics::MetricsCollector,
+        backend_id: BackendId,
+        stat_request: &RequestContext,
+    ) {
+        let cmd_bytes = stat_request.request_wire_len().as_u64();
+        match self {
+            Self::Clean {
+                status_code,
+                reply_bytes,
+            } => {
+                super::record_backend_command_execution_metrics(
+                    metrics,
+                    backend_id,
+                    stat_request,
+                    Some(status_code),
+                    cmd_bytes,
+                    reply_bytes,
+                );
+            }
+            Self::Retired {
+                status_code,
+                reply_bytes,
+            } => {
+                super::record_backend_command_execution_metrics(
+                    metrics,
+                    backend_id,
+                    stat_request,
+                    status_code,
+                    cmd_bytes,
+                    reply_bytes,
+                );
+            }
+            Self::Failed => {}
+        }
+    }
+}
+
 async fn complete_stat_probe(
     exchange: crate::session::backend::BackendResponseExchange<'_>,
-) -> Option<StatusCode> {
+) -> StatProbeCompletion {
     let status_code = exchange.status_code();
-    let mut conn = exchange.observe_and_reuse().await.ok()?;
+    let Ok(crate::session::backend::ObservedExchange {
+        mut conn,
+        wire_len: reply_bytes,
+    }) = exchange.observe_and_reuse().await
+    else {
+        return StatProbeCompletion::Failed;
+    };
     let Some(status) =
         status_code.filter(|status| !status.is_continuation() && !status.is_session_fatal())
     else {
         conn.fail_backend();
-        return None;
+        return StatProbeCompletion::Retired {
+            status_code,
+            reply_bytes,
+        };
     };
     if conn.has_pending_bytes() || conn.has_tls_buffered_plaintext() {
         conn.fail_backend();
-        return None;
+        return StatProbeCompletion::Retired {
+            status_code: Some(status),
+            reply_bytes,
+        };
     }
     conn.complete_success();
-    Some(status)
+    StatProbeCompletion::Clean {
+        status_code: status,
+        reply_bytes,
+    }
 }
 
 impl ClientSession {
@@ -2350,7 +2442,30 @@ impl ClientSession {
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
             let probe_status = probe.exchange.status_code();
-            let mut guard = probe.observe().await?;
+            let crate::session::backend::ObservedExchange {
+                conn: mut guard,
+                wire_len: probe_reply_bytes,
+            } = probe.observe().await?;
+            let stat_cmd_bytes = stat_request.request_wire_len().as_u64();
+            match probe_status {
+                Some(status) => {
+                    super::record_backend_response_metrics(
+                        &self.metrics,
+                        backend_id,
+                        &stat_request,
+                        status,
+                        stat_cmd_bytes,
+                        probe_reply_bytes,
+                    );
+                }
+                None => {
+                    self.metrics.record_backend_transfer_bytes(
+                        backend_id,
+                        stat_cmd_bytes,
+                        probe_reply_bytes,
+                    );
+                }
+            }
             if guard.has_pending_bytes() || guard.has_tls_buffered_plaintext() {
                 guard.fail_backend();
                 anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
@@ -2420,7 +2535,6 @@ impl ClientSession {
         let backend_id = backend.backend_id();
         let service_start = std::time::Instant::now();
         self.metrics.record_command(backend_id);
-        self.record_user_command();
 
         let buffer = self.buffer_pool.acquire();
         let result = if should_sample_backend_timing() {
@@ -2589,7 +2703,16 @@ impl ClientSession {
                     );
                     Ok(conn)
                 }
-                Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code }) => {
+                Ok(TlsForwardOutcome::ArticleNotFound {
+                    conn,
+                    status_code,
+                    bytes_read,
+                }) => {
+                    self.metrics.record_backend_transfer_bytes(
+                        backend_id,
+                        context.request.request_wire_len().as_u64(),
+                        bytes_read,
+                    );
                     if let Ok(missing) =
                         AuthoritativeArticleMissing::from_status_code(*context.backend, status_code)
                     {
@@ -2616,6 +2739,10 @@ impl ClientSession {
                             reuse_policy,
                         ));
                     }
+                    self.record_user_bytes_transferred(
+                        context.request.request_wire_len().as_u64(),
+                        crate::protocol::NO_SUCH_ARTICLE.len() as u64,
+                    );
                     Ok(conn)
                 }
                 Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
@@ -2766,15 +2893,23 @@ impl ClientSession {
             let response = exchange
                 .receiving()
                 .map_err(AlreadySentResponseError::Read)?;
-            if let Err(error) = response.observe().await {
-                return Err(self.already_sent_transfer_error(
-                    exchange.into_connection_after_failure(),
-                    backend_id,
-                    request,
-                    error,
-                    reuse_policy,
-                ));
-            }
+            let reply_bytes = match response.observe().await {
+                Ok(wire_len) => wire_len,
+                Err(error) => {
+                    return Err(self.already_sent_transfer_error(
+                        exchange.into_connection_after_failure(),
+                        backend_id,
+                        request,
+                        error,
+                        reuse_policy,
+                    ));
+                }
+            };
+            self.metrics.record_backend_transfer_bytes(
+                backend_id,
+                request.request_wire_len().as_u64(),
+                reply_bytes,
+            );
             self.record_authoritative_missing_for_request(&missing, request, availability)
                 .await;
             let conn = exchange.into_connection();
@@ -2794,20 +2929,26 @@ impl ClientSession {
                     reuse_policy,
                 ));
             }
+            self.record_user_bytes_transferred(
+                request.request_wire_len().as_u64(),
+                crate::protocol::NO_SUCH_ARTICLE.len() as u64,
+            );
             return Ok(conn);
         }
 
         if crate::command::CommandHandler::article_lookup_request(request).is_some()
             && status_code.is_lookup_refusal()
         {
-            let received_len = exchange.received_len() as u64;
             let response = exchange
                 .receiving()
                 .map_err(AlreadySentResponseError::Read)?;
-            if let Err(error) = response.observe().await {
-                exchange.into_connection_after_failure().fail_backend();
-                return Err(AlreadySentResponseError::Read(anyhow::Error::new(error)));
-            }
+            let received_len = match response.observe().await {
+                Ok(wire_len) => wire_len,
+                Err(error) => {
+                    exchange.into_connection_after_failure().fail_backend();
+                    return Err(AlreadySentResponseError::Read(anyhow::Error::new(error)));
+                }
+            };
             super::record_backend_response_metrics(
                 &self.metrics,
                 backend_id,
@@ -5287,7 +5428,9 @@ mod tests {
             BackendId::from_index(0),
         );
         assert_eq!(
-            super::complete_stat_probe(exchange_403).await,
+            super::complete_stat_probe(exchange_403)
+                .await
+                .clean_status(),
             Some(StatusCode::new(403))
         );
 
@@ -5315,7 +5458,12 @@ mod tests {
             &pool,
             BackendId::from_index(0),
         );
-        assert_eq!(super::complete_stat_probe(exchange_340).await, None);
+        assert_eq!(
+            super::complete_stat_probe(exchange_340)
+                .await
+                .clean_status(),
+            None
+        );
 
         let fresh = provider.checkout_connection_guard().await.unwrap();
         fresh.release();
@@ -5992,6 +6140,13 @@ mod tests {
                     Self::Continuation340 | Self::SessionFatal(_) | Self::Dirty430 => None,
                 }
             }
+
+            fn expected_reply_bytes(self) -> u64 {
+                match self {
+                    Self::Dirty430 => b"430 No such article\r\n".len() as u64,
+                    other => other.wire_bytes().len() as u64,
+                }
+            }
         }
 
         fn stat_probe_wire_reply_strategy() -> impl Strategy<Value = StatProbeWireReply> {
@@ -6156,9 +6311,24 @@ mod tests {
 
                     let outcome = super::super::complete_stat_probe(exchange).await;
                     assert_eq!(
-                        outcome,
+                        outcome.clean_status(),
                         reply.expected_status(),
                         "unexpected complete_stat_probe outcome for {:?}",
+                        reply
+                    );
+                    let observed_bytes = match outcome {
+                        super::super::StatProbeCompletion::Clean { reply_bytes, .. }
+                        | super::super::StatProbeCompletion::Retired { reply_bytes, .. } => {
+                            reply_bytes
+                        }
+                        super::super::StatProbeCompletion::Failed => {
+                            panic!("complete_stat_probe failed unexpectedly for {:?}", reply)
+                        }
+                    };
+                    assert_eq!(
+                        observed_bytes,
+                        reply.expected_reply_bytes(),
+                        "framer reply_bytes must exclude packed trailing bytes for {:?}",
                         reply
                     );
 
@@ -6278,7 +6448,16 @@ mod tests {
 
                 rt.block_on(async move {
                     let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
-                    let session = test_session_with_cache(Arc::clone(&cache));
+                    let session = crate::session::ClientSession::builder(
+                        ClientAddress::from(
+                            "127.0.0.1:19800".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
+                        BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                        Arc::new(AuthHandler::new(None, None).unwrap()),
+                        MetricsCollector::new(2),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
 
                     let (p0, _, _) = spawn_stat_missing_probe_server().await;
                     let (p1, _, _) = spawn_stat_missing_probe_server().await;
@@ -6412,7 +6591,16 @@ mod tests {
 
                 rt.block_on(async move {
                     let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
-                    let session = test_session_with_cache(Arc::clone(&cache));
+                    let session = crate::session::ClientSession::builder(
+                        ClientAddress::from(
+                            "127.0.0.1:19800".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
+                        BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                        Arc::new(AuthHandler::new(None, None).unwrap()),
+                        MetricsCollector::new(2),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
 
                     // 1. Direct STAT response path via write_successful_backend_response:
                     //    session-fatal codes (400, 480..=483, 502) must always retire the connection.
@@ -6494,22 +6682,34 @@ mod tests {
                     let router = router_with_tiered_backends([(p0_prov, 0), (p1_prov.clone(), 1)]);
                     let req = request_context(b"BODY <pf@example.com>\r\n");
                     let availability = ArticleAvailability::new();
+                    let user_totals_before: Vec<(u64, u64, u64)> = session
+                        .metrics
+                        .snapshot(None)
+                        .user_stats
+                        .iter()
+                        .map(|u| {
+                            (
+                                u.total_commands.get(),
+                                u.bytes_sent.as_u64(),
+                                u.bytes_received.as_u64(),
+                            )
+                        })
+                        .collect();
 
-                    session.spawn_non_primary_tier_stat_prefetch(
-                        &router,
-                        &req,
-                        &availability,
-                        SuppressedBackends::empty(),
-                    );
+                    let prefetch_handle = session
+                        .spawn_non_primary_tier_stat_prefetch(
+                            &router,
+                            &req,
+                            &availability,
+                            SuppressedBackends::empty(),
+                        )
+                        .expect("tier-1 stat_missing backend must spawn prefetch task");
 
-                    tokio::time::timeout(Duration::from_secs(1), async {
-                        while p1_stats.load(Ordering::SeqCst) == 0 {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    })
-                    .await
-                    .unwrap();
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::time::timeout(Duration::from_secs(2), prefetch_handle)
+                        .await
+                        .expect("prefetch task timed out")
+                        .expect("prefetch task panicked");
+                    assert_eq!(p1_stats.load(Ordering::SeqCst), 1);
                     cache.sync().await;
 
                     let msg_id = MessageId::new("<pf@example.com>".to_string()).unwrap();
@@ -6533,6 +6733,717 @@ mod tests {
                             reply
                         );
                     }
+
+                    // Prefetch must charge 1 STAT command and exact framed request/reply bytes
+                    // to the probed backend while leaving user counters untouched.
+                    let expected_stat_cmd_len = b"STAT <pf@example.com>\r\n".len() as u64;
+                    let snapshot = session.metrics.snapshot(None);
+                    assert_eq!(snapshot.backend_stats[1].total_commands.get(), 1);
+                    assert_eq!(
+                        snapshot.backend_stats[1].bytes_sent.as_u64(),
+                        expected_stat_cmd_len
+                    );
+                    assert_eq!(
+                        snapshot.backend_stats[1].bytes_received.as_u64(),
+                        reply.expected_reply_bytes()
+                    );
+                    let user_totals_after: Vec<(u64, u64, u64)> = snapshot
+                        .user_stats
+                        .iter()
+                        .map(|u| {
+                            (
+                                u.total_commands.get(),
+                                u.bytes_sent.as_u64(),
+                                u.bytes_received.as_u64(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        user_totals_after, user_totals_before,
+                        "background STAT prefetch must not charge user command or byte totals"
+                    );
+                });
+            }
+        }
+
+        #[tokio::test]
+        async fn parallel_retry_stat_sweep_and_prefetch_record_backend_bytes_without_user_totals() {
+            let reply_223 = b"223 0 <probe-metrics@example.com> status\r\n";
+            let reply_430 = b"430 No such article\r\n";
+            let (p0, _, _, _) = spawn_custom_stat_server(reply_223, false).await;
+            let (p1, _, _, _) = spawn_custom_stat_server(reply_430, false).await;
+            let (p2, _, _, _) = spawn_custom_stat_server(reply_223, false).await;
+
+            let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let prov1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let prov2 = DeadpoolConnectionProvider::builder("127.0.0.1", p2)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+
+            // Exhaust prov2 so its STAT probe fails at checkout and records zero commands/bytes.
+            let held_prov2 = prov2.checkout_connection_guard().await.unwrap().activate();
+
+            let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+            let metrics = MetricsCollector::new(3);
+            let session = crate::session::ClientSession::builder(
+                ClientAddress::from("127.0.0.1:19801".parse::<std::net::SocketAddr>().unwrap()),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                metrics.clone(),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let router = router_with_tiered_backends([(prov0, 0), (prov1, 0), (prov2.clone(), 1)]);
+            let req = request_context(b"BODY <probe-metrics@example.com>\r\n");
+            let expected_stat_len = b"STAT <probe-metrics@example.com>\r\n".len() as u64;
+
+            let mut availability = ArticleAvailability::new();
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut backend_connection = None;
+            let mut unavailable_backends = SuppressedBackends::empty();
+            let mut state = ArticleAttemptState {
+                availability: &mut availability,
+                client_to_backend_bytes: &mut c2b,
+                backend_connection: &mut backend_connection,
+                unavailable_backends: &mut unavailable_backends,
+                lookup_budget: Some(super::super::ArticleLookupBudget::from_duration(
+                    Duration::from_millis(200),
+                )),
+            };
+
+            session
+                .parallel_retry_stat_sweep(&router, &req, &mut state)
+                .await
+                .unwrap();
+            drop(held_prov2);
+
+            let snapshot = metrics.snapshot(None);
+            // Backend 0 returned 223: 1 STAT command, exact request/reply wire bytes, 0 errors.
+            assert_eq!(snapshot.backend_stats[0].total_commands.get(), 1);
+            assert_eq!(
+                snapshot.backend_stats[0].bytes_sent.as_u64(),
+                expected_stat_len
+            );
+            assert_eq!(
+                snapshot.backend_stats[0].bytes_received.as_u64(),
+                reply_223.len() as u64
+            );
+            assert_eq!(snapshot.backend_stats[0].errors.get(), 0);
+
+            // Backend 1 returned 430: 1 STAT command, exact request/reply wire bytes, 1 4xx miss.
+            assert_eq!(snapshot.backend_stats[1].total_commands.get(), 1);
+            assert_eq!(
+                snapshot.backend_stats[1].bytes_sent.as_u64(),
+                expected_stat_len
+            );
+            assert_eq!(
+                snapshot.backend_stats[1].bytes_received.as_u64(),
+                reply_430.len() as u64
+            );
+            assert_eq!(snapshot.backend_stats[1].errors.get(), 1);
+            assert_eq!(snapshot.backend_stats[1].errors_4xx.get(), 1);
+
+            // Backend 2 failed checkout: 0 commands, 0 wire bytes.
+            assert_eq!(snapshot.backend_stats[2].total_commands.get(), 0);
+            assert_eq!(snapshot.backend_stats[2].bytes_sent.as_u64(), 0);
+            assert_eq!(snapshot.backend_stats[2].bytes_received.as_u64(), 0);
+
+            // User totals must remain completely untouched by background probes.
+            assert!(
+                snapshot
+                    .user_stats
+                    .iter()
+                    .all(|u| u.total_commands.get() == 0
+                        && u.bytes_sent.as_u64() == 0
+                        && u.bytes_received.as_u64() == 0),
+                "background STAT sweep must never charge user command or byte totals"
+            );
+        }
+
+        #[tokio::test]
+        async fn foreground_stat_missing_probe_records_exact_upstream_wire_bytes() {
+            let stat_223 = b"223 0 <fg-hit@example.com> status\r\n";
+            let stat_430 = b"430 No such article\r\n";
+            let body_reply = b"222 0 <probe@example.com> body follows\r\npayload\r\n.\r\n";
+
+            let (p_hit, _, _, _) = spawn_custom_stat_server(stat_223, false).await;
+            let (p_miss, _, _, _) = spawn_custom_stat_server(stat_430, false).await;
+
+            // Server 1: STAT -> 223 followed by BODY -> 222.
+            let prov_hit = DeadpoolConnectionProvider::builder("127.0.0.1", p_hit)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let prov_miss = DeadpoolConnectionProvider::builder("127.0.0.1", p_miss)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+
+            let metrics = MetricsCollector::new(2);
+            let session = crate::session::ClientSession::builder(
+                ClientAddress::from("127.0.0.1:19802".parse::<std::net::SocketAddr>().unwrap()),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                metrics.clone(),
+            )
+            .build();
+            let router = router_with_tiered_backends([(prov_hit, 0), (prov_miss, 0)]);
+
+            // 1. Selected STAT -> 223 then BODY -> 222 on backend 0 (is_retry_attempt = true enables stat_missing probe).
+            let body_hit_cmd = b"BODY <fg-hit@example.com>\r\n";
+            let stat_hit_cmd = b"STAT <fg-hit@example.com>\r\n";
+            let mut req_hit = request_context(body_hit_cmd);
+            let mut availability = ArticleAvailability::new();
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut backend_connection = None;
+            let mut suppressed = SuppressedBackends::empty();
+            suppressed.suppress(BackendId::from_index(1));
+            let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
+            let res = session
+                .try_backend_for_article_with_transfer_mode(
+                    &router,
+                    &mut req_hit,
+                    &mut client_writer,
+                    &mut ArticleAttemptState {
+                        availability: &mut availability,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_connection: &mut backend_connection,
+                        unavailable_backends: &mut suppressed,
+                        lookup_budget: None,
+                    },
+                    true,
+                    super::super::super::PassthroughTransferMode::Buffered,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(res, BackendAttemptResult::Success));
+            super::super::release_backend_lease(&mut backend_connection);
+
+            let snap_hit = metrics.snapshot(None);
+            assert_eq!(snap_hit.backend_stats[0].total_commands.get(), 2);
+            assert_eq!(
+                snap_hit.backend_stats[0].bytes_sent.as_u64(),
+                (stat_hit_cmd.len() + body_hit_cmd.len()) as u64
+            );
+            assert_eq!(
+                snap_hit.backend_stats[0].bytes_received.as_u64(),
+                (stat_223.len() + body_reply.len()) as u64
+            );
+
+            // 2. Selected STAT -> 430 short-circuits before BODY on backend 1.
+            let body_miss_cmd = b"BODY <fg-miss@example.com>\r\n";
+            let stat_miss_cmd = b"STAT <fg-miss@example.com>\r\n";
+            let mut req_miss = request_context(body_miss_cmd);
+            let mut availability_miss = ArticleAvailability::new();
+            let mut suppressed_miss = SuppressedBackends::empty();
+            suppressed_miss.suppress(BackendId::from_index(0));
+            let res_miss = session
+                .try_backend_for_article_with_transfer_mode(
+                    &router,
+                    &mut req_miss,
+                    &mut client_writer,
+                    &mut ArticleAttemptState {
+                        availability: &mut availability_miss,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_connection: &mut backend_connection,
+                        unavailable_backends: &mut suppressed_miss,
+                        lookup_budget: None,
+                    },
+                    true,
+                    super::super::super::PassthroughTransferMode::Buffered,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                res_miss,
+                BackendAttemptResult::ArticleNotFound { .. }
+            ));
+            super::super::release_backend_lease(&mut backend_connection);
+
+            let snap_miss = metrics.snapshot(None);
+            assert_eq!(snap_miss.backend_stats[1].total_commands.get(), 1);
+            assert_eq!(
+                snap_miss.backend_stats[1].bytes_sent.as_u64(),
+                stat_miss_cmd.len() as u64
+            );
+            assert_eq!(
+                snap_miss.backend_stats[1].bytes_received.as_u64(),
+                stat_430.len() as u64
+            );
+            assert_eq!(snap_miss.backend_stats[1].errors_4xx.get(), 1);
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn prop_article_lookup_budget_caps_sleeps_and_gates_fresh_retries(
+                total_ms in 0u64..=60_000u64,
+                delays_ms in proptest::collection::vec(0u64..=15_000u64, 1..=20),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .expect("paused runtime");
+
+                rt.block_on(async move {
+                    let start = tokio::time::Instant::now();
+                    let total = std::time::Duration::from_millis(total_ms);
+                    let budget = super::super::ArticleLookupBudget::from_duration(total);
+                    assert_eq!(budget.deadline(), start + total);
+
+                    for delay_ms in delays_ms {
+                        let before_rem = budget.remaining();
+                        assert_eq!(
+                            budget.allows_fresh_retry(),
+                            before_rem >= crate::constants::timeout::MIN_FRESH_RETRY_BUDGET
+                        );
+                        let still_alive = budget
+                            .sleep_capped(std::time::Duration::from_millis(delay_ms))
+                            .await;
+                        let elapsed = start.elapsed();
+                        assert!(
+                            elapsed <= total,
+                            "sleep_capped exceeded budget: elapsed={elapsed:?} total={total:?}"
+                        );
+                        assert_eq!(still_alive, !budget.is_exhausted());
+                        if !still_alive {
+                            assert_eq!(budget.remaining(), std::time::Duration::ZERO);
+                            assert!(!budget.allows_fresh_retry());
+                        }
+                    }
+                });
+            }
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn prop_background_stat_probes_account_exact_backend_bytes_without_user_stats(
+                outcomes in proptest::collection::vec((0u8..4u8, 0u8..4u8), 1..=8),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+
+                rt.block_on(async move {
+                    let reply_223: &'static [u8] = b"223 0 <probe@example.com> status\r\n";
+                    let reply_430: &'static [u8] = b"430 No such article\r\n";
+                    let reply_480: &'static [u8] = b"480 Authentication required\r\n";
+                    let reply_502: &'static [u8] = b"502 Service unavailable\r\n";
+
+                    let spawn_stat_server = |is_second: bool| async move {
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let port = listener.local_addr().unwrap().port();
+                        let handle = tokio::spawn(async move {
+                            while let Ok((stream, _)) = listener.accept().await {
+                                tokio::spawn(async move {
+                                    let (r, mut w) = stream.into_split();
+                                    let mut reader = tokio::io::BufReader::new(r);
+                                    if tokio::io::AsyncWriteExt::write_all(&mut w, b"200 Ready\r\n")
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    let mut line = String::new();
+                                    while tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                                        .await
+                                        .unwrap_or(0)
+                                        > 0
+                                    {
+                                        let parsed = RequestContext::parse(line.as_bytes());
+                                        let msg_id = parsed
+                                            .as_ref()
+                                            .and_then(RequestContext::message_id)
+                                            .unwrap_or("");
+                                        let reply: &[u8] =
+                                            match parsed.as_ref().map(RequestContext::kind) {
+                                                Some(crate::protocol::RequestKind::Quit) => {
+                                                    let _ = tokio::io::AsyncWriteExt::write_all(
+                                                        &mut w,
+                                                        b"205 Bye\r\n",
+                                                    )
+                                                    .await;
+                                                    break;
+                                                }
+                                                Some(crate::protocol::RequestKind::Stat) => {
+                                                    let mut parts = msg_id.split('-');
+                                                    let b0_tag = parts.next();
+                                                    let b1_tag = parts.next();
+                                                    let tag = if is_second { b1_tag } else { b0_tag };
+                                                    match tag {
+                                                        Some("<ok" | "ok") => reply_223,
+                                                        Some("<miss" | "miss") => reply_430,
+                                                        Some("<fatal480" | "fatal480") => reply_480,
+                                                        _ => reply_502,
+                                                    }
+                                                }
+                                                _ => b"200 OK\r\n",
+                                            };
+                                        if tokio::io::AsyncWriteExt::write_all(&mut w, reply)
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        line.clear();
+                                    }
+                                });
+                            }
+                        });
+                        (port, handle)
+                    };
+
+                    let (p0, s0) = spawn_stat_server(false).await;
+                    let (p1, s1) = spawn_stat_server(true).await;
+
+                    let prov0 = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                        .max_connections(2)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let prov1 = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                        .max_connections(2)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let mut router = BackendSelector::new();
+                    router.add_backend_with_slot(
+                        crate::types::ServerName::try_new("bg-stat-0".to_string()).unwrap(),
+                        prov0,
+                        0,
+                        crate::cache::AvailabilitySlot::new(0).unwrap(),
+                    );
+                    router.add_backend_with_slot(
+                        crate::types::ServerName::try_new("bg-stat-1".to_string()).unwrap(),
+                        prov1,
+                        0,
+                        crate::cache::AvailabilitySlot::new(1).unwrap(),
+                    );
+                    let router = Arc::new(router);
+                    let cache = Arc::new(UnifiedCache::memory(
+                        1_000_000,
+                        std::time::Duration::from_secs(60),
+                    ));
+                    let metrics = MetricsCollector::new(2);
+                    let session = crate::session::ClientSession::builder(
+                        crate::types::ClientAddress::from(
+                            "127.0.0.1:19822".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
+                        BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4),
+                        Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+                        metrics.clone(),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
+
+                    let mut exp = [(0u64, 0u64, 0u64, 0u64, 0u64); 2];
+
+                    for (idx, (tag0, tag1)) in outcomes.into_iter().enumerate() {
+                        let (p0_name, r0, d4_0, d5_0) = match tag0 {
+                            0 => ("ok", reply_223, 0u64, 0u64),
+                            1 => ("miss", reply_430, 1u64, 0u64),
+                            2 => ("fatal480", reply_480, 1u64, 0u64),
+                            _ => ("err502", reply_502, 0u64, 1u64),
+                        };
+                        let (p1_name, r1, d4_1, d5_1) = match tag1 {
+                            0 => ("ok", reply_223, 0u64, 0u64),
+                            1 => ("miss", reply_430, 1u64, 0u64),
+                            2 => ("fatal480", reply_480, 1u64, 0u64),
+                            _ => ("err502", reply_502, 0u64, 1u64),
+                        };
+                        let msg_id = format!("<{p0_name}-{p1_name}-{idx}@example.com>");
+                        let body_cmd = format!("BODY {msg_id}\r\n");
+                        let stat_cmd = format!("STAT {msg_id}\r\n");
+                        let request = RequestContext::parse(body_cmd.as_bytes()).unwrap();
+                        let mut availability = ArticleAvailability::new();
+                        let mut c2b = crate::types::ClientToBackendBytes::zero();
+                        let mut backend_connection = None;
+                        let mut suppressed = SuppressedBackends::empty();
+                        session
+                            .parallel_retry_stat_sweep(
+                                &router,
+                                &request,
+                                &mut ArticleAttemptState {
+                                    availability: &mut availability,
+                                    client_to_backend_bytes: &mut c2b,
+                                    backend_connection: &mut backend_connection,
+                                    unavailable_backends: &mut suppressed,
+                                    lookup_budget: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+
+                        exp[0].0 += 1;
+                        exp[0].1 += stat_cmd.len() as u64;
+                        exp[0].2 += r0.len() as u64;
+                        exp[0].3 += d4_0;
+                        exp[0].4 += d5_0;
+                        exp[1].0 += 1;
+                        exp[1].1 += stat_cmd.len() as u64;
+                        exp[1].2 += r1.len() as u64;
+                        exp[1].3 += d4_1;
+                        exp[1].4 += d5_1;
+                    }
+
+                    let snap = metrics.snapshot(None);
+                    for (idx, (cmds, sent, recv, e4, e5)) in exp.into_iter().enumerate() {
+                        assert_eq!(snap.backend_stats[idx].total_commands.get(), cmds);
+                        assert_eq!(snap.backend_stats[idx].bytes_sent.as_u64(), sent);
+                        assert_eq!(snap.backend_stats[idx].bytes_received.as_u64(), recv);
+                        assert_eq!(snap.backend_stats[idx].errors_4xx.get(), e4);
+                        assert_eq!(snap.backend_stats[idx].errors_5xx.get(), e5);
+                    }
+                    for user in &snap.user_stats {
+                        assert_eq!(
+                            user.total_commands.get(),
+                            0,
+                            "background STAT probes must never charge user commands"
+                        );
+                        assert_eq!(
+                            user.bytes_sent.as_u64(),
+                            0,
+                            "background STAT probes must never charge user sent bytes"
+                        );
+                        assert_eq!(
+                            user.bytes_received.as_u64(),
+                            0,
+                            "background STAT probes must never charge user received bytes"
+                        );
+                    }
+
+                    s0.abort();
+                    s1.abort();
+                });
+            }
+
+            #[test]
+            fn prop_non_primary_tier_stat_prefetch_skips_tier0_and_known_missing_slots(
+                b1_stat_enabled in proptest::prelude::any::<bool>(),
+                b2_stat_enabled in proptest::prelude::any::<bool>(),
+                b1_known_missing in proptest::prelude::any::<bool>(),
+                b2_known_missing in proptest::prelude::any::<bool>(),
+                b1_outcome in 0u8..3u8,
+                b2_outcome in 0u8..3u8,
+            ) {
+                // Outcomes: 0 = 223 Present, 1 = 430 Missing, 2 = 502 Fatal.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+
+                rt.block_on(async move {
+                    let reply_223: &'static [u8] = b"223 0 <pf@example.com> status\r\n";
+                    let reply_430: &'static [u8] = b"430 No such article\r\n";
+                    let reply_502: &'static [u8] = b"502 Unavailable\r\n";
+
+                    let spawn_pf_server = |outcome: u8| async move {
+                        let stat_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        let stat_srv = Arc::clone(&stat_count);
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let port = listener.local_addr().unwrap().port();
+                        let handle = tokio::spawn(async move {
+                            while let Ok((stream, _)) = listener.accept().await {
+                                let stat_srv = Arc::clone(&stat_srv);
+                                tokio::spawn(async move {
+                                    let (r, mut w) = stream.into_split();
+                                    let mut reader = tokio::io::BufReader::new(r);
+                                    if tokio::io::AsyncWriteExt::write_all(&mut w, b"200 Ready\r\n")
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    let mut line = String::new();
+                                    while tokio::io::AsyncBufReadExt::read_line(
+                                        &mut reader,
+                                        &mut line,
+                                    )
+                                    .await
+                                    .unwrap_or(0)
+                                        > 0
+                                    {
+                                        let parsed = RequestContext::parse(line.as_bytes());
+                                        let reply: &[u8] =
+                                            match parsed.as_ref().map(RequestContext::kind) {
+                                                Some(crate::protocol::RequestKind::Quit) => {
+                                                    let _ = tokio::io::AsyncWriteExt::write_all(
+                                                        &mut w,
+                                                        b"205 Bye\r\n",
+                                                    )
+                                                    .await;
+                                                    break;
+                                                }
+                                                Some(crate::protocol::RequestKind::Stat) => {
+                                                    stat_srv.fetch_add(
+                                                        1,
+                                                        std::sync::atomic::Ordering::SeqCst,
+                                                    );
+                                                    match outcome {
+                                                        0 => reply_223,
+                                                        1 => reply_430,
+                                                        _ => reply_502,
+                                                    }
+                                                }
+                                                _ => b"200 OK\r\n",
+                                            };
+                                        if tokio::io::AsyncWriteExt::write_all(&mut w, reply)
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        line.clear();
+                                    }
+                                });
+                            }
+                        });
+                        (port, stat_count, handle)
+                    };
+
+                    let (p0, c0, s0) = spawn_pf_server(0).await;
+                    let (p1, c1, s1) = spawn_pf_server(b1_outcome).await;
+                    let (p2, c2, s2) = spawn_pf_server(b2_outcome).await;
+
+                    let mut router = BackendSelector::new();
+                    for (idx, (port, tier, stat_enabled)) in [
+                        (p0, 0, true),
+                        (p1, 1, b1_stat_enabled),
+                        (p2, 1, b2_stat_enabled),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let prov =
+                            crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                                .max_connections(2)
+                                .stat_missing(stat_enabled)
+                                .build()
+                                .unwrap();
+                        router.add_backend_with_slot(
+                            crate::types::ServerName::try_new(format!("pf-b{idx}")).unwrap(),
+                            prov,
+                            tier,
+                            crate::cache::AvailabilitySlot::new(idx).unwrap(),
+                        );
+                    }
+                    let router = Arc::new(router);
+                    let cache = Arc::new(UnifiedCache::memory(
+                        1_000_000,
+                        std::time::Duration::from_secs(60),
+                    ));
+                    let metrics = MetricsCollector::new(3);
+                    let session = crate::session::ClientSession::builder(
+                        crate::types::ClientAddress::from(
+                            "127.0.0.1:19826".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
+                        BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4),
+                        Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+                        metrics.clone(),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
+
+                    let mut availability = ArticleAvailability::new();
+                    if b1_known_missing {
+                        availability
+                            .record_missing_slot(crate::cache::AvailabilitySlot::new(1).unwrap());
+                    }
+                    if b2_known_missing {
+                        availability
+                            .record_missing_slot(crate::cache::AvailabilitySlot::new(2).unwrap());
+                    }
+
+                    let req = RequestContext::parse(b"BODY <pf@example.com>\r\n").unwrap();
+                    let prefetch_handle = session.spawn_non_primary_tier_stat_prefetch(
+                        &router,
+                        &req,
+                        &availability,
+                        SuppressedBackends::empty(),
+                    );
+
+                    let b1_expected = u64::from(b1_stat_enabled && !b1_known_missing);
+                    let b2_expected = u64::from(b2_stat_enabled && !b2_known_missing);
+                    let expected_total = b1_expected + b2_expected;
+                    let msg_id = MessageId::new("<pf@example.com>".to_string()).unwrap();
+                    if expected_total == 0 {
+                        assert!(
+                            prefetch_handle.is_none(),
+                            "prefetch must not spawn when no non-primary backend is eligible"
+                        );
+                    } else {
+                        let handle = prefetch_handle.expect(
+                            "prefetch must spawn when an eligible non-primary backend exists",
+                        );
+                        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                            .await
+                            .expect("non-primary STAT prefetch timed out")
+                            .expect("non-primary STAT prefetch panicked");
+                    }
+                    cache.sync().await;
+
+                    assert_eq!(
+                        c0.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "tier-0 backend must never receive non-primary STAT prefetch"
+                    );
+                    assert_eq!(
+                        c1.load(std::sync::atomic::Ordering::SeqCst) as u64,
+                        b1_expected
+                    );
+                    assert_eq!(
+                        c2.load(std::sync::atomic::Ordering::SeqCst) as u64,
+                        b2_expected
+                    );
+
+                    let snap = metrics.snapshot(None);
+                    assert_eq!(snap.backend_stats[0].total_commands.get(), 0);
+                    assert_eq!(snap.backend_stats[1].total_commands.get(), b1_expected);
+                    assert_eq!(snap.backend_stats[2].total_commands.get(), b2_expected);
+
+                    let cached_avail = cache.get(&msg_id).await.map_or_else(
+                        ArticleAvailability::new,
+                        |entry| entry.availability(),
+                    );
+                    assert!(
+                        cached_avail.should_try_slot(crate::cache::AvailabilitySlot::new(0).unwrap())
+                    );
+                    if b1_expected == 1 {
+                        assert_eq!(
+                            !cached_avail
+                                .should_try_slot(crate::cache::AvailabilitySlot::new(1).unwrap()),
+                            b1_outcome == 1
+                        );
+                    }
+                    if b2_expected == 1 {
+                        assert_eq!(
+                            !cached_avail
+                                .should_try_slot(crate::cache::AvailabilitySlot::new(2).unwrap()),
+                            b2_outcome == 1
+                        );
+                    }
+
+                    s0.abort();
+                    s1.abort();
+                    s2.abort();
                 });
             }
         }

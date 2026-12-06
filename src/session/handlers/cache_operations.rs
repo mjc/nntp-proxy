@@ -156,6 +156,11 @@ impl ClientSession {
             return Ok(CacheLookupResult::PartialHit);
         };
         *backend_to_client_bytes = backend_to_client_bytes.add(write.wire_len.get());
+        self.record_user_command();
+        self.record_user_bytes_transferred(
+            request.request_wire_len().as_u64(),
+            write.wire_len.get() as u64,
+        );
 
         request.record_cache_response(write.metadata());
         Ok(CacheLookupResult::Hit)

@@ -178,7 +178,7 @@ impl SessionLoopState {
         (delta_c2b, delta_b2c)
     }
 
-    /// Flush accumulated byte deltas to the metrics collector.
+    /// Flush accumulated byte and reply-classification deltas to the metrics collector.
     ///
     /// Reports the difference since the last flush and updates the last-reported watermarks.
     /// Used by both the periodic in-loop flush and the final flush on disconnect.
@@ -194,9 +194,11 @@ impl SessionLoopState {
             metrics.record_backend_transfer_bytes(backend_id, delta_c2b, delta_b2c);
             metrics.user_bytes_transferred(username, delta_c2b, delta_b2c);
         }
+        metrics.record_response_tally(backend_id, self.backend_replies.take_reply_tally());
     }
 
-    /// Flush accumulated byte deltas using `session`'s cached user-metrics handle.
+    /// Flush accumulated byte and reply-classification deltas using `session`'s
+    /// cached user-metrics handle.
     pub(in crate::session) fn flush_byte_deltas_for_session(
         &mut self,
         session: &crate::session::ClientSession,
@@ -210,6 +212,9 @@ impl SessionLoopState {
                 .record_backend_transfer_bytes(backend_id, delta_c2b, delta_b2c);
             session.record_user_bytes_transferred(delta_c2b, delta_b2c);
         }
+        session
+            .metrics
+            .record_response_tally(backend_id, self.backend_replies.take_reply_tally());
     }
 
     /// Convert to final transfer metrics
@@ -753,5 +758,50 @@ mod tests {
             proptest::prop_assert_eq!(final_metrics.client_to_backend.as_u64(), expected_c2b);
             proptest::prop_assert_eq!(final_metrics.backend_to_client.as_u64(), expected_b2c);
         }
+    }
+
+    #[test]
+    fn flush_byte_deltas_records_stateful_reply_tally_without_double_counting() {
+        let mut state = SessionLoopState::new(false);
+        let metrics = crate::metrics::MetricsCollector::new(1);
+        let backend_id = crate::types::BackendId::from_index(0);
+
+        let article_reply = b"220 1 <ok@example>\r\nSubject: hi\r\n\r\nbody\r\n.\r\n";
+        let missing_reply = b"430 no such article\r\n";
+        let err_4xx_reply = b"411 no such group\r\n";
+        let err_423_reply = b"423 no such article number\r\n";
+        let err_5xx_reply = b"502 backend unavailable\r\n";
+
+        state.mark_backend_request_sent(RequestKind::Article);
+        state.mark_backend_request_sent(RequestKind::Article);
+        let mut first_batch = Vec::new();
+        first_batch.extend_from_slice(article_reply);
+        first_batch.extend_from_slice(missing_reply);
+        let _ = state.client_writes_for_backend_read(&first_batch);
+        state.add_backend_to_client(first_batch.len() as u64);
+
+        // Periodic flush mid-session
+        state.flush_byte_deltas(&metrics, backend_id, None);
+
+        state.mark_backend_request_sent(RequestKind::Group);
+        state.mark_backend_request_sent(RequestKind::Article);
+        state.mark_backend_request_sent(RequestKind::Body);
+        let mut second_batch = Vec::new();
+        second_batch.extend_from_slice(err_4xx_reply);
+        second_batch.extend_from_slice(err_423_reply);
+        second_batch.extend_from_slice(err_5xx_reply);
+        let _ = state.client_writes_for_backend_read(&second_batch);
+        state.add_backend_to_client(second_batch.len() as u64);
+
+        // Final flush plus duplicate flush must not double-count
+        state.flush_byte_deltas(&metrics, backend_id, None);
+        state.flush_byte_deltas(&metrics, backend_id, None);
+
+        let stats = &metrics.snapshot(None).backend_stats[0];
+        assert_eq!(stats.article_count.get(), 1);
+        assert_eq!(stats.article_bytes_total.get(), article_reply.len() as u64);
+        assert_eq!(stats.errors_4xx.get(), 2, "430 + 411 counted; 423 excluded");
+        assert_eq!(stats.errors_5xx.get(), 1, "502 counted");
+        assert_eq!(stats.errors.get(), 3, "430 + 411 + 502 total errors");
     }
 }

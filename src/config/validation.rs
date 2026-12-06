@@ -396,6 +396,92 @@ mod tests {
                     prop_assert!(res.is_ok(), "unique server names should pass validation: {:?} -> {:?}", raw_names, res);
                 }
             }
+
+            #[test]
+            fn prop_validate_config_enforces_semantic_limits_across_mutations(
+                server_count in prop_oneof![
+                    Just(0usize),
+                    1usize..=8usize,
+                    Just(MAX_BACKENDS),
+                    Just(MAX_BACKENDS + 1),
+                ],
+                has_user in any::<bool>(),
+                has_pass in any::<bool>(),
+                pipelining in any::<bool>(),
+                batch_size in 0usize..=4usize,
+                queue_depth in 0usize..=4usize,
+                oversize_recv in any::<bool>(),
+                oversize_send in any::<bool>(),
+                oversize_max_conns in any::<bool>(),
+                soft_pct in 1u16..=100u16,
+                hard_pct in 1u16..=100u16,
+            ) {
+                let max_limit = crate::constants::pool::max_pool_connections_limit();
+                let mut servers = Vec::with_capacity(server_count);
+                for i in 0..server_count {
+                    let mut server = Server::builder("localhost", Port::try_new(119 + (i as u16)).unwrap())
+                        .name(format!("srv-{i}"))
+                        .build()
+                        .unwrap();
+                    if i == 0 {
+                        if has_user {
+                            server.username = Some("user".to_string());
+                        }
+                        if has_pass {
+                            server.password = Some("pass".to_string());
+                        }
+                        server.backend_pipelining = pipelining;
+                        server.pipeline_batch_size = batch_size;
+                        server.pipeline_queue_depth = queue_depth;
+                        if oversize_max_conns {
+                            server.max_connections =
+                                crate::types::MaxConnections::try_new(max_limit.saturating_add(1))
+                                    .unwrap();
+                        }
+                    }
+                    servers.push(server);
+                }
+
+                let mut config = Config {
+                    servers,
+                    ..Default::default()
+                };
+                if oversize_recv {
+                    config.memory.socket_recv_buffer_size = MAX_SOCKET_BUFFER_SIZE.saturating_add(1);
+                }
+                if oversize_send {
+                    config.memory.socket_send_buffer_size = MAX_SOCKET_BUFFER_SIZE.saturating_add(1);
+                }
+                config
+                    .routing
+                    .queue
+                    .backpressure
+                    .soft_waiters_per_connection_percent =
+                    crate::types::QueuePressurePercent::try_new(soft_pct).unwrap();
+                config
+                    .routing
+                    .queue
+                    .backpressure
+                    .hard_waiters_per_connection_percent =
+                    crate::types::QueuePressurePercent::try_new(hard_pct).unwrap();
+
+                let expected_valid = (1..=MAX_BACKENDS).contains(&server_count)
+                    && !oversize_recv
+                    && !oversize_send
+                    && hard_pct >= soft_pct
+                    && (has_user == has_pass)
+                    && (!pipelining || (batch_size >= 1 && queue_depth >= 1))
+                    && !oversize_max_conns;
+
+                let res = config.validate();
+                prop_assert_eq!(
+                    res.is_ok(),
+                    expected_valid,
+                    "validation result {:?} did not match expected_valid={}",
+                    res,
+                    expected_valid
+                );
+            }
         }
 
         #[test]

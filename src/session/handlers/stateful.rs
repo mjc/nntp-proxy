@@ -5131,4 +5131,426 @@ mod tests {
         );
         backend_task.abort();
     }
+
+    #[tokio::test]
+    async fn stateful_loop_classifies_completed_replies_into_article_430_4xx_and_5xx_metrics() {
+        let session = test_session();
+        let metrics = session.metrics.clone();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let article_reply = b"220 1 <art@example>\r\nSubject: a\r\n\r\npayload\r\n.\r\n";
+        let head_reply = b"221 2 <head@example>\r\nSubject: h\r\n.\r\n";
+        let body_reply = b"222 3 <body@example>\r\nbody-bytes\r\n.\r\n";
+        let stat_reply = b"223 4 <stat@example>\r\n";
+        let group_reply = b"211 10 1 10 alt.test\r\n";
+        let missing_reply = b"430 no such article\r\n";
+        let no_group_reply = b"411 no such newsgroup\r\n";
+        let no_artnum_reply = b"423 no such article number\r\n";
+        let server_err_reply = b"500 internal error\r\n";
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(8192);
+        let (backend_end, proxy_backend_end) = tokio::io::duplex(8192);
+
+        let backend_task = tokio::spawn(async move {
+            let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+            let mut reader = BufReader::new(backend_read);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        match line.as_slice() {
+                            b"GROUP alt.test\r\n" => {
+                                backend_write.write_all(group_reply).await.unwrap();
+                            }
+                            b"ARTICLE <art@example>\r\n" => {
+                                // Split across multiple writes to exercise multi-chunk framing.
+                                backend_write.write_all(&article_reply[..10]).await.unwrap();
+                                backend_write.flush().await.unwrap();
+                                tokio::task::yield_now().await;
+                                backend_write.write_all(&article_reply[10..]).await.unwrap();
+                            }
+                            b"HEAD <head@example>\r\n" => {
+                                backend_write.write_all(head_reply).await.unwrap();
+                            }
+                            b"BODY <body@example>\r\n" => {
+                                backend_write.write_all(body_reply).await.unwrap();
+                            }
+                            b"STAT <stat@example>\r\n" => {
+                                backend_write.write_all(stat_reply).await.unwrap();
+                            }
+                            b"ARTICLE <missing@example>\r\n" => {
+                                backend_write.write_all(missing_reply).await.unwrap();
+                            }
+                            b"GROUP alt.missing\r\n" => {
+                                backend_write.write_all(no_group_reply).await.unwrap();
+                            }
+                            b"ARTICLE 999\r\n" => {
+                                backend_write.write_all(no_artnum_reply).await.unwrap();
+                            }
+                            b"BODY <boom@example>\r\n" => {
+                                backend_write.write_all(server_err_reply).await.unwrap();
+                            }
+                            b"ARTICLE <truncated@example>\r\n" => {
+                                // Incomplete multiline reply followed by backend disconnect must not tally.
+                                backend_write
+                                    .write_all(b"220 9 <truncated@example>\r\npartial")
+                                    .await
+                                    .unwrap();
+                                backend_write.flush().await.unwrap();
+                                break;
+                            }
+                            other => {
+                                panic!("unexpected command: {:?}", String::from_utf8_lossy(other))
+                            }
+                        }
+                        backend_write.flush().await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (proxy_backend_read, proxy_backend_write) = tokio::io::split(proxy_backend_end);
+        let proxy_task = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    proxy_backend_read,
+                    proxy_backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        let mut response_reader = crate::session::multiline_framing::TestResponseReader::new();
+        let commands = [
+            (
+                &b"GROUP alt.test\r\n"[..],
+                crate::protocol::RequestKind::Group,
+            ),
+            (
+                &b"ARTICLE <art@example>\r\n"[..],
+                crate::protocol::RequestKind::Article,
+            ),
+            (
+                &b"HEAD <head@example>\r\n"[..],
+                crate::protocol::RequestKind::Head,
+            ),
+            (
+                &b"BODY <body@example>\r\n"[..],
+                crate::protocol::RequestKind::Body,
+            ),
+            (
+                &b"STAT <stat@example>\r\n"[..],
+                crate::protocol::RequestKind::Stat,
+            ),
+            (
+                &b"ARTICLE <missing@example>\r\n"[..],
+                crate::protocol::RequestKind::Article,
+            ),
+            (
+                &b"GROUP alt.missing\r\n"[..],
+                crate::protocol::RequestKind::Group,
+            ),
+            (
+                &b"ARTICLE 999\r\n"[..],
+                crate::protocol::RequestKind::Article,
+            ),
+            (
+                &b"BODY <boom@example>\r\n"[..],
+                crate::protocol::RequestKind::Body,
+            ),
+        ];
+        for (cmd, kind) in commands {
+            client_end.write_all(cmd).await.unwrap();
+            client_end.flush().await.unwrap();
+            let _ = response_reader
+                .read_response(&mut client_end, kind)
+                .await
+                .unwrap();
+        }
+
+        // Send a final command whose reply is truncated when the backend disconnects.
+        client_end
+            .write_all(b"ARTICLE <truncated@example>\r\n")
+            .await
+            .unwrap();
+        client_end.flush().await.unwrap();
+        let mut partial = vec![0u8; b"220 9 <truncated@example>\r\npartial".len()];
+        tokio::io::AsyncReadExt::read_exact(&mut client_end, &mut partial)
+            .await
+            .unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            tokio::io::AsyncReadExt::read(&mut client_end, &mut eof)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let outcome = proxy_task.await.unwrap().unwrap();
+        backend_task.await.unwrap();
+        assert_eq!(
+            outcome.disposition(),
+            super::StatefulExitDisposition::RetireBackend
+        );
+
+        let stats = &metrics.snapshot(None).backend_stats[0];
+        assert_eq!(stats.total_commands.get(), 10);
+        assert_eq!(
+            stats.article_count.get(),
+            3,
+            "ARTICLE 220 + HEAD 221 + BODY 222 counted; truncated ARTICLE excluded"
+        );
+        assert_eq!(
+            stats.article_bytes_total.get(),
+            (article_reply.len() + head_reply.len() + body_reply.len()) as u64
+        );
+        assert_eq!(stats.errors_4xx.get(), 2, "430 + 411 counted; 423 excluded");
+        assert_eq!(stats.errors_5xx.get(), 1, "500 counted");
+        assert_eq!(stats.errors.get(), 3, "430 + 411 + 500 total errors");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_stateful_status_budget_tracks_per_reply_wait_and_resets_on_progress(
+            ops in proptest::collection::vec(
+                (0u8..4u8, proptest::option::of(0u64..=4u64), 0u64..=20_000u64),
+                1..=40,
+            ),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("paused runtime");
+
+            rt.block_on(async move {
+                let full = crate::constants::timeout::BACKEND_READ;
+                let mut budget = super::StatefulStatusBudget::default();
+                let mut model: Option<(u64, std::time::Duration)> = None;
+
+                for (op, reply_id, wait_ms) in ops {
+                    match op {
+                        // Query deadline for current front reply ID.
+                        0 => {
+                            let now = tokio::time::Instant::now();
+                            let got = budget.deadline_for(reply_id);
+                            match reply_id {
+                                None => assert!(got.is_none()),
+                                Some(id) => {
+                                    let expected_rem = match model {
+                                        Some((active_id, rem)) if active_id == id => rem,
+                                        _ => {
+                                            model = Some((id, full));
+                                            full
+                                        }
+                                    };
+                                    assert_eq!(got, Some((id, now + expected_rem)));
+                                }
+                            }
+                        }
+                        // Record elapsed status wait for a reply ID.
+                        1 => {
+                            if let Some(id) = reply_id {
+                                let elapsed = std::time::Duration::from_millis(wait_ms);
+                                budget.record_wait_elapsed(id, elapsed);
+                                if let Some((active_id, rem)) = &mut model
+                                    && *active_id == id
+                                {
+                                    *rem = rem.saturating_sub(elapsed);
+                                }
+                            }
+                        }
+                        // Sync after backend read progress.
+                        2 => {
+                            budget.sync_after_progress(reply_id);
+                            match (model, reply_id) {
+                                (Some((active_id, _)), Some(curr)) if active_id == curr => {}
+                                _ => model = None,
+                            }
+                        }
+                        // Advance Tokio clock without affecting stored remaining duration.
+                        _ => {
+                            tokio::time::advance(std::time::Duration::from_millis(wait_ms)).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn prop_stateful_exit_disposition_separates_client_and_backend_errors(
+            prefix_cmds in 0usize..=4usize,
+            exit_kind in 0u8..4u8,
+        ) {
+            // exit_kind:
+            //   0 = client sends QUIT and closes -> RetireClient
+            //   1 = client closes stream (EOF) -> RetireClient
+            //   2 = backend closes stream while idle -> RetireBackend
+            //   3 = backend closes mid-reply before terminator -> RetireBackend
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let metrics = crate::metrics::MetricsCollector::new(1);
+                let session = crate::session::ClientSession::builder(
+                    crate::types::ClientAddress::from(
+                        "127.0.0.1:41234".parse::<std::net::SocketAddr>().unwrap(),
+                    ),
+                    crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4),
+                    std::sync::Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+                    metrics.clone(),
+                )
+                .build();
+
+                let state = crate::session::state::SessionLoopState::new(false);
+                let backend_id = crate::types::BackendId::from_index(0);
+                let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+                let (proxy_backend_end, backend_end) = tokio::io::duplex(4096);
+                let (backend_read, mut backend_write) = tokio::io::split(backend_end);
+                let mut backend_reader = BufReader::new(backend_read);
+
+                let backend_task = tokio::spawn(async move {
+                    let mut line = Vec::new();
+                    let mut handled = 0usize;
+                    while handled < prefix_cmds {
+                        line.clear();
+                        match backend_reader.read_until(b'\n', &mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                handled += 1;
+                                backend_write
+                                    .write_all(b"111 20261206120000\r\n")
+                                    .await
+                                    .unwrap();
+                                backend_write.flush().await.unwrap();
+                            }
+                        }
+                    }
+
+                    match exit_kind {
+                        0 | 1 => {
+                            // Keep backend open until proxy finishes retiring client side.
+                            line.clear();
+                            let _ = backend_reader.read_until(b'\n', &mut line).await;
+                        }
+                        2 => {
+                            // Close backend cleanly while idle.
+                            drop(backend_write);
+                        }
+                        _ => {
+                            // Accept one more command, send a partial multiline body, then drop.
+                            line.clear();
+                            if backend_reader.read_until(b'\n', &mut line).await.unwrap_or(0) > 0 {
+                                let _ = backend_write
+                                    .write_all(b"222 0 <cut@example.com>\r\npartial-body")
+                                    .await;
+                                let _ = backend_write.flush().await;
+                            }
+                            drop(backend_write);
+                        }
+                    }
+                });
+
+                let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+                let (proxy_backend_read, proxy_backend_write) = tokio::io::split(proxy_backend_end);
+                let proxy_task = tokio::spawn(async move {
+                    session
+                        .run_stateful_proxy_loop(
+                            BufReader::new(proxy_client_read),
+                            proxy_client_write,
+                            proxy_backend_read,
+                            proxy_backend_write,
+                            state,
+                            backend_id,
+                        )
+                        .await
+                });
+
+                let mut response_reader =
+                    crate::session::multiline_framing::TestResponseReader::new();
+                for _ in 0..prefix_cmds {
+                    client_end.write_all(b"DATE\r\n").await.unwrap();
+                    client_end.flush().await.unwrap();
+                    let reply = response_reader
+                        .read_response(&mut client_end, crate::protocol::RequestKind::Date)
+                        .await
+                        .unwrap();
+                    assert_eq!(reply.as_bytes(), b"111 20261206120000\r\n");
+                }
+
+                match exit_kind {
+                    0 => {
+                        client_end.write_all(b"QUIT\r\n").await.unwrap();
+                        client_end.flush().await.unwrap();
+                        let quit_reply = response_reader
+                            .read_response(&mut client_end, crate::protocol::RequestKind::Quit)
+                            .await
+                            .unwrap();
+                        assert_eq!(quit_reply.as_bytes(), crate::protocol::CONNECTION_CLOSING);
+                        drop(client_end);
+                    }
+                    1 => {
+                        drop(client_end);
+                    }
+                    2 => {
+                        let mut eof = [0u8; 1];
+                        assert_eq!(
+                            tokio::io::AsyncReadExt::read(&mut client_end, &mut eof)
+                                .await
+                                .unwrap(),
+                            0
+                        );
+                        drop(client_end);
+                    }
+                    _ => {
+                        client_end
+                            .write_all(b"BODY <cut@example.com>\r\n")
+                            .await
+                            .unwrap();
+                        client_end.flush().await.unwrap();
+                        let mut buf = [0u8; 256];
+                        while tokio::io::AsyncReadExt::read(&mut client_end, &mut buf)
+                            .await
+                            .unwrap()
+                            > 0
+                        {}
+                        drop(client_end);
+                    }
+                }
+
+                let outcome = proxy_task.await.unwrap().unwrap();
+                backend_task.await.unwrap();
+
+                let expected_disposition = match exit_kind {
+                    0 | 1 => super::StatefulExitDisposition::RetireClient,
+                    _ => super::StatefulExitDisposition::RetireBackend,
+                };
+                assert_eq!(
+                    outcome.disposition(),
+                    expected_disposition,
+                    "exit_kind={exit_kind} must classify client vs backend termination accurately"
+                );
+
+                let stats = &metrics.snapshot(None).backend_stats[0];
+                let expected_cmds = prefix_cmds as u64 + u64::from(exit_kind == 3);
+                assert_eq!(stats.total_commands.get(), expected_cmds);
+                assert_eq!(
+                    stats.article_count.get(),
+                    0,
+                    "truncated BODY must never increment article_count"
+                );
+            });
+        }
+    }
 }

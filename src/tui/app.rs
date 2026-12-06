@@ -2194,4 +2194,81 @@ mod tests {
         drop(held);
         let _ = b1;
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_throughput_history_bounds_capacity_and_sharded_tui_aggregates_shards(
+            capacity in 1usize..=24usize,
+            push_count in 0usize..=60usize,
+            shard_count in 1usize..=3usize,
+            backend_conns in proptest::collection::vec(1usize..=16usize, 1..=4),
+        ) {
+            use crate::pool::{BufferPool, DeadpoolConnectionProvider};
+            use crate::types::{BackendId, BufferSize, ServerName};
+
+            let mut history = ThroughputHistory::new(HistorySize::new(capacity));
+            for i in 0..push_count {
+                let pt = ThroughputPoint::new_client(
+                    Throughput::new(i as f64),
+                    Throughput::new((i * 2) as f64),
+                );
+                history.push(pt);
+                proptest::prop_assert!(history.points().len() <= capacity);
+                proptest::prop_assert_eq!(
+                    history.latest().map(|p| p.sent_per_sec().get()),
+                    Some(i as f64)
+                );
+            }
+            proptest::prop_assert_eq!(history.points().len(), push_count.min(capacity));
+
+            let backend_count = backend_conns.len();
+            let mut routers = Vec::with_capacity(shard_count);
+            let mut pools = Vec::with_capacity(shard_count);
+            for shard in 0..shard_count {
+                let mut router = BackendSelector::new();
+                for (bidx, &max_c) in backend_conns.iter().enumerate() {
+                    router.add_backend(
+                        ServerName::try_new(format!("b{bidx}")).unwrap(),
+                        DeadpoolConnectionProvider::builder("127.0.0.1", 9)
+                            .name(format!("b{bidx}"))
+                            .max_connections(max_c)
+                            .build()
+                            .unwrap(),
+                        0,
+                    );
+                }
+                for _ in 0..=shard {
+                    router.mark_backend_pending(BackendId::from_index(0));
+                }
+                routers.push(Arc::new(router));
+                pools.push(BufferPool::new(BufferSize::try_new(4096).unwrap(), 2));
+            }
+
+            let metrics = MetricsCollector::new(backend_count);
+            let servers = create_test_servers(backend_count);
+            let mut app = TuiAppBuilder::new(metrics, Arc::clone(&routers[0]), servers)
+                .with_routers(routers)
+                .with_buffer_pools(pools)
+                .build();
+            app.update();
+
+            let expected_pending: usize = (1..=shard_count).sum();
+            proptest::prop_assert_eq!(
+                app.backend_pending_count(0),
+                PendingRequests::new(expected_pending)
+            );
+            let share_sum: f64 = (0..backend_count)
+                .filter_map(|i| app.backend_traffic_share(i))
+                .sum();
+            proptest::prop_assert!((share_sum - 100.0).abs() < 1e-4, "share_sum={share_sum}");
+
+            let state = app.snapshot_state();
+            proptest::prop_assert_eq!(
+                state.buffer_pool.expect("pool stats").total.get(),
+                shard_count * 2
+            );
+        }
+    }
 }

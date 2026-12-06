@@ -423,3 +423,133 @@ fn read_u64(data: &[u8], cursor: &mut usize) -> Result<u64> {
     *cursor += size_of::<u64>();
     Ok(u64::from_le_bytes(bytes.try_into()?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Port;
+    use proptest::prelude::*;
+    use std::collections::HashSet;
+
+    fn make_server(host: &str, port: u16, idx: usize) -> Server {
+        Server::builder(host, Port::try_new(port).unwrap())
+            .name(format!("srv-{idx}"))
+            .build()
+            .unwrap()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn prop_availability_layout_deduplicates_hosts_and_fingerprint_is_permutation_invariant(
+            specs in proptest::collection::vec(
+                (
+                    0usize..6usize,
+                    any::<bool>(),
+                    any::<bool>(),
+                    prop_oneof![Just(119u16), Just(563u16), Just(443u16)],
+                ),
+                1..=16,
+            ),
+        ) {
+            const BASE_HOSTS: [&str; 6] = [
+                "news.alpha.example",
+                "news.beta.example",
+                "news.gamma.example",
+                "news.delta.example",
+                "news.epsilon.example",
+                "192.0.2.10",
+            ];
+
+            let servers: Vec<Server> = specs
+                .iter()
+                .enumerate()
+                .map(|(idx, &(host_idx, uppercase, trailing_dot, port))| {
+                    let mut host = BASE_HOSTS[host_idx].to_string();
+                    if uppercase {
+                        host = host.to_ascii_uppercase();
+                    }
+                    if trailing_dot {
+                        host.push('.');
+                    }
+                    make_server(&host, port, idx)
+                })
+                .collect();
+
+            let layout = AvailabilityLayout::from_servers(&servers).expect("layout fits 64 slots");
+            let expected_unique: HashSet<String> = specs
+                .iter()
+                .map(|&(host_idx, ..)| BASE_HOSTS[host_idx].to_string())
+                .collect();
+            prop_assert_eq!(layout.identity_count(), expected_unique.len());
+            prop_assert!(layout.fingerprint() >= 1);
+
+            // Case/trailing-dot/port variants of the same canonical host must share one slot.
+            for (i, &(host_i, ..)) in specs.iter().enumerate() {
+                let slot_i = layout.slot_for_backend(BackendId::from_index(i));
+                for (j, &(host_j, ..)) in specs.iter().enumerate() {
+                    let slot_j = layout.slot_for_backend(BackendId::from_index(j));
+                    prop_assert_eq!(host_i == host_j, slot_i == slot_j);
+                }
+            }
+
+            // Reversing/permuting the server list must yield the exact same fingerprint.
+            let mut reversed = servers.clone();
+            reversed.reverse();
+            let reversed_layout =
+                AvailabilityLayout::from_servers(&reversed).expect("reversed layout fits");
+            prop_assert_eq!(layout.fingerprint(), reversed_layout.fingerprint());
+
+            // Persisting to hybrid registry and reloading in reversed order preserves
+            // every registered slot assignment and keeps the same epoch.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reg1 = AvailabilityLayout::from_hybrid_registry(&servers, dir.path())
+                .expect("first registry publish");
+            let reg2 = AvailabilityLayout::from_hybrid_registry(&reversed, dir.path())
+                .expect("second registry load");
+            prop_assert_eq!(reg1.availability_epoch(), reg2.availability_epoch());
+            prop_assert_eq!(reg1.identities(), reg2.identities());
+            for (i, server) in servers.iter().enumerate() {
+                let identity = AvailabilityIdentity::from(&server.host);
+                prop_assert_eq!(
+                    reg1.slot_for_identity(&identity),
+                    reg2.slot_for_identity(&identity)
+                );
+                prop_assert_eq!(
+                    reg1.slot_for_backend(BackendId::from_index(i)),
+                    reg2.slot_for_identity(&identity).unwrap()
+                );
+            }
+        }
+
+        #[test]
+        fn prop_hybrid_registry_compacts_and_rotates_epoch_above_slot_limit(
+            first_count in 33usize..=64usize,
+            second_count in 33usize..=64usize,
+        ) {
+            prop_assume!(first_count + second_count > usize::BITS as usize);
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            let batch1: Vec<Server> = (0..first_count)
+                .map(|i| make_server(&format!("batch1-h{i}.example"), 119, i))
+                .collect();
+            let batch2: Vec<Server> = (0..second_count)
+                .map(|i| make_server(&format!("batch2-h{i}.example"), 119, i))
+                .collect();
+
+            let reg1 = AvailabilityLayout::from_hybrid_registry(&batch1, dir.path())
+                .expect("batch1 fits");
+            let reg2 = AvailabilityLayout::from_hybrid_registry(&batch2, dir.path())
+                .expect("batch2 compacts cleanly");
+
+            prop_assert_eq!(reg2.identity_count(), second_count);
+            prop_assert_ne!(
+                reg1.availability_epoch(),
+                reg2.availability_epoch(),
+                "compacting past 64 cumulative identities must rotate availability epoch"
+            );
+            prop_assert_ne!(reg2.availability_epoch(), 0);
+        }
+    }
+}

@@ -1866,6 +1866,62 @@ backend_selection = "least-loaded"
                     "invalid overlay server name leaked inline password: {rendered_err}"
                 );
             }
+
+            #[test]
+            fn prop_parse_errors_redact_arbitrary_credentials_in_config_and_overlay(
+                username in "secuser-[a-zA-Z0-9_@.-]{6,24}",
+                password in "secpass-[a-zA-Z0-9_@.-]{6,24}",
+                malformed_case in 0u8..4u8,
+            ) {
+                let mut base_file = NamedTempFile::new().unwrap();
+                writeln!(
+                    base_file,
+                    "[[servers]]\nhost = \"news.example.com\"\nport = 563\nname = \"Primary\""
+                )
+                .unwrap();
+                base_file.flush().unwrap();
+
+                let bad_overlay = match malformed_case {
+                    0 => format!(
+                        "servers = [{{ name = 123, username = \"{username}\", password = \"{password}\" }}]\n"
+                    ),
+                    1 => format!("servers = [\"{password}\"]\n"),
+                    2 => format!("[client_auth]\nusers = \"{username}\"\n"),
+                    _ => format!(
+                        "[[servers]]\nname = \"Primary\"\nusername = \"{username}\"\npassword = \"unclosed-{password}\n"
+                    ),
+                };
+                let mut overlay_file = NamedTempFile::new().unwrap();
+                overlay_file.write_all(bad_overlay.as_bytes()).unwrap();
+                overlay_file.flush().unwrap();
+
+                let mut env = MockEnv::new();
+                env.set(CREDENTIALS_FILE_ENV, overlay_file.path().to_str().unwrap());
+                let overlay_err =
+                    load_config_with_env_provider(base_file.path().to_str().unwrap(), &env)
+                        .unwrap_err();
+                let rendered_overlay = format!("{overlay_err:#} | {overlay_err:?}");
+                prop_assert!(!rendered_overlay.contains(&username));
+                prop_assert!(!rendered_overlay.contains(&password));
+
+                let bad_config = match malformed_case % 2 {
+                    0 => format!(
+                        "servers = [{{ host = \"news.example.com\", port = \"bad\", name = \"Primary\", username = \"{username}\", password = \"{password}\" }}]\n"
+                    ),
+                    _ => format!("servers = \"{password}\"\n"),
+                };
+                let mut bad_cfg_file = NamedTempFile::new().unwrap();
+                bad_cfg_file.write_all(bad_config.as_bytes()).unwrap();
+                bad_cfg_file.flush().unwrap();
+                let cfg_err = load_config_with_env_provider(
+                    bad_cfg_file.path().to_str().unwrap(),
+                    &MockEnv::new(),
+                )
+                .unwrap_err();
+                let rendered_cfg = format!("{cfg_err:#} | {cfg_err:?}");
+                prop_assert!(!rendered_cfg.contains(&username));
+                prop_assert!(!rendered_cfg.contains(&password));
+            }
         }
 
         #[test]

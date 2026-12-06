@@ -79,20 +79,28 @@ pub(crate) struct AcceptErrorMonitor {
 
 impl AcceptErrorMonitor {
     pub(crate) fn on_error(&mut self, listener: &str, err: &std::io::Error) -> Option<Duration> {
+        self.on_error_at(listener, err, Instant::now())
+    }
+
+    fn on_error_at(
+        &mut self,
+        listener: &str,
+        err: &std::io::Error,
+        now: Instant,
+    ) -> Option<Duration> {
         match classify_accept_error(err) {
             AcceptErrorKind::Transient => {
                 debug!(listener, error = %err, "Ignoring transient accept error");
                 None
             }
             AcceptErrorKind::ResourceExhausted | AcceptErrorKind::OtherRecoverable => {
-                self.warn_rate_limited(listener, err);
+                self.warn_rate_limited(listener, err, now);
                 Some(ACCEPT_RETRY_BACKOFF)
             }
         }
     }
 
-    fn warn_rate_limited(&mut self, listener: &str, err: &std::io::Error) {
-        let now = Instant::now();
+    fn warn_rate_limited(&mut self, listener: &str, err: &std::io::Error, now: Instant) {
         let should_warn = self
             .last_warn_at
             .is_none_or(|prev| now.saturating_duration_since(prev) >= ACCEPT_WARN_INTERVAL);
@@ -320,5 +328,79 @@ mod tests {
             Some(ACCEPT_RETRY_BACKOFF)
         );
         assert_eq!(monitor.suppressed_warnings, 1);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_accept_error_classification_and_monitor_backoff_invariants(
+            events in proptest::collection::vec(0u8..13u8, 1..=40),
+        ) {
+            let mut monitor = AcceptErrorMonitor::default();
+            let mut saw_non_transient = false;
+            let mut expected_suppressed = 0u64;
+
+            let base_time = Instant::now();
+            for tag in events {
+                let (err, expected_kind) = match tag {
+                    0 => (std::io::Error::from(ErrorKind::ConnectionAborted), AcceptErrorKind::Transient),
+                    1 => (std::io::Error::from(ErrorKind::ConnectionReset), AcceptErrorKind::Transient),
+                    2 => (std::io::Error::from(ErrorKind::ConnectionRefused), AcceptErrorKind::Transient),
+                    3 => (std::io::Error::from(ErrorKind::Interrupted), AcceptErrorKind::Transient),
+                    4 => (std::io::Error::from(ErrorKind::WouldBlock), AcceptErrorKind::Transient),
+                    5 => (std::io::Error::from(ErrorKind::TimedOut), AcceptErrorKind::Transient),
+                    6 => (std::io::Error::from(ErrorKind::OutOfMemory), AcceptErrorKind::ResourceExhausted),
+                    #[cfg(unix)]
+                    7 => (
+                        std::io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error()),
+                        AcceptErrorKind::ResourceExhausted,
+                    ),
+                    #[cfg(unix)]
+                    8 => (
+                        std::io::Error::from_raw_os_error(rustix::io::Errno::NFILE.raw_os_error()),
+                        AcceptErrorKind::ResourceExhausted,
+                    ),
+                    #[cfg(unix)]
+                    9 => (
+                        std::io::Error::from_raw_os_error(rustix::io::Errno::NOBUFS.raw_os_error()),
+                        AcceptErrorKind::ResourceExhausted,
+                    ),
+                    #[cfg(unix)]
+                    10 => (
+                        std::io::Error::from_raw_os_error(rustix::io::Errno::NOMEM.raw_os_error()),
+                        AcceptErrorKind::ResourceExhausted,
+                    ),
+                    11 => (std::io::Error::from(ErrorKind::PermissionDenied), AcceptErrorKind::OtherRecoverable),
+                    _ => (std::io::Error::other("other accept error"), AcceptErrorKind::OtherRecoverable),
+                };
+
+                proptest::prop_assert_eq!(classify_accept_error(&err), expected_kind);
+                let backoff = monitor.on_error_at("prop", &err, base_time);
+                match expected_kind {
+                    AcceptErrorKind::Transient => {
+                        proptest::prop_assert_eq!(backoff, None);
+                    }
+                    AcceptErrorKind::ResourceExhausted | AcceptErrorKind::OtherRecoverable => {
+                        proptest::prop_assert_eq!(backoff, Some(ACCEPT_RETRY_BACKOFF));
+                        if saw_non_transient {
+                            expected_suppressed += 1;
+                        } else {
+                            saw_non_transient = true;
+                        }
+                    }
+                }
+                proptest::prop_assert_eq!(monitor.suppressed_warnings, expected_suppressed);
+            }
+
+            // Advancing the controlled clock to the interval boundary must emit a fresh
+            // warning and reset suppressed_warnings to 0.
+            let boundary_err = std::io::Error::from(ErrorKind::OutOfMemory);
+            proptest::prop_assert_eq!(
+                monitor.on_error_at("prop", &boundary_err, base_time + ACCEPT_WARN_INTERVAL),
+                Some(ACCEPT_RETRY_BACKOFF)
+            );
+            proptest::prop_assert_eq!(monitor.suppressed_warnings, 0);
+        }
     }
 }

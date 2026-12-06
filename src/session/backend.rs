@@ -24,6 +24,7 @@ pub(crate) use crate::session::multiline_framing::BackendResponseOrder;
 pub(crate) use crate::session::multiline_framing::BackendResponseExchange;
 #[cfg(test)]
 pub(crate) use crate::session::multiline_framing::ClassifiedResponse;
+pub(crate) use crate::session::multiline_framing::ObservedExchange;
 pub(crate) use crate::session::multiline_framing::Receiving;
 pub(crate) use crate::session::multiline_framing::{
     PackedWindowBatch, PackedWindowReadOutcome, PackedWindowWriteError,
@@ -489,5 +490,74 @@ mod tests {
 
         // Verify last hex is "ff" (byte 255)
         assert!(result.ends_with("ff"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_capabilities_advertises_extensions_consistent_with_routing_mode_and_auth(
+            mode_idx in 0u8..3u8,
+            auth_enabled in proptest::prelude::any::<bool>(),
+        ) {
+            use crate::command::{AuthenticationAccess, CommandHandler, CommandPlan};
+            use crate::config::RoutingMode;
+            use crate::protocol::RequestContext;
+
+            let mode = match mode_idx {
+                0 => RoutingMode::PerCommand,
+                1 => RoutingMode::Stateful,
+                _ => RoutingMode::Hybrid,
+            };
+
+            let raw = capabilities_response(mode, auth_enabled);
+            let text = std::str::from_utf8(raw).expect("capabilities response is UTF-8");
+            let lines: Vec<&str> = text.lines().collect();
+            proptest::prop_assert_eq!(lines.first().copied(), Some("101 Capability list:"));
+            proptest::prop_assert_eq!(lines.last().copied(), Some("."));
+
+            let has_line = |cap: &str| lines.contains(&cap);
+            proptest::prop_assert!(has_line("VERSION 2"));
+            proptest::prop_assert!(has_line("READER"));
+            proptest::prop_assert_eq!(has_line("AUTHINFO USER PASS"), auth_enabled);
+
+            let over_req = RequestContext::parse(b"OVER 1-10\r\n").unwrap();
+            let hdr_req = RequestContext::parse(b"HDR Subject 1-10\r\n").unwrap();
+            let over_plan = CommandHandler::classify_request(
+                &over_req,
+                AuthenticationAccess::Unrestricted,
+                mode,
+            );
+            let hdr_plan = CommandHandler::classify_request(
+                &hdr_req,
+                AuthenticationAccess::Unrestricted,
+                mode,
+            );
+
+            match mode {
+                RoutingMode::PerCommand => {
+                    proptest::prop_assert!(!has_line("OVER"));
+                    proptest::prop_assert!(!has_line("HDR"));
+                    proptest::prop_assert!(matches!(over_plan, CommandPlan::Reject(_)));
+                    proptest::prop_assert!(matches!(hdr_plan, CommandPlan::Reject(_)));
+                }
+                RoutingMode::Hybrid => {
+                    proptest::prop_assert!(has_line("OVER"));
+                    proptest::prop_assert!(has_line("HDR"));
+                    proptest::prop_assert!(matches!(over_plan, CommandPlan::SwitchToStateful(_)));
+                    proptest::prop_assert!(matches!(hdr_plan, CommandPlan::SwitchToStateful(_)));
+                }
+                RoutingMode::Stateful => {
+                    proptest::prop_assert!(has_line("OVER"));
+                    proptest::prop_assert!(has_line("HDR"));
+                    proptest::prop_assert_eq!(
+                        over_req.route_class(),
+                        crate::protocol::RequestRouteClass::Stateful
+                    );
+                    proptest::prop_assert_eq!(
+                        hdr_req.route_class(),
+                        crate::protocol::RequestRouteClass::Stateful
+                    );
+                }
+            }
+        }
     }
 }

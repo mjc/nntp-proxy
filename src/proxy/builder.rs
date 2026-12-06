@@ -824,4 +824,62 @@ mod tests {
                 .contains("article availability uses a usize bitmap")
         );
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn prop_builder_assigns_unique_availability_slots_and_builds_across_modes(
+            server_specs in proptest::collection::vec((0u8..=3u8, 1usize..=8usize), 1..=8),
+            mode_idx in 0u8..3u8,
+        ) {
+            let mode = match mode_idx {
+                0 => RoutingMode::PerCommand,
+                1 => RoutingMode::Stateful,
+                _ => RoutingMode::Hybrid,
+            };
+            let base = create_test_config();
+            let servers: Vec<crate::config::Server> = server_specs
+                .iter()
+                .enumerate()
+                .map(|(idx, &(tier, max_conns))| {
+                    crate::config::Server::builder(
+                        format!("news{idx}.example.com"),
+                        crate::types::Port::try_new(119 + idx as u16).unwrap(),
+                    )
+                    .name(format!("srv-{idx}"))
+                    .tier(tier)
+                    .max_connections(crate::types::MaxConnections::try_new(max_conns).unwrap())
+                    .build()
+                    .unwrap()
+                })
+                .collect();
+
+            let layout = build_availability_layout(&servers, None)
+                .expect("valid server list under MAX_BACKENDS must build availability layout");
+            let mut seen_slots = std::collections::HashSet::new();
+            for idx in 0..servers.len() {
+                let slot = layout.slot_for_backend(crate::types::BackendId::from_index(idx));
+                proptest::prop_assert!(slot.index() < crate::cache::MAX_BACKENDS);
+                proptest::prop_assert!(
+                    seen_slots.insert(slot.index()),
+                    "duplicate slot {} for server {idx}",
+                    slot.index()
+                );
+            }
+
+            let total_conns: usize = servers.iter().map(|s| s.max_connections.get()).sum();
+            let mut config = Config {
+                servers,
+                ..base
+            };
+            config.memory.buffer_pool_count = total_conns.max(4);
+            let proxy = NntpProxyBuilder::new(config)
+                .with_routing_mode(mode)
+                .build_sync()
+                .expect("valid config must build proxy");
+            proptest::prop_assert_eq!(proxy.routing_mode, mode);
+            proptest::prop_assert_eq!(proxy.router().backend_count().get(), server_specs.len());
+        }
+    }
 }
