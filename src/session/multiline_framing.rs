@@ -1209,6 +1209,19 @@ impl BackendResponseOrder {
         replies
     }
 
+    /// Monotonic identifier of the front backend reply while it is still
+    /// waiting for a complete status line, or `None` when idle or streaming a body.
+    #[inline]
+    pub(crate) fn awaiting_status_reply_id(&self) -> Option<u64> {
+        self.inner.awaiting_status_reply_id()
+    }
+
+    /// Total number of backend requests pushed onto this ordered tracker.
+    #[inline]
+    pub(crate) const fn total_backend_requests_pushed(&self) -> u64 {
+        self.inner.total_requests_pushed()
+    }
+
     /// Whether any tracked backend reply completed via malformed/overlong framing.
     #[inline]
     pub(crate) const fn has_malformed_reply(&self) -> bool {
@@ -1390,6 +1403,7 @@ enum StreamFramingHealth {
 #[derive(Default, Debug)]
 struct BackendReplyTracker {
     pending: VecDeque<PendingRequestFrame>,
+    next_reply_id: u64,
     framing_health: StreamFramingHealth,
 }
 
@@ -1398,10 +1412,27 @@ impl BackendReplyTracker {
     const fn has_malformed_reply(&self) -> bool {
         matches!(self.framing_health, StreamFramingHealth::Malformed)
     }
+
+    #[inline]
+    const fn total_requests_pushed(&self) -> u64 {
+        self.next_reply_id
+    }
+
+    #[inline]
+    fn awaiting_status_reply_id(&self) -> Option<u64> {
+        let front = self.pending.front()?;
+        matches!(
+            front.state,
+            PendingRequestFrameState::AwaitingStatusLine
+                | PendingRequestFrameState::DiscardingOverlongStatusLine
+        )
+        .then_some(front.id)
+    }
 }
 
 #[derive(Debug)]
 struct PendingRequestFrame {
+    id: u64,
     kind: crate::protocol::RequestKind,
     state: PendingRequestFrameState,
     status_line: smallvec::SmallVec<[u8; crate::constants::buffer::COMMAND]>,
@@ -3150,7 +3181,10 @@ impl MultilineFramer {
 
 impl BackendReplyTracker {
     fn push_request(&mut self, kind: crate::protocol::RequestKind) {
+        let id = self.next_reply_id;
+        self.next_reply_id = self.next_reply_id.saturating_add(1);
         self.pending.push_back(PendingRequestFrame {
+            id,
             kind,
             state: PendingRequestFrameState::AwaitingStatusLine,
             status_line: smallvec::SmallVec::new(),
@@ -4697,6 +4731,7 @@ impl DrainedFramingHarness {
     pub fn with_pending_kinds(kinds: &[crate::protocol::RequestKind]) -> Self {
         let mut tracker = BackendReplyTracker {
             pending: VecDeque::with_capacity(kinds.len()),
+            next_reply_id: 0,
             framing_health: StreamFramingHealth::Clean,
         };
         for &kind in kinds {
@@ -4797,6 +4832,7 @@ pub fn benchmark_drain_stream_chunks(
 ) -> usize {
     let mut tracker = BackendReplyTracker {
         pending: VecDeque::with_capacity(kinds.len()),
+        next_reply_id: 0,
         framing_health: StreamFramingHealth::Clean,
     };
     for &kind in kinds {

@@ -138,6 +138,49 @@ enum QuitState {
     Requested,
 }
 
+/// Remaining backend status-line wait budget for the front in-flight stateful reply.
+///
+/// Only time spent awaiting backend bytes counts against this budget; idle
+/// sessions, multiline body transfers, and downstream client write backpressure
+/// never consume it.
+#[derive(Debug, Default)]
+struct StatefulStatusBudget {
+    active: Option<(u64, std::time::Duration)>,
+}
+
+impl StatefulStatusBudget {
+    fn sync_after_progress(&mut self, awaiting_reply_id: Option<u64>) {
+        match (self.active, awaiting_reply_id) {
+            (Some((active_id, _)), Some(current_id)) if active_id == current_id => {}
+            _ => self.active = None,
+        }
+    }
+
+    fn deadline_for(
+        &mut self,
+        awaiting_reply_id: Option<u64>,
+    ) -> Option<(u64, tokio::time::Instant)> {
+        let reply_id = awaiting_reply_id?;
+        let remaining = match self.active {
+            Some((active_id, rem)) if active_id == reply_id => rem,
+            _ => {
+                let full = crate::constants::timeout::BACKEND_READ;
+                self.active = Some((reply_id, full));
+                full
+            }
+        };
+        Some((reply_id, tokio::time::Instant::now() + remaining))
+    }
+
+    fn record_wait_elapsed(&mut self, reply_id: u64, elapsed: std::time::Duration) {
+        if let Some((active_id, remaining)) = &mut self.active
+            && *active_id == reply_id
+        {
+            *remaining = remaining.saturating_sub(elapsed);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatefulSessionExit {
     ClientDisconnected,
@@ -724,6 +767,16 @@ impl ClientSession {
         Ok(())
     }
 
+    fn stateful_status_timeout_io_error() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "Backend timed out reading stateful status line after {:?}",
+                crate::constants::timeout::BACKEND_READ
+            ),
+        )
+    }
+
     async fn read_stateful_backend_bytes<BR>(
         &self,
         backend_read: &mut BR,
@@ -951,13 +1004,32 @@ impl ClientSession {
         &self,
         backend_read: &mut BR,
         ctx: &mut StatefulLoopContext<R, W>,
+        status_deadline: Option<(u64, tokio::time::Instant)>,
+        status_budget: &mut StatefulStatusBudget,
     ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: StatefulClientWrite,
         BR: StatefulBackendRead,
     {
-        let read_result = self.read_stateful_backend_bytes(backend_read).await;
+        let wait_started = status_deadline.map(|_| tokio::time::Instant::now());
+        let read_result = match status_deadline {
+            Some((_, deadline)) => {
+                match tokio::time::timeout_at(
+                    deadline,
+                    self.read_stateful_backend_bytes(backend_read),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(Self::stateful_status_timeout_io_error().into()),
+                }
+            }
+            None => self.read_stateful_backend_bytes(backend_read).await,
+        };
+        if let (Some((reply_id, _)), Some(started)) = (status_deadline, wait_started) {
+            status_budget.record_wait_elapsed(reply_id, started.elapsed());
+        }
         self.handle_stateful_backend_read(read_result, ctx).await
     }
 
@@ -1258,6 +1330,7 @@ impl ClientSession {
         } else {
             0usize
         };
+        let mut status_budget = StatefulStatusBudget::default();
 
         loop {
             // Periodic metrics flush
@@ -1307,14 +1380,33 @@ impl ClientSession {
                     )
                     .await?;
                 }
+                let awaiting_reply_id = ctx
+                    .state
+                    .awaiting_flushed_status_reply_id(pending_backend_writes);
+                status_budget.sync_after_progress(awaiting_reply_id);
+                let status_deadline = status_budget.deadline_for(awaiting_reply_id);
                 #[cfg(target_os = "linux")]
                 if can_splice {
+                    let wait_started = status_deadline.map(|_| tokio::time::Instant::now());
                     let readable_res = {
                         let backend_tcp = backend_read
                             .as_plain_tcp()
                             .expect("can_splice implies plain TCP backend stream");
-                        backend_tcp.readable().await
+                        match status_deadline {
+                            Some((_, deadline)) => {
+                                match tokio::time::timeout_at(deadline, backend_tcp.readable())
+                                    .await
+                                {
+                                    Ok(res) => res,
+                                    Err(_) => Err(Self::stateful_status_timeout_io_error()),
+                                }
+                            }
+                            None => backend_tcp.readable().await,
+                        }
                     };
+                    if let (Some((reply_id, _)), Some(started)) = (status_deadline, wait_started) {
+                        status_budget.record_wait_elapsed(reply_id, started.elapsed());
+                    }
                     if let Some(exit) = Box::pin(self.handle_spliced_stateful_backend_readable(
                         backend_read,
                         ctx,
@@ -1327,7 +1419,12 @@ impl ClientSession {
                     continue;
                 }
                 if let Some(exit) = self
-                    .read_and_handle_buffered_stateful_backend(backend_read, ctx)
+                    .read_and_handle_buffered_stateful_backend(
+                        backend_read,
+                        ctx,
+                        status_deadline,
+                        &mut status_budget,
+                    )
                     .await?
                 {
                     return Ok(ActiveBurstExit::SessionExit(exit));
@@ -1350,6 +1447,16 @@ impl ClientSession {
                 }
                 IdleParking::Enabled { .. } | IdleParking::Disabled => None,
             };
+            let awaiting_reply_id = ctx
+                .state
+                .awaiting_flushed_status_reply_id(pending_backend_writes);
+            status_budget.sync_after_progress(awaiting_reply_id);
+            let status_deadline = if loan_target.is_none() {
+                status_budget.deadline_for(awaiting_reply_id)
+            } else {
+                None
+            };
+            let wait_started = status_deadline.map(|_| tokio::time::Instant::now());
             let borrower_arrived = async {
                 if let Some((registry, provider)) = loan_target {
                     let notified = registry.borrower_arrived_notified();
@@ -1369,9 +1476,32 @@ impl ClientSession {
                     let backend_tcp = backend_read
                         .as_plain_tcp()
                         .expect("can_splice implies plain TCP backend stream");
-                    return BackendSelectReady::Spliced(backend_tcp.readable().await);
+                    let readable_res = match status_deadline {
+                        Some((_, deadline)) => {
+                            match tokio::time::timeout_at(deadline, backend_tcp.readable()).await {
+                                Ok(res) => res,
+                                Err(_) => Err(Self::stateful_status_timeout_io_error()),
+                            }
+                        }
+                        None => backend_tcp.readable().await,
+                    };
+                    return BackendSelectReady::Spliced(readable_res);
                 }
-                BackendSelectReady::Buffered(self.read_stateful_backend_bytes(backend_read).await)
+                let read_res = match status_deadline {
+                    Some((_, deadline)) => {
+                        match tokio::time::timeout_at(
+                            deadline,
+                            self.read_stateful_backend_bytes(backend_read),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => Err(Self::stateful_status_timeout_io_error().into()),
+                        }
+                    }
+                    None => self.read_stateful_backend_bytes(backend_read).await,
+                };
+                BackendSelectReady::Buffered(read_res)
             };
 
             tokio::select! {
@@ -1382,6 +1512,9 @@ impl ClientSession {
 
                 // Client → Backend
                 result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
+                    if let (Some((reply_id, _)), Some(started)) = (status_deadline, wait_started) {
+                        status_budget.record_wait_elapsed(reply_id, started.elapsed());
+                    }
                     match self
                         .dispatch_stateful_client_line(
                             result,
@@ -1412,6 +1545,9 @@ impl ClientSession {
 
                 // Backend → Client
                 result = backend_ready, if loan_target.is_none() => {
+                    if let (Some((reply_id, _)), Some(started)) = (status_deadline, wait_started) {
+                        status_budget.record_wait_elapsed(reply_id, started.elapsed());
+                    }
                     match result {
                         #[cfg(target_os = "linux")]
                         BackendSelectReady::Spliced(readable_res) => {
@@ -4693,5 +4829,306 @@ mod tests {
                 assert_eq!(anon.errors.get(), 0);
             });
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stateful_loop_times_out_silent_backend_with_pending_request_and_retires_backend() {
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (mut backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend_task = tokio::spawn(async move {
+            let mut req = [0u8; 16];
+            tokio::io::AsyncReadExt::read_exact(&mut backend_end, &mut req[..14])
+                .await
+                .unwrap();
+            assert_eq!(&req[..14], b"GROUP alt.test");
+            std::future::pending::<()>().await;
+            backend_end
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+        let started = tokio::time::Instant::now();
+        let proxy_task = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        client_end.write_all(b"GROUP alt.test\r\n").await.unwrap();
+        client_end.flush().await.unwrap();
+
+        let outcome = proxy_task.await.unwrap().unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            outcome.disposition(),
+            super::StatefulExitDisposition::RetireBackend
+        );
+        assert!(
+            elapsed >= crate::constants::timeout::BACKEND_READ
+                && elapsed
+                    < crate::constants::timeout::BACKEND_READ + std::time::Duration::from_secs(1),
+            "silent pinned backend should time out at BACKEND_READ, elapsed={elapsed:?}"
+        );
+        backend_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stateful_loop_times_out_partial_status_line_without_resetting_deadline() {
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (mut backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend_task = tokio::spawn(async move {
+            let mut req = [0u8; 16];
+            tokio::io::AsyncReadExt::read_exact(&mut backend_end, &mut req[..16])
+                .await
+                .unwrap();
+            assert_eq!(&req[..16], b"GROUP alt.test\r\n");
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            backend_end.write_all(b"211 10 ").await.unwrap();
+            backend_end.flush().await.unwrap();
+            std::future::pending::<()>().await;
+            backend_end
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+        let started = tokio::time::Instant::now();
+        let proxy_task = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        client_end.write_all(b"GROUP alt.test\r\n").await.unwrap();
+        client_end.flush().await.unwrap();
+
+        let outcome = proxy_task.await.unwrap().unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            outcome.disposition(),
+            super::StatefulExitDisposition::RetireBackend
+        );
+        assert!(
+            elapsed >= crate::constants::timeout::BACKEND_READ
+                && elapsed
+                    < crate::constants::timeout::BACKEND_READ + std::time::Duration::from_secs(1),
+            "partial stateful status line must not reset BACKEND_READ deadline, elapsed={elapsed:?}"
+        );
+        backend_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stateful_loop_keeps_idle_reader_session_alive_beyond_backend_read_timeout() {
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (mut backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend_task = tokio::spawn(async move {
+            let mut req = [0u8; 6];
+            tokio::io::AsyncReadExt::read_exact(&mut backend_end, &mut req)
+                .await
+                .unwrap();
+            assert_eq!(&req, b"DATE\r\n");
+            backend_end
+                .write_all(b"111 20261206120000\r\n")
+                .await
+                .unwrap();
+            backend_end.flush().await.unwrap();
+            backend_end
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+        let proxy_task = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        // Stay completely idle past BACKEND_READ before sending a request.
+        tokio::time::sleep(
+            crate::constants::timeout::BACKEND_READ + std::time::Duration::from_secs(10),
+        )
+        .await;
+        client_end.write_all(b"DATE\r\nQUIT\r\n").await.unwrap();
+        client_end.flush().await.unwrap();
+
+        let expected = b"111 20261206120000\r\n205 Connection closing\r\n";
+        let mut got = vec![0u8; expected.len()];
+        tokio::io::AsyncReadExt::read_exact(&mut client_end, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(got, expected);
+
+        let outcome = proxy_task.await.unwrap().unwrap();
+        assert_eq!(
+            outcome.disposition(),
+            super::StatefulExitDisposition::RetireClient
+        );
+        let _backend_end = backend_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stateful_loop_does_not_count_client_write_backpressure_against_backend_status_budget()
+    {
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        // Tiny duplex buffer forces backpressure on proxy's write to the client.
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4);
+        let (mut backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend_task = tokio::spawn(async move {
+            let mut req = [0u8; 16];
+            tokio::io::AsyncReadExt::read_exact(&mut backend_end, &mut req)
+                .await
+                .unwrap();
+            assert_eq!(&req, b"GROUP alt.test\r\n");
+            // Wait 5s, send a partial status larger than the 4-byte client duplex buffer.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            backend_end.write_all(b"211 10 1 10 ").await.unwrap();
+            backend_end.flush().await.unwrap();
+            // Sleep 40s (> BACKEND_READ) while client write is stalled, then finish status line.
+            tokio::time::sleep(
+                crate::constants::timeout::BACKEND_READ + std::time::Duration::from_secs(10),
+            )
+            .await;
+            backend_end.write_all(b"alt.test\r\n").await.unwrap();
+            backend_end.flush().await.unwrap();
+            backend_end
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+        let proxy_task = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        client_end.write_all(b"GROUP alt.test\r\n").await.unwrap();
+        client_end.flush().await.unwrap();
+
+        // Hold client unread for BACKEND_READ + 8s so client write backpressure exceeds BACKEND_READ.
+        tokio::time::sleep(
+            crate::constants::timeout::BACKEND_READ + std::time::Duration::from_secs(8),
+        )
+        .await;
+
+        let expected = b"211 10 1 10 alt.test\r\n";
+        let mut got = vec![0u8; expected.len()];
+        tokio::io::AsyncReadExt::read_exact(&mut client_end, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(got, expected);
+
+        drop(client_end);
+        let outcome = proxy_task.await.unwrap().unwrap();
+        assert_eq!(
+            outcome.disposition(),
+            super::StatefulExitDisposition::RetireClient
+        );
+        let _backend_end = backend_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stateful_loop_times_out_silent_backend_blocking_deferred_local_reply() {
+        let session = test_session();
+        let backend_id = BackendId::from_index(0);
+        let state = SessionLoopState::new(false);
+
+        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (mut backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+
+        let backend_task = tokio::spawn(async move {
+            let mut req = [0u8; 16];
+            tokio::io::AsyncReadExt::read_exact(&mut backend_end, &mut req)
+                .await
+                .unwrap();
+            assert_eq!(&req, b"GROUP alt.test\r\n");
+            std::future::pending::<()>().await;
+            backend_end
+        });
+
+        let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
+        let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
+        let started = tokio::time::Instant::now();
+        let proxy_task = tokio::spawn(async move {
+            session
+                .run_stateful_proxy_loop(
+                    BufReader::new(proxy_client_read),
+                    proxy_client_write,
+                    backend_read,
+                    backend_write,
+                    state,
+                    backend_id,
+                )
+                .await
+        });
+
+        // Pipeline a local reply behind a silent backend request to exercise DrainBackendReplies.
+        client_end
+            .write_all(b"GROUP alt.test\r\nCAPABILITIES\r\n")
+            .await
+            .unwrap();
+        client_end.flush().await.unwrap();
+
+        let outcome = proxy_task.await.unwrap().unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            outcome.disposition(),
+            super::StatefulExitDisposition::RetireBackend
+        );
+        assert!(
+            elapsed >= crate::constants::timeout::BACKEND_READ
+                && elapsed
+                    < crate::constants::timeout::BACKEND_READ + std::time::Duration::from_secs(1),
+            "silent backend blocking deferred local reply must time out at BACKEND_READ, elapsed={elapsed:?}"
+        );
+        backend_task.abort();
     }
 }
