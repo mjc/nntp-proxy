@@ -1385,7 +1385,23 @@ impl ClientSession {
         backend_to_client_bytes: &mut BackendToClientBytes,
         batch: &crate::session::handlers::pipeline::RequestBatch,
     ) -> Result<(), SessionError> {
-        let client_write = client_writer.get_mut();
+        self.write_known_missing_responses_to_writer(
+            client_writer.get_mut(),
+            backend_to_client_bytes,
+            batch,
+        )
+        .await
+    }
+
+    async fn write_known_missing_responses_to_writer<W>(
+        &self,
+        client_write: &mut W,
+        backend_to_client_bytes: &mut BackendToClientBytes,
+        batch: &crate::session::handlers::pipeline::RequestBatch,
+    ) -> Result<(), SessionError>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         for i in 0..batch.len() {
             self.send_430_to_client(client_write, backend_to_client_bytes)
                 .await?;
@@ -1394,25 +1410,6 @@ impl ClientSession {
                 batch.context(i).request().request_wire_len().as_u64(),
                 crate::protocol::NO_SUCH_ARTICLE.len() as u64,
             );
-        }
-        client_write.flush().await?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    async fn write_known_missing_responses_to_writer<W>(
-        &self,
-        client_write: &mut W,
-        backend_to_client_bytes: &mut BackendToClientBytes,
-        request_count: usize,
-    ) -> Result<(), SessionError>
-    where
-        W: tokio::io::AsyncWrite + Unpin,
-    {
-        for _ in 0..request_count {
-            self.send_430_to_client(client_write, backend_to_client_bytes)
-                .await?;
-            self.record_user_command();
         }
         client_write.flush().await?;
         Ok(())
@@ -3338,8 +3335,18 @@ mod tests {
         };
         let mut backend_to_client_bytes = super::BackendToClientBytes::zero();
 
+        let first_cmd = b"BODY <missing-1@example.com>\r\n";
+        let second_cmd = b"BODY <missing-2@example.com>\r\n";
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        batch.push_for_test(RequestContext::parse(first_cmd).unwrap());
+        batch.push_for_test(RequestContext::parse(second_cmd).unwrap());
+
         let err = session
-            .write_known_missing_responses_to_writer(&mut writer, &mut backend_to_client_bytes, 2)
+            .write_known_missing_responses_to_writer(
+                &mut writer,
+                &mut backend_to_client_bytes,
+                &batch,
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -3361,6 +3368,11 @@ mod tests {
             anon.total_commands.get(),
             1,
             "first 430 written before disconnect on second 430 must count 1 command"
+        );
+        assert_eq!(anon.bytes_sent.as_u64(), first_cmd.len() as u64);
+        assert_eq!(
+            anon.bytes_received.as_u64(),
+            crate::protocol::NO_SUCH_ARTICLE.len() as u64
         );
     }
 

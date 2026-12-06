@@ -79,20 +79,28 @@ pub(crate) struct AcceptErrorMonitor {
 
 impl AcceptErrorMonitor {
     pub(crate) fn on_error(&mut self, listener: &str, err: &std::io::Error) -> Option<Duration> {
+        self.on_error_at(listener, err, Instant::now())
+    }
+
+    fn on_error_at(
+        &mut self,
+        listener: &str,
+        err: &std::io::Error,
+        now: Instant,
+    ) -> Option<Duration> {
         match classify_accept_error(err) {
             AcceptErrorKind::Transient => {
                 debug!(listener, error = %err, "Ignoring transient accept error");
                 None
             }
             AcceptErrorKind::ResourceExhausted | AcceptErrorKind::OtherRecoverable => {
-                self.warn_rate_limited(listener, err);
+                self.warn_rate_limited(listener, err, now);
                 Some(ACCEPT_RETRY_BACKOFF)
             }
         }
     }
 
-    fn warn_rate_limited(&mut self, listener: &str, err: &std::io::Error) {
-        let now = Instant::now();
+    fn warn_rate_limited(&mut self, listener: &str, err: &std::io::Error, now: Instant) {
         let should_warn = self
             .last_warn_at
             .is_none_or(|prev| now.saturating_duration_since(prev) >= ACCEPT_WARN_INTERVAL);
@@ -333,6 +341,7 @@ mod tests {
             let mut saw_non_transient = false;
             let mut expected_suppressed = 0u64;
 
+            let base_time = Instant::now();
             for tag in events {
                 let (err, expected_kind) = match tag {
                     0 => (std::io::Error::from(ErrorKind::ConnectionAborted), AcceptErrorKind::Transient),
@@ -367,7 +376,7 @@ mod tests {
                 };
 
                 proptest::prop_assert_eq!(classify_accept_error(&err), expected_kind);
-                let backoff = monitor.on_error("prop", &err);
+                let backoff = monitor.on_error_at("prop", &err, base_time);
                 match expected_kind {
                     AcceptErrorKind::Transient => {
                         proptest::prop_assert_eq!(backoff, None);
@@ -383,6 +392,15 @@ mod tests {
                 }
                 proptest::prop_assert_eq!(monitor.suppressed_warnings, expected_suppressed);
             }
+
+            // Advancing the controlled clock to the interval boundary must emit a fresh
+            // warning and reset suppressed_warnings to 0.
+            let boundary_err = std::io::Error::from(ErrorKind::OutOfMemory);
+            proptest::prop_assert_eq!(
+                monitor.on_error_at("prop", &boundary_err, base_time + ACCEPT_WARN_INTERVAL),
+                Some(ACCEPT_RETRY_BACKOFF)
+            );
+            proptest::prop_assert_eq!(monitor.suppressed_warnings, 0);
         }
     }
 }

@@ -899,13 +899,13 @@ impl ClientSession {
         request: &RequestContext,
         availability: &crate::cache::ArticleAvailability,
         unavailable_backends: SuppressedBackends,
-    ) {
+    ) -> Option<tokio::task::JoinHandle<()>> {
         if !router.has_non_primary_tiers()
             || !matches!(request.kind(), RequestKind::Article | RequestKind::Body)
             || request.is_stat()
             || !request.has_message_id()
         {
-            return;
+            return None;
         }
 
         let mut candidates = Vec::new();
@@ -927,21 +927,17 @@ impl ClientSession {
             }
         }
         if candidates.is_empty() {
-            return;
+            return None;
         }
 
-        let Some(stat_request) = Self::stat_probe_request(request) else {
-            return;
-        };
-        let Some(msg_id_text) = request.message_id().map(str::to_owned) else {
-            return;
-        };
+        let stat_request = Self::stat_probe_request(request)?;
+        let msg_id_text = request.message_id().map(str::to_owned)?;
 
         let router = Arc::clone(router);
         let cache = Arc::clone(&self.cache);
         let buffer_pool = self.buffer_pool.clone();
         let metrics = self.metrics.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut probes = FuturesUnordered::new();
             for (backend_id, provider) in candidates {
                 let router = Arc::clone(&router);
@@ -992,7 +988,7 @@ impl ClientSession {
                 });
             }
             while probes.next().await.is_some() {}
-        });
+        }))
     }
 
     async fn write_successful_retry_response(
@@ -6700,21 +6696,20 @@ mod tests {
                         })
                         .collect();
 
-                    session.spawn_non_primary_tier_stat_prefetch(
-                        &router,
-                        &req,
-                        &availability,
-                        SuppressedBackends::empty(),
-                    );
+                    let prefetch_handle = session
+                        .spawn_non_primary_tier_stat_prefetch(
+                            &router,
+                            &req,
+                            &availability,
+                            SuppressedBackends::empty(),
+                        )
+                        .expect("tier-1 stat_missing backend must spawn prefetch task");
 
-                    tokio::time::timeout(Duration::from_secs(1), async {
-                        while p1_stats.load(Ordering::SeqCst) == 0 {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    })
-                    .await
-                    .unwrap();
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::time::timeout(Duration::from_secs(2), prefetch_handle)
+                        .await
+                        .expect("prefetch task timed out")
+                        .expect("prefetch task panicked");
+                    assert_eq!(p1_stats.load(Ordering::SeqCst), 1);
                     cache.sync().await;
 
                     let msg_id = MessageId::new("<pf@example.com>".to_string()).unwrap();
@@ -7378,7 +7373,7 @@ mod tests {
                     }
 
                     let req = RequestContext::parse(b"BODY <pf@example.com>\r\n").unwrap();
-                    session.spawn_non_primary_tier_stat_prefetch(
+                    let prefetch_handle = session.spawn_non_primary_tier_stat_prefetch(
                         &router,
                         &req,
                         &availability,
@@ -7388,34 +7383,22 @@ mod tests {
                     let b1_expected = u64::from(b1_stat_enabled && !b1_known_missing);
                     let b2_expected = u64::from(b2_stat_enabled && !b2_known_missing);
                     let expected_total = b1_expected + b2_expected;
-                    let expect_b1_cached_missing = b1_expected == 1 && b1_outcome == 1;
-                    let expect_b2_cached_missing = b2_expected == 1 && b2_outcome == 1;
                     let msg_id = MessageId::new("<pf@example.com>".to_string()).unwrap();
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                    loop {
-                        cache.sync().await;
-                        let snap = metrics.snapshot(None);
-                        let done = snap.backend_stats[1].total_commands.get()
-                            + snap.backend_stats[2].total_commands.get();
-                        let cached_avail = cache.get(&msg_id).await.map_or_else(
-                            ArticleAvailability::new,
-                            |entry| entry.availability(),
-                        );
-                        let b1_settled = !expect_b1_cached_missing
-                            || !cached_avail
-                                .should_try_slot(crate::cache::AvailabilitySlot::new(1).unwrap());
-                        let b2_settled = !expect_b2_cached_missing
-                            || !cached_avail
-                                .should_try_slot(crate::cache::AvailabilitySlot::new(2).unwrap());
-                        if done >= expected_total && b1_settled && b2_settled {
-                            break;
-                        }
+                    if expected_total == 0 {
                         assert!(
-                            tokio::time::Instant::now() < deadline,
-                            "timed out waiting for non-primary STAT prefetch to settle (done={done}/{expected_total}, b1_settled={b1_settled}, b2_settled={b2_settled})"
+                            prefetch_handle.is_none(),
+                            "prefetch must not spawn when no non-primary backend is eligible"
                         );
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    } else {
+                        let handle = prefetch_handle.expect(
+                            "prefetch must spawn when an eligible non-primary backend exists",
+                        );
+                        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                            .await
+                            .expect("non-primary STAT prefetch timed out")
+                            .expect("non-primary STAT prefetch panicked");
                     }
+                    cache.sync().await;
 
                     assert_eq!(
                         c0.load(std::sync::atomic::Ordering::SeqCst),

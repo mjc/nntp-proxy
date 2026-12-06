@@ -4521,7 +4521,26 @@ mod tests {
                 alice_totals(&metrics),
                 (expected_cmds, expected_sent, expected_recv)
             );
-            cache.sync().await;
+            let cache_fill_id = MessageId::new("<cache-fill@example.com>".to_string()).unwrap();
+            let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                cache.sync().await;
+                if cache.get(&cache_fill_id).await.is_some_and(|entry| {
+                    entry
+                        .cached_response_for(
+                            crate::protocol::RequestKind::Body,
+                            "<cache-fill@example.com>",
+                        )
+                        .is_some()
+                }) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < fill_deadline,
+                    "timed out waiting for detached cache upsert of <cache-fill@example.com>"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let backend_cmds_before_cache_hit: u64 = metrics
                 .snapshot(None)
                 .backend_stats
