@@ -912,7 +912,12 @@ impl ClientSession {
             Ok(false) => {}
             Err(io_err) => {
                 backend_connection.complete_success();
-                connection::log_client_error(self.client_addr, self.username(), &io_err, metrics);
+                connection::log_client_error(
+                    self.client_addr,
+                    connection::ClientAuthLogState::from_authenticated(self.username().is_some()),
+                    &io_err,
+                    metrics,
+                );
                 return false;
             }
         }
@@ -961,7 +966,12 @@ impl ClientSession {
             }
             Err(io_err) => {
                 backend_connection.complete_success();
-                connection::log_client_error(self.client_addr, self.username(), &io_err, metrics);
+                connection::log_client_error(
+                    self.client_addr,
+                    connection::ClientAuthLogState::from_authenticated(self.username().is_some()),
+                    &io_err,
+                    metrics,
+                );
                 false
             }
         }
@@ -997,7 +1007,9 @@ impl ClientSession {
                 if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
                     connection::log_client_error(
                         self.client_addr,
-                        self.username(),
+                        connection::ClientAuthLogState::from_authenticated(
+                            self.username().is_some(),
+                        ),
                         io_err,
                         metrics,
                     );

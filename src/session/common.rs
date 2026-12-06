@@ -223,16 +223,19 @@ pub fn on_authentication_success(
 ) {
     use tracing::debug;
 
-    // The auth path already owns the username here. Keeping ownership lets us
-    // hand the same value to session state while also reusing it for metrics and
-    // logging without threading extra lifetimes through the handler chain.
-    debug!("Client {} authenticated as: {:?}", client_addr, username);
+    debug!(
+        client_id = %client_id,
+        authenticated = username.is_some(),
+        "Client {} authentication succeeded",
+        client_addr
+    );
 
     let Some(username) = username else {
         if let Some(stats) = connection_stats {
             stats.record_session_connection(client_id, None, routing_mode.short_name());
         }
         debug!(
+            client_id = %client_id,
             "Client {} authenticated without a username; keeping anonymous user gauge",
             client_addr
         );
@@ -252,8 +255,9 @@ pub fn on_authentication_success(
 
     if transition.is_new() {
         debug!(
-            "Client {} moved connection to authenticated user: {}",
-            client_addr, username
+            client_id = %client_id,
+            "Client {} moved connection to authenticated user gauge",
+            client_addr
         );
     }
 }
@@ -350,6 +354,107 @@ mod tests {
 
         let rejected = AuthHandlerResult::Rejected { bytes_written: 25 };
         assert!(!rejected.should_skip_further_checks());
+    }
+
+    #[derive(Clone)]
+    struct TestLogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct TestLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogBuffer {
+        type Writer = TestLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            TestLogWriter(std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    #[test]
+    fn on_authentication_success_redacts_username_in_standard_and_compact_logs() {
+        let hostile_user = "hostile-client-user-token-9f2c1a";
+        let client_id = crate::types::ClientId::new();
+        let client_addr = "192.0.2.42:54321";
+
+        for compact in [false, true] {
+            let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured_user = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let captured_user_clone = std::sync::Arc::clone(&captured_user);
+            let run = || {
+                on_authentication_success(
+                    client_id,
+                    client_addr,
+                    Some(hostile_user.to_string()),
+                    crate::config::RoutingMode::PerCommand,
+                    None,
+                    move |u| {
+                        *captured_user_clone
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(u);
+                        crate::session::AuthenticationTransition::NewlyAuthenticated
+                    },
+                );
+                on_authentication_success(
+                    client_id,
+                    client_addr,
+                    None,
+                    crate::config::RoutingMode::Stateful,
+                    None,
+                    |_| crate::session::AuthenticationTransition::AlreadyAuthenticated,
+                );
+            };
+
+            if compact {
+                let subscriber = tracing_subscriber::fmt()
+                    .compact()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(TestLogBuffer(std::sync::Arc::clone(&logs)))
+                    .finish();
+                tracing::subscriber::with_default(subscriber, run);
+            } else {
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(TestLogBuffer(std::sync::Arc::clone(&logs)))
+                    .finish();
+                tracing::subscriber::with_default(subscriber, run);
+            }
+
+            assert_eq!(
+                captured_user
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_deref(),
+                Some(hostile_user)
+            );
+            let output = String::from_utf8(
+                logs.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            )
+            .expect("captured tracing output should be valid UTF-8");
+            assert!(
+                !output.contains(hostile_user),
+                "auth success log leaked username: {output}"
+            );
+            assert!(output.contains(client_addr), "{output}");
+            assert!(output.contains("authenticated=true"), "{output}");
+            assert!(output.contains("authenticated=false"), "{output}");
+        }
     }
 }
 
