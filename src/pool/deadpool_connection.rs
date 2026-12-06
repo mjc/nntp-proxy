@@ -3278,4 +3278,102 @@ mod tests {
         assert!(!rendered.contains(hostile_pass));
         assert!(err.to_string().contains("500"));
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_capacity_limit_gate_coalesces_canary_and_reopens_cleanly(
+            cooldown_ms in 10u64..=5_000u64,
+            ops in proptest::collection::vec((0u8..6u8, 0u64..=6_000u64), 1..=60),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("paused runtime");
+
+            rt.block_on(async move {
+                let cooldown = Duration::from_millis(cooldown_ms);
+                let gate = Arc::new(CapacityLimitGate::new(cooldown));
+                let mut active = false;
+                let mut blocked_until: Option<tokio::time::Instant> = None;
+                let mut held_canary: Option<CapacityCanaryGuard> = None;
+
+                for (op, advance_ms) in ops {
+                    match op {
+                        // Record a fresh 482 refusal directly on the gate.
+                        0 => {
+                            let now = tokio::time::Instant::now();
+                            gate.record_limit_exceeded("482 limit".to_string());
+                            active = true;
+                            blocked_until = Some(now + cooldown);
+                            // If a canary was somehow held outside fail_limit_exceeded, drop it cleanly
+                            // before checking model equivalence since real callers resolve via the guard.
+                            if let Some(canary) = held_canary.take() {
+                                drop(canary);
+                            }
+                        }
+                        // Attempt begin_setup and verify exact admission/refusal behavior.
+                        1 => {
+                            let now = tokio::time::Instant::now();
+                            let res = gate.begin_setup("backend-a");
+                            if !active {
+                                let guard = res.expect("inactive gate must admit setup");
+                                assert!(guard.is_none(), "inactive gate must not mint canary guard");
+                            } else if held_canary.is_some()
+                                || blocked_until.is_some_and(|until| now < until)
+                            {
+                                assert!(
+                                    matches!(res, Err(ConnectionError::ConnectionLimitExceeded { .. })),
+                                    "active gate during cooldown or in-flight canary must coalesce"
+                                );
+                            } else {
+                                let guard = res
+                                    .expect("expired cooldown with no in-flight canary must admit one canary")
+                                    .expect("admitted canary must carry guard");
+                                held_canary = Some(guard);
+                            }
+                        }
+                        // Advance paused Tokio clock.
+                        2 => {
+                            tokio::time::advance(Duration::from_millis(advance_ms)).await;
+                        }
+                        // Canary succeeds -> gate reopens immediately.
+                        3 => {
+                            if let Some(canary) = held_canary.take() {
+                                canary.succeed();
+                                active = false;
+                                blocked_until = None;
+                            }
+                        }
+                        // Canary hits 482 again -> extends cooldown and clears in-flight flag.
+                        4 => {
+                            if let Some(canary) = held_canary.take() {
+                                let now = tokio::time::Instant::now();
+                                canary.fail_limit_exceeded("482 still full".to_string());
+                                active = true;
+                                blocked_until = Some(now + cooldown);
+                            }
+                        }
+                        // Canary aborted/dropped (e.g. non-482 transient error or cancellation).
+                        _ => {
+                            if let Some(canary) = held_canary.take() {
+                                drop(canary);
+                            }
+                        }
+                    }
+
+                    let snap = gate.snapshot();
+                    assert_eq!(snap.active, active);
+                    assert_eq!(snap.canary_in_flight, held_canary.is_some());
+                    assert_eq!(snap.blocked_until, blocked_until);
+                }
+
+                drop(held_canary);
+                let final_snap = gate.snapshot();
+                assert!(!final_snap.canary_in_flight);
+            });
+        }
+    }
 }

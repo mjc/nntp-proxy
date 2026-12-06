@@ -1057,4 +1057,77 @@ mod tests {
             "ConnectionGuard grew to {size} bytes; keep large stream/pool state compact"
         );
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn prop_connection_guard_fate_matches_pool_reuse_and_slot_conservation(
+            ops in proptest::collection::vec(0u8..6u8, 1..=20),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let (port, accept_count) = spawn_greeting_server().await;
+                let provider = make_provider_with_size(port, 1);
+
+                let mut warm_in_pool = false;
+                let mut expected_accepts = 0usize;
+
+                for op in ops {
+                    if !warm_in_pool {
+                        expected_accepts += 1;
+                    }
+                    let idle = provider.checkout_connection_guard().await.unwrap();
+                    match op {
+                        // Clean activation + release_idle reuses the connection.
+                        0 => {
+                            idle.activate().release_idle();
+                            warm_in_pool = true;
+                        }
+                        // Dropping an active guard without release retires the connection.
+                        1 => {
+                            let guard = idle.activate();
+                            drop(guard);
+                            warm_in_pool = false;
+                        }
+                        // Explicit backend failure retires the connection.
+                        2 => {
+                            idle.activate().fail_backend();
+                            warm_in_pool = false;
+                        }
+                        // Releasing an untouched idle guard returns it cleanly.
+                        3 => {
+                            idle.release();
+                            warm_in_pool = true;
+                        }
+                        // Dropping an idle guard without release discards it.
+                        4 => {
+                            drop(idle);
+                            warm_in_pool = false;
+                        }
+                        // Client-side retirement removes the connection without cooldown.
+                        _ => {
+                            idle.activate().fail_client();
+                            warm_in_pool = false;
+                        }
+                    }
+
+                    assert_eq!(
+                        accept_count.load(Ordering::SeqCst),
+                        expected_accepts,
+                        "pool accept count diverged from guard fate model"
+                    );
+                    let status = crate::pool::ConnectionProvider::status(&provider);
+                    assert!(
+                        status.available.get() <= status.max_size.get(),
+                        "pool available count exceeded max_size"
+                    );
+                }
+            });
+        }
+    }
 }
