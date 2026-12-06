@@ -14785,6 +14785,118 @@ mod tests {
                     }
                 }
             }
+
+            #[test]
+            fn prop_head_preserves_folded_headers_and_dot_stuffing_across_chunk_splits(
+                headers in proptest::collection::vec(
+                    (
+                        0usize..5usize,
+                        "[A-Za-z0-9 .,:;/_-]{0,24}",
+                        proptest::collection::vec((0usize..4usize, 0usize..5usize), 0..=3),
+                        proptest::prelude::any::<bool>(),
+                    ),
+                    0..=12,
+                ),
+                chunk_sizes in proptest::collection::vec(1usize..=48usize, 1..=24),
+                trailing_is_430 in proptest::prelude::any::<bool>(),
+            ) {
+                use crate::protocol::RequestKind;
+
+                const HEADER_NAMES: [&str; 5] = [
+                    "Subject",
+                    "From",
+                    "References",
+                    "X-Custom-Fold",
+                    "Newsgroups",
+                ];
+                const FOLD_WS: [&str; 4] = [" ", "\t", "  ", "\t "];
+                const FOLD_CONT: [&str; 5] = [
+                    ".",
+                    "..",
+                    "..folded",
+                    ".single-dot",
+                    "continuation value",
+                ];
+
+                let mut head_wire = Vec::from(&b"221 42 <folded-head@example.com>\r\n"[..]);
+                for (name_idx, value, folds, include_dot_stuffed) in headers {
+                    head_wire.extend_from_slice(HEADER_NAMES[name_idx].as_bytes());
+                    head_wire.extend_from_slice(b": ");
+                    head_wire.extend_from_slice(value.as_bytes());
+                    head_wire.extend_from_slice(b"\r\n");
+                    for (ws_idx, cont_idx) in folds {
+                        head_wire.extend_from_slice(FOLD_WS[ws_idx].as_bytes());
+                        head_wire.extend_from_slice(FOLD_CONT[cont_idx].as_bytes());
+                        head_wire.extend_from_slice(b"\r\n");
+                    }
+                    if include_dot_stuffed {
+                        head_wire.extend_from_slice(b"..dot-stuffed-line\r\n..\r\n");
+                    }
+                }
+                head_wire.extend_from_slice(b".\r\n");
+
+                let trailing: &[u8] = if trailing_is_430 {
+                    b"430 No such article\r\n"
+                } else {
+                    b"223 0 <next-stat@example.com>\r\n"
+                };
+
+                let mut combined = Vec::with_capacity(head_wire.len() + trailing.len());
+                combined.extend_from_slice(&head_wire);
+                combined.extend_from_slice(trailing);
+
+                // 1. MultilineFramer must finish at the exact end of the HEAD response
+                //    despite folded continuations, dot-stuffed lines, and arbitrary chunk splits.
+                let mut framer = MultilineFramer::default();
+                let mut offset = 0usize;
+                let mut size_idx = 0usize;
+                let mut finished_at = None;
+                while offset < combined.len() {
+                    let step = chunk_sizes[size_idx % chunk_sizes.len()];
+                    size_idx += 1;
+                    let end = (offset + step).min(combined.len());
+                    match framer.frame_multiline_chunk(&combined[offset..end]) {
+                        ResponseWindow::Incomplete(_) => offset = end,
+                        ResponseWindow::Complete(chunk) => {
+                            finished_at = Some(offset + chunk.response.end);
+                            break;
+                        }
+                    }
+                }
+                proptest::prop_assert_eq!(finished_at, Some(head_wire.len()));
+
+                // 2. BackendResponseOrder must forward every byte unchanged and count
+                //    the HEAD + trailing reply independently with zero malformed replies.
+                let mut order = BackendResponseOrder::default();
+                order.push_request(RequestKind::Head);
+                order.push_request(RequestKind::Stat);
+                let mut emitted = Vec::new();
+                let mut pos = 0usize;
+                let mut idx = 0usize;
+                while pos < combined.len() {
+                    let step = chunk_sizes[idx % chunk_sizes.len()];
+                    idx += 1;
+                    let end = (pos + step).min(combined.len());
+                    for write in order.client_writes_for_backend_read(&combined[pos..end]) {
+                        match write {
+                            OrderedClientWrite::Local(bytes) => emitted.extend_from_slice(bytes),
+                            OrderedClientWrite::Backend { bytes, .. } => {
+                                emitted.extend_from_slice(bytes);
+                            }
+                        }
+                    }
+                    pos = end;
+                }
+
+                proptest::prop_assert_eq!(emitted, combined);
+                proptest::prop_assert!(!order.has_malformed_reply());
+                let tally = order.take_reply_tally();
+                proptest::prop_assert_eq!(tally.articles, 1);
+                proptest::prop_assert_eq!(tally.article_bytes, head_wire.len() as u64);
+                proptest::prop_assert_eq!(tally.errors_4xx, 0);
+                proptest::prop_assert_eq!(tally.article_missing, u64::from(trailing_is_430));
+                proptest::prop_assert_eq!(tally.errors_5xx, 0);
+            }
         }
     }
 }
