@@ -275,6 +275,16 @@ enum BackendReadAttemptError {
 pub(super) enum AlreadySentResponseError {
     Read(anyhow::Error),
     Transfer(SessionError),
+    /// A message-ID lookup in an already-sent window returned a well-formed
+    /// non-430 4xx/5xx refusal before any bytes reached the client.
+    ///
+    /// `conn` is `Some` when the refusal was observed cleanly on a non-fatal
+    /// connection that remains aligned for subsequent already-sent replies, or
+    /// `None` when the connection was session-fatal or dirty and was retired.
+    LookupRefused {
+        conn: Option<Box<crate::pool::ConnectionGuard>>,
+        status_code: StatusCode,
+    },
 }
 
 impl From<SessionError> for BackendReadAttemptError {
@@ -2785,6 +2795,61 @@ impl ClientSession {
                 ));
             }
             return Ok(conn);
+        }
+
+        if crate::command::CommandHandler::article_lookup_request(request).is_some()
+            && status_code.is_lookup_refusal()
+        {
+            let received_len = exchange.received_len() as u64;
+            let response = exchange
+                .receiving()
+                .map_err(AlreadySentResponseError::Read)?;
+            if let Err(error) = response.observe().await {
+                exchange.into_connection_after_failure().fail_backend();
+                return Err(AlreadySentResponseError::Read(anyhow::Error::new(error)));
+            }
+            super::record_backend_response_metrics(
+                &self.metrics,
+                backend_id,
+                request,
+                status_code,
+                request.request_wire_len().as_u64(),
+                received_len,
+            );
+            let mut conn = exchange.into_connection();
+            let keep_conn = if status_code.is_session_fatal() {
+                warn!(
+                    client = %self.client_addr,
+                    backend = backend_id.as_index(),
+                    command_verb = ?request.verb(),
+                    status_code = status_code.as_u16(),
+                    "Windowed lookup returned session-fatal refusal; retiring connection"
+                );
+                conn.fail_backend();
+                None
+            } else if matches!(reuse_policy, PipelineReusePolicy::RetireSessionFatal) {
+                conn.fail_backend();
+                None
+            } else if matches!(reuse_policy, PipelineReusePolicy::SingleInFlight)
+                && (conn.has_pending_bytes() || conn.has_tls_buffered_plaintext())
+            {
+                warn!(
+                    client = %self.client_addr,
+                    backend = backend_id.as_index(),
+                    command_verb = ?request.verb(),
+                    status_code = status_code.as_u16(),
+                    pending_bytes = conn.pending_bytes_len(),
+                    "Windowed lookup refusal left unexpected trailing backend bytes; retiring connection"
+                );
+                conn.fail_client();
+                None
+            } else {
+                Some(conn)
+            };
+            return Err(AlreadySentResponseError::LookupRefused {
+                conn: keep_conn.map(Box::new),
+                status_code,
+            });
         }
 
         let context = ResponseWriteContext {

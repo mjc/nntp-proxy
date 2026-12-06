@@ -500,6 +500,20 @@ struct WindowSequentialRetry<'a> {
     error: &'a (dyn std::fmt::Display + Sync),
 }
 
+struct WindowLookupRefusal<'a> {
+    backend_id: crate::types::BackendId,
+    index: usize,
+    refused_conn: Option<Box<crate::pool::ConnectionGuard>>,
+    status_code: crate::protocol::StatusCode,
+    in_flight: &'a mut usize,
+    requests: &'a mut SmallVec<[ArticleWindowRequest; 32]>,
+}
+
+enum WindowRefusalAction {
+    ContinueWindow(Box<crate::pool::ConnectionGuard>),
+    FinishedSequentially,
+}
+
 impl PerCommandLoopState {
     const fn new(auth_access: AuthenticationAccess) -> Self {
         Self {
@@ -1571,6 +1585,97 @@ impl ClientSession {
         .await
     }
 
+    async fn handle_window_lookup_refusal(
+        &self,
+        refusal: WindowLookupRefusal<'_>,
+        params: &mut PipelineCommandParams<'_>,
+    ) -> Result<WindowRefusalAction, SessionError> {
+        let WindowLookupRefusal {
+            backend_id,
+            index,
+            refused_conn,
+            status_code,
+            in_flight,
+            requests,
+        } = refusal;
+        let retry_availability = {
+            let ArticleWindowRequest::SendUpstream {
+                availability,
+                guard,
+                ..
+            } = &mut requests[index]
+            else {
+                unreachable!("lookup refusal can only occur on SendUpstream entries");
+            };
+            if let Some(active_guard) = guard.take() {
+                active_guard.complete();
+            }
+            *availability
+        };
+        *in_flight -= 1;
+
+        debug!(
+            client = %self.client_addr,
+            backend = backend_id.as_index(),
+            index,
+            status_code = status_code.as_u16(),
+            conn_reusable = refused_conn.is_some(),
+            "Windowed message-ID lookup refused before client delivery; suppressing backend for failover"
+        );
+
+        let mut initial_suppressed = crate::router::SuppressedBackends::empty();
+        initial_suppressed.suppress(backend_id);
+        let mut retry_lease = None;
+        let retry_result = self
+            .execute_article_retry_loop_with_suppressed(
+                params.router,
+                params.batch.request_mut(index),
+                Some(retry_availability),
+                initial_suppressed,
+                &mut super::article_retry::RequestExecutionIo {
+                    client_writer: params.client_writer,
+                    backend_connection: &mut retry_lease,
+                    client_to_backend_bytes: &mut params.state.client_to_backend_bytes,
+                    backend_to_client_bytes: &mut params.state.backend_to_client_bytes,
+                    transfer_mode: &mut params.state.transfer_mode,
+                },
+            )
+            .await;
+        super::release_backend_lease(&mut retry_lease);
+        if let Err(err) = retry_result {
+            if let Some(conn) = refused_conn {
+                if *in_flight > 0 {
+                    conn.fail_client();
+                } else {
+                    conn.complete_success();
+                }
+            }
+            return Err(err);
+        }
+
+        if let Some(next_conn) = refused_conn {
+            return Ok(WindowRefusalAction::ContinueWindow(next_conn));
+        }
+
+        let next_index = index + 1;
+        let total = requests.len();
+        requests.clear();
+        if next_index < total {
+            self.execute_pipelineable_commands_with_recorded_request_bytes_from(
+                AccountedPipelineCommandIndex(next_index),
+                PipelineCommandParams {
+                    router: params.router,
+                    client_writer: params.client_writer,
+                    state: params.state,
+                    batch: params.batch,
+                    backend_connection: params.backend_connection,
+                },
+            )
+            .await?;
+        }
+        Ok(WindowRefusalAction::FinishedSequentially)
+    }
+
     pub(super) fn batch_has_session_fatal(
         batch: &crate::session::handlers::pipeline::RequestBatch,
     ) -> bool {
@@ -1600,7 +1705,7 @@ impl ClientSession {
     async fn forward_sent_article_window_responses(
         &self,
         sent: SentArticleWindow,
-        params: PipelineCommandParams<'_>,
+        mut params: PipelineCommandParams<'_>,
     ) -> Result<(), SessionError> {
         let SentArticleWindow {
             backend_id,
@@ -1859,6 +1964,34 @@ impl ClientSession {
                                     .await;
                             }
                             Err(
+                                crate::session::handlers::command_execution::AlreadySentResponseError::LookupRefused {
+                                    conn: refused_conn,
+                                    status_code,
+                                },
+                            ) => {
+                                match self
+                                    .handle_window_lookup_refusal(
+                                        WindowLookupRefusal {
+                                            backend_id,
+                                            index: i,
+                                            refused_conn,
+                                            status_code,
+                                            in_flight: &mut in_flight,
+                                            requests: &mut requests,
+                                        },
+                                        &mut params,
+                                    )
+                                    .await?
+                                {
+                                    WindowRefusalAction::ContinueWindow(next_conn) => {
+                                        conn = Some(*next_conn);
+                                        has_unflushed_known_missing = false;
+                                        (1usize, true)
+                                    }
+                                    WindowRefusalAction::FinishedSequentially => return Ok(()),
+                                }
+                            }
+                            Err(
                                 crate::session::handlers::command_execution::AlreadySentResponseError::Transfer(
                                     error,
                                 ),
@@ -1967,6 +2100,34 @@ impl ClientSession {
                                         params,
                                     )
                                     .await;
+                            }
+                            Err(
+                                crate::session::handlers::command_execution::AlreadySentResponseError::LookupRefused {
+                                    conn: refused_conn,
+                                    status_code,
+                                },
+                            ) => {
+                                match self
+                                    .handle_window_lookup_refusal(
+                                        WindowLookupRefusal {
+                                            backend_id,
+                                            index: i,
+                                            refused_conn,
+                                            status_code,
+                                            in_flight: &mut in_flight,
+                                            requests: &mut requests,
+                                        },
+                                        &mut params,
+                                    )
+                                    .await?
+                                {
+                                    WindowRefusalAction::ContinueWindow(next_conn) => {
+                                        conn = Some(*next_conn);
+                                        has_unflushed_known_missing = false;
+                                        (1usize, true)
+                                    }
+                                    WindowRefusalAction::FinishedSequentially => return Ok(()),
+                                }
                             }
                             Err(
                                 crate::session::handlers::command_execution::AlreadySentResponseError::Transfer(
@@ -2962,7 +3123,7 @@ mod tests {
             crate::protocol::StatusCode::parse(l1.as_bytes())
                 .unwrap()
                 .as_u16(),
-            480
+            crate::protocol::codes::FEATURE_NOT_SUPPORTED
         );
         assert_eq!(
             crate::protocol::StatusCode::parse(l2.as_bytes())
@@ -3187,5 +3348,933 @@ mod tests {
             1,
             "first 430 written before disconnect on second 430 must count 1 command"
         );
+    }
+
+    async fn read_nntp_response(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    ) -> (u16, String) {
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).await.unwrap();
+        let code = StatusCode::parse(status_line.as_bytes()).unwrap().as_u16();
+        let mut body = String::new();
+        if matches!(code, 220..=222) {
+            reader.read_line(&mut body).await.unwrap();
+            let mut terminator = String::new();
+            reader.read_line(&mut terminator).await.unwrap();
+            assert_eq!(terminator.trim(), ".");
+        }
+        (code, body)
+    }
+
+    async fn spawn_window_script_server<F>(
+        responder: F,
+    ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>)
+    where
+        F: Fn(&str) -> &'static [u8] + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let body_cmds = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&accepts);
+        let body_cmds_clone = Arc::clone(&body_cmds);
+        let responder = Arc::new(responder);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
+                let body_cmds_clone = Arc::clone(&body_cmds_clone);
+                let responder = Arc::clone(&responder);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    if w.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let parsed = RequestContext::parse(line.as_bytes());
+                        match parsed.as_ref().map(RequestContext::kind) {
+                            Some(crate::protocol::RequestKind::Quit) => {
+                                let _ = w.write_all(b"205 Goodbye\r\n").await;
+                                break;
+                            }
+                            Some(
+                                crate::protocol::RequestKind::Article
+                                | crate::protocol::RequestKind::Body
+                                | crate::protocol::RequestKind::Head
+                                | crate::protocol::RequestKind::Stat,
+                            ) => {
+                                body_cmds_clone.fetch_add(1, Ordering::SeqCst);
+                                let msg_id = parsed
+                                    .as_ref()
+                                    .and_then(RequestContext::message_id)
+                                    .unwrap_or("");
+                                let reply = responder(msg_id);
+                                if w.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {
+                                if w.write_all(b"200 OK\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        (port, accepts, body_cmds)
+    }
+
+    #[tokio::test]
+    async fn window_clean_refusal_single_backend_replies_503_in_order_and_reuses_conn() {
+        let (port, accepts, _cmds) = spawn_window_script_server(|msg_id| match msg_id {
+            "<w-refuse1@example.com>" => b"451 Local error in processing\r\n",
+            "<w-ok0@example.com>" => b"222 0 <w-ok0@example.com> body\r\nok0\r\n.\r\n",
+            "<w-ok2@example.com>" => b"222 0 <w-ok2@example.com> body\r\nok2\r\n.\r\n",
+            "<w-ok3@example.com>" => b"222 0 <w-ok3@example.com> body\r\nok3\r\n.\r\n",
+            "<w-ok4@example.com>" => b"222 0 <w-ok4@example.com> body\r\nok4\r\n.\r\n",
+            "<w-ok5@example.com>" => b"222 0 <w-ok5@example.com> body\r\nok5\r\n.\r\n",
+            _ => b"430 No such article\r\n",
+        })
+        .await;
+
+        let cache = Arc::new(crate::cache::UnifiedCache::memory(
+            1_000_000,
+            Duration::from_secs(60),
+        ));
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut router = crate::router::BackendSelector::with_strategy(
+            crate::config::BackendSelectionStrategy::WeightedRoundRobin,
+        );
+        router.add_backend_with_slot(
+            crate::types::ServerName::try_new("b0".to_string()).unwrap(),
+            provider.clone(),
+            0,
+            crate::cache::AvailabilitySlot::new(0).unwrap(),
+        );
+        let router = Arc::new(router);
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_stream = tokio::net::TcpStream::connect(client_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (proxy_side, _) = client_listener.accept().await.unwrap();
+        let (_pr, pw) = proxy_side.into_split();
+        let (cr, _cw) = client_stream.into_split();
+        let mut client_writer = crate::session::ClientWriter::new(pw);
+
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:41010".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 8),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .with_cache(Arc::clone(&cache))
+        .build();
+
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        for cmd in [
+            b"BODY <w-ok0@example.com>\r\n".as_slice(),
+            b"BODY <w-refuse1@example.com>\r\n".as_slice(),
+            b"BODY <w-ok2@example.com>\r\n".as_slice(),
+            b"BODY <w-ok3@example.com>\r\n".as_slice(),
+            b"BODY <w-ok4@example.com>\r\n".as_slice(),
+            b"BODY <w-ok5@example.com>\r\n".as_slice(),
+        ] {
+            batch.push_for_test(RequestContext::parse(cmd).unwrap());
+        }
+
+        let mut state =
+            super::PerCommandLoopState::new(super::AuthenticationAccess::from_auth_enabled(false));
+        let mut backend_connection = super::BatchBackendConnection::default();
+        session
+            .execute_pipelineable_batch(
+                &router,
+                &mut client_writer,
+                &mut state,
+                &mut batch,
+                &mut backend_connection,
+            )
+            .await
+            .unwrap();
+        backend_connection.complete_success();
+        drop(client_writer);
+
+        let mut reader = BufReader::new(cr);
+        let expected = [
+            (222, "ok0\r\n"),
+            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, ""),
+            (222, "ok2\r\n"),
+            (222, "ok3\r\n"),
+            (222, "ok4\r\n"),
+            (222, "ok5\r\n"),
+        ];
+        for (expected_code, expected_body) in expected {
+            let (code, body) = read_nntp_response(&mut reader).await;
+            assert_eq!(code, expected_code);
+            assert_eq!(body, expected_body);
+        }
+
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "clean 451 refusal mid-window must keep the healthy backend connection"
+        );
+        cache.sync().await;
+        let refused_id =
+            crate::types::MessageId::new("<w-refuse1@example.com>".to_string()).unwrap();
+        let missing_bits = cache
+            .get(&refused_id)
+            .await
+            .map_or(0usize, |e| e.availability().missing_bits());
+        assert_eq!(
+            missing_bits, 0,
+            "window refusal must never record a 430 bit"
+        );
+    }
+
+    #[tokio::test]
+    async fn window_clean_refusal_fails_over_to_same_tier_peer_without_escalating() {
+        let (p0, b0_accepts, _b0_cmds) = spawn_window_script_server(|msg_id| match msg_id {
+            "<m-ok0@example.com>" => b"222 0 <m-ok0@example.com> body\r\nb0-ok0\r\n.\r\n",
+            "<m-refuse1@example.com>" => b"451 Local error\r\n",
+            "<m-block2@example.com>" => b"500 Backend error\r\n",
+            "<m-ok3@example.com>" => b"222 0 <m-ok3@example.com> body\r\nb0-ok3\r\n.\r\n",
+            "<m-ok4@example.com>" => b"222 0 <m-ok4@example.com> body\r\nb0-ok4\r\n.\r\n",
+            _ => b"430 No such article\r\n",
+        })
+        .await;
+        let (p1, _b1_accepts, _b1_cmds) = spawn_window_script_server(|msg_id| match msg_id {
+            "<m-refuse1@example.com>" => b"222 0 <m-refuse1@example.com> body\r\nb1-hit1\r\n.\r\n",
+            "<m-block2@example.com>" => b"430 No such article\r\n",
+            _ => b"430 No such article\r\n",
+        })
+        .await;
+        let (p2, _b2_accepts, b2_cmds) = spawn_window_script_server(|_| {
+            b"222 0 <backup@example.com> body\r\nb2-backup\r\n.\r\n"
+        })
+        .await;
+
+        let cache = Arc::new(crate::cache::UnifiedCache::memory(
+            1_000_000,
+            Duration::from_secs(60),
+        ));
+        let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let prov1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let prov2 = DeadpoolConnectionProvider::builder("127.0.0.1", p2)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let mut router = crate::router::BackendSelector::with_strategy(
+            crate::config::BackendSelectionStrategy::WeightedRoundRobin,
+        );
+        let b0_id = router.add_backend_with_slot(
+            crate::types::ServerName::try_new("t0-window".to_string()).unwrap(),
+            prov0.clone(),
+            0,
+            crate::cache::AvailabilitySlot::new(0).unwrap(),
+        );
+        router.add_backend_with_slot(
+            crate::types::ServerName::try_new("t0-peer".to_string()).unwrap(),
+            prov1,
+            0,
+            crate::cache::AvailabilitySlot::new(1).unwrap(),
+        );
+        router.add_backend_with_slot(
+            crate::types::ServerName::try_new("t1-backup".to_string()).unwrap(),
+            prov2,
+            1,
+            crate::cache::AvailabilitySlot::new(2).unwrap(),
+        );
+        let router = Arc::new(router);
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_stream = tokio::net::TcpStream::connect(client_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (proxy_side, _) = client_listener.accept().await.unwrap();
+        let (_pr, pw) = proxy_side.into_split();
+        let (cr, _cw) = client_stream.into_split();
+        let mut client_writer = crate::session::ClientWriter::new(pw);
+
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:41011".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 8),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(3),
+        )
+        .with_cache(Arc::clone(&cache))
+        .build();
+
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        for cmd in [
+            b"BODY <m-ok0@example.com>\r\n".as_slice(),
+            b"BODY <m-refuse1@example.com>\r\n".as_slice(),
+            b"BODY <m-block2@example.com>\r\n".as_slice(),
+            b"BODY <m-ok3@example.com>\r\n".as_slice(),
+            b"BODY <m-ok4@example.com>\r\n".as_slice(),
+        ] {
+            batch.push_for_test(RequestContext::parse(cmd).unwrap());
+        }
+
+        let target = super::SingleBackendArticleWindow {
+            backend_id: b0_id,
+            availability_slot: crate::cache::AvailabilitySlot::new(0).unwrap(),
+            provider: &prov0,
+        };
+        let mut state =
+            super::PerCommandLoopState::new(super::AuthenticationAccess::from_auth_enabled(false));
+        let mut backend_connection = super::BatchBackendConnection::default();
+        session
+            .forward_single_backend_article_window(
+                target,
+                super::PipelineCommandParams {
+                    router: &router,
+                    client_writer: &mut client_writer,
+                    state: &mut state,
+                    batch: &mut batch,
+                    backend_connection: &mut backend_connection,
+                },
+            )
+            .await
+            .unwrap();
+        backend_connection.complete_success();
+        drop(client_writer);
+
+        let mut reader = BufReader::new(cr);
+        let expected = [
+            (222, "b0-ok0\r\n"),
+            (222, "b1-hit1\r\n"),
+            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, ""),
+            (222, "b0-ok3\r\n"),
+            (222, "b0-ok4\r\n"),
+        ];
+        for (expected_code, expected_body) in expected {
+            let (code, body) = read_nntp_response(&mut reader).await;
+            assert_eq!(code, expected_code);
+            assert_eq!(body, expected_body);
+        }
+
+        assert_eq!(b0_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            b2_cmds.load(Ordering::SeqCst),
+            0,
+            "tier-0 window refusal must never unlock tier 1"
+        );
+        cache.sync().await;
+        let block_id = crate::types::MessageId::new("<m-block2@example.com>".to_string()).unwrap();
+        let block_bits = cache
+            .get(&block_id)
+            .await
+            .map_or(0usize, |e| e.availability().missing_bits());
+        assert_eq!(
+            block_bits & crate::cache::AvailabilitySlot::new(0).unwrap().bit(),
+            0,
+            "refusing window backend must not get a 430 bit"
+        );
+        assert_ne!(
+            block_bits & crate::cache::AvailabilitySlot::new(1).unwrap().bit(),
+            0,
+            "same-tier peer returning 430 must record its 430 bit"
+        );
+    }
+
+    #[tokio::test]
+    async fn window_session_fatal_refusal_retires_conn_and_preserves_order_for_sent_and_unsent() {
+        let (p0, b0_accepts, _b0_cmds) = spawn_window_script_server(|msg_id| match msg_id {
+            "<f-ok0@example.com>" => b"222 0 <f-ok0@example.com> body\r\nb0-ok0\r\n.\r\n",
+            "<f-fatal1@example.com>" => b"480 Authentication required\r\n",
+            "<f-ok2@example.com>" => b"222 0 <f-ok2@example.com> body\r\nok2\r\n.\r\n",
+            "<f-ok3@example.com>" => b"222 0 <f-ok3@example.com> body\r\nok3\r\n.\r\n",
+            "<f-ok4@example.com>" => b"222 0 <f-ok4@example.com> body\r\nok4\r\n.\r\n",
+            "<f-ok5@example.com>" => b"222 0 <f-ok5@example.com> body\r\nok5\r\n.\r\n",
+            _ => b"430 No such article\r\n",
+        })
+        .await;
+        let (p1, _b1_accepts, _b1_cmds) = spawn_window_script_server(|msg_id| match msg_id {
+            "<f-fatal1@example.com>" => b"222 0 <f-fatal1@example.com> body\r\nb1-fatal1\r\n.\r\n",
+            "<f-ok2@example.com>" => b"222 0 <f-ok2@example.com> body\r\nok2\r\n.\r\n",
+            "<f-ok3@example.com>" => b"222 0 <f-ok3@example.com> body\r\nok3\r\n.\r\n",
+            "<f-ok4@example.com>" => b"222 0 <f-ok4@example.com> body\r\nok4\r\n.\r\n",
+            "<f-ok5@example.com>" => b"222 0 <f-ok5@example.com> body\r\nok5\r\n.\r\n",
+            _ => b"430 No such article\r\n",
+        })
+        .await;
+
+        let cache = Arc::new(crate::cache::UnifiedCache::memory(
+            1_000_000,
+            Duration::from_secs(60),
+        ));
+        let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let prov1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let mut router = crate::router::BackendSelector::with_strategy(
+            crate::config::BackendSelectionStrategy::WeightedRoundRobin,
+        );
+        let b0_id = router.add_backend_with_slot(
+            crate::types::ServerName::try_new("t0-fatal".to_string()).unwrap(),
+            prov0.clone(),
+            0,
+            crate::cache::AvailabilitySlot::new(0).unwrap(),
+        );
+        router.add_backend_with_slot(
+            crate::types::ServerName::try_new("t0-peer".to_string()).unwrap(),
+            prov1,
+            0,
+            crate::cache::AvailabilitySlot::new(1).unwrap(),
+        );
+        let router = Arc::new(router);
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_stream = tokio::net::TcpStream::connect(client_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (proxy_side, _) = client_listener.accept().await.unwrap();
+        let (_pr, pw) = proxy_side.into_split();
+        let (cr, _cw) = client_stream.into_split();
+        let mut client_writer = crate::session::ClientWriter::new(pw);
+
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:41012".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 8),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(2),
+        )
+        .with_cache(Arc::clone(&cache))
+        .build();
+
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        for cmd in [
+            b"BODY <f-ok0@example.com>\r\n".as_slice(),
+            b"BODY <f-fatal1@example.com>\r\n".as_slice(),
+            b"BODY <f-ok2@example.com>\r\n".as_slice(),
+            b"BODY <f-ok3@example.com>\r\n".as_slice(),
+            b"BODY <f-ok4@example.com>\r\n".as_slice(),
+            b"BODY <f-ok5@example.com>\r\n".as_slice(),
+        ] {
+            batch.push_for_test(RequestContext::parse(cmd).unwrap());
+        }
+
+        let target = super::SingleBackendArticleWindow {
+            backend_id: b0_id,
+            availability_slot: crate::cache::AvailabilitySlot::new(0).unwrap(),
+            provider: &prov0,
+        };
+        let mut state =
+            super::PerCommandLoopState::new(super::AuthenticationAccess::from_auth_enabled(false));
+        let mut backend_connection = super::BatchBackendConnection::default();
+        session
+            .forward_single_backend_article_window(
+                target,
+                super::PipelineCommandParams {
+                    router: &router,
+                    client_writer: &mut client_writer,
+                    state: &mut state,
+                    batch: &mut batch,
+                    backend_connection: &mut backend_connection,
+                },
+            )
+            .await
+            .unwrap();
+        backend_connection.complete_success();
+        drop(client_writer);
+
+        let mut reader = BufReader::new(cr);
+        let expected = [
+            (222, "b0-ok0\r\n"),
+            (222, "b1-fatal1\r\n"),
+            (222, "ok2\r\n"),
+            (222, "ok3\r\n"),
+            (222, "ok4\r\n"),
+            (222, "ok5\r\n"),
+        ];
+        for (expected_code, expected_body) in expected {
+            let (code, body) = read_nntp_response(&mut reader).await;
+            assert_eq!(code, expected_code);
+            assert_eq!(body, expected_body);
+        }
+
+        // Verify the window connection on b0 was retired on 480 (next checkout dials fresh).
+        prov0.checkout_connection_guard().await.unwrap().release();
+        assert!(
+            b0_accepts.load(Ordering::SeqCst) >= 2,
+            "session-fatal 480 mid-window must retire the window connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn window_dirty_single_in_flight_refusal_retires_conn_and_replies_503() {
+        let (port, _accepts, _cmds) = spawn_window_script_server(|msg_id| match msg_id {
+            "<d-ok0@example.com>" => b"222 0 <d-ok0@example.com> body\r\nok0\r\n.\r\n",
+            "<d-dirty1@example.com>" => {
+                b"451 Local error\r\n222 0 <stale@example.com> bogus\r\nstale\r\n.\r\n"
+            }
+            _ => b"430 No such article\r\n",
+        })
+        .await;
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut router = crate::router::BackendSelector::with_strategy(
+            crate::config::BackendSelectionStrategy::WeightedRoundRobin,
+        );
+        router.add_backend_with_slot(
+            crate::types::ServerName::try_new("b0".to_string()).unwrap(),
+            provider.clone(),
+            0,
+            crate::cache::AvailabilitySlot::new(0).unwrap(),
+        );
+        let router = Arc::new(router);
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_stream = tokio::net::TcpStream::connect(client_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (proxy_side, _) = client_listener.accept().await.unwrap();
+        let (_pr, pw) = proxy_side.into_split();
+        let (cr, _cw) = client_stream.into_split();
+        let mut client_writer = crate::session::ClientWriter::new(pw);
+
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:41013".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 8),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .build();
+
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        batch.push_for_test(RequestContext::parse(b"BODY <d-ok0@example.com>\r\n").unwrap());
+        batch.push_for_test(RequestContext::parse(b"BODY <d-dirty1@example.com>\r\n").unwrap());
+
+        let mut state =
+            super::PerCommandLoopState::new(super::AuthenticationAccess::from_auth_enabled(false));
+        let mut backend_connection = super::BatchBackendConnection::default();
+        session
+            .execute_pipelineable_batch(
+                &router,
+                &mut client_writer,
+                &mut state,
+                &mut batch,
+                &mut backend_connection,
+            )
+            .await
+            .unwrap();
+        backend_connection.complete_success();
+        drop(client_writer);
+
+        assert_eq!(
+            provider.status_counts().size,
+            0,
+            "dirty single-in-flight refusal with trailing bytes must retire connection"
+        );
+
+        let mut reader = BufReader::new(cr);
+        let (c0, b0) = read_nntp_response(&mut reader).await;
+        let (c1, b1) = read_nntp_response(&mut reader).await;
+        assert_eq!((c0, b0.as_str()), (222, "ok0\r\n"));
+        assert_eq!(
+            (c1, b1.as_str()),
+            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, "")
+        );
+    }
+
+    mod prop_window_refusal_tests {
+        use super::{read_nntp_response, spawn_window_script_server};
+        use crate::pool::DeadpoolConnectionProvider;
+        use crate::protocol::RequestContext;
+        use proptest::prelude::*;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use tokio::io::BufReader;
+        use tokio::net::TcpListener;
+        use tokio::time::Duration;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum WindowPrimaryOutcome {
+            Hit222,
+            Missing430,
+            KnownMissing,
+            CleanRefusal451,
+            CleanRefusal500,
+            SessionFatal480,
+            SessionFatal502,
+        }
+
+        impl WindowPrimaryOutcome {
+            const fn is_refusal(self) -> bool {
+                matches!(
+                    self,
+                    Self::CleanRefusal451
+                        | Self::CleanRefusal500
+                        | Self::SessionFatal480
+                        | Self::SessionFatal502
+                )
+            }
+
+            const fn is_session_fatal(self) -> bool {
+                matches!(self, Self::SessionFatal480 | Self::SessionFatal502)
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum PeerOutcome {
+            Hit222,
+            Missing430,
+            Refusal451,
+        }
+
+        fn primary_outcome_strategy() -> impl Strategy<Value = WindowPrimaryOutcome> {
+            prop_oneof![
+                Just(WindowPrimaryOutcome::Hit222),
+                Just(WindowPrimaryOutcome::Missing430),
+                Just(WindowPrimaryOutcome::KnownMissing),
+                Just(WindowPrimaryOutcome::CleanRefusal451),
+                Just(WindowPrimaryOutcome::CleanRefusal500),
+                Just(WindowPrimaryOutcome::SessionFatal480),
+                Just(WindowPrimaryOutcome::SessionFatal502),
+            ]
+        }
+
+        fn peer_outcome_strategy() -> impl Strategy<Value = PeerOutcome> {
+            prop_oneof![
+                Just(PeerOutcome::Hit222),
+                Just(PeerOutcome::Missing430),
+                Just(PeerOutcome::Refusal451),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                ..ProptestConfig::with_cases(48)
+            })]
+
+            #[test]
+            fn prop_article_window_refusal_ordering_failover_and_conn_lifecycle(
+                items in prop::collection::vec((primary_outcome_strategy(), peer_outcome_strategy()), 2..=7),
+                has_peer in any::<bool>(),
+                seed in 0usize..10_000usize,
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+
+                rt.block_on(async move {
+                    let b0_outcomes: Arc<Vec<WindowPrimaryOutcome>> =
+                        Arc::new(items.iter().map(|(p, _)| *p).collect());
+                    let b1_outcomes: Arc<Vec<PeerOutcome>> =
+                        Arc::new(items.iter().map(|(_, peer)| *peer).collect());
+
+                    let b0_map = Arc::clone(&b0_outcomes);
+                    let (p0, b0_accepts, _b0_cmds) = spawn_window_script_server(move |msg_id| {
+                        let idx = msg_id
+                            .split('-')
+                            .nth(1)
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        match b0_map.get(idx).copied().unwrap_or(WindowPrimaryOutcome::Missing430) {
+                            WindowPrimaryOutcome::Hit222 => match idx {
+                                0 => b"222 0 <w-0> body\r\nb0-0\r\n.\r\n",
+                                1 => b"222 0 <w-1> body\r\nb0-1\r\n.\r\n",
+                                2 => b"222 0 <w-2> body\r\nb0-2\r\n.\r\n",
+                                3 => b"222 0 <w-3> body\r\nb0-3\r\n.\r\n",
+                                4 => b"222 0 <w-4> body\r\nb0-4\r\n.\r\n",
+                                5 => b"222 0 <w-5> body\r\nb0-5\r\n.\r\n",
+                                _ => b"222 0 <w-6> body\r\nb0-6\r\n.\r\n",
+                            },
+                            WindowPrimaryOutcome::Missing430 | WindowPrimaryOutcome::KnownMissing => {
+                                b"430 No such article\r\n"
+                            }
+                            WindowPrimaryOutcome::CleanRefusal451 => {
+                                b"451 Local error in processing\r\n"
+                            }
+                            WindowPrimaryOutcome::CleanRefusal500 => b"500 Temporary error\r\n",
+                            WindowPrimaryOutcome::SessionFatal480 => {
+                                b"480 Authentication required\r\n"
+                            }
+                            WindowPrimaryOutcome::SessionFatal502 => b"502 Access denied\r\n",
+                        }
+                    })
+                    .await;
+
+                    let b1_map = Arc::clone(&b1_outcomes);
+                    let (p1, _b1_accepts, _b1_cmds) = spawn_window_script_server(move |msg_id| {
+                        let idx = msg_id
+                            .split('-')
+                            .nth(1)
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        match b1_map.get(idx).copied().unwrap_or(PeerOutcome::Missing430) {
+                            PeerOutcome::Hit222 => match idx {
+                                0 => b"222 0 <w-0> body\r\nb1-0\r\n.\r\n",
+                                1 => b"222 0 <w-1> body\r\nb1-1\r\n.\r\n",
+                                2 => b"222 0 <w-2> body\r\nb1-2\r\n.\r\n",
+                                3 => b"222 0 <w-3> body\r\nb1-3\r\n.\r\n",
+                                4 => b"222 0 <w-4> body\r\nb1-4\r\n.\r\n",
+                                5 => b"222 0 <w-5> body\r\nb1-5\r\n.\r\n",
+                                _ => b"222 0 <w-6> body\r\nb1-6\r\n.\r\n",
+                            },
+                            PeerOutcome::Missing430 => b"430 No such article\r\n",
+                            PeerOutcome::Refusal451 => b"451 Peer refused\r\n",
+                        }
+                    })
+                    .await;
+
+                    let (p2, _b2_accepts, b2_cmds) = spawn_window_script_server(|_| {
+                        b"222 0 <backup> body\r\nb2-backup\r\n.\r\n"
+                    })
+                    .await;
+
+                    let cache = Arc::new(crate::cache::UnifiedCache::memory(
+                        1_000_000,
+                        Duration::from_secs(60),
+                    ));
+                    let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                        .max_connections(1)
+                        .build()
+                        .unwrap();
+                    prov0.checkout_connection_guard().await.unwrap().release();
+                    assert_eq!(b0_accepts.load(Ordering::SeqCst), 1);
+
+                    let mut router = crate::router::BackendSelector::with_strategy(
+                        crate::config::BackendSelectionStrategy::WeightedRoundRobin,
+                    );
+                    let b0_id = router.add_backend_with_slot(
+                        crate::types::ServerName::try_new("t0-window".to_string()).unwrap(),
+                        prov0.clone(),
+                        0,
+                        crate::cache::AvailabilitySlot::new(0).unwrap(),
+                    );
+                    let next_slot = if has_peer {
+                        router.add_backend_with_slot(
+                            crate::types::ServerName::try_new("t0-peer".to_string()).unwrap(),
+                            DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                                .max_connections(1)
+                                .build()
+                                .unwrap(),
+                            0,
+                            crate::cache::AvailabilitySlot::new(1).unwrap(),
+                        );
+                        2
+                    } else {
+                        1
+                    };
+                    router.add_backend_with_slot(
+                        crate::types::ServerName::try_new("t1-backup".to_string()).unwrap(),
+                        DeadpoolConnectionProvider::builder("127.0.0.1", p2)
+                            .max_connections(1)
+                            .build()
+                            .unwrap(),
+                        1,
+                        crate::cache::AvailabilitySlot::new(next_slot).unwrap(),
+                    );
+                    let router = Arc::new(router);
+
+                    let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+                    for (idx, (primary, _)) in items.iter().enumerate() {
+                        let msg_str = format!("<pw-{idx}-{seed}@example.com>");
+                        if *primary == WindowPrimaryOutcome::KnownMissing {
+                            cache
+                                .record_availability_missing(
+                                    crate::types::MessageId::new(msg_str.clone()).unwrap(),
+                                    crate::cache::AvailabilitySlot::new(0).unwrap(),
+                                )
+                                .await;
+                        }
+                        let raw = format!("BODY {msg_str}\r\n");
+                        batch.push_for_test(RequestContext::parse(raw.as_bytes()).unwrap());
+                    }
+                    cache.sync().await;
+
+                    let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let client_stream =
+                        tokio::net::TcpStream::connect(client_listener.local_addr().unwrap())
+                            .await
+                            .unwrap();
+                    let (proxy_side, _) = client_listener.accept().await.unwrap();
+                    let (_pr, pw) = proxy_side.into_split();
+                    let (cr, _cw) = client_stream.into_split();
+                    let mut client_writer = crate::session::ClientWriter::new(pw);
+
+                    let session = crate::session::ClientSession::builder(
+                        crate::types::ClientAddress::from(
+                            "127.0.0.1:41020".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
+                        crate::pool::BufferPool::new(
+                            crate::types::BufferSize::try_new(8192).unwrap(),
+                            8,
+                        ),
+                        Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+                        crate::metrics::MetricsCollector::new(next_slot + 1),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
+
+                    let target = super::super::SingleBackendArticleWindow {
+                        backend_id: b0_id,
+                        availability_slot: crate::cache::AvailabilitySlot::new(0).unwrap(),
+                        provider: &prov0,
+                    };
+                    let mut state = super::super::PerCommandLoopState::new(
+                        super::super::AuthenticationAccess::from_auth_enabled(false),
+                    );
+                    let mut backend_connection = super::super::BatchBackendConnection::default();
+                    session
+                        .forward_single_backend_article_window(
+                            target,
+                            super::super::PipelineCommandParams {
+                                router: &router,
+                                client_writer: &mut client_writer,
+                                state: &mut state,
+                                batch: &mut batch,
+                                backend_connection: &mut backend_connection,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    backend_connection.complete_success();
+                    drop(client_writer);
+
+                    let first_fatal_idx = items.iter().position(|(p, _)| p.is_session_fatal());
+                    let mut reader = BufReader::new(cr);
+                    let mut any_legit_tier1_escalation = false;
+
+                    for (idx, &(primary, peer)) in items.iter().enumerate() {
+                        let (code, body) = read_nntp_response(&mut reader).await;
+
+                        assert!(
+                            matches!(
+                                code,
+                                222 | 430 | crate::protocol::codes::FEATURE_NOT_SUPPORTED
+                            ),
+                            "item {idx} leaked unexpected status {code} (items={items:?}, has_peer={has_peer})"
+                        );
+
+                        let in_sequential_tail =
+                            first_fatal_idx.is_some_and(|fatal_idx| idx > fatal_idx);
+
+                        if !in_sequential_tail {
+                            match primary {
+                                WindowPrimaryOutcome::Hit222 => {
+                                    assert_eq!(code, 222);
+                                    assert_eq!(body, format!("b0-{idx}\r\n"));
+                                }
+                                WindowPrimaryOutcome::KnownMissing
+                                | WindowPrimaryOutcome::Missing430 => {
+                                    assert_eq!(code, 430);
+                                }
+                                _ if primary.is_refusal() => {
+                                    if has_peer && peer == PeerOutcome::Hit222 {
+                                        assert_eq!(code, 222);
+                                        assert_eq!(body, format!("b1-{idx}\r\n"));
+                                    } else {
+                                        assert_eq!(
+                                            code,
+                                            crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                                            "refusal without hitting peer must reply 503"
+                                        );
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            let b0_is_missing = matches!(
+                                primary,
+                                WindowPrimaryOutcome::Missing430
+                                    | WindowPrimaryOutcome::KnownMissing
+                            );
+                            let b0_is_hit = primary == WindowPrimaryOutcome::Hit222;
+                            let b1_is_hit = has_peer && peer == PeerOutcome::Hit222;
+                            let b1_is_missing = !has_peer || peer == PeerOutcome::Missing430;
+                            if b0_is_hit || b1_is_hit {
+                                assert_eq!(code, 222);
+                            } else if b0_is_missing && b1_is_missing {
+                                any_legit_tier1_escalation = true;
+                                assert_eq!(code, 222);
+                                assert_eq!(body, "b2-backup\r\n");
+                            } else {
+                                assert_eq!(code, crate::protocol::codes::FEATURE_NOT_SUPPORTED);
+                            }
+                        }
+                    }
+
+                    if !any_legit_tier1_escalation {
+                        assert_eq!(
+                            b2_cmds.load(Ordering::SeqCst),
+                            0,
+                            "tier-1 backup must never be contacted when tier 0 did not confirm all 430"
+                        );
+                    }
+
+                    cache.sync().await;
+                    let slot0_bit = crate::cache::AvailabilitySlot::new(0).unwrap().bit();
+                    for (idx, &(primary, _)) in items.iter().enumerate() {
+                        if primary.is_refusal() {
+                            let msg_id = crate::types::MessageId::new(format!(
+                                "<pw-{idx}-{seed}@example.com>"
+                            ))
+                            .unwrap();
+                            let bits = cache
+                                .get(&msg_id)
+                                .await
+                                .map_or(0usize, |e| e.availability().missing_bits());
+                            assert_eq!(
+                                bits & slot0_bit,
+                                0,
+                                "refusal {:?} at index {idx} must never record 430 bit on b0",
+                                primary
+                            );
+                        }
+                    }
+
+                    prov0.checkout_connection_guard().await.unwrap().release();
+                    if first_fatal_idx.is_none() {
+                        assert_eq!(
+                            b0_accepts.load(Ordering::SeqCst),
+                            1,
+                            "non-fatal window must reuse warmed b0 connection (items={items:?})"
+                        );
+                    } else {
+                        assert!(
+                            b0_accepts.load(Ordering::SeqCst) >= 2,
+                            "session-fatal window must retire b0 connection (items={items:?})"
+                        );
+                    }
+                });
+            }
+        }
     }
 }

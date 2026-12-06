@@ -278,21 +278,62 @@ impl ClientSession {
         availability: Option<ArticleAvailability>,
         io: &mut RequestExecutionIo<'_>,
     ) -> Result<(), SessionError> {
-        self.execute_article_retry_loop_with_budget(
+        self.execute_article_retry_loop_with_budget_and_suppressed(
             router,
             request,
             availability,
+            SuppressedBackends::empty(),
             io,
             ArticleLookupBudget::start(),
         )
         .await
     }
 
+    pub(super) async fn execute_article_retry_loop_with_suppressed(
+        &self,
+        router: &Arc<BackendSelector>,
+        request: &mut RequestContext,
+        availability: Option<ArticleAvailability>,
+        initial_suppressed: SuppressedBackends,
+        io: &mut RequestExecutionIo<'_>,
+    ) -> Result<(), SessionError> {
+        self.execute_article_retry_loop_with_budget_and_suppressed(
+            router,
+            request,
+            availability,
+            initial_suppressed,
+            io,
+            ArticleLookupBudget::start(),
+        )
+        .await
+    }
+
+    #[cfg(test)]
     async fn execute_article_retry_loop_with_budget(
         &self,
         router: &Arc<BackendSelector>,
         request: &mut RequestContext,
         availability: Option<ArticleAvailability>,
+        io: &mut RequestExecutionIo<'_>,
+        budget: ArticleLookupBudget,
+    ) -> Result<(), SessionError> {
+        self.execute_article_retry_loop_with_budget_and_suppressed(
+            router,
+            request,
+            availability,
+            SuppressedBackends::empty(),
+            io,
+            budget,
+        )
+        .await
+    }
+
+    async fn execute_article_retry_loop_with_budget_and_suppressed(
+        &self,
+        router: &Arc<BackendSelector>,
+        request: &mut RequestContext,
+        availability: Option<ArticleAvailability>,
+        initial_suppressed: SuppressedBackends,
         io: &mut RequestExecutionIo<'_>,
         budget: ArticleLookupBudget,
     ) -> Result<(), SessionError> {
@@ -304,7 +345,7 @@ impl ClientSession {
         );
 
         let mut availability = availability.unwrap_or_default();
-        let mut unavailable_backends = SuppressedBackends::empty();
+        let mut unavailable_backends = initial_suppressed;
         let mut has_confirmed_430 = availability.has_availability_info();
         let mut non_primary_tier_prefetch_started = false;
         let mut retry_stat_sweep_done = false;
@@ -833,8 +874,41 @@ mod tests {
             Hit,
             Missing430,
             Refusal451,
+            Refusal500,
+            Refusal503,
+            SessionFatal400,
+            SessionFatal480,
+            SessionFatal502,
             PoolExhausted,
             IoError,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum LookupVerb {
+            Article,
+            Body,
+            Head,
+            Stat,
+        }
+
+        impl LookupVerb {
+            const fn as_str(self) -> &'static str {
+                match self {
+                    Self::Article => "ARTICLE",
+                    Self::Body => "BODY",
+                    Self::Head => "HEAD",
+                    Self::Stat => "STAT",
+                }
+            }
+
+            const fn success_status(self) -> u16 {
+                match self {
+                    Self::Article => 220,
+                    Self::Head => 221,
+                    Self::Body => 222,
+                    Self::Stat => 223,
+                }
+            }
         }
 
         #[derive(Debug, Clone)]
@@ -849,8 +923,22 @@ mod tests {
                 Just(AttemptOutcome::Hit),
                 Just(AttemptOutcome::Missing430),
                 Just(AttemptOutcome::Refusal451),
+                Just(AttemptOutcome::Refusal500),
+                Just(AttemptOutcome::Refusal503),
+                Just(AttemptOutcome::SessionFatal400),
+                Just(AttemptOutcome::SessionFatal480),
+                Just(AttemptOutcome::SessionFatal502),
                 Just(AttemptOutcome::PoolExhausted),
                 Just(AttemptOutcome::IoError),
+            ]
+        }
+
+        fn lookup_verb_strategy() -> impl Strategy<Value = LookupVerb> {
+            prop_oneof![
+                Just(LookupVerb::Article),
+                Just(LookupVerb::Body),
+                Just(LookupVerb::Head),
+                Just(LookupVerb::Stat),
             ]
         }
 
@@ -885,12 +973,14 @@ mod tests {
         async fn spawn_outcome_server(
             outcome: AttemptOutcome,
             body_attempts: Arc<AtomicUsize>,
+            accepts: Arc<AtomicUsize>,
         ) -> u16 {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
 
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
+                    accepts.fetch_add(1, Ordering::SeqCst);
                     let body_attempts = Arc::clone(&body_attempts);
                     tokio::spawn(async move {
                         let (read_half, mut write_half) = stream.into_split();
@@ -912,17 +1002,30 @@ mod tests {
                                     let _ = write_half.write_all(b"111 20260526120000\r\n").await;
                                 }
                                 Some(
-                                    crate::protocol::RequestKind::Body
-                                    | crate::protocol::RequestKind::Article,
+                                    kind @ (crate::protocol::RequestKind::Article
+                                    | crate::protocol::RequestKind::Body
+                                    | crate::protocol::RequestKind::Head
+                                    | crate::protocol::RequestKind::Stat),
                                 ) => {
                                     body_attempts.fetch_add(1, Ordering::SeqCst);
                                     match outcome {
-                                        AttemptOutcome::Hit => {
-                                            let _ = write_half
-                                                .write_all(
-                                                    b"222 0 <prop@example.com> body follows\r\npayload\r\n.\r\n",
-                                                )
-                                                .await;
+                                        AttemptOutcome::Hit | AttemptOutcome::PoolExhausted => {
+                                            let hit_bytes: &[u8] = match kind {
+                                                crate::protocol::RequestKind::Article => {
+                                                    b"220 0 <prop@example.com> art\r\nSubject: ok\r\n\r\npayload\r\n.\r\n"
+                                                }
+                                                crate::protocol::RequestKind::Head => {
+                                                    b"221 0 <prop@example.com> head\r\nSubject: ok\r\n.\r\n"
+                                                }
+                                                crate::protocol::RequestKind::Body => {
+                                                    b"222 0 <prop@example.com> body follows\r\npayload\r\n.\r\n"
+                                                }
+                                                crate::protocol::RequestKind::Stat => {
+                                                    b"223 0 <prop@example.com> status\r\n"
+                                                }
+                                                _ => unreachable!(),
+                                            };
+                                            let _ = write_half.write_all(hit_bytes).await;
                                         }
                                         AttemptOutcome::Missing430 => {
                                             let _ = write_half
@@ -934,17 +1037,35 @@ mod tests {
                                                 .write_all(b"451 Local error in processing\r\n")
                                                 .await;
                                         }
+                                        AttemptOutcome::Refusal500 => {
+                                            let _ = write_half
+                                                .write_all(b"500 Temporary error\r\n")
+                                                .await;
+                                        }
+                                        AttemptOutcome::Refusal503 => {
+                                            let _ = write_half
+                                                .write_all(b"503 Feature unavailable\r\n")
+                                                .await;
+                                        }
+                                        AttemptOutcome::SessionFatal400 => {
+                                            let _ = write_half
+                                                .write_all(b"400 Service unavailable\r\n")
+                                                .await;
+                                        }
+                                        AttemptOutcome::SessionFatal480 => {
+                                            let _ = write_half
+                                                .write_all(b"480 Authentication required\r\n")
+                                                .await;
+                                        }
+                                        AttemptOutcome::SessionFatal502 => {
+                                            let _ = write_half
+                                                .write_all(b"502 Access denied\r\n")
+                                                .await;
+                                        }
                                         AttemptOutcome::IoError => {
                                             drop(write_half);
                                             drop(reader);
                                             break;
-                                        }
-                                        AttemptOutcome::PoolExhausted => {
-                                            let _ = write_half
-                                                .write_all(
-                                                    b"222 0 <prop@example.com> body follows\r\npayload\r\n.\r\n",
-                                                )
-                                                .await;
                                         }
                                     }
                                 }
@@ -964,12 +1085,13 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig {
                 failure_persistence: None,
-                ..ProptestConfig::with_cases(24)
+                ..ProptestConfig::with_cases(48)
             })]
 
             #[test]
             fn prop_article_retry_escalation_suppression_430_vs_503(
                 specs in topology_strategy(),
+                verb in lookup_verb_strategy(),
                 seed_counter in 0usize..10_000usize,
             ) {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -993,11 +1115,18 @@ mod tests {
                     // unless a test explicitly injects pending backlog.
                     let mut router = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded);
                     let mut attempt_counters = Vec::with_capacity(specs.len());
+                    let mut accept_counters = Vec::with_capacity(specs.len());
                     let mut providers = Vec::with_capacity(specs.len());
 
                     for spec in &specs {
                         let counter = Arc::new(AtomicUsize::new(0));
-                        let port = spawn_outcome_server(spec.outcome, Arc::clone(&counter)).await;
+                        let accepts = Arc::new(AtomicUsize::new(0));
+                        let port = spawn_outcome_server(
+                            spec.outcome,
+                            Arc::clone(&counter),
+                            Arc::clone(&accepts),
+                        )
+                        .await;
                         let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
                             .max_connections(1)
                             .build()
@@ -1009,10 +1138,12 @@ mod tests {
                         );
                         providers.push(provider);
                         attempt_counters.push(counter);
+                        accept_counters.push(accepts);
                     }
                     let router = Arc::new(router);
 
-                    // Hold the single slot on PoolExhausted backends before pausing time.
+                    // Warm non-exhausted backends and hold the slot on PoolExhausted backends
+                    // before pausing virtual time.
                     let mut held_guards = Vec::new();
                     for (idx, spec) in specs.iter().enumerate() {
                         if !spec.cached_430 && spec.outcome == AttemptOutcome::PoolExhausted {
@@ -1022,6 +1153,12 @@ mod tests {
                                 .unwrap()
                                 .activate();
                             held_guards.push(guard);
+                        } else if !spec.cached_430 {
+                            providers[idx]
+                                .checkout_connection_guard()
+                                .await
+                                .unwrap()
+                                .release();
                         }
                     }
 
@@ -1049,7 +1186,7 @@ mod tests {
 
                     tokio::time::pause();
 
-                    let raw_cmd = format!("BODY {msg_text}\r\n");
+                    let raw_cmd = format!("{} {msg_text}\r\n", verb.as_str());
                     let mut request = RequestContext::parse(raw_cmd.as_bytes()).unwrap();
                     let mut backend_connection = None;
                     let mut client_to_backend_bytes = ClientToBackendBytes::zero();
@@ -1147,7 +1284,7 @@ mod tests {
                                 && s.outcome == AttemptOutcome::Hit
                         });
                         if any_hit {
-                            assert_eq!(reply_status.as_u16(), 222);
+                            assert_eq!(reply_status.as_u16(), verb.success_status());
                         } else {
                             assert_eq!(
                                 reply_status.as_u16(),
@@ -1155,6 +1292,49 @@ mod tests {
                                 "incomplete lookup must answer 503, got {}",
                                 reply_status
                             );
+                        }
+                    }
+
+                    // 4. Connection lifecycle: clean refusals reuse warmed connections;
+                    //    session-fatal refusals retire them.
+                    for (idx, spec) in specs.iter().enumerate() {
+                        if attempt_counters[idx].load(Ordering::SeqCst) == 0 {
+                            continue;
+                        }
+                        match spec.outcome {
+                            AttemptOutcome::Refusal451
+                            | AttemptOutcome::Refusal500
+                            | AttemptOutcome::Refusal503 => {
+                                providers[idx]
+                                    .checkout_connection_guard()
+                                    .await
+                                    .unwrap()
+                                    .release();
+                                assert_eq!(
+                                    accept_counters[idx].load(Ordering::SeqCst),
+                                    1,
+                                    "clean refusal {:?} must reuse warmed connection on backend {}",
+                                    spec.outcome,
+                                    idx
+                                );
+                            }
+                            AttemptOutcome::SessionFatal400
+                            | AttemptOutcome::SessionFatal480
+                            | AttemptOutcome::SessionFatal502 => {
+                                providers[idx]
+                                    .checkout_connection_guard()
+                                    .await
+                                    .unwrap()
+                                    .release();
+                                assert_eq!(
+                                    accept_counters[idx].load(Ordering::SeqCst),
+                                    2,
+                                    "session-fatal refusal {:?} must retire connection on backend {}",
+                                    spec.outcome,
+                                    idx
+                                );
+                            }
+                            _ => {}
                         }
                     }
                 });
