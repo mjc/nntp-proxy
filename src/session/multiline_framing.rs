@@ -14897,6 +14897,182 @@ mod tests {
                 proptest::prop_assert_eq!(tally.article_missing, u64::from(trailing_is_430));
                 proptest::prop_assert_eq!(tally.errors_5xx, 0);
             }
+
+            #[test]
+            fn prop_partial_body_eof_and_client_disconnect_report_exact_received_bytes(
+                lines in proptest::collection::vec("[A-Za-z0-9 _-]{1,40}", 1..=16),
+                truncate_after_lines in 0usize..=16usize,
+                fail_mode in 0u8..3u8,
+            ) {
+                // fail_mode:
+                //   0 = backend closes mid-body (EOF before terminator) -> DeliveredPrefix(BackendEof { bytes_received == exact wire sent })
+                //   1 = backend sends complete response, client writer fails with BrokenPipe -> ClientDisconnect (reusable backend)
+                //   2 = backend truncates mid-body AND client writer fails with BrokenPipe -> ClientWriteUnpreserved (failed backend)
+                use crate::session::response_transfer::{
+                    BackendConnectionOutcome, ResponseConnectionReuse, ResponseTransferError,
+                };
+                use std::pin::Pin;
+                use std::task::{Context, Poll};
+                use tokio::io::AsyncWriteExt;
+
+                struct FailingClientWriter {
+                    remaining: usize,
+                    written: Vec<u8>,
+                }
+
+                impl AsyncWrite for FailingClientWriter {
+                    fn poll_write(
+                        mut self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                        buf: &[u8],
+                    ) -> Poll<std::io::Result<usize>> {
+                        if self.remaining == 0 {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "simulated client disconnect",
+                            )));
+                        }
+                        let take = buf.len().min(self.remaining);
+                        self.written.extend_from_slice(&buf[..take]);
+                        self.remaining -= take;
+                        Poll::Ready(Ok(take))
+                    }
+
+                    fn poll_flush(
+                        self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                    ) -> Poll<std::io::Result<()>> {
+                        Poll::Ready(Ok(()))
+                    }
+
+                    fn poll_shutdown(
+                        self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                    ) -> Poll<std::io::Result<()>> {
+                        Poll::Ready(Ok(()))
+                    }
+                }
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+
+                rt.block_on(async move {
+                    let mut wire = Vec::from(&b"222 0 <partial@example.com>\r\n"[..]);
+                    let take_lines = truncate_after_lines.min(lines.len());
+                    for line in &lines[..take_lines] {
+                        wire.extend_from_slice(line.as_bytes());
+                        wire.extend_from_slice(b"\r\n");
+                    }
+                    if fail_mode == 1 {
+                        wire.extend_from_slice(b".\r\n");
+                    } else {
+                        // Ensure partial payload never accidentally ends with terminator.
+                        wire.extend_from_slice(b"partial-tail");
+                    }
+                    let wire_len = wire.len();
+                    let wire_for_server = wire.clone();
+
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let server = tokio::spawn(async move {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        stream.write_all(&wire_for_server).await.unwrap();
+                        let _ = stream.shutdown().await;
+                    });
+
+                    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let mut conn = crate::stream::ConnectionStream::plain(tcp);
+                    let pool = crate::pool::BufferPool::new(
+                        crate::types::BufferSize::try_new(64).unwrap(),
+                        4,
+                    );
+                    let request =
+                        crate::protocol::RequestContext::parse(b"BODY <partial@example.com>\r\n")
+                            .unwrap();
+                    let backend_id = crate::types::BackendId::from_index(0);
+
+                    let buf = pool.acquire();
+                    let mut classified =
+                        ClassifiedResponse::read_for_test(&mut conn, &request, buf)
+                            .await
+                            .expect("status line read");
+                    let mut streaming = classified
+                        .stream_for_test(&mut conn, &pool, backend_id)
+                        .expect("stream start");
+
+                    match fail_mode {
+                        0 => {
+                            let mut client_buf = Vec::new();
+                            let err = streaming
+                                .write(&mut client_buf)
+                                .await
+                                .expect_err("truncated body must fail");
+                            assert_eq!(client_buf, wire);
+                            let inner = match &err {
+                                ResponseTransferError::DeliveredPrefix(inner) => inner.as_ref(),
+                                other => other,
+                            };
+                            match inner {
+                                ResponseTransferError::BackendEof {
+                                    backend_id: err_backend,
+                                    bytes_received,
+                                } => {
+                                    assert_eq!(*err_backend, backend_id);
+                                    assert_eq!(
+                                        *bytes_received, wire_len as u64,
+                                        "BackendEof must report exact received wire bytes"
+                                    );
+                                }
+                                other => panic!("expected BackendEof, got {other:?}"),
+                            }
+                            assert_eq!(
+                                err.pool_fate(ResponseConnectionReuse::Incomplete),
+                                BackendConnectionOutcome::Failed
+                            );
+                        }
+                        1 => {
+                            let mut failing = FailingClientWriter {
+                                remaining: 0,
+                                written: Vec::new(),
+                            };
+                            let err = streaming
+                                .write(&mut failing)
+                                .await
+                                .expect_err("client broken pipe must fail");
+                            assert!(
+                                matches!(err, ResponseTransferError::ClientDisconnect(_)),
+                                "complete backend drain on client BrokenPipe must report ClientDisconnect, got {err:?}"
+                            );
+                            assert_eq!(
+                                err.pool_fate(ResponseConnectionReuse::Reusable),
+                                BackendConnectionOutcome::Healthy
+                            );
+                        }
+                        _ => {
+                            let mut failing = FailingClientWriter {
+                                remaining: 0,
+                                written: Vec::new(),
+                            };
+                            let err = streaming
+                                .write(&mut failing)
+                                .await
+                                .expect_err("client broken pipe + backend EOF must fail");
+                            assert!(
+                                matches!(err, ResponseTransferError::ClientWriteUnpreserved(_)),
+                                "truncated backend during client BrokenPipe cleanup must report ClientWriteUnpreserved, got {err:?}"
+                            );
+                            assert_eq!(
+                                err.pool_fate(ResponseConnectionReuse::Reusable),
+                                BackendConnectionOutcome::Failed
+                            );
+                        }
+                    }
+
+                    server.await.unwrap();
+                });
+            }
         }
     }
 }

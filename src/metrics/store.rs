@@ -1734,5 +1734,117 @@ mod tests {
             proptest::prop_assert_eq!(user_stats.bytes_received.as_u64(), expected_user_recv);
             proptest::prop_assert_eq!(user_stats.errors.get(), expected_user_errors);
         }
+
+        #[test]
+        fn prop_metrics_store_json_roundtrip_and_out_of_bounds_collector_safety(
+            backend_count in 1usize..=4usize,
+            ops in proptest::collection::vec(
+                (0usize..6usize, 0u8..9u8, 1u64..=8192u64, 0usize..3usize),
+                1..=35,
+            ),
+        ) {
+            let names: Vec<String> = (0..backend_count).map(|i| format!("srv-{i}")).collect();
+            let collector = crate::metrics::MetricsCollector::new(backend_count);
+            let users = ["alice", "bob", "charlie"];
+
+            for (backend_idx, op, amount, user_idx) in ops {
+                // Intentionally allow out-of-bounds backend indices (backend_idx >= backend_count)
+                // to verify the collector ignores them safely without panicking or corrupting valid slots.
+                let backend_id = crate::types::BackendId::from_index(backend_idx);
+                let user = users[user_idx];
+                match op {
+                    0 => collector.record_command(backend_id),
+                    1 => collector.record_client_to_backend_bytes_for(backend_id, amount),
+                    2 => collector.record_backend_to_client_bytes_for(backend_id, amount),
+                    3 => collector.record_article(backend_id, amount),
+                    4 => collector.record_error_4xx(backend_id),
+                    5 => collector.record_error_5xx(backend_id),
+                    6 => collector.record_connection_failure(backend_id),
+                    7 => {
+                        collector.connection_opened();
+                        collector.user_connection_opened(Some(user));
+                        collector.user_command(Some(user));
+                        collector.user_bytes_transferred(Some(user), amount, amount / 2);
+                        collector.user_error(Some(user));
+                        collector.user_connection_closed(Some(user));
+                        collector.connection_closed();
+                    }
+                    _ => {
+                        collector.record_pipeline_batch((amount % 16) + 1);
+                        collector.record_pipeline_enqueue();
+                        collector.record_pipeline_complete();
+                    }
+                }
+            }
+
+            let before = collector.snapshot(None);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let stats_path = dir.path().join("stats.json");
+            collector
+                .save_to_disk(&stats_path, &names)
+                .expect("save_to_disk succeeds");
+
+            let loaded = MetricsStore::load(&stats_path, &names)
+                .expect("load succeeds")
+                .expect("stats file exists");
+            let after = crate::metrics::MetricsCollector::with_store(loaded).snapshot(None);
+
+            proptest::prop_assert_eq!(after.total_connections, before.total_connections);
+            proptest::prop_assert_eq!(after.pipeline_batches, before.pipeline_batches);
+            proptest::prop_assert_eq!(after.pipeline_commands, before.pipeline_commands);
+            proptest::prop_assert_eq!(
+                after.pipeline_requests_queued,
+                before.pipeline_requests_queued
+            );
+            proptest::prop_assert_eq!(
+                after.pipeline_requests_completed,
+                before.pipeline_requests_completed
+            );
+
+            for (a, b) in after.backend_stats.iter().zip(before.backend_stats.iter()) {
+                proptest::prop_assert_eq!(a.total_commands, b.total_commands);
+                proptest::prop_assert_eq!(a.bytes_sent, b.bytes_sent);
+                proptest::prop_assert_eq!(a.bytes_received, b.bytes_received);
+                proptest::prop_assert_eq!(a.article_count, b.article_count);
+                proptest::prop_assert_eq!(a.article_bytes_total, b.article_bytes_total);
+                proptest::prop_assert_eq!(a.errors_4xx, b.errors_4xx);
+                proptest::prop_assert_eq!(a.errors_5xx, b.errors_5xx);
+                proptest::prop_assert_eq!(a.errors, b.errors);
+                proptest::prop_assert_eq!(a.connection_failures, b.connection_failures);
+            }
+
+            for u in &before.user_stats {
+                let lu = after
+                    .user_stats
+                    .iter()
+                    .find(|candidate| candidate.username == u.username)
+                    .expect("user persisted");
+                proptest::prop_assert_eq!(lu.total_connections, u.total_connections);
+                proptest::prop_assert_eq!(lu.total_commands, u.total_commands);
+                proptest::prop_assert_eq!(lu.bytes_sent, u.bytes_sent);
+                proptest::prop_assert_eq!(lu.bytes_received, u.bytes_received);
+                proptest::prop_assert_eq!(lu.errors, u.errors);
+                proptest::prop_assert_eq!(lu.active_connections, UserActiveConnections::ZERO);
+            }
+
+            // Reordering server names on load must remap persisted backend counters by name
+            // and initialize brand-new backends to zero.
+            let mut reordered: Vec<String> = names.iter().rev().cloned().collect();
+            reordered.push("brand-new-backend".to_string());
+            let remapped = MetricsStore::load(&stats_path, &reordered)
+                .expect("reordered load succeeds")
+                .expect("stats file exists");
+            let remapped_snap =
+                crate::metrics::MetricsCollector::with_store(remapped).snapshot(None);
+            for (orig_idx, b) in before.backend_stats.iter().enumerate() {
+                let new_idx = backend_count - 1 - orig_idx;
+                let s = &remapped_snap.backend_stats[new_idx];
+                proptest::prop_assert_eq!(s.total_commands, b.total_commands);
+                proptest::prop_assert_eq!(s.bytes_received, b.bytes_received);
+            }
+            let fresh = &remapped_snap.backend_stats[backend_count];
+            proptest::prop_assert_eq!(fresh.total_commands.get(), 0);
+            proptest::prop_assert_eq!(fresh.bytes_received.as_u64(), 0);
+        }
     }
 }

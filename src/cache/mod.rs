@@ -408,6 +408,162 @@ mod tests {
         drop(barrier);
         assert!(cache.try_acquire_update().is_some());
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn prop_unified_cache_isolates_command_variants_and_preserves_missing_bits(
+            ops in proptest::collection::vec((0usize..3usize, 0u8..5u8, 0usize..4usize), 1..=20),
+        ) {
+            // op kinds:
+            //   0 = record_backend_stat (223)
+            //   1 = upsert HEAD (221)
+            //   2 = upsert BODY (222)
+            //   3 = upsert ARTICLE (220)
+            //   4 = record_availability_missing(slot)
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let cache = UnifiedCache::memory(1_000_000, std::time::Duration::from_secs(60));
+                let tier = ttl::CacheTier::new(0);
+
+                #[derive(Default, Clone, Copy)]
+                struct EntryModel {
+                    has_stat: bool,
+                    has_head: bool,
+                    has_body: bool,
+                    missing_mask: usize,
+                }
+                let mut models = [EntryModel::default(); 3];
+
+                for (id_idx, op, slot_idx) in ops {
+                    let raw_id = format!("<cache-prop-{id_idx}@example.com>");
+                    let msg_id = MessageId::new(raw_id.clone()).unwrap();
+                    let backend = BackendId::from_index(slot_idx);
+                    let slot = AvailabilitySlot::new(slot_idx).unwrap();
+
+                    let slot_already_missing = models[id_idx].missing_mask & slot.bit() != 0;
+                    match op {
+                        0 => {
+                            cache.record_backend_stat(msg_id.clone(), backend, tier).await;
+                            if !slot_already_missing {
+                                models[id_idx].has_stat = true;
+                            }
+                        }
+                        1 => {
+                            let head = format!("221 0 {raw_id}\r\nSubject: h{id_idx}\r\n.\r\n");
+                            cache
+                                .upsert_test_response(
+                                    msg_id.clone(),
+                                    head.into_bytes(),
+                                    backend,
+                                    tier,
+                                )
+                                .await;
+                            if !slot_already_missing {
+                                models[id_idx].has_stat = true;
+                                models[id_idx].has_head = true;
+                            }
+                        }
+                        2 => {
+                            let body = format!("222 0 {raw_id}\r\nbody-{id_idx}\r\n.\r\n");
+                            cache
+                                .upsert_test_response(
+                                    msg_id.clone(),
+                                    body.into_bytes(),
+                                    backend,
+                                    tier,
+                                )
+                                .await;
+                            if !slot_already_missing {
+                                models[id_idx].has_stat = true;
+                                models[id_idx].has_body = true;
+                            }
+                        }
+                        3 => {
+                            let art = format!(
+                                "220 0 {raw_id}\r\nSubject: a{id_idx}\r\n\r\nbody-{id_idx}\r\n.\r\n"
+                            );
+                            cache
+                                .upsert_test_response(
+                                    msg_id.clone(),
+                                    art.into_bytes(),
+                                    backend,
+                                    tier,
+                                )
+                                .await;
+                            if !slot_already_missing {
+                                models[id_idx].has_stat = true;
+                                models[id_idx].has_head = true;
+                                models[id_idx].has_body = true;
+                            }
+                        }
+                        _ => {
+                            cache
+                                .record_availability_missing(msg_id.clone(), slot)
+                                .await;
+                            models[id_idx].missing_mask |= slot.bit();
+                        }
+                    }
+
+                    cache.sync().await;
+                    let entry = cache.get(&msg_id).await.expect("entry should exist");
+                    let m = models[id_idx];
+
+                    assert_eq!(
+                        entry
+                            .cached_response_for(crate::protocol::RequestKind::Stat, &raw_id)
+                            .is_some(),
+                        m.has_stat,
+                        "STAT cacheability mismatch for {raw_id}"
+                    );
+                    assert_eq!(
+                        entry
+                            .cached_response_for(crate::protocol::RequestKind::Head, &raw_id)
+                            .is_some(),
+                        m.has_head,
+                        "HEAD cacheability mismatch for {raw_id}"
+                    );
+                    assert_eq!(
+                        entry
+                            .cached_response_for(crate::protocol::RequestKind::Body, &raw_id)
+                            .is_some(),
+                        m.has_body,
+                        "BODY cacheability mismatch for {raw_id}"
+                    );
+                    assert_eq!(
+                        entry
+                            .cached_response_for(crate::protocol::RequestKind::Article, &raw_id)
+                            .is_some(),
+                        m.has_head && m.has_body,
+                        "ARTICLE must only be served when both HEAD and BODY sections exist"
+                    );
+
+                    // Missing bits recorded on slots must be preserved across subsequent updates
+                    // unless overwritten by a positive response on that slot.
+                    let avail = entry.availability();
+                    for s in 0..4usize {
+                        let check_slot = AvailabilitySlot::new(s).unwrap();
+                        if m.missing_mask & check_slot.bit() != 0 {
+                            assert!(
+                                !avail.should_try_slot(check_slot),
+                                "recorded 430 slot {s} must remain marked missing"
+                            );
+                        }
+                    }
+
+                    let display = cache.display_stats();
+                    assert!(display.hit_rate.is_finite());
+                    assert!((0.0..=100.0).contains(&display.hit_rate));
+                    assert!(display.disk.is_none());
+                }
+            });
+        }
+    }
 }
 
 /// Statistics for cache display in TUI
