@@ -140,9 +140,9 @@ pub mod timeout {
     /// Connection timeout for backend connections
     pub const CONNECTION: Duration = Duration::from_secs(10);
 
-    /// Timeout for adaptive precheck queries (STAT/HEAD)
-    /// If a backend doesn't respond within this time, treat as 430 (missing)
-    /// This prevents slow backends from blocking all client connections
+    /// Timeout for adaptive precheck exchanges (STAT/HEAD) after connection checkout.
+    /// If a backend exchange does not complete within this time, retire the lease
+    /// and treat the probe as inconclusive without recording a 430 miss.
     pub const PRECHECK_QUERY: Duration = Duration::from_secs(2);
 
     /// Timeout for closing the cache during graceful shutdown

@@ -183,6 +183,33 @@ async fn record_precheck_result(
     }
 }
 
+#[derive(Debug)]
+struct PrecheckExchangeTimeout {
+    backend_id: BackendId,
+    timeout: std::time::Duration,
+}
+
+impl std::fmt::Display for PrecheckExchangeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "adaptive precheck exchange on backend {} timed out after {:?}",
+            self.backend_id.as_index(),
+            self.timeout
+        )
+    }
+}
+
+impl std::error::Error for PrecheckExchangeTimeout {}
+
+fn is_precheck_timeout(err: &crate::session::SessionError) -> bool {
+    matches!(
+        err,
+        crate::session::SessionError::Backend(inner)
+            if inner.downcast_ref::<PrecheckExchangeTimeout>().is_some()
+    )
+}
+
 async fn query_backend(
     deps: &OwnedDeps,
     backend: ArticleBackend,
@@ -199,12 +226,43 @@ async fn query_backend(
         backend_id,
     );
 
-    // Retry once on backend error (fresh connection on second attempt)
-    let query_result = crate::session::retry::retry_once!(
-        execute_backend_query(deps, provider, &backend, request).await,
-        backend = backend_id.as_index()
-    )
-    .unwrap_or(QueryAttemptResult::Error);
+    // Retry once on transient backend error (fresh connection on second attempt),
+    // but do not double the stall when the post-checkout precheck exchange timed out.
+    let query_result = match execute_backend_query(deps, provider, &backend, request).await {
+        Ok(result) => result,
+        Err(first_error) if is_precheck_timeout(&first_error) => {
+            tracing::warn!(
+                backend = backend_id.as_index(),
+                error = ?first_error,
+                "Adaptive precheck exchange timed out"
+            );
+            QueryAttemptResult::Error
+        }
+        Err(first_error) => {
+            tracing::warn!(
+                backend = backend_id.as_index(),
+                error = ?first_error,
+                "Backend error, retrying once"
+            );
+            let jitter_ms = {
+                use rand::RngExt as _;
+                let mut rng = rand::rng();
+                rng.random_range(1..10)
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
+            match execute_backend_query(deps, provider, &backend, request).await {
+                Ok(result) => result,
+                Err(retry_error) => {
+                    tracing::warn!(
+                        backend = backend_id.as_index(),
+                        retry_error = ?retry_error,
+                        "Retry also failed"
+                    );
+                    QueryAttemptResult::Error
+                }
+            }
+        }
+    };
 
     pending_guard.complete();
 
@@ -215,16 +273,16 @@ async fn query_backend(
     }
 }
 
-/// Execute a single backend query attempt
+/// Execute a single backend query attempt.
 ///
-/// Returns Ok(QueryAttemptResult) on successful communication (even if article not found).
-/// Returns Err on connection errors (caller should retry).
+/// Returns `Ok(QueryAttemptResult)` on successful communication (even if article not found).
+/// Returns `Err(SessionError)` on exchange errors or post-checkout timeouts.
 async fn execute_backend_query(
     deps: &OwnedDeps,
     provider: &crate::pool::DeadpoolConnectionProvider,
     backend: &ArticleBackend,
     request: &RequestContext,
-) -> Result<QueryAttemptResult, ()> {
+) -> Result<QueryAttemptResult, crate::session::SessionError> {
     let backend_id = backend.backend_id();
     let Ok(conn) = provider
         .checkout_connection_guard_for_request(request)
@@ -234,6 +292,30 @@ async fn execute_backend_query(
     };
     let conn = conn.activate();
 
+    let timeout = crate::constants::timeout::PRECHECK_QUERY;
+    match tokio::time::timeout(
+        timeout,
+        execute_checked_out_backend_query(deps, conn, backend, request),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(crate::session::SessionError::Backend(anyhow::Error::new(
+            PrecheckExchangeTimeout {
+                backend_id,
+                timeout,
+            },
+        ))),
+    }
+}
+
+async fn execute_checked_out_backend_query(
+    deps: &OwnedDeps,
+    conn: crate::pool::ConnectionGuard,
+    backend: &ArticleBackend,
+    request: &RequestContext,
+) -> Result<QueryAttemptResult, crate::session::SessionError> {
+    let backend_id = backend.backend_id();
     let buffer = deps.buffer_pool.acquire();
 
     let response = if should_sample_backend_timing() {
@@ -253,47 +335,47 @@ async fn execute_backend_query(
     };
 
     // Use shared backend request execution with sampled timing
-    match response {
-        Ok((mut exchange, timings)) => {
-            let Some(status_code) = exchange.status_code() else {
-                exchange.log_warnings("adaptive-precheck");
-                exchange.fail_backend();
-                return Err(());
-            };
-            let single_line_payload = exchange
-                .single_line_bytes()
-                .map(|bytes| bytes.to_vec().into_boxed_slice());
+    let (mut exchange, timings) = response.map_err(crate::session::SessionError::Backend)?;
+    let Some(status_code) = exchange.status_code() else {
+        exchange.log_warnings("adaptive-precheck");
+        exchange.fail_backend();
+        return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
+            "adaptive precheck received malformed status line"
+        )));
+    };
+    let single_line_payload = exchange
+        .single_line_bytes()
+        .map(|bytes| bytes.to_vec().into_boxed_slice());
 
-            let response = match exchange.receiving() {
-                Ok(response) => {
-                    build_precheck_hit(deps, request, status_code, single_line_payload, response)
-                        .await
-                }
-                Err(_) => {
-                    exchange.fail_backend();
-                    return Err(());
-                }
-            };
-            let response = match response {
-                Ok(response) => response,
-                Err(()) => {
-                    exchange.into_connection_after_failure().fail_backend();
-                    return Err(());
-                }
-            };
-
-            if status_code.is_continuation() || status_code.is_session_fatal() {
-                exchange.into_connection_after_failure().fail_backend();
-                return Err(());
-            }
-
-            let result = classify_precheck_result(deps, backend, status_code, timings, response);
-
-            exchange.into_connection().complete_success();
-            Ok(result)
+    let response = match exchange.receiving() {
+        Ok(response) => {
+            build_precheck_hit(deps, request, status_code, single_line_payload, response).await
         }
-        Err(_) => Err(()),
+        Err(err) => {
+            exchange.fail_backend();
+            return Err(crate::session::SessionError::Backend(err));
+        }
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(err) => {
+            exchange.into_connection_after_failure().fail_backend();
+            return Err(err);
+        }
+    };
+
+    if status_code.is_continuation() || status_code.is_session_fatal() {
+        exchange.into_connection_after_failure().fail_backend();
+        return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
+            "adaptive precheck received session-fatal or continuation status {}",
+            status_code.as_u16()
+        )));
     }
+
+    let result = classify_precheck_result(deps, backend, status_code, timings, response);
+
+    exchange.into_connection().complete_success();
+    Ok(result)
 }
 
 async fn build_precheck_hit(
@@ -302,12 +384,14 @@ async fn build_precheck_hit(
     status_code: StatusCode,
     single_line_payload: Option<Box<[u8]>>,
     response: crate::session::backend::Receiving<'_>,
-) -> Result<PrecheckHit, ()> {
+) -> Result<PrecheckHit, crate::session::SessionError> {
     if request.has_response_body(status_code) {
         return read_complete_precheck_hit(deps, status_code, response).await;
     }
 
-    response.complete_single_line().map_err(|_| ())?;
+    response
+        .complete_single_line()
+        .map_err(crate::session::SessionError::Backend)?;
     let hit = if let Some(payload) = single_line_payload {
         PrecheckHit::SingleLine(payload)
     } else {
@@ -320,7 +404,7 @@ async fn read_complete_precheck_hit(
     deps: &OwnedDeps,
     status_code: StatusCode,
     response: crate::session::backend::Receiving<'_>,
-) -> Result<PrecheckHit, ()> {
+) -> Result<PrecheckHit, crate::session::SessionError> {
     let mut captured = deps
         .cache
         .stores_payload_responses()
@@ -330,13 +414,16 @@ async fn read_complete_precheck_hit(
         let captured = response
             .capture_isolated_chunked_optional(captured)
             .await
-            .map_err(|_| ())?;
+            .map_err(crate::session::SessionError::from)?;
         let Some(captured) = captured else {
             return Ok(PrecheckHit::Availability(status_code));
         };
         return Ok(PrecheckHit::Payload(captured.into_cache_ingest()));
     } else {
-        response.observe_isolated().await.map_err(|_| ())?;
+        response
+            .observe_isolated()
+            .await
+            .map_err(crate::session::SessionError::from)?;
     };
 
     Ok(PrecheckHit::Availability(status_code))
@@ -1216,6 +1303,419 @@ mod tests {
             accept_count.load(Ordering::SeqCst),
             2,
             "340 precheck reply must retire the backend connection"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn execute_backend_query_times_out_silent_backend_retires_lease_and_skips_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::clone(&accept_count);
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let conn_num = accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    if reader.get_mut().write_all(b"200 mock\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut command = Vec::new();
+                    loop {
+                        command.clear();
+                        match reader.read_until(b'\n', &mut command).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => match RequestContext::parse(&command).map(|r| r.kind()) {
+                                Some(crate::protocol::RequestKind::Stat) if conn_num == 0 => {
+                                    std::future::pending::<()>().await;
+                                }
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    let _ = reader
+                                        .get_mut()
+                                        .write_all(b"223 0 <silent@example.com>\r\n")
+                                        .await;
+                                }
+                                Some(crate::protocol::RequestKind::Date) => {
+                                    let _ =
+                                        reader.get_mut().write_all(b"111 20260526120000\r\n").await;
+                                }
+                                _ => {
+                                    let _ = reader
+                                        .get_mut()
+                                        .write_all(b"200 mock setup complete\r\n")
+                                        .await;
+                                }
+                            },
+                        }
+                    }
+                });
+            }
+        });
+
+        let (selector, backend_id) = selector_with_backend(addr, 2);
+        let provider = selector.backend_provider(backend_id).unwrap().clone();
+        let deps = OwnedDeps {
+            router: Arc::new(selector),
+            cache: Arc::new(UnifiedCache::memory(100, Duration::from_secs(60))),
+            buffer_pool: BufferPool::new(BufferSize::try_new(4096).unwrap(), 2),
+            metrics: MetricsCollector::new(1),
+        };
+        let request =
+            RequestContext::parse(b"STAT <silent@example.com>\r\n").expect("valid request");
+
+        let started = tokio::time::Instant::now();
+        let result = query_backend(&deps, eligible(backend_id), &request).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(result, QueryResult::Error),
+            "timed-out precheck must be inconclusive, got {result:?}"
+        );
+        assert!(
+            elapsed >= crate::constants::timeout::PRECHECK_QUERY
+                && elapsed < crate::constants::timeout::PRECHECK_QUERY + Duration::from_secs(1),
+            "silent precheck should settle at PRECHECK_QUERY without retrying, elapsed={elapsed:?}"
+        );
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "timed-out precheck should not open a second retry connection"
+        );
+
+        let fresh = provider.checkout_connection_guard().await.unwrap();
+        fresh.release();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "timed-out precheck must retire its backend lease"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn execute_backend_query_times_out_partial_status_and_stalled_body() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for partial_payload in [
+            b"221 0".as_slice(),
+            b"221 0 <stalled@example.com>\r\nSubject: incomplete\r\n".as_slice(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept_count = Arc::new(AtomicUsize::new(0));
+            let accepts = Arc::clone(&accept_count);
+
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let conn_num = accepts.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(stream);
+                        if reader.get_mut().write_all(b"200 mock\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut command = Vec::new();
+                        loop {
+                            command.clear();
+                            match reader.read_until(b'\n', &mut command).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => match RequestContext::parse(&command).map(|r| r.kind()) {
+                                    Some(crate::protocol::RequestKind::Head) if conn_num == 0 => {
+                                        let _ = reader.get_mut().write_all(partial_payload).await;
+                                        std::future::pending::<()>().await;
+                                    }
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        let _ = reader
+                                            .get_mut()
+                                            .write_all(b"111 20260526120000\r\n")
+                                            .await;
+                                    }
+                                    _ => {
+                                        let _ = reader
+                                            .get_mut()
+                                            .write_all(b"200 mock setup complete\r\n")
+                                            .await;
+                                    }
+                                },
+                            }
+                        }
+                    });
+                }
+            });
+
+            let (selector, backend_id) = selector_with_backend(addr, 2);
+            let provider = selector.backend_provider(backend_id).unwrap().clone();
+            let deps = OwnedDeps {
+                router: Arc::new(selector),
+                cache: Arc::new(UnifiedCache::memory(100, Duration::from_secs(60))),
+                buffer_pool: BufferPool::new(BufferSize::try_new(4096).unwrap(), 2),
+                metrics: MetricsCollector::new(1),
+            };
+            let request =
+                RequestContext::parse(b"HEAD <stalled@example.com>\r\n").expect("valid request");
+
+            let started = tokio::time::Instant::now();
+            let err = execute_backend_query(&deps, &provider, &eligible(backend_id), &request)
+                .await
+                .expect_err("partial precheck reply must time out");
+            let elapsed = started.elapsed();
+
+            assert!(is_precheck_timeout(&err), "expected timeout error: {err:?}");
+            assert!(
+                elapsed >= crate::constants::timeout::PRECHECK_QUERY
+                    && elapsed < crate::constants::timeout::PRECHECK_QUERY + Duration::from_secs(1),
+                "partial precheck reply should time out at PRECHECK_QUERY, elapsed={elapsed:?}"
+            );
+
+            let fresh = provider.checkout_connection_guard().await.unwrap();
+            fresh.release();
+            assert_eq!(
+                accept_count.load(Ordering::SeqCst),
+                2,
+                "partial precheck timeout must retire the dirty backend connection"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn execute_backend_query_allows_slow_setup_beyond_precheck_query_timeout() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(stream);
+                // Exceed PRECHECK_QUERY (2s) during initial connection setup while staying under CONNECTION (10s).
+                tokio::time::sleep(
+                    crate::constants::timeout::PRECHECK_QUERY + Duration::from_secs(1),
+                )
+                .await;
+                if reader.get_mut().write_all(b"200 mock\r\n").await.is_err() {
+                    return;
+                }
+                let mut command = Vec::new();
+                loop {
+                    command.clear();
+                    match reader.read_until(b'\n', &mut command).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let response = match RequestContext::parse(&command).map(|r| r.kind()) {
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    b"223 0 <slow-setup@example.com>\r\n".as_slice()
+                                }
+                                Some(crate::protocol::RequestKind::Date) => {
+                                    b"111 20260526120000\r\n".as_slice()
+                                }
+                                _ => b"200 mock setup complete\r\n".as_slice(),
+                            };
+                            if reader.get_mut().write_all(response).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (selector, backend_id) = selector_with_backend(addr, 1);
+        let deps = OwnedDeps {
+            router: Arc::new(selector),
+            cache: Arc::new(UnifiedCache::memory(100, Duration::from_secs(60))),
+            buffer_pool: BufferPool::new(BufferSize::try_new(4096).unwrap(), 2),
+            metrics: MetricsCollector::new(1),
+        };
+        let request =
+            RequestContext::parse(b"STAT <slow-setup@example.com>\r\n").expect("valid request");
+
+        let result = query_backend(&deps, eligible(backend_id), &request).await;
+        assert!(
+            matches!(result, QueryResult::Found(id, _) if id == backend_id),
+            "slow connection setup under CONNECTION timeout should succeed once exchange is prompt, got {result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_backend_bounds_racing_and_non_racing_tiers_without_recording_miss_or_skipping_tier()
+     {
+        use crate::pool::DeadpoolConnectionProvider;
+        use crate::types::ServerName;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        #[derive(Clone, Copy)]
+        enum MockPrecheckBehavior {
+            Silent,
+            Missing,
+            Found,
+        }
+
+        async fn spawn_mode_server(
+            behavior: MockPrecheckBehavior,
+            stat_hits: Arc<AtomicUsize>,
+        ) -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let stat_hits = Arc::clone(&stat_hits);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(stream);
+                        if reader.get_mut().write_all(b"200 mock\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut command = Vec::new();
+                        loop {
+                            command.clear();
+                            match reader.read_until(b'\n', &mut command).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => match RequestContext::parse(&command).map(|r| r.kind()) {
+                                    Some(crate::protocol::RequestKind::Stat) => {
+                                        stat_hits.fetch_add(1, Ordering::SeqCst);
+                                        match behavior {
+                                            MockPrecheckBehavior::Silent => {
+                                                std::future::pending::<()>().await;
+                                            }
+                                            MockPrecheckBehavior::Missing => {
+                                                let _ = reader
+                                                    .get_mut()
+                                                    .write_all(b"430 Missing\r\n")
+                                                    .await;
+                                            }
+                                            MockPrecheckBehavior::Found => {
+                                                let _ = reader
+                                                    .get_mut()
+                                                    .write_all(b"223 0 <tier@example.com>\r\n")
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    Some(crate::protocol::RequestKind::Date) => {
+                                        let _ = reader
+                                            .get_mut()
+                                            .write_all(b"111 20260526120000\r\n")
+                                            .await;
+                                    }
+                                    _ => {
+                                        let _ = reader
+                                            .get_mut()
+                                            .write_all(b"200 mock setup complete\r\n")
+                                            .await;
+                                    }
+                                },
+                            }
+                        }
+                    });
+                }
+            });
+            addr
+        }
+
+        let silent_hits = Arc::new(AtomicUsize::new(0));
+        let missing_hits = Arc::new(AtomicUsize::new(0));
+        let tier1_hits = Arc::new(AtomicUsize::new(0));
+
+        let silent_addr =
+            spawn_mode_server(MockPrecheckBehavior::Silent, Arc::clone(&silent_hits)).await;
+        let missing_addr =
+            spawn_mode_server(MockPrecheckBehavior::Missing, Arc::clone(&missing_hits)).await;
+        let tier1_addr =
+            spawn_mode_server(MockPrecheckBehavior::Found, Arc::clone(&tier1_hits)).await;
+
+        let mut selector = BackendSelector::new();
+        for (name, addr, tier) in [
+            ("tier0-silent", silent_addr, 0),
+            ("tier0-missing", missing_addr, 0),
+            ("tier1-backup", tier1_addr, 1),
+        ] {
+            selector.add_backend(
+                ServerName::try_new(name.to_string()).unwrap(),
+                DeadpoolConnectionProvider::new(
+                    "127.0.0.1".to_string(),
+                    addr.port(),
+                    name.to_string(),
+                    2,
+                    None,
+                    None,
+                ),
+                tier,
+            );
+        }
+
+        let cache = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
+        let deps = OwnedDeps {
+            router: Arc::new(selector),
+            cache: Arc::clone(&cache),
+            buffer_pool: BufferPool::new(BufferSize::try_new(4096).unwrap(), 6),
+            metrics: MetricsCollector::new(3),
+        };
+        let request = RequestContext::parse(b"STAT <tier@example.com>\r\n").expect("valid request");
+        let msg_id = MessageId::new("<tier@example.com>".to_string()).unwrap();
+        let silent_slot = deps
+            .router
+            .availability_slot(BackendId::from_index(0))
+            .unwrap();
+        let missing_slot = deps
+            .router
+            .availability_slot(BackendId::from_index(1))
+            .unwrap();
+
+        // Non-racing tier query
+        let t0 = tokio::time::Instant::now();
+        let non_racing = query_all_backends(&deps, &request, &ArticleAvailability::new()).await;
+        let non_racing_elapsed = t0.elapsed();
+        assert!(
+            non_racing_elapsed >= crate::constants::timeout::PRECHECK_QUERY
+                && non_racing_elapsed
+                    < crate::constants::timeout::PRECHECK_QUERY + Duration::from_secs(1),
+            "non-racing tier should settle at PRECHECK_QUERY, elapsed={non_racing_elapsed:?}"
+        );
+        let (found, availability) = summarize(non_racing);
+        assert!(found.is_none());
+        assert!(!availability.is_missing_slot(silent_slot));
+        assert!(availability.is_missing_slot(missing_slot));
+        assert_eq!(
+            tier1_hits.load(Ordering::SeqCst),
+            0,
+            "strict tier ordering must not probe tier 1 after inconclusive tier 0"
+        );
+
+        // Racing tier query
+        let t1 = tokio::time::Instant::now();
+        let racing =
+            query_all_backends_racing(&deps, &request, &msg_id, &ArticleAvailability::new()).await;
+        let racing_elapsed = t1.elapsed();
+        assert!(
+            matches!(racing, RacingQueryOutcome::Inconclusive),
+            "racing tier with silent peer must be inconclusive, got {racing:?}"
+        );
+        assert!(
+            racing_elapsed >= crate::constants::timeout::PRECHECK_QUERY
+                && racing_elapsed
+                    < crate::constants::timeout::PRECHECK_QUERY + Duration::from_secs(1),
+            "racing tier should settle at PRECHECK_QUERY, elapsed={racing_elapsed:?}"
+        );
+        let cached = cache.get(&msg_id).await.expect("430 fact should be cached");
+        assert!(
+            !cached.availability().is_missing_slot(silent_slot),
+            "timed-out backend must never be recorded as 430 missing"
+        );
+        assert!(
+            cached.availability().is_missing_slot(missing_slot),
+            "confirmed 430 peer must be recorded as missing"
+        );
+        assert_eq!(
+            tier1_hits.load(Ordering::SeqCst),
+            0,
+            "racing precheck must preserve strict tier handling when tier 0 is inconclusive"
         );
     }
 
