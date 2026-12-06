@@ -2300,62 +2300,68 @@ mod tests {
                 let (p1, s1) = spawn_pc(b1_outcome).await;
 
                 let mut router = BackendSelector::new();
-                let mut ids = Vec::new();
                 for (idx, port) in [p0, p1].into_iter().enumerate() {
                     let prov = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
                         .max_connections(2)
                         .build()
                         .unwrap();
-                    ids.push(router.add_backend_with_slot(
+                    router.add_backend_with_slot(
                         crate::types::ServerName::try_new(format!("pc-race-{idx}")).unwrap(),
                         prov,
                         0,
                         crate::cache::AvailabilitySlot::new(idx).unwrap(),
-                    ));
+                    );
                 }
 
                 let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
-                let deps = OwnedDeps {
-                    router: Arc::new(router),
-                    cache: Arc::clone(&cache),
-                    buffer_pool: BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
-                    metrics: MetricsCollector::new(2),
+                let router = Arc::new(router);
+                let buffer_pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 4);
+                let metrics = MetricsCollector::new(2);
+                let precheck_deps = PrecheckDeps {
+                    router: &router,
+                    cache: &cache,
+                    buffer_pool: &buffer_pool,
+                    metrics: &metrics,
                 };
 
                 let req = RequestContext::parse(b"STAT <pc-race@example.com>\r\n").unwrap();
-                for (idx, (&backend_id, outcome)) in
-                    ids.iter().zip([b0_outcome, b1_outcome]).enumerate()
-                {
-                    let slot = crate::cache::AvailabilitySlot::new(idx).unwrap();
-                    let empty_avail = crate::cache::ArticleAvailability::new();
-                    let res = query_backend(
-                        &deps,
-                        crate::router::ArticleBackend::from_availability_slot(
-                            backend_id,
-                            slot,
-                            &empty_avail,
-                        )
-                        .unwrap(),
-                        &req,
-                    )
-                    .await;
-                    match outcome {
-                        0 => assert!(matches!(res, QueryResult::Found(_, _))),
-                        1 => {
-                            assert!(matches!(res, QueryResult::Missing(_)));
-                            let msg_id = crate::types::MessageId::new(
-                                "<pc-race@example.com>".to_string(),
-                            )
-                            .unwrap();
-                            cache.record_availability_missing(msg_id, slot).await;
-                        }
-                        _ => assert!(matches!(res, QueryResult::Error)),
-                    }
-                }
-                cache.sync().await;
-
                 let msg_id =
                     crate::types::MessageId::new("<pc-race@example.com>".to_string()).unwrap();
+                let empty_avail = crate::cache::ArticleAvailability::new();
+
+                let res = precheck(&precheck_deps, &req, &msg_id, &empty_avail).await;
+                let any_hit = b0_outcome == 0 || b1_outcome == 0;
+                assert_eq!(
+                    res.is_some(),
+                    any_hit,
+                    "precheck must return Some iff at least one backend answered 223"
+                );
+
+                // When racing returns early on a hit, let the sibling background probe settle.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    cache.sync().await;
+                    let avail = cache.get(&msg_id).await.map_or_else(
+                        crate::cache::ArticleAvailability::new,
+                        |entry| entry.availability(),
+                    );
+                    let b0_ok = b0_outcome != 1
+                        || !avail.should_try_slot(crate::cache::AvailabilitySlot::new(0).unwrap());
+                    let b1_ok = b1_outcome != 1
+                        || !avail.should_try_slot(crate::cache::AvailabilitySlot::new(1).unwrap());
+                    let snap = metrics.snapshot(None);
+                    let cmds_done = snap.backend_stats[0].total_commands.get() >= 1
+                        && snap.backend_stats[1].total_commands.get() >= 1;
+                    if cmds_done && b0_ok && b1_ok {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for precheck probes to settle (b0={b0_outcome}, b1={b1_outcome})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+
                 let avail = cache.get(&msg_id).await.map_or_else(
                     crate::cache::ArticleAvailability::new,
                     |entry| entry.availability(),

@@ -4167,20 +4167,33 @@ mod tests {
                     }
                 });
 
-                let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
-                    .max_connections(1)
-                    .build()
-                    .unwrap();
+                let server_cfg = crate::config::Server::builder(
+                    addr.ip().to_string(),
+                    crate::types::Port::try_new(addr.port()).unwrap(),
+                )
+                .name("prop-cooldown-srv")
+                .max_connections(crate::types::MaxConnections::try_new(2).unwrap())
+                .replacement_cooldown(std::time::Duration::from_millis(15))
+                .build()
+                .unwrap();
+                let provider =
+                    DeadpoolConnectionProvider::from_server_config(&server_cfg, 65_536, 65_536)
+                        .unwrap();
 
                 for op in ops {
                     match op {
-                        // Clean release -> immediate reuse.
+                        // Clean release -> immediate reuse, full pool capacity preserved.
                         0 => {
                             let guard = provider.checkout_connection_guard().await.unwrap();
                             guard.release();
-                            assert!(provider.try_checkout_connection_guard().await.is_ok());
+                            assert_eq!(provider.status().max_size.get(), 2);
+                            let next = provider
+                                .try_checkout_connection_guard()
+                                .await
+                                .expect("clean release keeps slot immediately reusable");
+                            next.release();
                         }
-                        // Client-side retirement -> NO replacement cooldown, immediate re-checkout succeeds.
+                        // Client-side retirement -> NO replacement cooldown, max_size stays 2.
                         1 => {
                             let guard = provider
                                 .checkout_connection_guard()
@@ -4188,13 +4201,18 @@ mod tests {
                                 .unwrap()
                                 .activate();
                             guard.fail_client();
+                            assert_eq!(
+                                provider.status().max_size.get(),
+                                2,
+                                "fail_client must never shrink pool max_size for cooldown"
+                            );
                             let next = provider
                                 .try_checkout_connection_guard()
                                 .await
                                 .expect("fail_client must not impose replacement cooldown");
                             next.release();
                         }
-                        // Backend-side failure -> invokes removal with cooldown; slot count stays bounded.
+                        // Backend-side failure -> shrinks pool max_size under cooldown, then restores.
                         _ => {
                             let guard = provider
                                 .checkout_connection_guard()
@@ -4202,9 +4220,20 @@ mod tests {
                                 .unwrap()
                                 .activate();
                             guard.fail_backend();
-                            let status = provider.status();
-                            assert!(status.available.get() <= status.max_size.get());
-                            // Wait briefly or verify pool recovers cleanly on normal checkout.
+                            assert_eq!(
+                                provider.status().max_size.get(),
+                                1,
+                                "fail_backend must immediately apply replacement cooldown shrink"
+                            );
+                            let deadline =
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                            while provider.status().max_size.get() < 2 {
+                                assert!(
+                                    tokio::time::Instant::now() < deadline,
+                                    "replacement cooldown failed to restore pool max_size"
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
                             let next = provider.checkout_connection_guard().await.unwrap();
                             next.release();
                         }

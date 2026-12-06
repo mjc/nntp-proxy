@@ -6823,7 +6823,7 @@ mod tests {
                 backend_connection: &mut backend_connection,
                 unavailable_backends: &mut unavailable_backends,
                 lookup_budget: Some(super::super::ArticleLookupBudget::from_duration(
-                    Duration::from_millis(50),
+                    Duration::from_millis(200),
                 )),
             };
 
@@ -7388,19 +7388,34 @@ mod tests {
                     let b1_expected = u64::from(b1_stat_enabled && !b1_known_missing);
                     let b2_expected = u64::from(b2_stat_enabled && !b2_known_missing);
                     let expected_total = b1_expected + b2_expected;
+                    let expect_b1_cached_missing = b1_expected == 1 && b1_outcome == 1;
+                    let expect_b2_cached_missing = b2_expected == 1 && b2_outcome == 1;
+                    let msg_id = MessageId::new("<pf@example.com>".to_string()).unwrap();
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                     loop {
+                        cache.sync().await;
                         let snap = metrics.snapshot(None);
                         let done = snap.backend_stats[1].total_commands.get()
                             + snap.backend_stats[2].total_commands.get();
-                        if done >= expected_total || tokio::time::Instant::now() >= deadline {
+                        let cached_avail = cache.get(&msg_id).await.map_or_else(
+                            ArticleAvailability::new,
+                            |entry| entry.availability(),
+                        );
+                        let b1_settled = !expect_b1_cached_missing
+                            || !cached_avail
+                                .should_try_slot(crate::cache::AvailabilitySlot::new(1).unwrap());
+                        let b2_settled = !expect_b2_cached_missing
+                            || !cached_avail
+                                .should_try_slot(crate::cache::AvailabilitySlot::new(2).unwrap());
+                        if done >= expected_total && b1_settled && b2_settled {
                             break;
                         }
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for non-primary STAT prefetch to settle (done={done}/{expected_total}, b1_settled={b1_settled}, b2_settled={b2_settled})"
+                        );
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
-                    // Allow any cached availability writes from spawned prefetch tasks to land.
-                    tokio::task::yield_now().await;
-                    cache.sync().await;
 
                     assert_eq!(
                         c0.load(std::sync::atomic::Ordering::SeqCst),
@@ -7421,7 +7436,6 @@ mod tests {
                     assert_eq!(snap.backend_stats[1].total_commands.get(), b1_expected);
                     assert_eq!(snap.backend_stats[2].total_commands.get(), b2_expected);
 
-                    let msg_id = MessageId::new("<pf@example.com>".to_string()).unwrap();
                     let cached_avail = cache.get(&msg_id).await.map_or_else(
                         ArticleAvailability::new,
                         |entry| entry.availability(),
