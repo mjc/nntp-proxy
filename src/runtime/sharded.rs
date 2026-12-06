@@ -1255,5 +1255,94 @@ mod tests {
                 }
             });
         }
+
+        #[test]
+        fn prop_sharded_worker_budget_partitioning_preserves_totals_and_eligibility(
+            worker_threads in 1usize..=16usize,
+            server_conns in proptest::collection::vec(1usize..=128usize, 0..=6),
+            buffer_pool_count in 0usize..=128usize,
+            capture_pool_count in 0usize..=64usize,
+        ) {
+            let servers: Vec<crate::config::Server> = server_conns
+                .iter()
+                .enumerate()
+                .map(|(i, &conns)| {
+                    crate::config::Server::builder(
+                        "127.0.0.1",
+                        crate::types::Port::try_new(119 + i as u16).unwrap(),
+                    )
+                    .name(format!("sharded-srv-{i}"))
+                    .max_connections(MaxConnections::try_new(conns).unwrap())
+                    .build()
+                    .unwrap()
+                })
+                .collect();
+
+            let mut config = Config {
+                servers,
+                ..Default::default()
+            };
+            config.memory.buffer_pool_count = buffer_pool_count;
+            config.memory.capture_pool_count = capture_pool_count;
+
+            let min_required = worker_threads.saturating_mul(MIN_CONNECTIONS_PER_SHARDED_WORKER);
+            let expected_eligible = worker_threads > 1
+                && !server_conns.is_empty()
+                && server_conns.iter().all(|&c| c >= min_required);
+
+            proptest::prop_assert_eq!(
+                is_sharded_worker_eligible(&config, worker_threads),
+                expected_eligible
+            );
+
+            // Idle splice pipe budget across workers always sums to the exact default cap.
+            let splice_sum: usize = (0..worker_threads)
+                .map(|w| partition_idle_splice_pipes_for_worker(worker_threads, w))
+                .sum();
+            proptest::prop_assert_eq!(splice_sum, DEFAULT_IDLE_SPLICE_PIPE_BUDGET);
+
+            if expected_eligible {
+                let worker_configs: Vec<Config> = (0..worker_threads)
+                    .map(|w| partition_config_for_worker(&config, worker_threads, w))
+                    .collect();
+
+                for (srv_idx, &total_conns) in server_conns.iter().enumerate() {
+                    let slices: Vec<usize> = worker_configs
+                        .iter()
+                        .map(|wc| wc.servers[srv_idx].max_connections.get())
+                        .collect();
+                    let sum: usize = slices.iter().sum();
+                    let min_slice = *slices.iter().min().unwrap();
+                    let max_slice = *slices.iter().max().unwrap();
+
+                    proptest::prop_assert_eq!(sum, total_conns);
+                    proptest::prop_assert!(
+                        min_slice >= MIN_CONNECTIONS_PER_SHARDED_WORKER,
+                        "worker starved below minimum connections"
+                    );
+                    proptest::prop_assert!(
+                        max_slice - min_slice <= 1,
+                        "connection partition unbalanced: {slices:?}"
+                    );
+                }
+
+                for wc in &worker_configs {
+                    if buffer_pool_count == 0 {
+                        proptest::prop_assert_eq!(wc.memory.buffer_pool_count, 0);
+                    } else {
+                        proptest::prop_assert!(
+                            wc.memory.buffer_pool_count >= MIN_WORKER_BUFFER_POOL_COUNT
+                        );
+                    }
+                    if capture_pool_count == 0 {
+                        proptest::prop_assert_eq!(wc.memory.capture_pool_count, 0);
+                    } else {
+                        proptest::prop_assert!(
+                            wc.memory.capture_pool_count >= MIN_WORKER_CAPTURE_POOL_COUNT
+                        );
+                    }
+                }
+            }
+        }
     }
 }

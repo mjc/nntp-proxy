@@ -158,4 +158,60 @@ mod tests {
         let uuid = uuid::Uuid::parse_str("34925aee-7f65-4670-9adc-d2e95ac97b26").unwrap();
         assert_eq!(short_id(&uuid), "34925aee");
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_formatting_helpers_handle_full_u64_and_uuid_ranges(
+            bytes in proptest::prop_oneof![
+                proptest::prelude::any::<u64>(),
+                proptest::strategy::Just(0u64),
+                proptest::strategy::Just(1023u64),
+                proptest::strategy::Just(1024u64),
+                proptest::strategy::Just(1024u64.pow(2) - 1),
+                proptest::strategy::Just(1024u64.pow(3) - 1),
+                proptest::strategy::Just(1024u64.pow(4) - 1),
+                proptest::strategy::Just(1024u64.pow(5) - 1),
+                proptest::strategy::Just(u64::MAX),
+            ],
+            count in proptest::prop_oneof![
+                proptest::prelude::any::<u64>(),
+                proptest::strategy::Just(0u64),
+                proptest::strategy::Just(999u64),
+                proptest::strategy::Just(999_950u64),
+                proptest::strategy::Just(999_999u64),
+                proptest::strategy::Just(999_950_000u64),
+                proptest::strategy::Just(999_950_000_000u64),
+                proptest::strategy::Just(u64::MAX),
+            ],
+            uuid_raw in proptest::prelude::any::<u128>(),
+        ) {
+            let formatted = format_bytes(bytes);
+            let mut into_buf = String::new();
+            format_bytes_into(&mut into_buf, bytes).expect("String write cannot fail");
+            proptest::prop_assert_eq!(&formatted, &into_buf);
+
+            let (num_part, unit) = formatted
+                .split_once(' ')
+                .expect("format_bytes always includes space-separated unit");
+            let parsed: f64 = num_part.parse().expect("numeric prefix must parse as f64");
+            proptest::prop_assert!(parsed.is_finite() && parsed >= 0.0);
+            proptest::prop_assert!(
+                matches!(unit, "B" | "KiB" | "MiB" | "GiB" | "TiB" | "PiB"),
+                "unexpected byte unit: {unit}"
+            );
+
+            let count_str = format_count(count);
+            proptest::prop_assert!(!count_str.is_empty());
+            proptest::prop_assert!(
+                !matches!(count_str.as_str(), "1000.0K" | "1000.0M" | "1000.0B"),
+                "count {count} failed to promote unit cleanly: {count_str}"
+            );
+
+            let uuid = uuid::Uuid::from_u128(uuid_raw);
+            let short = short_id(&uuid);
+            proptest::prop_assert_eq!(short.len(), 8);
+            proptest::prop_assert!(short.bytes().all(|b| b.is_ascii_hexdigit()));
+            proptest::prop_assert!(uuid.to_string().strip_prefix(short.as_str()).is_some());
+        }
+    }
 }
