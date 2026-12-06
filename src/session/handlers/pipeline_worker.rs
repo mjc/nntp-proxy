@@ -30,8 +30,8 @@ use crate::session::multiline_framing::{
     forward_spliced_passthrough_response,
 };
 use crate::session::multiline_framing::{
-    TlsForwardError, TlsForwardOutcome, TlsForwardRequest, forward_tls_passthrough_response,
-    take_queued_input_or_acquire_empty,
+    StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
+    forward_tls_passthrough_response, take_queued_input_or_acquire_empty,
 };
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
@@ -420,6 +420,7 @@ async fn complete_buffered_in_flight_response(
 async fn wait_readable_or_refill_tcp(
     state: &mut ActiveBurstState<'_>,
     conn: &mut ConnectionGuard,
+    status_deadline: &mut StatusLineDeadline,
 ) -> Result<(), &'static str> {
     loop {
         if conn.has_tls_buffered_plaintext() {
@@ -442,11 +443,15 @@ async fn wait_readable_or_refill_tcp(
                 continue;
             }
 
+            let deadline = status_deadline.resolve();
             let tcp = conn.get().underlying_tcp_stream();
             tokio::select! {
                 biased;
                 ready = tcp.readable() => {
                     return ready.map_err(|_| "backend read readiness failed");
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err("backend timed out waiting for status line");
                 }
                 () = notified => {}
             }
@@ -488,7 +493,8 @@ async fn complete_tls_in_flight_response(
     mut conn: ConnectionGuard,
     mut front: InFlightPipelineRequest,
 ) -> Option<ConnectionGuard> {
-    if let Err(reason) = wait_readable_or_refill_tcp(state, &mut conn).await {
+    let mut status_deadline = StatusLineDeadline::default_backend_read();
+    if let Err(reason) = wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await {
         conn.fail_backend();
         state.in_flight_counter.resolve(1);
         front
@@ -505,6 +511,7 @@ async fn complete_tls_in_flight_response(
         pool: &state.ctx.buffer_pool,
         backend_id,
         sample_timing: false,
+        status_deadline,
     })
     .await;
 
@@ -598,8 +605,10 @@ async fn complete_spliced_in_flight_response(
     front: InFlightPipelineRequest,
     cursor: SplicedBackendCursor,
 ) -> Option<ConnectionGuard> {
+    let mut status_deadline = StatusLineDeadline::default_backend_read();
     if cursor.is_empty()
-        && let Err(reason) = wait_readable_or_refill_tcp(state, &mut conn).await
+        && let Err(reason) =
+            wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await
     {
         cursor.release_or_drop(&state.ctx.buffer_pool);
         conn.fail_backend();

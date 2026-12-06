@@ -957,7 +957,8 @@ impl ClientSession {
         backend_connection: &mut Option<BackendLease>,
     ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
         use crate::session::multiline_framing::{
-            TlsForwardError, TlsForwardOutcome, TlsForwardRequest, forward_tls_passthrough_response,
+            StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
+            forward_tls_passthrough_response,
         };
 
         let backend_id = backend.backend_id();
@@ -997,6 +998,7 @@ impl ClientSession {
             pool: &self.buffer_pool,
             backend_id,
             sample_timing,
+            status_deadline: StatusLineDeadline::default_backend_read(),
         })
         .await
         {
@@ -2322,7 +2324,7 @@ impl ClientSession {
             && !conn.is_borrowed_stateful()
         {
             use crate::session::multiline_framing::{
-                TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
+                StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
                 forward_tls_passthrough_response,
             };
 
@@ -2334,6 +2336,7 @@ impl ClientSession {
                 pool: &self.buffer_pool,
                 backend_id,
                 sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             {

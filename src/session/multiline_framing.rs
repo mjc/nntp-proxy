@@ -356,6 +356,48 @@ pub(crate) fn take_queued_input_or_acquire_empty(
     buffer
 }
 
+/// Shared deadline for receiving a complete backend NNTP status line.
+///
+/// Lazily armed to `now + BACKEND_READ` on the first blocking socket wait when
+/// constructed via [`Self::default_backend_read`], or clamped to an outer
+/// request deadline via [`Self::from_now_within`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StatusLineDeadline {
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl StatusLineDeadline {
+    /// Start unarmed; the first blocking status-line read pins `now + BACKEND_READ`.
+    pub(crate) const fn default_backend_read() -> Self {
+        Self { deadline: None }
+    }
+
+    /// Pin a deadline at `min(now + BACKEND_READ, outer_deadline)`.
+    #[allow(dead_code)] // Used by bounded article lookup deadlines.
+    pub(crate) fn from_now_within(outer_deadline: Option<tokio::time::Instant>) -> Self {
+        let backend_deadline =
+            tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+        let deadline = match outer_deadline {
+            Some(outer) => backend_deadline.min(outer),
+            None => backend_deadline,
+        };
+        Self {
+            deadline: Some(deadline),
+        }
+    }
+
+    /// Return the pinned deadline, arming it to `now + BACKEND_READ` on first use.
+    pub(crate) fn resolve(&mut self) -> tokio::time::Instant {
+        *self.deadline.get_or_insert_with(|| {
+            tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ
+        })
+    }
+
+    pub(crate) const fn as_mut_option(&mut self) -> &mut Option<tokio::time::Instant> {
+        &mut self.deadline
+    }
+}
+
 /// Read mode for status-line deadline reads.
 enum StatusReadMode {
     Initial,
@@ -5660,6 +5702,7 @@ pub(crate) struct TlsForwardRequest<'a, 'pool, W: AsyncWrite + Unpin> {
     pub(crate) pool: &'pool crate::pool::BufferPool,
     pub(crate) backend_id: crate::types::BackendId,
     pub(crate) sample_timing: bool,
+    pub(crate) status_deadline: StatusLineDeadline,
 }
 
 /// Outcome of [`forward_tls_passthrough_response`].
@@ -5888,6 +5931,7 @@ async fn fallback_from_tls_initial<'pool>(
     request: &crate::protocol::RequestContext,
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
+    status_deadline: &mut StatusLineDeadline,
 ) -> Result<TlsForwardOutcome<'pool>, Box<TlsForwardError>> {
     let mut buffer = pool.acquire();
     {
@@ -5902,13 +5946,19 @@ async fn fallback_from_tls_initial<'pool>(
             buffer.copy_from_slice(&data[..copy_len]);
             tls.consume_plaintext(copy_len);
         } else {
-            let n = match buffer.read_from(tls).await {
+            let n = match read_with_status_deadline(
+                tls,
+                &mut buffer,
+                status_deadline.as_mut_option(),
+                StatusReadMode::Initial,
+            )
+            .await
+            {
                 Ok(n) => n,
                 Err(err) => {
                     return Err(Box::new(TlsForwardError::BeforeClientDelivery {
                         conn: Some(conn),
-                        error: anyhow::Error::from(err)
-                            .context("Failed to read TLS initial fallback bytes"),
+                        error: err.context("Failed to read TLS initial fallback bytes"),
                     }));
                 }
             };
@@ -5921,7 +5971,16 @@ async fn fallback_from_tls_initial<'pool>(
         }
     }
 
-    match BackendResponseExchange::read(conn, request, buffer, pool, backend_id).await {
+    match BackendResponseExchange::read_with_deadline(
+        conn,
+        request,
+        buffer,
+        pool,
+        backend_id,
+        status_deadline.as_mut_option(),
+    )
+    .await
+    {
         Ok(exchange) => Ok(TlsForwardOutcome::FallbackExchange(exchange)),
         Err(error) => Err(Box::new(TlsForwardError::BeforeClientDelivery {
             conn: None,
@@ -6092,6 +6151,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
         pool,
         backend_id,
         sample_timing,
+        mut status_deadline,
     } = params;
 
     let ctx = TlsBatchContext {
@@ -6158,7 +6218,14 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                 return Ok(TlsForwardOutcome::ArticleNotFound { conn, status_code });
             }
             TlsRecordAction::NeedFallback => {
-                return fallback_from_tls_initial(conn, request, pool, backend_id).await;
+                return fallback_from_tls_initial(
+                    conn,
+                    request,
+                    pool,
+                    backend_id,
+                    &mut status_deadline,
+                )
+                .await;
             }
             TlsRecordAction::ClientWriteError {
                 error: io_err,
@@ -6204,7 +6271,23 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                 .stream_mut()
                 .as_tls_stream_mut()
                 .expect("verified uncompressed TLS stream");
-            tls.next_wire_batch(pool).await
+            if progress.status_code.is_none() {
+                let deadline = status_deadline.resolve();
+                match tokio::time::timeout_at(deadline, tls.next_wire_batch(pool)).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(Box::new(TlsForwardError::BeforeClientDelivery {
+                            conn: Some(conn),
+                            error: anyhow::anyhow!(
+                                "Backend timed out reading TLS status line after {:?}",
+                                crate::constants::timeout::BACKEND_READ
+                            ),
+                        }));
+                    }
+                }
+            } else {
+                tls.next_wire_batch(pool).await
+            }
         };
         let Some(mut batch) = (match maybe_batch {
             Ok(batch) => batch,
@@ -6407,7 +6490,23 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                         .stream_mut()
                         .as_tls_stream_mut()
                         .expect("verified uncompressed TLS stream");
-                    tls.flush_tx().await
+                    if progress.status_code.is_none() {
+                        let deadline = status_deadline.resolve();
+                        match tokio::time::timeout_at(deadline, tls.flush_tx()).await {
+                            Ok(res) => res,
+                            Err(_) => {
+                                return Err(Box::new(TlsForwardError::BeforeClientDelivery {
+                                    conn: Some(conn),
+                                    error: anyhow::anyhow!(
+                                        "Backend timed out flushing TLS control record before status line after {:?}",
+                                        crate::constants::timeout::BACKEND_READ
+                                    ),
+                                }));
+                            }
+                        }
+                    } else {
+                        tls.flush_tx().await
+                    }
                 };
                 if let Err(err) = flush_res {
                     return Err(finish_tls_transfer_error(
@@ -6442,7 +6541,14 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     batch,
                     crate::stream::WireBatchRemainder::MayContainCompleteRecord,
                 );
-                return fallback_from_tls_initial(conn, request, pool, backend_id).await;
+                return fallback_from_tls_initial(
+                    conn,
+                    request,
+                    pool,
+                    backend_id,
+                    &mut status_deadline,
+                )
+                .await;
             }
             if let Some((io_err, was_complete)) = client_write_err {
                 {
@@ -12613,6 +12719,7 @@ mod tests {
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
                 sample_timing: true,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             .expect("TLS passthrough should succeed");
@@ -12666,6 +12773,7 @@ mod tests {
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
                 sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             .expect("first packed TLS response")
@@ -12695,6 +12803,7 @@ mod tests {
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
                 sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             .expect("second packed TLS response")
@@ -12729,6 +12838,7 @@ mod tests {
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
                 sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             .expect("430 should fall back cleanly");
@@ -12781,6 +12891,7 @@ mod tests {
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
                     sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
                 }),
             )
             .await
@@ -12803,6 +12914,7 @@ mod tests {
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
                     sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
                 }),
             )
             .await
@@ -12827,6 +12939,7 @@ mod tests {
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
                     sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
                 }),
             )
             .await
@@ -12867,6 +12980,7 @@ mod tests {
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
                 sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             .expect("split status line should fall back cleanly");
@@ -12918,6 +13032,7 @@ mod tests {
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
                 sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             .err()
@@ -12977,6 +13092,7 @@ mod tests {
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
                     sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
                 });
                 tokio::pin!(forward_fut);
 
@@ -13055,6 +13171,7 @@ mod tests {
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
                 sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             .unwrap();
@@ -13076,6 +13193,7 @@ mod tests {
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
                 sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
             })
             .await
             .unwrap();
@@ -13086,6 +13204,153 @@ mod tests {
             assert!(!conn.has_tls_buffered_plaintext());
             conn.complete_success();
             let _server = send_task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn forward_tls_passthrough_times_out_silent_peer_before_client_delivery() {
+            let (conn, _server) = tls_connection_pair().await;
+            tokio::time::pause();
+
+            let request = RequestContext::parse(b"ARTICLE <silent-tls@example>\r\n").unwrap();
+            let pool = BufferPool::new(BufferSize::try_new(4096).unwrap(), 2);
+            let mut client_out = Vec::new();
+
+            let started = tokio::time::Instant::now();
+            let err = forward_tls_passthrough_response(TlsForwardRequest {
+                conn,
+                writer: &mut client_out,
+                request: &request,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
+            })
+            .await
+            .err()
+            .expect("silent TLS peer must time out waiting for status line");
+            let elapsed = started.elapsed();
+
+            assert!(
+                client_out.is_empty(),
+                "timed-out TLS status read must leave client unwritten"
+            );
+            assert!(
+                elapsed >= crate::constants::timeout::BACKEND_READ
+                    && elapsed
+                        < crate::constants::timeout::BACKEND_READ
+                            + std::time::Duration::from_secs(1),
+                "silent TLS peer should time out at BACKEND_READ, elapsed={elapsed:?}"
+            );
+            let TlsForwardError::BeforeClientDelivery { conn, .. } = *err else {
+                panic!("expected BeforeClientDelivery on silent TLS timeout");
+            };
+            let conn = conn.expect("silent TLS timeout should return guard for retirement");
+            conn.fail_backend();
+        }
+
+        #[tokio::test]
+        async fn forward_tls_passthrough_partial_status_preserves_deadline_across_fallback() {
+            let (conn, mut server) = tls_connection_pair().await;
+            let partial_delay = std::time::Duration::from_secs(10);
+            // Send the partial status bytes before pausing so loopback delivery
+            // does not race with virtual-time auto-advance, and pre-arm the
+            // status deadline as if 10s of status wait already elapsed.
+            server.write_all(b"220 0 ").await.unwrap();
+            server.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::pause();
+
+            let request = RequestContext::parse(b"ARTICLE <partial-tls@example>\r\n").unwrap();
+            let pool = BufferPool::new(BufferSize::try_new(4096).unwrap(), 2);
+            let mut client_out = Vec::new();
+            let remaining = crate::constants::timeout::BACKEND_READ.saturating_sub(partial_delay);
+            let status_deadline =
+                StatusLineDeadline::from_now_within(Some(tokio::time::Instant::now() + remaining));
+
+            let started = tokio::time::Instant::now();
+            let err = forward_tls_passthrough_response(TlsForwardRequest {
+                conn,
+                writer: &mut client_out,
+                request: &request,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                sample_timing: false,
+                status_deadline,
+            })
+            .await
+            .err()
+            .expect("stalled partial TLS status line must time out across fallback");
+            let elapsed = started.elapsed();
+
+            assert!(
+                client_out.is_empty(),
+                "partial TLS status timeout must leave client unwritten"
+            );
+            assert!(
+                elapsed >= remaining && elapsed < remaining + std::time::Duration::from_secs(1),
+                "fallback must preserve original status deadline ({remaining:?}) instead of resetting to BACKEND_READ, elapsed={elapsed:?}"
+            );
+            let TlsForwardError::BeforeClientDelivery { error, .. } = *err else {
+                panic!("expected BeforeClientDelivery on partial TLS timeout");
+            };
+            assert!(
+                error.to_string().contains("6 bytes"),
+                "expected fallback status timeout after 6 buffered bytes, got: {error}"
+            );
+            drop(server);
+        }
+
+        #[tokio::test]
+        async fn forward_tls_passthrough_ends_status_deadline_before_slow_body() {
+            let (conn, mut server) = tls_connection_pair().await;
+            // Deliver complete status + first body line, pause clock, advance past
+            // BACKEND_READ, then deliver the remaining body terminator.
+            server
+                .write_all(b"220 0 <slowbody-tls@example>\r\nfirst line\r\n")
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::pause();
+
+            let body_delay =
+                crate::constants::timeout::BACKEND_READ + std::time::Duration::from_secs(5);
+            let server_task = tokio::spawn(async move {
+                tokio::time::sleep(body_delay).await;
+                server.write_all(b"late body line\r\n.\r\n").await.unwrap();
+                server.flush().await.unwrap();
+                server
+            });
+
+            let request = RequestContext::parse(b"ARTICLE <slowbody-tls@example>\r\n").unwrap();
+            let pool = BufferPool::new(BufferSize::try_new(4096).unwrap(), 2);
+            let mut client_out = Vec::new();
+
+            let outcome = forward_tls_passthrough_response(TlsForwardRequest {
+                conn,
+                writer: &mut client_out,
+                request: &request,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
+            })
+            .await
+            .expect("slow body after valid TLS status line must not hit status timeout");
+
+            let TlsForwardOutcome::Forwarded {
+                conn, status_code, ..
+            } = outcome
+            else {
+                panic!("expected Forwarded outcome");
+            };
+            assert_eq!(status_code, StatusCode::new(220));
+            assert_eq!(
+                client_out,
+                b"220 0 <slowbody-tls@example>\r\nfirst line\r\nlate body line\r\n.\r\n"
+            );
+            conn.complete_success();
+            let _server = server_task.await.unwrap();
         }
 
         #[tokio::test]
