@@ -7239,6 +7239,216 @@ mod tests {
                     s1.abort();
                 });
             }
+
+            #[test]
+            fn prop_non_primary_tier_stat_prefetch_skips_tier0_and_known_missing_slots(
+                b1_stat_enabled in proptest::prelude::any::<bool>(),
+                b2_stat_enabled in proptest::prelude::any::<bool>(),
+                b1_known_missing in proptest::prelude::any::<bool>(),
+                b2_known_missing in proptest::prelude::any::<bool>(),
+                b1_outcome in 0u8..3u8,
+                b2_outcome in 0u8..3u8,
+            ) {
+                // Outcomes: 0 = 223 Present, 1 = 430 Missing, 2 = 502 Fatal.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+
+                rt.block_on(async move {
+                    let reply_223: &'static [u8] = b"223 0 <pf@example.com> status\r\n";
+                    let reply_430: &'static [u8] = b"430 No such article\r\n";
+                    let reply_502: &'static [u8] = b"502 Unavailable\r\n";
+
+                    let spawn_pf_server = |outcome: u8| async move {
+                        let stat_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        let stat_srv = Arc::clone(&stat_count);
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let port = listener.local_addr().unwrap().port();
+                        let handle = tokio::spawn(async move {
+                            while let Ok((stream, _)) = listener.accept().await {
+                                let stat_srv = Arc::clone(&stat_srv);
+                                tokio::spawn(async move {
+                                    let (r, mut w) = stream.into_split();
+                                    let mut reader = tokio::io::BufReader::new(r);
+                                    if tokio::io::AsyncWriteExt::write_all(&mut w, b"200 Ready\r\n")
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    let mut line = String::new();
+                                    while tokio::io::AsyncBufReadExt::read_line(
+                                        &mut reader,
+                                        &mut line,
+                                    )
+                                    .await
+                                    .unwrap_or(0)
+                                        > 0
+                                    {
+                                        let parsed = RequestContext::parse(line.as_bytes());
+                                        let reply: &[u8] =
+                                            match parsed.as_ref().map(RequestContext::kind) {
+                                                Some(crate::protocol::RequestKind::Quit) => {
+                                                    let _ = tokio::io::AsyncWriteExt::write_all(
+                                                        &mut w,
+                                                        b"205 Bye\r\n",
+                                                    )
+                                                    .await;
+                                                    break;
+                                                }
+                                                Some(crate::protocol::RequestKind::Stat) => {
+                                                    stat_srv.fetch_add(
+                                                        1,
+                                                        std::sync::atomic::Ordering::SeqCst,
+                                                    );
+                                                    match outcome {
+                                                        0 => reply_223,
+                                                        1 => reply_430,
+                                                        _ => reply_502,
+                                                    }
+                                                }
+                                                _ => b"200 OK\r\n",
+                                            };
+                                        if tokio::io::AsyncWriteExt::write_all(&mut w, reply)
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        line.clear();
+                                    }
+                                });
+                            }
+                        });
+                        (port, stat_count, handle)
+                    };
+
+                    let (p0, c0, s0) = spawn_pf_server(0).await;
+                    let (p1, c1, s1) = spawn_pf_server(b1_outcome).await;
+                    let (p2, c2, s2) = spawn_pf_server(b2_outcome).await;
+
+                    let mut router = BackendSelector::new();
+                    for (idx, (port, tier, stat_enabled)) in [
+                        (p0, 0, true),
+                        (p1, 1, b1_stat_enabled),
+                        (p2, 1, b2_stat_enabled),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let prov =
+                            crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                                .max_connections(2)
+                                .stat_missing(stat_enabled)
+                                .build()
+                                .unwrap();
+                        router.add_backend_with_slot(
+                            crate::types::ServerName::try_new(format!("pf-b{idx}")).unwrap(),
+                            prov,
+                            tier,
+                            crate::cache::AvailabilitySlot::new(idx).unwrap(),
+                        );
+                    }
+                    let router = Arc::new(router);
+                    let cache = Arc::new(UnifiedCache::memory(
+                        1_000_000,
+                        std::time::Duration::from_secs(60),
+                    ));
+                    let metrics = MetricsCollector::new(3);
+                    let session = crate::session::ClientSession::builder(
+                        crate::types::ClientAddress::from(
+                            "127.0.0.1:19826".parse::<std::net::SocketAddr>().unwrap(),
+                        ),
+                        BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4),
+                        Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+                        metrics.clone(),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
+
+                    let mut availability = ArticleAvailability::new();
+                    if b1_known_missing {
+                        availability
+                            .record_missing_slot(crate::cache::AvailabilitySlot::new(1).unwrap());
+                    }
+                    if b2_known_missing {
+                        availability
+                            .record_missing_slot(crate::cache::AvailabilitySlot::new(2).unwrap());
+                    }
+
+                    let req = RequestContext::parse(b"BODY <pf@example.com>\r\n").unwrap();
+                    session.spawn_non_primary_tier_stat_prefetch(
+                        &router,
+                        &req,
+                        &availability,
+                        SuppressedBackends::empty(),
+                    );
+
+                    let b1_expected = u64::from(b1_stat_enabled && !b1_known_missing);
+                    let b2_expected = u64::from(b2_stat_enabled && !b2_known_missing);
+                    let expected_total = b1_expected + b2_expected;
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        let snap = metrics.snapshot(None);
+                        let done = snap.backend_stats[1].total_commands.get()
+                            + snap.backend_stats[2].total_commands.get();
+                        if done >= expected_total || tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    // Allow any cached availability writes from spawned prefetch tasks to land.
+                    tokio::task::yield_now().await;
+                    cache.sync().await;
+
+                    assert_eq!(
+                        c0.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "tier-0 backend must never receive non-primary STAT prefetch"
+                    );
+                    assert_eq!(
+                        c1.load(std::sync::atomic::Ordering::SeqCst) as u64,
+                        b1_expected
+                    );
+                    assert_eq!(
+                        c2.load(std::sync::atomic::Ordering::SeqCst) as u64,
+                        b2_expected
+                    );
+
+                    let snap = metrics.snapshot(None);
+                    assert_eq!(snap.backend_stats[0].total_commands.get(), 0);
+                    assert_eq!(snap.backend_stats[1].total_commands.get(), b1_expected);
+                    assert_eq!(snap.backend_stats[2].total_commands.get(), b2_expected);
+
+                    let msg_id = MessageId::new("<pf@example.com>".to_string()).unwrap();
+                    let cached_avail = cache.get(&msg_id).await.map_or_else(
+                        ArticleAvailability::new,
+                        |entry| entry.availability(),
+                    );
+                    assert!(
+                        cached_avail.should_try_slot(crate::cache::AvailabilitySlot::new(0).unwrap())
+                    );
+                    if b1_expected == 1 {
+                        assert_eq!(
+                            !cached_avail
+                                .should_try_slot(crate::cache::AvailabilitySlot::new(1).unwrap()),
+                            b1_outcome == 1
+                        );
+                    }
+                    if b2_expected == 1 {
+                        assert_eq!(
+                            !cached_avail
+                                .should_try_slot(crate::cache::AvailabilitySlot::new(2).unwrap()),
+                            b2_outcome == 1
+                        );
+                    }
+
+                    s0.abort();
+                    s1.abort();
+                    s2.abort();
+                });
+            }
         }
     }
 }

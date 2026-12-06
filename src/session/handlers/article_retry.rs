@@ -2854,7 +2854,7 @@ mod tests {
                                     | crate::protocol::RequestKind::Stat,
                                 ) => {
                                     commands_clone.fetch_add(1, Ordering::SeqCst);
-                                    if w.write_all(reply).await.is_err() {
+                                    if reply.is_empty() || w.write_all(reply).await.is_err() {
                                         break;
                                     }
                                 }
@@ -3575,7 +3575,7 @@ mod tests {
                                     if is_fatal {
                                         fatal_replies_clone.fetch_add(1, Ordering::SeqCst);
                                     }
-                                    if w.write_all(reply).await.is_err() {
+                                    if reply.is_empty() || w.write_all(reply).await.is_err() {
                                         break;
                                     }
                                 }
@@ -4755,6 +4755,169 @@ mod tests {
                         total_backend_recv, expected_backend_recv,
                         "backend bytes_received must equal exact wire bytes including withheld 430/refusals"
                     );
+                });
+            }
+
+            #[test]
+            fn prop_multi_tier_lookup_returns_430_only_when_all_backends_confirm_missing_else_503(
+                b0_outcome in 0u8..5u8,
+                b1_outcome in 0u8..5u8,
+                b2_outcome in 0u8..5u8,
+            ) {
+                // Outcomes: 0 = 222 Hit, 1 = 430 Missing, 2 = 451 Refusal, 3 = 502 Fatal, 4 = Pre-reply EOF.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+
+                rt.block_on(async move {
+                    let reply_222: &'static [u8] = b"222 0 <tier@example.com>\r\npayload\r\n.\r\n";
+                    let reply_430: &'static [u8] = b"430 No such article\r\n";
+                    let reply_451: &'static [u8] = b"451 Temporary refusal\r\n";
+                    let reply_502: &'static [u8] = b"502 Service unavailable\r\n";
+
+                    let spawn_outcome_server = |outcome: u8| async move {
+                        let hits = Arc::new(AtomicUsize::new(0));
+                        let hits_srv = Arc::clone(&hits);
+                        let (port, _, _, _) = spawn_pipeline_script_server(move |_kind, _msg| {
+                            hits_srv.fetch_add(1, Ordering::SeqCst);
+                            match outcome {
+                                0 => (reply_222, false),
+                                1 => (reply_430, false),
+                                2 => (reply_451, false),
+                                3 => (reply_502, true),
+                                _ => (b"", true),
+                            }
+                        })
+                        .await;
+                        (port, hits)
+                    };
+
+                    let (p0, _h0) = spawn_outcome_server(b0_outcome).await;
+                    let (p1, _h1) = spawn_outcome_server(b1_outcome).await;
+                    let (p2, h2) = spawn_outcome_server(b2_outcome).await;
+
+                    let mut router = BackendSelector::with_strategy(
+                        BackendSelectionStrategy::WeightedRoundRobin,
+                    );
+                    for (idx, (port, tier)) in [(p0, 0), (p1, 0), (p2, 1)].into_iter().enumerate() {
+                        let prov = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                            .max_connections(4)
+                            .build()
+                            .unwrap();
+                        router.add_backend_with_slot(
+                            ServerName::try_new(format!("mt-b{idx}")).unwrap(),
+                            prov,
+                            tier,
+                            AvailabilitySlot::new(idx).unwrap(),
+                        );
+                    }
+                    let router = Arc::new(router);
+                    let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                    let metrics = MetricsCollector::new(3);
+                    let session = ClientSession::builder(
+                        ClientAddress::from("127.0.0.1:19825".parse::<SocketAddr>().unwrap()),
+                        BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                        Arc::new(AuthHandler::new(None, None).unwrap()),
+                        metrics,
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .build();
+
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let client_stream = TcpStream::connect(listener.local_addr().unwrap())
+                        .await
+                        .unwrap();
+                    let (proxy_side, _) = listener.accept().await.unwrap();
+                    let (_pr, pw) = proxy_side.into_split();
+                    let (mut client_read, _cw) = client_stream.into_split();
+                    let mut client_writer = crate::session::ClientWriter::new(pw);
+                    let cmd = b"BODY <tier@example.com>\r\n";
+                    let mut request = RequestContext::parse(cmd).unwrap();
+                    let mut backend_connection = None;
+                    let mut c2b = ClientToBackendBytes::zero();
+                    let mut b2c = BackendToClientBytes::zero();
+                    let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                    session
+                        .route_and_execute_request(
+                            Arc::clone(&router),
+                            &mut request,
+                            RequestExecutionIo {
+                                client_writer: &mut client_writer,
+                                backend_connection: &mut backend_connection,
+                                client_to_backend_bytes: &mut c2b,
+                                backend_to_client_bytes: &mut b2c,
+                                transfer_mode: &mut transfer_mode,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    if let Some(lease) = backend_connection.take() {
+                        lease.complete_success();
+                    }
+                    drop(client_writer);
+
+                    let reply = crate::session::multiline_framing::TestResponseReader::new()
+                        .read_response(&mut client_read, request.kind())
+                        .await
+                        .unwrap();
+                    let code = StatusCode::parse(reply.as_bytes()).unwrap().as_u16();
+                    cache.sync().await;
+
+                    let tier0_has_hit = b0_outcome == 0 || b1_outcome == 0;
+                    let tier0_all_430 = b0_outcome == 1 && b1_outcome == 1;
+
+                    if tier0_has_hit {
+                        assert_eq!(code, 222);
+                        assert_eq!(
+                            h2.load(Ordering::SeqCst),
+                            0,
+                            "tier-1 must not be contacted when tier-0 succeeds"
+                        );
+                    } else if tier0_all_430 {
+                        assert!(
+                            h2.load(Ordering::SeqCst) >= 1,
+                            "tier-1 must be contacted after every tier-0 backend returns 430"
+                        );
+                        match b2_outcome {
+                            0 => assert_eq!(code, 222),
+                            1 => assert_eq!(code, 430),
+                            _ => assert_eq!(
+                                code,
+                                crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                                "inconclusive tier-1 failure must return 503, never false 430"
+                            ),
+                        }
+                    } else {
+                        assert_eq!(
+                            h2.load(Ordering::SeqCst),
+                            0,
+                            "tier-1 must not be escalated to while any tier-0 backend is inconclusive"
+                        );
+                        assert_eq!(
+                            code,
+                            crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                            "inconclusive tier-0 failure must return 503, never false 430"
+                        );
+                    }
+
+                    // Inconclusive backends (451/502/EOF) must NEVER be recorded missing in cache.
+                    let msg_id = MessageId::new("<tier@example.com>".to_string()).unwrap();
+                    if let Some(entry) = cache.get(&msg_id).await {
+                        let avail = entry.availability();
+                        for (slot_idx, outcome) in [b0_outcome, b1_outcome, b2_outcome]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if outcome >= 2 {
+                                assert!(
+                                    avail.should_try_slot(AvailabilitySlot::new(slot_idx).unwrap()),
+                                    "non-430 outcome {outcome} on slot {slot_idx} must never record missing"
+                                );
+                            }
+                        }
+                    }
                 });
             }
         }

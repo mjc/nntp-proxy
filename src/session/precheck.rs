@@ -2242,5 +2242,136 @@ mod tests {
                 server_task.abort();
             });
         }
+
+        #[test]
+        fn prop_adaptive_precheck_only_caches_authoritative_430_misses_across_backends(
+            b0_outcome in 0u8..4u8,
+            b1_outcome in 0u8..4u8,
+        ) {
+            // Outcomes: 0 = STAT 223, 1 = 430 Missing, 2 = 480 Fatal, 3 = 502 Fatal.
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::TcpListener;
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let spawn_pc = |outcome: u8| async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let handle = tokio::spawn(async move {
+                        while let Ok((stream, _)) = listener.accept().await {
+                            tokio::spawn(async move {
+                                let (r, mut w) = stream.into_split();
+                                let mut reader = BufReader::new(r);
+                                if w.write_all(b"200 Ready\r\n").await.is_err() {
+                                    return;
+                                }
+                                let mut line = String::new();
+                                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                                    let parsed = RequestContext::parse(line.as_bytes());
+                                    let reply: &[u8] = match parsed.as_ref().map(RequestContext::kind) {
+                                        Some(crate::protocol::RequestKind::Quit) => {
+                                            let _ = w.write_all(b"205 Bye\r\n").await;
+                                            break;
+                                        }
+                                        Some(crate::protocol::RequestKind::Stat) => match outcome {
+                                            0 => b"223 0 <pc-race@example.com> status\r\n",
+                                            1 => b"430 No such article\r\n",
+                                            2 => b"480 Auth required\r\n",
+                                            _ => b"502 Unavailable\r\n",
+                                        },
+                                        _ => b"200 OK\r\n",
+                                    };
+                                    if w.write_all(reply).await.is_err() {
+                                        break;
+                                    }
+                                    line.clear();
+                                }
+                            });
+                        }
+                    });
+                    (port, handle)
+                };
+
+                let (p0, s0) = spawn_pc(b0_outcome).await;
+                let (p1, s1) = spawn_pc(b1_outcome).await;
+
+                let mut router = BackendSelector::new();
+                let mut ids = Vec::new();
+                for (idx, port) in [p0, p1].into_iter().enumerate() {
+                    let prov = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                        .max_connections(2)
+                        .build()
+                        .unwrap();
+                    ids.push(router.add_backend_with_slot(
+                        crate::types::ServerName::try_new(format!("pc-race-{idx}")).unwrap(),
+                        prov,
+                        0,
+                        crate::cache::AvailabilitySlot::new(idx).unwrap(),
+                    ));
+                }
+
+                let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+                let deps = OwnedDeps {
+                    router: Arc::new(router),
+                    cache: Arc::clone(&cache),
+                    buffer_pool: BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                    metrics: MetricsCollector::new(2),
+                };
+
+                let req = RequestContext::parse(b"STAT <pc-race@example.com>\r\n").unwrap();
+                for (idx, (&backend_id, outcome)) in
+                    ids.iter().zip([b0_outcome, b1_outcome]).enumerate()
+                {
+                    let slot = crate::cache::AvailabilitySlot::new(idx).unwrap();
+                    let empty_avail = crate::cache::ArticleAvailability::new();
+                    let res = query_backend(
+                        &deps,
+                        crate::router::ArticleBackend::from_availability_slot(
+                            backend_id,
+                            slot,
+                            &empty_avail,
+                        )
+                        .unwrap(),
+                        &req,
+                    )
+                    .await;
+                    match outcome {
+                        0 => assert!(matches!(res, QueryResult::Found(_, _))),
+                        1 => {
+                            assert!(matches!(res, QueryResult::Missing(_)));
+                            let msg_id = crate::types::MessageId::new(
+                                "<pc-race@example.com>".to_string(),
+                            )
+                            .unwrap();
+                            cache.record_availability_missing(msg_id, slot).await;
+                        }
+                        _ => assert!(matches!(res, QueryResult::Error)),
+                    }
+                }
+                cache.sync().await;
+
+                let msg_id =
+                    crate::types::MessageId::new("<pc-race@example.com>".to_string()).unwrap();
+                let avail = cache.get(&msg_id).await.map_or_else(
+                    crate::cache::ArticleAvailability::new,
+                    |entry| entry.availability(),
+                );
+                for (idx, outcome) in [b0_outcome, b1_outcome].into_iter().enumerate() {
+                    let slot = crate::cache::AvailabilitySlot::new(idx).unwrap();
+                    assert_eq!(
+                        !avail.should_try_slot(slot),
+                        outcome == 1,
+                        "only authoritative 430 (outcome=1) may mark slot {idx} missing"
+                    );
+                }
+
+                s0.abort();
+                s1.abort();
+            });
+        }
     }
 }
