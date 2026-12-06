@@ -379,9 +379,11 @@ async fn complete_buffered_in_flight_response(
     mut conn: ConnectionGuard,
     front: InFlightPipelineRequest,
 ) -> Option<ConnectionGuard> {
-    let buffer = match read_first_bytes_or_refill(state, &mut conn).await {
+    let mut status_deadline = StatusLineDeadline::default_backend_read();
+    let buffer = match read_first_bytes_or_refill(state, &mut conn, &mut status_deadline).await {
         FirstReadOutcome::Ready(buffer) => buffer,
         FirstReadOutcome::Failed(reason) => {
+            conn.fail_backend();
             state.in_flight_counter.resolve(1);
             front
                 .queued
@@ -390,12 +392,13 @@ async fn complete_buffered_in_flight_response(
         }
     };
 
-    let exchange = match BackendResponseExchange::read(
+    let exchange = match BackendResponseExchange::read_with_status_deadline(
         conn,
         &front.queued.request,
         buffer,
         &state.ctx.buffer_pool,
         state.ctx.backend_id,
+        &mut status_deadline,
     )
     .await
     {
@@ -628,6 +631,7 @@ async fn complete_spliced_in_flight_response(
         backend_id,
         cursor,
         sample_timing: false,
+        status_deadline,
     })
     .await;
 
@@ -800,6 +804,7 @@ async fn write_coalesced_requests(
 async fn read_first_bytes_or_refill(
     state: &mut ActiveBurstState<'_>,
     conn: &mut ConnectionGuard,
+    status_deadline: &mut StatusLineDeadline,
 ) -> FirstReadOutcome {
     let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), &state.ctx.buffer_pool);
 
@@ -821,6 +826,7 @@ async fn read_first_bytes_or_refill(
                 continue;
             }
 
+            let deadline = status_deadline.resolve();
             tokio::select! {
                 biased;
                 read_result = buffer.read_from(conn.stream_mut()) => {
@@ -830,17 +836,24 @@ async fn read_first_bytes_or_refill(
                         Err(_) => return FirstReadOutcome::Failed("backend read error"),
                     }
                 }
+                () = tokio::time::sleep_until(deadline) => {
+                    return FirstReadOutcome::Failed("backend timed out waiting for status line");
+                }
                 () = notified => {
                     // Loop back to try popping a queued request if all workers are busy.
                 }
             }
         } else {
-            match buffer.read_from(conn.stream_mut()).await {
-                Ok(0) => {
+            let deadline = status_deadline.resolve();
+            match tokio::time::timeout_at(deadline, buffer.read_from(conn.stream_mut())).await {
+                Ok(Ok(0)) => {
                     return FirstReadOutcome::Failed("backend closed connection unexpectedly");
                 }
-                Ok(_) => return FirstReadOutcome::Ready(buffer),
-                Err(_) => return FirstReadOutcome::Failed("backend read error"),
+                Ok(Ok(_)) => return FirstReadOutcome::Ready(buffer),
+                Ok(Err(_)) => return FirstReadOutcome::Failed("backend read error"),
+                Err(_) => {
+                    return FirstReadOutcome::Failed("backend timed out waiting for status line");
+                }
             }
         }
     }

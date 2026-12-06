@@ -1127,7 +1127,7 @@ impl ClientSession {
     ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
         use crate::session::multiline_framing::{
             SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome,
-            SplicedForwardRequest, forward_spliced_passthrough_response,
+            SplicedForwardRequest, StatusLineDeadline, forward_spliced_passthrough_response,
         };
 
         let backend_id = backend.backend_id();
@@ -1172,6 +1172,7 @@ impl ClientSession {
             backend_id,
             cursor,
             sample_timing,
+            status_deadline: StatusLineDeadline::default_backend_read(),
         })
         .await
         {
@@ -2247,7 +2248,7 @@ impl ClientSession {
         AlreadySentResponseError,
     > {
         use crate::session::multiline_framing::{
-            SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
+            SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest, StatusLineDeadline,
             forward_spliced_passthrough_response,
         };
 
@@ -2263,6 +2264,7 @@ impl ClientSession {
             backend_id,
             cursor,
             sample_timing: false,
+            status_deadline: StatusLineDeadline::default_backend_read(),
         })
         .await
         {
