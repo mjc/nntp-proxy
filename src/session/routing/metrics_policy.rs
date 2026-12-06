@@ -182,4 +182,61 @@ mod tests {
             MetricsAction::None
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_metrics_action_for_kind_partitions_all_kinds_and_status_codes(
+            kind_idx in 0usize..23usize,
+            code in 100u16..=599u16,
+        ) {
+            const ALL_KINDS: [(RequestKind, &str); 23] = [
+                (RequestKind::Article, "ARTICLE <a@b>"),
+                (RequestKind::Body, "BODY <a@b>"),
+                (RequestKind::Head, "HEAD <a@b>"),
+                (RequestKind::Stat, "STAT <a@b>"),
+                (RequestKind::Group, "GROUP alt.test"),
+                (RequestKind::ListGroup, "LISTGROUP alt.test"),
+                (RequestKind::Last, "LAST"),
+                (RequestKind::Next, "NEXT"),
+                (RequestKind::Over, "OVER 1-10"),
+                (RequestKind::Xover, "XOVER 1-10"),
+                (RequestKind::Hdr, "HDR Subject 1-10"),
+                (RequestKind::Xhdr, "XHDR Subject 1-10"),
+                (RequestKind::List, "LIST"),
+                (RequestKind::Date, "DATE"),
+                (RequestKind::Help, "HELP"),
+                (RequestKind::Mode, "MODE READER"),
+                (RequestKind::Capabilities, "CAPABILITIES"),
+                (RequestKind::Quit, "QUIT"),
+                (RequestKind::AuthInfo, "AUTHINFO USER alice"),
+                (RequestKind::NewGroups, "NEWGROUPS 260101 000000 GMT"),
+                (RequestKind::NewNews, "NEWNEWS * 260101 000000 GMT"),
+                (RequestKind::Post, "POST"),
+                (RequestKind::Unknown, "XCUSTOM arg"),
+            ];
+
+            let (kind, sample_cmd) = ALL_KINDS[kind_idx];
+            let status = StatusCode::new(code);
+            let by_kind = determine_metrics_action_for_kind(kind, status);
+            let req = RequestContext::parse(sample_cmd.as_bytes()).unwrap();
+            let by_req = determine_metrics_action_for_request(&req, status);
+            proptest::prop_assert_eq!(by_kind, by_req);
+
+            let expected = if (400..500).contains(&code) && code != 423 && code != 430 {
+                MetricsAction::Error4xx
+            } else if code >= 500 {
+                MetricsAction::Error5xx
+            } else if matches!(
+                (kind, code),
+                (RequestKind::Article, 220)
+                    | (RequestKind::Head, 221)
+                    | (RequestKind::Body, 222)
+            ) {
+                MetricsAction::Article
+            } else {
+                MetricsAction::None
+            };
+            proptest::prop_assert_eq!(by_kind, expected);
+        }
+    }
 }
