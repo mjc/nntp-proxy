@@ -3376,4 +3376,130 @@ mod tests {
             });
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn prop_setup_refusal_classification_and_credential_redaction(
+            scenario in 0u8..6u8,
+            user in "su-[a-zA-Z0-9]{6,14}",
+            pass in "sp-[a-zA-Z0-9]{6,14}",
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+
+            rt.block_on(async move {
+                let u_srv = user.clone();
+                let p_srv = pass.clone();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = tokio::spawn(async move {
+                    if let Ok((mut stream, _)) = listener.accept().await {
+                        let greeting = match scenario {
+                            0 => format!("502 Service full for {u_srv} {p_srv}\r\n"),
+                            1 => format!("400 Temporarily down {u_srv} {p_srv}\r\n"),
+                            _ => format!("200 Ready {u_srv} {p_srv}\r\n"),
+                        };
+                        if stream.write_all(greeting.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if scenario <= 1 {
+                            return;
+                        }
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = tokio::io::BufReader::new(r);
+                        let mut line = String::new();
+                        while tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                            .await
+                            .unwrap_or(0)
+                            > 0
+                        {
+                            let upper = line.trim().to_ascii_uppercase();
+                            let reply = if upper.strip_prefix("AUTHINFO USER").is_some() {
+                                format!("381 Password for {u_srv}\r\n")
+                            } else if upper.strip_prefix("AUTHINFO PASS").is_some() {
+                                match scenario {
+                                    2 => format!("481 Bad credentials {u_srv} {p_srv}\r\n"),
+                                    3 => format!("482 Too many connections {u_srv} {p_srv}\r\n"),
+                                    _ => format!("281 Accepted {u_srv} {p_srv}\r\n"),
+                                }
+                            } else if upper == "MODE READER" {
+                                match scenario {
+                                    4 => format!("502 Reader disabled {u_srv} {p_srv}\r\n"),
+                                    _ => format!("200 Reader ready {u_srv} {p_srv}\r\n"),
+                                }
+                            } else if upper == "COMPRESS DEFLATE" {
+                                format!("500 No compress {u_srv} {p_srv}\r\n")
+                            } else {
+                                "200 OK\r\n".to_string()
+                            };
+                            if w.write_all(reply.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            line.clear();
+                        }
+                    }
+                });
+
+                let manager = TcpManager::new(
+                    "127.0.0.1".to_string(),
+                    port,
+                    "setup-prop".to_string(),
+                    TcpManagerOptions {
+                        username: Some(user.clone()),
+                        password: Some(pass.clone()),
+                        ..TcpManagerOptions::default()
+                    },
+                )
+                .unwrap();
+
+                let res = deadpool::managed::Manager::create(&manager).await;
+                match scenario {
+                    0 | 1 => {
+                        let err = res.expect_err("non-200/201 greeting must fail");
+                        assert!(matches!(err, ConnectionError::InvalidGreeting { .. }));
+                        assert!(!manager.capacity_gate.snapshot().active);
+                        let rendered = format!("{err} | {err:?}");
+                        assert!(!rendered.contains(&user));
+                        assert!(!rendered.contains(&pass));
+                    }
+                    2 => {
+                        let err = res.expect_err("481 must fail auth");
+                        assert!(matches!(err, ConnectionError::AuthenticationFailed { .. }));
+                        assert!(!manager.capacity_gate.snapshot().active);
+                        let rendered = format!("{err} | {err:?}");
+                        assert!(!rendered.contains(&user));
+                        assert!(!rendered.contains(&pass));
+                    }
+                    3 => {
+                        let err = res.expect_err("482 must fail with connection limit exceeded");
+                        assert!(matches!(
+                            err,
+                            ConnectionError::ConnectionLimitExceeded { .. }
+                        ));
+                        assert!(manager.capacity_gate.snapshot().active);
+                        let rendered = format!("{err} | {err:?}");
+                        assert!(!rendered.contains(&user));
+                        assert!(!rendered.contains(&pass));
+                    }
+                    4 => {
+                        let err = res.expect_err("502 MODE READER must fail");
+                        assert!(!manager.capacity_gate.snapshot().active);
+                        let rendered = format!("{err} | {err:?}");
+                        assert!(!rendered.contains(&user));
+                        assert!(!rendered.contains(&pass));
+                    }
+                    _ => {
+                        assert!(res.is_ok(), "clean setup must succeed");
+                        assert!(!manager.capacity_gate.snapshot().active);
+                    }
+                }
+
+                server.abort();
+            });
+        }
+    }
 }
