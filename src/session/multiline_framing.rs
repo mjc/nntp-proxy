@@ -13263,40 +13263,22 @@ mod tests {
 
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
+                tcp.set_nodelay(true).unwrap();
                 let mut tls = acceptor.accept(tcp).await.unwrap();
                 tls.write_all(b"200 Ready\r\n").await.unwrap();
                 tls.flush().await.unwrap();
-                let mut buf = [0u8; 256];
-                // Answer pool setup probes (`MODE READER`, `COMPRESS`, `DATE`) if sent
-                // before the test begins writing responses.
-                loop {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_millis(50),
-                        tokio::io::AsyncReadExt::read(&mut tls, &mut buf),
-                    )
-                    .await
-                    {
-                        Ok(Ok(0)) | Err(_) => break,
-                        Ok(Ok(n)) => {
-                            let cmd = &buf[..n];
-                            if let Some(req) = RequestContext::parse(cmd) {
-                                match req.kind() {
-                                    crate::protocol::RequestKind::Compress => {
-                                        tls.write_all(b"500 Not supported\r\n").await.unwrap();
-                                    }
-                                    crate::protocol::RequestKind::Mode => {
-                                        tls.write_all(b"200 Posting allowed\r\n").await.unwrap();
-                                    }
-                                    crate::protocol::RequestKind::Date => {
-                                        tls.write_all(b"111 20260520000000\r\n").await.unwrap();
-                                    }
-                                    _ => break,
-                                }
-                                tls.flush().await.unwrap();
-                            }
-                        }
-                        Ok(Err(e)) => panic!("unexpected TLS test server read error: {e}"),
-                    }
+                // A scheduling gap between probes does not mean setup is finished.
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut reader = BufReader::new(&mut tls);
+                for (command, reply) in [
+                    ("MODE READER", "200 Posting allowed\r\n"),
+                    ("COMPRESS DEFLATE", "500 Not supported\r\n"),
+                ] {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert_eq!(line.trim_end(), command);
+                    reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                    reader.get_mut().flush().await.unwrap();
                 }
                 tls
             });
@@ -13932,7 +13914,9 @@ mod tests {
             // status deadline as if 10s of status wait already elapsed.
             server.write_all(b"220 0 ").await.unwrap();
             server.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // Wait for ciphertext without consuming it before Tokio can skip time.
+            let tcp = conn.get().underlying_tcp_stream();
+            assert_eq!(tcp.peek(&mut [0]).await.unwrap(), 1);
             tokio::time::pause();
 
             let request = RequestContext::parse(b"ARTICLE <partial-tls@example>\r\n").unwrap();
@@ -13985,7 +13969,9 @@ mod tests {
                 .await
                 .unwrap();
             server.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // Wait for ciphertext without consuming it before Tokio can skip time.
+            let tcp = conn.get().underlying_tcp_stream();
+            assert_eq!(tcp.peek(&mut [0]).await.unwrap(), 1);
             tokio::time::pause();
 
             let body_delay =
