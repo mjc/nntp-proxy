@@ -1182,8 +1182,7 @@ mod tests {
                     }
                     let router = Arc::new(router);
 
-                    // Warm non-exhausted backends and hold the slot on PoolExhausted backends
-                    // before pausing virtual time.
+                    // Warm non-exhausted backends and hold the slot on PoolExhausted backends.
                     let mut held_guards = Vec::new();
                     for (idx, spec) in specs.iter().enumerate() {
                         if !spec.cached_430 && spec.outcome == AttemptOutcome::PoolExhausted {
@@ -1224,8 +1223,6 @@ mod tests {
                     let (client_read, _client_write) = client_stream.into_split();
                     let mut client_writer = crate::session::ClientWriter::new(proxy_write);
 
-                    tokio::time::pause();
-
                     let raw_cmd = format!("{} {msg_text}\r\n", verb.as_str());
                     let mut request = RequestContext::parse(raw_cmd.as_bytes()).unwrap();
                     let mut backend_connection = None;
@@ -1253,7 +1250,6 @@ mod tests {
                     }
                     drop(client_writer);
                     drop(held_guards);
-                    tokio::time::resume();
 
                     let mut client_reader = BufReader::new(client_read);
                     let mut reply_line = String::new();
