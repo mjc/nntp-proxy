@@ -69,6 +69,21 @@ struct InFlightPipelineRequest {
 enum FirstReadOutcome {
     Ready(crate::pool::PooledBuffer),
     Failed(&'static str),
+    LookupDeadline,
+}
+
+#[derive(Clone, Copy)]
+enum PipelineWriteDeadline {
+    Lookup(tokio::time::Instant),
+    BackendRead(tokio::time::Instant),
+}
+
+impl PipelineWriteDeadline {
+    const fn instant(self) -> tokio::time::Instant {
+        match self {
+            Self::Lookup(deadline) | Self::BackendRead(deadline) => deadline,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +92,12 @@ enum WriteRequestsOutcome {
     Empty,
     Deadline,
     Failed,
+}
+
+#[derive(Clone, Copy)]
+enum PipelineReadFailure {
+    LookupDeadline,
+    Backend(&'static str),
 }
 
 /// Spawn one lazy backend pipeline worker on the current Tokio runtime.
@@ -293,9 +314,13 @@ async fn run_active_burst(
             && ctx.queue.can_busy_worker_pipeline(worker_in_flight)
             && let Some(extra) = ctx.queue.try_pop_for_busy_worker(worker_in_flight)
         {
-            let refill =
-                write_queued_request(&mut state, &mut conn, extra, front.queued.lookup.deadline)
-                    .await;
+            let refill = write_queued_request(
+                &mut state,
+                &mut conn,
+                extra,
+                PipelineWriteDeadline::Lookup(front.queued.lookup.deadline),
+            )
+            .await;
             if matches_write_failed(refill) {
                 #[cfg(target_os = "linux")]
                 state.release_empty_splice_cursor();
@@ -395,11 +420,20 @@ async fn run_active_burst(
             && let Some(next_req) = pop_next_live_request(&ctx.queue)
         {
             state.record_batch_if_pipelined();
-            if matches_write_failed(write_initial_requests(&mut state, &mut conn, next_req).await) {
-                #[cfg(target_os = "linux")]
-                state.release_empty_splice_cursor();
-                state.fail_all_in_flight("backend pipeline continuation write failed");
-                return None;
+            match write_initial_requests(&mut state, &mut conn, next_req).await {
+                WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => {}
+                WriteRequestsOutcome::Deadline => {
+                    #[cfg(target_os = "linux")]
+                    state.release_empty_splice_cursor();
+                    conn.fail_client();
+                    return None;
+                }
+                WriteRequestsOutcome::Failed => {
+                    #[cfg(target_os = "linux")]
+                    state.release_empty_splice_cursor();
+                    state.fail_all_in_flight("backend pipeline continuation write failed");
+                    return None;
+                }
             }
         }
     }
@@ -441,6 +475,15 @@ async fn complete_buffered_in_flight_response(
                 .fail_backend_retryable(front.sent_wire_len, reason);
             return None;
         }
+        FirstReadOutcome::LookupDeadline => {
+            state.in_flight_counter.resolve(1);
+            front.queued.fail_backend_retryable(
+                front.sent_wire_len,
+                "pipeline lookup expired while waiting to read",
+            );
+            state.retire_for_client(conn);
+            return None;
+        }
     };
 
     let exchange = match BackendResponseExchange::read_with_status_deadline(
@@ -475,7 +518,7 @@ async fn wait_readable_or_refill_tcp(
     state: &mut ActiveBurstState<'_>,
     conn: &mut ConnectionGuard,
     status_deadline: &mut StatusLineDeadline,
-) -> Result<(), &'static str> {
+) -> Result<(), PipelineReadFailure> {
     loop {
         if conn.has_tls_buffered_plaintext() {
             return Ok(());
@@ -491,10 +534,23 @@ async fn wait_readable_or_refill_tcp(
             notified.as_mut().enable();
 
             if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(worker_in_flight) {
-                if matches_write_failed(
-                    write_queued_request(state, conn, extra, status_deadline.resolve()).await,
-                ) {
-                    return Err("backend pipeline refill write failed");
+                match write_queued_request(
+                    state,
+                    conn,
+                    extra,
+                    status_line_write_deadline(status_deadline),
+                )
+                .await
+                {
+                    WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => {}
+                    WriteRequestsOutcome::Deadline => {
+                        return Err(PipelineReadFailure::LookupDeadline);
+                    }
+                    WriteRequestsOutcome::Failed => {
+                        return Err(PipelineReadFailure::Backend(
+                            "backend pipeline refill write failed",
+                        ));
+                    }
                 }
                 continue;
             }
@@ -504,10 +560,17 @@ async fn wait_readable_or_refill_tcp(
             tokio::select! {
                 biased;
                 ready = tcp.readable() => {
-                    return ready.map_err(|_| "backend read readiness failed");
+                    return ready.map_err(|_| {
+                        PipelineReadFailure::Backend("backend read readiness failed")
+                    });
                 }
                 () = tokio::time::sleep_until(deadline) => {
-                    return Err("backend timed out waiting for status line");
+                    if status_deadline.is_limited_by_outer_deadline() {
+                        return Err(PipelineReadFailure::LookupDeadline);
+                    }
+                    return Err(PipelineReadFailure::Backend(
+                        "backend timed out waiting for status line",
+                    ));
                 }
                 () = notified => {}
             }
@@ -551,12 +614,24 @@ async fn complete_tls_in_flight_response(
 ) -> Option<ConnectionGuard> {
     let mut status_deadline =
         StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
-    if let Err(reason) = wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await {
-        conn.fail_backend();
+    if let Err(failure) = wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await
+    {
         state.in_flight_counter.resolve(1);
-        front
-            .queued
-            .fail_backend_retryable(front.sent_wire_len, reason);
+        match failure {
+            PipelineReadFailure::LookupDeadline => {
+                front.queued.fail_backend_retryable(
+                    front.sent_wire_len,
+                    "pipeline lookup expired while waiting to read",
+                );
+                state.retire_for_client(conn);
+            }
+            PipelineReadFailure::Backend(reason) => {
+                conn.fail_backend();
+                front
+                    .queued
+                    .fail_backend_retryable(front.sent_wire_len, reason);
+            }
+        }
         return None;
     }
 
@@ -672,15 +747,26 @@ async fn complete_spliced_in_flight_response(
     let mut status_deadline =
         StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
     if cursor.is_empty()
-        && let Err(reason) =
+        && let Err(failure) =
             wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await
     {
         cursor.release_or_drop(&state.ctx.buffer_pool);
-        conn.fail_backend();
         state.in_flight_counter.resolve(1);
-        front
-            .queued
-            .fail_backend_retryable(front.sent_wire_len, reason);
+        match failure {
+            PipelineReadFailure::LookupDeadline => {
+                front.queued.fail_backend_retryable(
+                    front.sent_wire_len,
+                    "pipeline lookup expired while waiting to read",
+                );
+                state.retire_for_client(conn);
+            }
+            PipelineReadFailure::Backend(reason) => {
+                conn.fail_backend();
+                front
+                    .queued
+                    .fail_backend_retryable(front.sent_wire_len, reason);
+            }
+        }
         return None;
     }
 
@@ -760,6 +846,15 @@ fn matches_write_failed(outcome: WriteRequestsOutcome) -> bool {
     }
 }
 
+fn status_line_write_deadline(status_deadline: &mut StatusLineDeadline) -> PipelineWriteDeadline {
+    let deadline = status_deadline.resolve();
+    if status_deadline.is_limited_by_outer_deadline() {
+        PipelineWriteDeadline::Lookup(deadline)
+    } else {
+        PipelineWriteDeadline::BackendRead(deadline)
+    }
+}
+
 fn pop_next_live_request(queue: &BackendQueue) -> Option<QueuedPipelineRequest> {
     while let Some(req) = queue.try_pop() {
         if req.is_client_waiting() {
@@ -794,7 +889,7 @@ async fn write_queued_request(
     state: &mut ActiveBurstState<'_>,
     conn: &mut ConnectionGuard,
     req: QueuedPipelineRequest,
-    deadline: tokio::time::Instant,
+    deadline: PipelineWriteDeadline,
 ) -> WriteRequestsOutcome {
     if !req.is_client_waiting() {
         return WriteRequestsOutcome::Sent;
@@ -808,7 +903,7 @@ async fn write_coalesced_requests(
     state: &mut ActiveBurstState<'_>,
     conn: &mut ConnectionGuard,
     requests: &mut SmallVec<[QueuedPipelineRequest; 2]>,
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<PipelineWriteDeadline>,
 ) -> WriteRequestsOutcome {
     for index in (0..requests.len()).rev() {
         if tokio::time::Instant::now() >= requests[index].lookup.deadline
@@ -824,12 +919,15 @@ async fn write_coalesced_requests(
     }
 
     let deadline = deadline.unwrap_or_else(|| {
-        requests
-            .iter()
-            .map(|request| request.lookup.deadline)
-            .min()
-            .expect("non-empty pipeline batch has a deadline")
+        PipelineWriteDeadline::Lookup(
+            requests
+                .iter()
+                .map(|request| request.lookup.deadline)
+                .min()
+                .expect("non-empty pipeline batch has a deadline"),
+        )
     });
+    let deadline_at = deadline.instant();
 
     state.write_buf.clear();
     let mut sent_count = 0usize;
@@ -847,7 +945,7 @@ async fn write_coalesced_requests(
 
     // A refill shares the front request's status budget. A partial upstream
     // write makes the connection unusable, just like any other write error.
-    let write_result = tokio::time::timeout_at(deadline, async {
+    let write_result = tokio::time::timeout_at(deadline_at, async {
         conn.stream_mut()
             .write_all(state.write_buf.as_slice())
             .await?;
@@ -863,9 +961,11 @@ async fn write_coalesced_requests(
             error = %error,
             "Backend pipeline upstream write failed"
         );
-        let deadline_elapsed = tokio::time::Instant::now() >= deadline;
+        let deadline_elapsed = tokio::time::Instant::now() >= deadline_at;
+        let lookup_expired =
+            deadline_elapsed && matches!(deadline, PipelineWriteDeadline::Lookup(_));
         for req in requests.drain(..) {
-            if deadline_elapsed {
+            if lookup_expired {
                 req.interrupt(
                     0,
                     crate::router::backend_queue::PipelineInterruption::OtherClient,
@@ -874,7 +974,7 @@ async fn write_coalesced_requests(
                 req.fail_backend_retryable(0, "backend pipeline write failed");
             }
         }
-        return if deadline_elapsed {
+        return if lookup_expired {
             WriteRequestsOutcome::Deadline
         } else {
             WriteRequestsOutcome::Failed
@@ -921,10 +1021,19 @@ async fn read_first_bytes_or_refill(
             notified.as_mut().enable();
 
             if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(worker_in_flight) {
-                if matches_write_failed(
-                    write_queued_request(state, conn, extra, status_deadline.resolve()).await,
-                ) {
-                    return FirstReadOutcome::Failed("backend pipeline refill write failed");
+                match write_queued_request(
+                    state,
+                    conn,
+                    extra,
+                    status_line_write_deadline(status_deadline),
+                )
+                .await
+                {
+                    WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => {}
+                    WriteRequestsOutcome::Deadline => return FirstReadOutcome::LookupDeadline,
+                    WriteRequestsOutcome::Failed => {
+                        return FirstReadOutcome::Failed("backend pipeline refill write failed");
+                    }
                 }
                 continue;
             }
@@ -940,6 +1049,9 @@ async fn read_first_bytes_or_refill(
                     }
                 }
                 () = tokio::time::sleep_until(deadline) => {
+                    if status_deadline.is_limited_by_outer_deadline() {
+                        return FirstReadOutcome::LookupDeadline;
+                    }
                     return FirstReadOutcome::Failed("backend timed out waiting for status line");
                 }
                 () = notified => {
@@ -955,6 +1067,9 @@ async fn read_first_bytes_or_refill(
                 Ok(Ok(_)) => return FirstReadOutcome::Ready(buffer),
                 Ok(Err(_)) => return FirstReadOutcome::Failed("backend read error"),
                 Err(_) => {
+                    if status_deadline.is_limited_by_outer_deadline() {
+                        return FirstReadOutcome::LookupDeadline;
+                    }
                     return FirstReadOutcome::Failed("backend timed out waiting for status line");
                 }
             }

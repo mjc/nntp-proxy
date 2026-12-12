@@ -389,24 +389,30 @@ impl std::error::Error for StatusLineTimeout {}
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StatusLineDeadline {
     deadline: Option<tokio::time::Instant>,
+    outer_deadline_is_limit: bool,
 }
 
 impl StatusLineDeadline {
     /// Start unarmed; the first blocking status-line read pins `now + BACKEND_READ`.
     pub(crate) const fn default_backend_read() -> Self {
-        Self { deadline: None }
+        Self {
+            deadline: None,
+            outer_deadline_is_limit: false,
+        }
     }
 
     /// Pin a deadline at `min(now + BACKEND_READ, outer_deadline)`.
     pub(crate) fn from_now_within(outer_deadline: Option<tokio::time::Instant>) -> Self {
         let backend_deadline =
             tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+        let outer_deadline_is_limit = outer_deadline.is_some_and(|outer| outer <= backend_deadline);
         let deadline = match outer_deadline {
             Some(outer) => backend_deadline.min(outer),
             None => backend_deadline,
         };
         Self {
             deadline: Some(deadline),
+            outer_deadline_is_limit,
         }
     }
 
@@ -419,6 +425,10 @@ impl StatusLineDeadline {
 
     pub(crate) const fn as_mut_option(&mut self) -> &mut Option<tokio::time::Instant> {
         &mut self.deadline
+    }
+
+    pub(crate) const fn is_limited_by_outer_deadline(&self) -> bool {
+        self.outer_deadline_is_limit
     }
 }
 
@@ -14773,9 +14783,14 @@ mod tests {
                     let start = tokio::time::Instant::now();
                     let outer = start + std::time::Duration::from_millis(outer_ms);
                     let mut clamped = StatusLineDeadline::from_now_within(Some(outer));
-                    let expected_clamped =
-                        (start + crate::constants::timeout::BACKEND_READ).min(outer);
+                    let backend_deadline = start + crate::constants::timeout::BACKEND_READ;
+                    let expected_clamped = backend_deadline.min(outer);
                     assert_eq!(clamped.resolve(), expected_clamped);
+                    assert_eq!(
+                        clamped.is_limited_by_outer_deadline(),
+                        outer <= backend_deadline,
+                        "the limiting deadline source must remain observable"
+                    );
 
                     tokio::time::advance(std::time::Duration::from_millis(
                         advance_before_resolve_ms,
@@ -14791,6 +14806,7 @@ mod tests {
                     let lazy_anchor = tokio::time::Instant::now();
                     let expected_lazy = lazy_anchor + crate::constants::timeout::BACKEND_READ;
                     assert_eq!(lazy.resolve(), expected_lazy);
+                    assert!(!lazy.is_limited_by_outer_deadline());
 
                     tokio::time::advance(std::time::Duration::from_millis(
                         advance_after_resolve_ms,
