@@ -38,6 +38,11 @@ allow = [
 exceptions = []
 
 [bans]
+deny = [
+  { name = "aws-lc-rs" },
+  { name = "aws-lc-sys" },
+  { name = "aws-lc-fips-sys" },
+]
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
