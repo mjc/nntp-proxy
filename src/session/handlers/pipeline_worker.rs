@@ -66,10 +66,9 @@ struct InFlightPipelineRequest {
     sent_wire_len: u64,
 }
 
-enum FirstReadOutcome {
-    Ready(crate::pool::PooledBuffer),
-    Failed(&'static str),
-    LookupDeadline,
+enum BurstDisposition {
+    Continue,
+    RetireAfterFront,
 }
 
 #[derive(Clone, Copy)]
@@ -197,6 +196,7 @@ async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
 struct ActiveBurstState<'a> {
     ctx: &'a PipelineWorkerContext,
     effective_max_window: usize,
+    disposition: BurstDisposition,
     in_flight: &'a mut VecDeque<InFlightPipelineRequest>,
     write_buf: &'a mut SmallVec<[u8; 512]>,
     transfer_mode: &'a mut PassthroughTransferMode,
@@ -224,6 +224,10 @@ impl ActiveBurstState<'_> {
 
     fn retire_for_client(&mut self, conn: ConnectionGuard) {
         conn.fail_client();
+        self.interrupt_siblings();
+    }
+
+    fn interrupt_siblings(&mut self) {
         // Only the front request has lent its writer. The others can safely
         // retry on a fresh socket with their original deadlines.
         while let Some(item) = self.in_flight.pop_front() {
@@ -232,6 +236,30 @@ impl ActiveBurstState<'_> {
                 item.sent_wire_len,
                 crate::router::backend_queue::PipelineInterruption::OtherClient,
             );
+        }
+    }
+
+    fn fail_before_response(
+        &mut self,
+        conn: ConnectionGuard,
+        front: InFlightPipelineRequest,
+        failure: PipelineReadFailure,
+    ) {
+        self.in_flight_counter.resolve(1);
+        match failure {
+            PipelineReadFailure::LookupDeadline => {
+                front.queued.fail_backend_retryable(
+                    front.sent_wire_len,
+                    "pipeline lookup expired while waiting to read",
+                );
+                self.retire_for_client(conn);
+            }
+            PipelineReadFailure::Backend(reason) => {
+                conn.fail_backend();
+                front
+                    .queued
+                    .fail_backend_retryable(front.sent_wire_len, reason);
+            }
         }
     }
 
@@ -267,6 +295,7 @@ async fn run_active_burst(
     let mut state = ActiveBurstState {
         ctx,
         effective_max_window,
+        disposition: BurstDisposition::Continue,
         in_flight: &mut scratch.in_flight,
         write_buf: &mut scratch.write_buf,
         transfer_mode: &mut scratch.transfer_mode,
@@ -412,6 +441,16 @@ async fn run_active_burst(
             }
         };
 
+        if let BurstDisposition::RetireAfterFront = state.disposition {
+            // Replies for the interrupted commands can still arrive. They must
+            // never be delivered to a new client or returned to the pool.
+            #[cfg(target_os = "linux")]
+            state.release_empty_splice_cursor();
+            conn.fail_client();
+            state.record_batch_if_pipelined();
+            return None;
+        }
+
         // If this burst drained its in-flight window and more work is already queued,
         // keep using this warm connection without a deadpool round-trip.
         if state.in_flight.is_empty()
@@ -465,26 +504,19 @@ async fn complete_buffered_in_flight_response(
 ) -> Option<ConnectionGuard> {
     let mut status_deadline =
         StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
-    let buffer = match read_first_bytes_or_refill(state, &mut conn, &mut status_deadline).await {
-        FirstReadOutcome::Ready(buffer) => buffer,
-        FirstReadOutcome::Failed(reason) => {
-            conn.fail_backend();
-            state.in_flight_counter.resolve(1);
-            front
-                .queued
-                .fail_backend_retryable(front.sent_wire_len, reason);
-            return None;
-        }
-        FirstReadOutcome::LookupDeadline => {
-            state.in_flight_counter.resolve(1);
-            front.queued.fail_backend_retryable(
-                front.sent_wire_len,
-                "pipeline lookup expired while waiting to read",
-            );
-            state.retire_for_client(conn);
-            return None;
-        }
-    };
+    let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), &state.ctx.buffer_pool);
+    if buffer.initialized() == 0
+        && let Err(failure) = wait_for_pipeline_input(
+            state,
+            &mut conn,
+            &mut status_deadline,
+            PipelineInput::Buffered(&mut buffer),
+        )
+        .await
+    {
+        state.fail_before_response(conn, front, failure);
+        return None;
+    }
 
     let exchange = match BackendResponseExchange::read_with_status_deadline(
         conn,
@@ -514,26 +546,58 @@ async fn complete_buffered_in_flight_response(
     complete_in_flight_response(state, front, exchange).await
 }
 
-async fn wait_readable_or_refill_tcp(
+/// Keep a silent front lookup on its original budget, but give other clients
+/// time to retry elsewhere. This only covers silence before the first read,
+/// never a body in progress or a slow downstream write.
+const PIPELINE_SILENCE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+enum PipelineInput<'a> {
+    Buffered(&'a mut crate::pool::PooledBuffer),
+    Passthrough,
+}
+
+impl PipelineInput<'_> {
+    async fn wait(&mut self, conn: &mut ConnectionGuard) -> Result<(), PipelineReadFailure> {
+        match self {
+            Self::Buffered(buffer) => match buffer.read_from(conn.stream_mut()).await {
+                Ok(0) => Err(PipelineReadFailure::Backend(
+                    "backend closed connection unexpectedly",
+                )),
+                Ok(_) => Ok(()),
+                Err(_) => Err(PipelineReadFailure::Backend("backend read error")),
+            },
+            Self::Passthrough if conn.has_tls_buffered_plaintext() => Ok(()),
+            // Readiness can still be set from the preceding reply. Confirm that
+            // input is present without consuming bytes needed by TLS or splice.
+            Self::Passthrough => conn
+                .get()
+                .underlying_tcp_stream()
+                .peek(&mut [0; 1])
+                .await
+                .map(|_| ())
+                .map_err(|_| PipelineReadFailure::Backend("backend read readiness failed")),
+        }
+    }
+}
+
+async fn wait_for_pipeline_input(
     state: &mut ActiveBurstState<'_>,
     conn: &mut ConnectionGuard,
     status_deadline: &mut StatusLineDeadline,
+    mut input: PipelineInput<'_>,
 ) -> Result<(), PipelineReadFailure> {
+    let deadline = status_deadline.resolve();
+    let refill_until = deadline.min(tokio::time::Instant::now() + PIPELINE_SILENCE_GRACE);
     loop {
-        if conn.has_tls_buffered_plaintext() {
-            return Ok(());
-        }
-        let worker_in_flight = state.in_flight_counter.current();
-        let can_refill_more = worker_in_flight < state.effective_max_window
+        let depth = state.in_flight_counter.current();
+        let can_refill = depth < state.effective_max_window
             && !state.ctx.queue.is_shutdown()
-            && state.ctx.queue.can_accept_depth(worker_in_flight);
-
-        if can_refill_more {
-            let notified = state.ctx.queue.pipeline_notified();
-            tokio::pin!(notified);
+            && state.ctx.queue.can_accept_depth(depth);
+        let notified = state.ctx.queue.pipeline_notified();
+        tokio::pin!(notified);
+        if can_refill {
             notified.as_mut().enable();
-
-            if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(worker_in_flight) {
+            if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(depth) {
                 match write_queued_request(
                     state,
                     conn,
@@ -554,30 +618,48 @@ async fn wait_readable_or_refill_tcp(
                 }
                 continue;
             }
+        }
 
-            let deadline = status_deadline.resolve();
-            let tcp = conn.get().underlying_tcp_stream();
-            tokio::select! {
-                biased;
-                ready = tcp.readable() => {
-                    return ready.map_err(|_| {
-                        PipelineReadFailure::Backend("backend read readiness failed")
-                    });
+        // Keep the same cutoff across queue notifications and refills, including
+        // when the last refill filled the window and notifications are disabled.
+        if !can_refill && state.in_flight.is_empty() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            result = input.wait(conn) => return result,
+            () = tokio::time::sleep_until(refill_until) => {
+                if refill_until < deadline && !state.in_flight.is_empty() {
+                    state.interrupt_siblings();
+                    state.disposition = BurstDisposition::RetireAfterFront;
                 }
-                () = tokio::time::sleep_until(deadline) => {
-                    if status_deadline.is_limited_by_outer_deadline() {
-                        return Err(PipelineReadFailure::LookupDeadline);
-                    }
-                    return Err(PipelineReadFailure::Backend(
-                        "backend timed out waiting for status line",
-                    ));
-                }
-                () = notified => {}
+                break;
             }
-        } else {
-            return Ok(());
+            () = notified, if can_refill => {}
         }
     }
+    // Drop the queue notification before waiting exclusively for the front.
+    if let Ok(result) = tokio::time::timeout_at(deadline, input.wait(conn)).await {
+        return result;
+    }
+    if status_deadline.is_limited_by_outer_deadline() {
+        Err(PipelineReadFailure::LookupDeadline)
+    } else {
+        Err(PipelineReadFailure::Backend(
+            "backend timed out waiting for status line",
+        ))
+    }
+}
+
+async fn wait_readable_or_refill_tcp(
+    state: &mut ActiveBurstState<'_>,
+    conn: &mut ConnectionGuard,
+    status_deadline: &mut StatusLineDeadline,
+) -> Result<(), PipelineReadFailure> {
+    if conn.has_tls_buffered_plaintext() || state.effective_max_window == 1 {
+        return Ok(());
+    }
+    wait_for_pipeline_input(state, conn, status_deadline, PipelineInput::Passthrough).await
 }
 
 fn finalize_passthrough_forwarded_response(
@@ -616,22 +698,7 @@ async fn complete_tls_in_flight_response(
         StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
     if let Err(failure) = wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await
     {
-        state.in_flight_counter.resolve(1);
-        match failure {
-            PipelineReadFailure::LookupDeadline => {
-                front.queued.fail_backend_retryable(
-                    front.sent_wire_len,
-                    "pipeline lookup expired while waiting to read",
-                );
-                state.retire_for_client(conn);
-            }
-            PipelineReadFailure::Backend(reason) => {
-                conn.fail_backend();
-                front
-                    .queued
-                    .fail_backend_retryable(front.sent_wire_len, reason);
-            }
-        }
+        state.fail_before_response(conn, front, failure);
         return None;
     }
 
@@ -751,22 +818,7 @@ async fn complete_spliced_in_flight_response(
             wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await
     {
         cursor.release_or_drop(&state.ctx.buffer_pool);
-        state.in_flight_counter.resolve(1);
-        match failure {
-            PipelineReadFailure::LookupDeadline => {
-                front.queued.fail_backend_retryable(
-                    front.sent_wire_len,
-                    "pipeline lookup expired while waiting to read",
-                );
-                state.retire_for_client(conn);
-            }
-            PipelineReadFailure::Backend(reason) => {
-                conn.fail_backend();
-                front
-                    .queued
-                    .fail_backend_retryable(front.sent_wire_len, reason);
-            }
-        }
+        state.fail_before_response(conn, front, failure);
         return None;
     }
 
@@ -1000,83 +1052,6 @@ async fn write_coalesced_requests(
     }
 
     WriteRequestsOutcome::Sent
-}
-
-async fn read_first_bytes_or_refill(
-    state: &mut ActiveBurstState<'_>,
-    conn: &mut ConnectionGuard,
-    status_deadline: &mut StatusLineDeadline,
-) -> FirstReadOutcome {
-    let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), &state.ctx.buffer_pool);
-
-    while buffer.initialized() == 0 {
-        let worker_in_flight = state.in_flight_counter.current();
-        let can_refill_more = worker_in_flight < state.effective_max_window
-            && !state.ctx.queue.is_shutdown()
-            && state.ctx.queue.can_accept_depth(worker_in_flight);
-
-        if can_refill_more {
-            let notified = state.ctx.queue.pipeline_notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(worker_in_flight) {
-                match write_queued_request(
-                    state,
-                    conn,
-                    extra,
-                    status_line_write_deadline(status_deadline),
-                )
-                .await
-                {
-                    WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => {}
-                    WriteRequestsOutcome::Deadline => return FirstReadOutcome::LookupDeadline,
-                    WriteRequestsOutcome::Failed => {
-                        return FirstReadOutcome::Failed("backend pipeline refill write failed");
-                    }
-                }
-                continue;
-            }
-
-            let deadline = status_deadline.resolve();
-            tokio::select! {
-                biased;
-                read_result = buffer.read_from(conn.stream_mut()) => {
-                    match read_result {
-                        Ok(0) => return FirstReadOutcome::Failed("backend closed connection unexpectedly"),
-                        Ok(_) => return FirstReadOutcome::Ready(buffer),
-                        Err(_) => return FirstReadOutcome::Failed("backend read error"),
-                    }
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    if status_deadline.is_limited_by_outer_deadline() {
-                        return FirstReadOutcome::LookupDeadline;
-                    }
-                    return FirstReadOutcome::Failed("backend timed out waiting for status line");
-                }
-                () = notified => {
-                    // Loop back to try popping a queued request if all workers are busy.
-                }
-            }
-        } else {
-            let deadline = status_deadline.resolve();
-            match tokio::time::timeout_at(deadline, buffer.read_from(conn.stream_mut())).await {
-                Ok(Ok(0)) => {
-                    return FirstReadOutcome::Failed("backend closed connection unexpectedly");
-                }
-                Ok(Ok(_)) => return FirstReadOutcome::Ready(buffer),
-                Ok(Err(_)) => return FirstReadOutcome::Failed("backend read error"),
-                Err(_) => {
-                    if status_deadline.is_limited_by_outer_deadline() {
-                        return FirstReadOutcome::LookupDeadline;
-                    }
-                    return FirstReadOutcome::Failed("backend timed out waiting for status line");
-                }
-            }
-        }
-    }
-
-    FirstReadOutcome::Ready(buffer)
 }
 
 async fn complete_in_flight_response(
@@ -1352,3 +1327,6 @@ fn finish_delivered_response(
         front.sent_wire_len,
     );
 }
+
+#[cfg(test)]
+mod tests;
