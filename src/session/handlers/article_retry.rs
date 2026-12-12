@@ -352,7 +352,7 @@ impl ClientSession {
         let mut probes = None;
         let mut first_attempt = true;
         let mut deferred = 0;
-        let mut refreshed_speculative_availability = false;
+        let mut refreshed_speculative_missing_bits = None;
         let mut retry_stat_sweep_done = false;
         trace!(
             "Client {} availability routing: missing_bits={:08b}, backend_count={}",
@@ -394,10 +394,10 @@ impl ClientSession {
             first_attempt = false;
 
             if has_confirmed_430 {
-                if !refreshed_speculative_availability
+                let local_missing_bits = availability.missing_bits();
+                if refreshed_speculative_missing_bits != Some(local_missing_bits)
                     && probes.as_ref().is_some_and(|probes| probes.targeted != 0)
                 {
-                    refreshed_speculative_availability = true;
                     if let Some(msg_id) = request.message_id_value()
                         && let Some(cached) =
                             self.cache.get_request_message_id(msg_id.as_str()).await
@@ -406,6 +406,7 @@ impl ClientSession {
                             availability.missing_bits() | cached.to_availability().missing_bits(),
                         );
                     }
+                    refreshed_speculative_missing_bits = Some(availability.missing_bits());
                 }
                 unavailable_backends.resume_deferred(deferred);
                 let mut state = ArticleAttemptState {
