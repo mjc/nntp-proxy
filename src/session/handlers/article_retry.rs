@@ -917,7 +917,9 @@ mod tests {
         use crate::router::BackendSelector;
         use crate::session::ClientSession;
         use crate::session::handlers::PassthroughTransferMode;
-        use crate::session::handlers::command_execution::ArticleLookupBudget;
+        use crate::session::handlers::command_execution::{
+            ArticleAttemptState, ArticleLookupBudget,
+        };
         use crate::types::{
             BackendId, BackendToClientBytes, BufferSize, ClientAddress, ClientToBackendBytes,
             MessageId, ServerName,
@@ -2942,7 +2944,347 @@ mod tests {
                 !provider.has_checkout_waiters(),
                 "checkout waiter count must return to zero after deadline expiry"
             );
+            assert!(
+                !provider.has_waiting_stateful_borrowers(),
+                "stateful borrower waiter count must return to zero after deadline expiry"
+            );
             held.release();
+        }
+
+        #[tokio::test]
+        async fn saturated_tier0_peer_fails_over_to_healthy_peer_within_lookup_budget() {
+            let busy_stat = Arc::new(AtomicUsize::new(0));
+            let busy_body = Arc::new(AtomicUsize::new(0));
+            let busy_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <failover@example.com> status\r\n",
+                Arc::clone(&busy_stat),
+                Arc::clone(&busy_body),
+            )
+            .await;
+
+            let healthy_stat = Arc::new(AtomicUsize::new(0));
+            let healthy_body = Arc::new(AtomicUsize::new(0));
+            let healthy_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <failover@example.com> status\r\n",
+                Arc::clone(&healthy_stat),
+                Arc::clone(&healthy_body),
+            )
+            .await;
+
+            let busy_provider = DeadpoolConnectionProvider::builder("127.0.0.1", busy_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let healthy_provider = DeadpoolConnectionProvider::builder("127.0.0.1", healthy_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+
+            // Hold the only slot on busy_provider and warm healthy_provider before pausing time.
+            let held_busy = busy_provider.checkout_connection_guard().await.unwrap();
+            healthy_provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .release();
+
+            let mut router = BackendSelector::new();
+            router.add_backend(
+                ServerName::try_new("busy-tier0".to_string()).unwrap(),
+                busy_provider.clone(),
+                0,
+            );
+            router.add_backend(
+                ServerName::try_new("healthy-tier0".to_string()).unwrap(),
+                healthy_provider.clone(),
+                0,
+            );
+            let router = Arc::new(router);
+            let cache = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
+            let addr: SocketAddr = "127.0.0.1:19402".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(4),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_port = listener.local_addr().unwrap().port();
+            let client_stream = TcpStream::connect(("127.0.0.1", client_port))
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+
+            let mut request = RequestContext::parse(b"BODY <failover@example.com>\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+            let mut backend_to_client_bytes = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            let result = {
+                let route = session.route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut client_to_backend_bytes,
+                        backend_to_client_bytes: &mut backend_to_client_bytes,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                );
+                let mut tick = tokio::time::interval(Duration::from_millis(5));
+                tokio::pin!(route);
+                loop {
+                    tokio::select! {
+                        res = &mut route => break res,
+                        _ = tick.tick() => {}
+                    }
+                }
+            };
+            let elapsed = started.elapsed();
+            tokio::time::resume();
+
+            result.expect("lookup should fail over to healthy peer");
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let mut client_reader = BufReader::new(client_read);
+            let mut status_line = String::new();
+            client_reader.read_line(&mut status_line).await.unwrap();
+            assert_eq!(
+                StatusCode::parse(status_line.as_bytes()).map(|code| code.as_u16()),
+                Some(222),
+                "healthy peer should serve 222 body, got: {status_line}"
+            );
+            assert!(
+                elapsed < crate::constants::timeout::CONNECTION,
+                "saturated peer checkout must fail over well under CONNECTION ({:?}), elapsed={elapsed:?}",
+                crate::constants::timeout::CONNECTION
+            );
+            assert_eq!(healthy_body.load(Ordering::SeqCst), 1);
+            assert_eq!(busy_body.load(Ordering::SeqCst), 0);
+            assert!(!busy_provider.has_checkout_waiters());
+            assert!(!busy_provider.has_waiting_stateful_borrowers());
+            assert_eq!(
+                router.backend_load(BackendId::from_index(0)).unwrap().get(),
+                0
+            );
+            assert_eq!(
+                router.backend_load(BackendId::from_index(1)).unwrap().get(),
+                0
+            );
+
+            held_busy.release();
+        }
+
+        #[tokio::test]
+        async fn saturated_backup_stat_sweep_leaves_backup_eligible_and_usable_after_slot_frees() {
+            let tier0_stat = Arc::new(AtomicUsize::new(0));
+            let tier0_body = Arc::new(AtomicUsize::new(0));
+            let tier0_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Missing430,
+                b"430 no such article\r\n",
+                Arc::clone(&tier0_stat),
+                Arc::clone(&tier0_body),
+            )
+            .await;
+
+            let backup_stat = Arc::new(AtomicUsize::new(0));
+            let backup_body = Arc::new(AtomicUsize::new(0));
+            let backup_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <busy-backup@example.com> status\r\n",
+                Arc::clone(&backup_stat),
+                Arc::clone(&backup_body),
+            )
+            .await;
+
+            let tier2_stat = Arc::new(AtomicUsize::new(0));
+            let tier2_body = Arc::new(AtomicUsize::new(0));
+            let tier2_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Hit222,
+                b"223 0 <busy-backup@example.com> status\r\n",
+                Arc::clone(&tier2_stat),
+                Arc::clone(&tier2_body),
+            )
+            .await;
+
+            // Closed port to prove setup refusal is NOT conflated with PoolExhausted.
+            let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_port = closed_listener.local_addr().unwrap().port();
+            drop(closed_listener);
+
+            let tier0_provider = DeadpoolConnectionProvider::builder("127.0.0.1", tier0_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let backup_provider = DeadpoolConnectionProvider::builder("127.0.0.1", backup_port)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let refused_provider = DeadpoolConnectionProvider::builder("127.0.0.1", closed_port)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let tier2_provider = DeadpoolConnectionProvider::builder("127.0.0.1", tier2_port)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+
+            // Saturate tier1 backup before pausing time.
+            let held_backup = backup_provider.checkout_connection_guard().await.unwrap();
+
+            let mut router = BackendSelector::new();
+            router.add_backend(
+                ServerName::try_new("tier0".to_string()).unwrap(),
+                tier0_provider,
+                0,
+            );
+            router.add_backend(
+                ServerName::try_new("tier1-busy".to_string()).unwrap(),
+                backup_provider.clone(),
+                1,
+            );
+            router.add_backend(
+                ServerName::try_new("tier1-refused".to_string()).unwrap(),
+                refused_provider,
+                1,
+            );
+            router.add_backend(
+                ServerName::try_new("tier2".to_string()).unwrap(),
+                tier2_provider,
+                2,
+            );
+            let router = Arc::new(router);
+            let cache = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
+            let addr: SocketAddr = "127.0.0.1:19402".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(4),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let mut request = RequestContext::parse(b"BODY <busy-backup@example.com>\r\n").unwrap();
+            let mut availability = ArticleAvailability::new();
+            availability.record_missing_slot(AvailabilitySlot::new(0).unwrap());
+            let mut unavailable_backends = SuppressedBackends::empty();
+            let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+            let mut backend_connection = None;
+
+            // Phase 1: STAT sweep hits saturated backup -> bounded at PROBE_POOL_WAIT, inconclusive.
+            // Refused backup fails setup -> suppressed (not conflated with PoolExhausted).
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            let mut state = ArticleAttemptState {
+                availability: &mut availability,
+                client_to_backend_bytes: &mut client_to_backend_bytes,
+                backend_connection: &mut backend_connection,
+                unavailable_backends: &mut unavailable_backends,
+                lookup_budget: Some(ArticleLookupBudget::start()),
+            };
+            session
+                .drain_retry_stat_sweep(&router, &request, &mut state)
+                .await
+                .unwrap();
+            let sweep_elapsed = started.elapsed();
+            tokio::time::resume();
+
+            let busy_id = BackendId::from_index(1);
+            let refused_id = BackendId::from_index(2);
+            let busy_slot = AvailabilitySlot::new(1).unwrap();
+            assert!(
+                sweep_elapsed >= crate::constants::timeout::PROBE_POOL_WAIT
+                    && sweep_elapsed
+                        < crate::constants::timeout::PROBE_POOL_WAIT + Duration::from_secs(1),
+                "busy backup STAT probe must be bounded at PROBE_POOL_WAIT ({:?}), elapsed={sweep_elapsed:?}",
+                crate::constants::timeout::PROBE_POOL_WAIT
+            );
+            assert!(
+                !unavailable_backends.contains(busy_id),
+                "PoolExhausted STAT probe must leave busy backup eligible"
+            );
+            assert!(
+                unavailable_backends.contains(refused_id),
+                "setup failure must remain suppressed and distinct from PoolExhausted"
+            );
+            assert!(
+                !availability.is_missing_slot(busy_slot),
+                "PoolExhausted STAT probe must not record a 430 bit"
+            );
+            assert_eq!(router.backend_load(busy_id).unwrap().get(), 0);
+            assert_eq!(router.backend_load(refused_id).unwrap().get(), 0);
+            assert!(!backup_provider.has_checkout_waiters());
+
+            // Phase 2: Free the backup slot and prove a normal eligible lookup uses tier1-busy (not tier2).
+            held_backup.release();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_port = listener.local_addr().unwrap().port();
+            let client_stream = TcpStream::connect(("127.0.0.1", client_port))
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_proxy_read, proxy_write) = proxy_side.into_split();
+            let (client_read, _client_write) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(proxy_write);
+            let mut backend_to_client_bytes = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .execute_article_retry_loop_with_suppressed(
+                    &router,
+                    &mut request,
+                    Some(availability),
+                    unavailable_backends,
+                    &mut RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut client_to_backend_bytes,
+                        backend_to_client_bytes: &mut backend_to_client_bytes,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .expect("normal lookup should succeed on freed backup");
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let mut client_reader = BufReader::new(client_read);
+            let mut status_line = String::new();
+            client_reader.read_line(&mut status_line).await.unwrap();
+            assert_eq!(
+                StatusCode::parse(status_line.as_bytes()).map(|code| code.as_u16()),
+                Some(222),
+                "freed tier1 backup should serve the article, got: {status_line}"
+            );
+            assert_eq!(backup_body.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                tier2_body.load(Ordering::SeqCst),
+                0,
+                "tier 2 must not be unlocked when tier 1 backup only hit PoolExhausted"
+            );
+            assert_eq!(router.backend_load(busy_id).unwrap().get(), 0);
         }
 
         #[tokio::test]

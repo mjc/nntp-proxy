@@ -288,7 +288,10 @@ async fn execute_backend_query(
 ) -> Result<QueryAttemptResult, crate::session::SessionError> {
     let backend_id = backend.backend_id();
     let Ok(conn) = provider
-        .checkout_connection_guard_for_request(request)
+        .checkout_connection_guard_for_request_with_wait_timeout(
+            request,
+            crate::constants::timeout::PROBE_POOL_WAIT,
+        )
         .await
     else {
         return Ok(QueryAttemptResult::Error);
@@ -1776,6 +1779,76 @@ mod tests {
             0,
             "racing precheck must preserve strict tier handling when tier 0 is inconclusive"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_backend_query_bounds_full_pool_wait_at_probe_pool_wait() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    if w.write_all(b"200 mock\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let reply = match RequestContext::parse(line.as_bytes()).map(|r| r.kind()) {
+                            Some(crate::protocol::RequestKind::Compress) => {
+                                b"500 unsupported\r\n".as_slice()
+                            }
+                            _ => b"200 ok\r\n".as_slice(),
+                        };
+                        if w.write_all(reply).await.is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let (selector, backend_id) = selector_with_backend(addr, 1);
+        let provider = selector.backend_provider(backend_id).unwrap().clone();
+        let held = provider.checkout_connection_guard().await.unwrap();
+
+        let deps = OwnedDeps {
+            router: Arc::new(selector),
+            cache: Arc::new(UnifiedCache::availability(Duration::from_secs(60))),
+            buffer_pool: BufferPool::new(BufferSize::try_new(4096).unwrap(), 2),
+            metrics: MetricsCollector::new(1),
+        };
+        let request =
+            RequestContext::parse(b"STAT <full-pool@example.com>\r\n").expect("valid request");
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let result = query_backend(&deps, eligible(backend_id), &request).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(result, QueryResult::Error),
+            "saturated precheck pool must settle as inconclusive, got {result:?}"
+        );
+        assert!(
+            elapsed >= crate::constants::timeout::PROBE_POOL_WAIT
+                && elapsed
+                    < crate::constants::timeout::PROBE_POOL_WAIT + Duration::from_millis(200),
+            "full-pool precheck must expire at PROBE_POOL_WAIT ({:?}), elapsed={elapsed:?}",
+            crate::constants::timeout::PROBE_POOL_WAIT
+        );
+        assert!(!provider.has_checkout_waiters());
+        assert!(!provider.has_waiting_stateful_borrowers());
+        assert_eq!(deps.router.backend_load(backend_id).unwrap().get(), 0);
+
+        held.release();
+        tokio::time::resume();
+        server.abort();
     }
 
     proptest::proptest! {
