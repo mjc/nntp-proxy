@@ -145,11 +145,15 @@ async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
 
         let _busy_guard = ctx.queue.enter_busy();
 
+        let slot_wait_deadline = first_req
+            .lookup
+            .deadline
+            .min(tokio::time::Instant::now() + crate::constants::timeout::ARTICLE_POOL_WAIT);
         let conn = match ctx
             .provider
             .checkout_connection_guard_for_request_with_wait_deadline(
                 &first_req.lookup.request,
-                Some(first_req.lookup.deadline),
+                Some(slot_wait_deadline),
             )
             .await
         {

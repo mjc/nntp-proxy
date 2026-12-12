@@ -749,6 +749,11 @@ impl DeadpoolConnectionProvider {
                             });
                         }
                         if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                            if self.pool.is_closed() {
+                                return Err(ConnectionError::PoolClosed {
+                                    backend: self.name.to_string(),
+                                });
+                            }
                             return Err(ConnectionError::PoolExhausted {
                                 backend: self.name.to_string(),
                                 max_size: self.max_size(),
@@ -834,6 +839,11 @@ impl DeadpoolConnectionProvider {
                                 });
                             }
                             if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                                if self.pool.is_closed() {
+                                    return Err(ConnectionError::PoolClosed {
+                                        backend: self.name.to_string(),
+                                    });
+                                }
                                 return Err(ConnectionError::PoolExhausted {
                                     backend: self.name.to_string(),
                                     max_size: self.max_size(),
@@ -1239,6 +1249,28 @@ impl DeadpoolConnectionProvider {
     }
 
     /// Checkout a connection guard for `request`, bounding slot and stateful-loan
+    /// wait time by `wait_timeout` while leaving connection setup and recycling
+    /// under [`crate::constants::timeout::CONNECTION`].
+    ///
+    /// # Errors
+    /// Returns [`crate::connection_error::ConnectionError::PoolExhausted`] if no
+    /// slot or eligible stateful loan becomes available before `wait_timeout`.
+    pub async fn checkout_connection_guard_for_request_with_wait_timeout(
+        &self,
+        request: &crate::protocol::RequestContext,
+        wait_timeout: std::time::Duration,
+    ) -> Result<
+        crate::pool::connection_guard::IdleConnection,
+        crate::connection_error::ConnectionError,
+    > {
+        self.checkout_connection_guard_for_request_with_wait_deadline(
+            request,
+            Some(tokio::time::Instant::now() + wait_timeout),
+        )
+        .await
+    }
+
+    /// Checkout a connection guard for `request`, bounding slot and stateful-loan
     /// wait time by `outer_wait_deadline` while leaving connection setup under its
     /// own timeout.
     pub async fn checkout_connection_guard_for_request_with_wait_deadline(
@@ -1333,6 +1365,11 @@ impl DeadpoolConnectionProvider {
     #[cfg(test)]
     pub(crate) fn has_owner_waiting_to_reclaim(&self) -> bool {
         self.stateful_loans.has_owner_waiting_to_reclaim()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_waiting_stateful_borrowers(&self) -> bool {
+        self.stateful_loans.has_waiting_borrowers()
     }
 
     pub(crate) fn can_borrow_parked_stateful(&self) -> bool {
@@ -2111,6 +2148,453 @@ mod tests {
             }
             _ = &mut third => panic!("replacement checkout finished before the backend accepted"),
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_slot_wait_expires_full_pool_and_preserves_pinned_timeout() {
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 1, None);
+        let held = provider.checkout_connection_guard().await.unwrap();
+
+        let article_req =
+            crate::protocol::RequestContext::parse(b"ARTICLE <slot-wait@example.com>\r\n")
+                .expect("valid article request");
+        let mode_req = crate::protocol::RequestContext::parse(b"MODE READER\r\n")
+            .expect("valid mode reader request");
+        assert!(article_req.is_cursor_preserving_pooled());
+        assert!(!mode_req.is_cursor_preserving_pooled());
+
+        tokio::time::pause();
+        let short_wait = std::time::Duration::from_millis(250);
+
+        for req in [&article_req, &mode_req] {
+            let started = tokio::time::Instant::now();
+            let err = provider
+                .checkout_connection_guard_for_request_with_wait_timeout(req, short_wait)
+                .await
+                .err()
+                .expect("full pool must expire at caller slot-wait limit");
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(
+                    err,
+                    crate::connection_error::ConnectionError::PoolExhausted { max_size: 1, .. }
+                ),
+                "expected PoolExhausted, got {err:?}"
+            );
+            assert!(
+                elapsed >= short_wait
+                    && elapsed < short_wait + std::time::Duration::from_millis(100),
+                "expected expiry near {short_wait:?}, got {elapsed:?}"
+            );
+            assert!(!provider.has_checkout_waiters());
+            assert!(!provider.has_waiting_stateful_borrowers());
+            assert_eq!(provider.status_counts().waiting, 0);
+        }
+
+        // Pinned checkout (checkout_connection_guard) must still wait up to CONNECTION (10s).
+        let pinned_provider = provider.clone();
+        let pinned_task =
+            tokio::spawn(async move { pinned_provider.checkout_connection_guard().await });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(short_wait + std::time::Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !pinned_task.is_finished(),
+            "pinned checkout must preserve CONNECTION wait timeout"
+        );
+        tokio::time::advance(crate::constants::timeout::CONNECTION).await;
+        let pinned_err = pinned_task
+            .await
+            .expect("pinned task panicked")
+            .err()
+            .expect("pinned checkout should expire at CONNECTION");
+        assert!(matches!(
+            pinned_err,
+            crate::connection_error::ConnectionError::PoolExhausted { max_size: 1, .. }
+        ));
+        assert!(!provider.has_checkout_waiters());
+        assert_eq!(provider.status_counts().waiting, 0);
+
+        held.release();
+        tokio::time::resume();
+        provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .release();
+    }
+
+    #[tokio::test]
+    async fn bounded_slot_wait_allows_slow_setup_after_waiting_for_slot() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let setup_delay = std::time::Duration::from_secs(3);
+        let accepted_count = Arc::new(AtomicUsize::new(0));
+        let accepted_for_server = Arc::clone(&accepted_count);
+        let (second_accepted_tx, second_accepted_rx) = tokio::sync::oneshot::channel();
+        let mut second_accepted_tx = Some(second_accepted_tx);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_idx = accepted_for_server.fetch_add(1, Ordering::SeqCst);
+                let notify_second = if conn_idx == 1 {
+                    second_accepted_tx.take()
+                } else {
+                    None
+                };
+                tokio::spawn(async move {
+                    if let Some(tx) = notify_second {
+                        let _ = tx.send(());
+                        // Slow greeting/login exceeding the 200ms slot-wait limit, well under CONNECTION (10s).
+                        tokio::time::sleep(setup_delay).await;
+                    }
+                    let (r, mut w) = stream.into_split();
+                    if w.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let reply = match crate::protocol::RequestContext::parse(line.as_bytes())
+                            .map(|r| r.kind())
+                        {
+                            Some(crate::protocol::RequestKind::Mode) => {
+                                b"200 reader\r\n".as_slice()
+                            }
+                            Some(crate::protocol::RequestKind::Compress) => {
+                                b"500 unsupported\r\n".as_slice()
+                            }
+                            Some(crate::protocol::RequestKind::Date) => {
+                                b"111 20261212120000\r\n".as_slice()
+                            }
+                            _ => b"200 ok\r\n".as_slice(),
+                        };
+                        if w.write_all(reply).await.is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let holder = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let request =
+            crate::protocol::RequestContext::parse(b"ARTICLE <slow-after-wait@example.com>\r\n")
+                .expect("valid request");
+
+        tokio::time::pause();
+        let short_wait = std::time::Duration::from_millis(200);
+        let waiter_provider = provider.clone();
+        let waiter_req = request.clone_for_background_probe();
+        let waiter_task = tokio::spawn(async move {
+            waiter_provider
+                .checkout_connection_guard_for_request_with_wait_timeout(&waiter_req, short_wait)
+                .await
+        });
+
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(provider.has_checkout_waiters());
+        assert!(provider.has_waiting_stateful_borrowers());
+
+        // Advance partway through the slot wait, then retire holder so waiter must create a new connection.
+        tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        holder.fail_backend();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), second_accepted_rx)
+            .await
+            .expect("waiter should wake early and start setup after holder retires")
+            .unwrap();
+
+        // Advance past the 200ms slot wait; setup must still be running under CONNECTION (10s).
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiter_task.is_finished(),
+            "slow setup after acquiring slot must not fail at slot-wait limit"
+        );
+
+        // Advance past the 3s setup delay so the backend finishes greeting/setup.
+        tokio::time::advance(setup_delay).await;
+        let idle = waiter_task
+            .await
+            .expect("waiter panicked")
+            .expect("slow successful setup after wait must return a usable connection");
+        assert!(!provider.has_checkout_waiters());
+        assert!(!provider.has_waiting_stateful_borrowers());
+        assert_eq!(provider.status_counts().waiting, 0);
+
+        tokio::time::resume();
+        let mut active = idle.activate();
+        active.stream_mut().write_all(b"DATE\r\n").await.unwrap();
+        let mut reply = [0u8; 64];
+        let n = active.stream_mut().read(&mut reply).await.unwrap();
+        assert_eq!(
+            crate::protocol::StatusCode::parse(&reply[..n]).map(|code| code.as_u16()),
+            Some(111),
+            "connection returned after slow setup must remain usable"
+        );
+        active.mark_response_complete();
+        active.complete_success();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_slot_wait_wakes_early_on_release_and_stateful_park() {
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 1, None);
+        let request =
+            crate::protocol::RequestContext::parse(b"ARTICLE <early-wake@example.com>\r\n")
+                .expect("valid request");
+
+        // 1. Early wake on pooled release.
+        let held = provider.checkout_connection_guard().await.unwrap();
+        tokio::time::pause();
+        let wait = std::time::Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let waiter_provider = provider.clone();
+        let waiter_req = request.clone_for_background_probe();
+        let waiter = tokio::spawn(async move {
+            waiter_provider
+                .checkout_connection_guard_for_request_with_wait_timeout(&waiter_req, wait)
+                .await
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(std::time::Duration::from_millis(50)).await;
+        held.release();
+        let conn = waiter
+            .await
+            .expect("waiter panicked")
+            .expect("early release must satisfy waiting checkout");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "waiter should wake immediately on release, elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(!provider.has_checkout_waiters());
+        assert!(!provider.has_waiting_stateful_borrowers());
+        conn.release();
+        tokio::time::resume();
+
+        // 2. Early wake on idle stateful socket park (AllowIdleStatefulBorrow).
+        let stateful_conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut stateful =
+            crate::pool::stateful_loan::StatefulConnectionSession::new(stateful_conn);
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let waiter_provider = provider.clone();
+        let waiter_req = request.clone_for_background_probe();
+        let waiter = tokio::spawn(async move {
+            waiter_provider
+                .checkout_connection_guard_for_request_with_wait_timeout(&waiter_req, wait)
+                .await
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(provider.has_checkout_waiters());
+        assert!(provider.has_waiting_stateful_borrowers());
+        tokio::time::advance(std::time::Duration::from_millis(50)).await;
+        stateful.park();
+
+        let borrowed = waiter
+            .await
+            .expect("waiter panicked")
+            .expect("parking an idle stateful socket must wake AllowIdleStatefulBorrow waiter");
+        assert!(borrowed.is_borrowed_stateful());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "waiter should wake immediately on stateful park, elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(!provider.has_checkout_waiters());
+        assert!(!provider.has_waiting_stateful_borrowers());
+        borrowed.release();
+        stateful.finish(crate::pool::StatefulExitDisposition::RetireClient);
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn bounded_slot_wait_cancellation_balances_waiter_counts() {
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 1, None);
+        let held = provider.checkout_connection_guard().await.unwrap();
+        let request = crate::protocol::RequestContext::parse(b"BODY <cancel@example.com>\r\n")
+            .expect("valid request");
+
+        tokio::time::pause();
+        {
+            let fut = provider.checkout_connection_guard_for_request_with_wait_timeout(
+                &request,
+                std::time::Duration::from_secs(2),
+            );
+            tokio::pin!(fut);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut fut)
+                    .await
+                    .is_err()
+            );
+            assert!(provider.has_checkout_waiters());
+            assert!(provider.has_waiting_stateful_borrowers());
+        }
+        assert!(
+            !provider.has_checkout_waiters(),
+            "cancelled checkout must decrement checkout_waiters"
+        );
+        assert!(
+            !provider.has_waiting_stateful_borrowers(),
+            "cancelled AllowIdleStatefulBorrow checkout must decrement waiting_borrowers"
+        );
+        assert_eq!(provider.status_counts().waiting, 0);
+
+        held.release();
+        tokio::time::resume();
+        provider
+            .checkout_connection_guard_for_request_with_wait_timeout(
+                &request,
+                std::time::Duration::ZERO,
+            )
+            .await
+            .expect("freed slot must be usable after cancelled waiter")
+            .release();
+    }
+
+    #[tokio::test]
+    async fn zero_wait_checkout_handles_full_empty_slow_setup_and_parked_stateful() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let request =
+            crate::protocol::RequestContext::parse(b"ARTICLE <zero-wait@example.com>\r\n")
+                .expect("valid request");
+
+        // 1. Empty pool with slow setup: zero slot wait still acquires the free slot and finishes setup under CONNECTION.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let slow_server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let (r, mut w) = stream.into_split();
+                if w.write_all(b"200 Ready\r\n").await.is_err() {
+                    return;
+                }
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let reply = match crate::protocol::RequestContext::parse(line.as_bytes())
+                        .map(|r| r.kind())
+                    {
+                        Some(crate::protocol::RequestKind::Compress) => {
+                            b"500 unsupported\r\n".as_slice()
+                        }
+                        _ => b"200 ok\r\n".as_slice(),
+                    };
+                    if w.write_all(reply).await.is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+        let slow_provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .max_connections(1)
+            .build()
+            .unwrap();
+        tokio::time::pause();
+        let p = slow_provider.clone();
+        let req = request.clone_for_background_probe();
+        let zero_wait_create = tokio::spawn(async move {
+            p.checkout_connection_guard_for_request_with_wait_timeout(
+                &req,
+                std::time::Duration::ZERO,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("zero-wait checkout on empty pool should start connection setup")
+            .unwrap();
+        tokio::time::advance(
+            std::time::Duration::from_secs(2) + std::time::Duration::from_millis(10),
+        )
+        .await;
+        let conn = zero_wait_create
+            .await
+            .expect("zero-wait task panicked")
+            .expect("zero-wait checkout must succeed when a slot is free even with slow setup");
+        conn.release();
+        tokio::time::resume();
+        slow_server.abort();
+
+        // 2. Full pool without parked stateful socket -> immediate PoolExhausted, zero waiters.
+        let fast_addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(fast_addr, 1, None);
+        let held = provider.checkout_connection_guard().await.unwrap();
+        let err = provider
+            .checkout_connection_guard_for_request_with_wait_timeout(
+                &request,
+                std::time::Duration::ZERO,
+            )
+            .await
+            .err()
+            .expect("full pool with zero wait must fail immediately");
+        assert!(matches!(
+            err,
+            crate::connection_error::ConnectionError::PoolExhausted { max_size: 1, .. }
+        ));
+        assert!(!provider.has_checkout_waiters());
+        assert!(!provider.has_waiting_stateful_borrowers());
+        held.release();
+
+        // 3. Full pool with an already-parked stateful socket -> immediate borrow succeeds.
+        let stateful_conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let mut stateful =
+            crate::pool::stateful_loan::StatefulConnectionSession::new(stateful_conn);
+        stateful.park();
+        let borrowed = provider
+            .checkout_connection_guard_for_request_with_wait_timeout(
+                &request,
+                std::time::Duration::ZERO,
+            )
+            .await
+            .expect("zero-wait AllowIdleStatefulBorrow must borrow an already-parked socket");
+        assert!(borrowed.is_borrowed_stateful());
+        borrowed.release();
+        stateful.finish(crate::pool::StatefulExitDisposition::RetireClient);
     }
 
     #[tokio::test(start_paused = true)]

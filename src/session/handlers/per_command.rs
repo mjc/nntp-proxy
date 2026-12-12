@@ -1510,11 +1510,12 @@ impl ClientSession {
         } = routed;
         let first_request = batch.context(first_upstream_request).request();
         let mut conn = match self
-            .checkout_direct_backend_connection(
+            .checkout_direct_backend_connection_with_wait_deadline(
                 target.provider,
                 target.backend_id,
                 first_request,
                 backend_connection.slot(),
+                Some(tokio::time::Instant::now() + crate::constants::timeout::ARTICLE_POOL_WAIT),
             )
             .await
         {

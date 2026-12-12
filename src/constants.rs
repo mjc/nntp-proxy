@@ -137,8 +137,20 @@ pub mod timeout {
     /// Timeout for executing a command on backend
     pub const COMMAND_EXECUTION: Duration = Duration::from_secs(60);
 
-    /// Connection timeout for backend connections
+    /// Connection timeout for backend connections (pinned checkout wait,
+    /// TCP/TLS/auth setup, and connection recycling).
     pub const CONNECTION: Duration = Duration::from_secs(10);
+
+    /// Maximum time an unpinned article/lookup checkout waits for an occupied
+    /// pool slot or eligible idle stateful loan before returning `PoolExhausted`
+    /// so routing can try healthy peers within [`ARTICLE_LOOKUP`].
+    /// Connection setup and recycling remain governed by [`CONNECTION`].
+    pub const ARTICLE_POOL_WAIT: Duration = Duration::from_secs(2);
+
+    /// Maximum time a STAT sweep or adaptive precheck probe waits for an
+    /// occupied pool slot before settling as inconclusive.
+    /// Connection setup and recycling remain governed by [`CONNECTION`].
+    pub const PROBE_POOL_WAIT: Duration = Duration::from_millis(500);
 
     /// Shared pre-delivery budget for one message-ID article lookup across
     /// dispatch waits, backpressure delays, retries, and status-line waits.
@@ -335,6 +347,14 @@ mod tests {
 
         // Backend read timeout should be at least as long as connection timeout
         assert!(timeout::BACKEND_READ >= timeout::CONNECTION);
+
+        // Caller-specific slot wait limits stay strictly below connection setup
+        // and overall article lookup budgets so healthy peers can still serve
+        // requests before expiry.
+        assert!(!timeout::PROBE_POOL_WAIT.is_zero());
+        assert!(timeout::PROBE_POOL_WAIT < timeout::ARTICLE_POOL_WAIT);
+        assert!(timeout::ARTICLE_POOL_WAIT < timeout::CONNECTION);
+        assert!(timeout::CONNECTION < timeout::ARTICLE_LOOKUP);
 
         // All timeouts should be non-zero
         assert!(timeout::BACKEND_READ.as_secs() > 0);

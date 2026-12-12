@@ -108,6 +108,17 @@ impl ArticleLookupBudget {
     }
 }
 
+fn bounded_slot_wait_deadline(
+    budget: Option<ArticleLookupBudget>,
+    max_wait: std::time::Duration,
+) -> tokio::time::Instant {
+    let local = tokio::time::Instant::now() + max_wait;
+    match budget {
+        Some(budget) => budget.deadline().min(local),
+        None => local,
+    }
+}
+
 /// Mutable state for an article backend attempt loop
 ///
 /// Groups the mutable parameters that track retry state across
@@ -1099,9 +1110,14 @@ impl ClientSession {
                         }
                     },
                     StatProbeCheckoutPolicy::WaitWithinBudget(window) => {
+                        let checkout_deadline = Some(bounded_slot_wait_deadline(
+                            budget,
+                            crate::constants::timeout::PROBE_POOL_WAIT,
+                        ));
                         let result = provider
                             .checkout_connection_guard_for_request_with_wait_deadline(
-                                &stat, deadline,
+                                &stat,
+                                checkout_deadline,
                             )
                             .await;
                         drop(window);
@@ -1278,7 +1294,6 @@ impl ClientSession {
     ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
         let backend_id = backend.backend_id();
         let lookup_budget = state.lookup_budget;
-        let wait_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
         let retry_result = retry_once_if!(
             self.execute_tls_backend_attempt(
                 provider,
@@ -1286,7 +1301,7 @@ impl ClientSession {
                 request,
                 client_writer.get_mut(),
                 state.backend_connection,
-                wait_deadline,
+                lookup_budget,
             )
             .await,
             lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
@@ -1309,7 +1324,7 @@ impl ClientSession {
         request: &RequestContext,
         client_write: &mut W,
         backend_connection: &mut Option<BackendLease>,
-        wait_deadline: Option<tokio::time::Instant>,
+        lookup_budget: Option<ArticleLookupBudget>,
     ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
         use crate::session::multiline_framing::{
             StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
@@ -1317,13 +1332,18 @@ impl ClientSession {
         };
 
         let backend_id = backend.backend_id();
+        let checkout_wait_deadline = Some(bounded_slot_wait_deadline(
+            lookup_budget,
+            crate::constants::timeout::ARTICLE_POOL_WAIT,
+        ));
+        let status_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
         let mut conn = self
             .checkout_direct_backend_connection_with_wait_deadline(
                 provider,
                 backend_id,
                 request,
                 backend_connection,
-                wait_deadline,
+                checkout_wait_deadline,
             )
             .await?;
 
@@ -1336,7 +1356,7 @@ impl ClientSession {
                     conn,
                     backend,
                     request,
-                    StatusLineDeadline::from_now_within(wait_deadline),
+                    StatusLineDeadline::from_now_within(status_deadline),
                 )
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
@@ -1363,7 +1383,7 @@ impl ClientSession {
             pool: &self.buffer_pool,
             backend_id,
             sample_timing,
-            status_deadline: StatusLineDeadline::from_now_within(wait_deadline),
+            status_deadline: StatusLineDeadline::from_now_within(status_deadline),
         })
         .await
         {
@@ -1476,7 +1496,6 @@ impl ClientSession {
     ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
         let backend_id = backend.backend_id();
         let lookup_budget = state.lookup_budget;
-        let wait_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
         let client_tcp = client_writer.as_tcp_stream();
         let retry_result = retry_once_if!(
             self.execute_spliced_backend_attempt(
@@ -1485,7 +1504,7 @@ impl ClientSession {
                 request,
                 client_tcp,
                 state.backend_connection,
-                wait_deadline,
+                lookup_budget,
             )
             .await,
             lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
@@ -1503,7 +1522,7 @@ impl ClientSession {
         request: &RequestContext,
         client_tcp: &tokio::net::TcpStream,
         backend_connection: &mut Option<BackendLease>,
-        wait_deadline: Option<tokio::time::Instant>,
+        lookup_budget: Option<ArticleLookupBudget>,
     ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
         use crate::session::multiline_framing::{
             SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome,
@@ -1511,13 +1530,18 @@ impl ClientSession {
         };
 
         let backend_id = backend.backend_id();
+        let checkout_wait_deadline = Some(bounded_slot_wait_deadline(
+            lookup_budget,
+            crate::constants::timeout::ARTICLE_POOL_WAIT,
+        ));
+        let status_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
         let mut conn = self
             .checkout_direct_backend_connection_with_wait_deadline(
                 provider,
                 backend_id,
                 request,
                 backend_connection,
-                wait_deadline,
+                checkout_wait_deadline,
             )
             .await?;
 
@@ -1532,7 +1556,7 @@ impl ClientSession {
                     conn,
                     backend,
                     request,
-                    StatusLineDeadline::from_now_within(wait_deadline),
+                    StatusLineDeadline::from_now_within(status_deadline),
                 )
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
@@ -1562,7 +1586,7 @@ impl ClientSession {
             backend_id,
             cursor,
             sample_timing,
-            status_deadline: StatusLineDeadline::from_now_within(wait_deadline),
+            status_deadline: StatusLineDeadline::from_now_within(status_deadline),
         })
         .await
         {
@@ -1779,7 +1803,6 @@ impl ClientSession {
             "Preparing direct backend attempt"
         );
         let lookup_budget = state.lookup_budget;
-        let wait_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
         let outcome = match retry_once_if!(
             self.execute_backend_attempt(
                 provider,
@@ -1787,7 +1810,7 @@ impl ClientSession {
                 request,
                 state.backend_connection,
                 is_retry_attempt,
-                wait_deadline,
+                lookup_budget,
             )
             .await,
             lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
@@ -2432,6 +2455,7 @@ impl ClientSession {
         Ok(conn)
     }
 
+    #[cfg(test)]
     pub(super) async fn checkout_direct_backend_connection(
         &self,
         provider: &crate::pool::DeadpoolConnectionProvider,
@@ -2604,16 +2628,21 @@ impl ClientSession {
         request: &RequestContext,
         backend_connection: &mut Option<BackendLease>,
         stat_probe_retry_only: bool,
-        wait_deadline: Option<tokio::time::Instant>,
+        lookup_budget: Option<ArticleLookupBudget>,
     ) -> Result<BackendAttemptOutcome<'_>> {
         let backend_id = backend.backend_id();
+        let checkout_wait_deadline = Some(bounded_slot_wait_deadline(
+            lookup_budget,
+            crate::constants::timeout::ARTICLE_POOL_WAIT,
+        ));
+        let status_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
         let guard = self
             .checkout_direct_backend_connection_with_wait_deadline(
                 provider,
                 backend_id,
                 request,
                 backend_connection,
-                wait_deadline,
+                checkout_wait_deadline,
             )
             .await?;
         trace!(
@@ -2642,7 +2671,7 @@ impl ClientSession {
                     backend,
                     &stat_request,
                     crate::session::multiline_framing::StatusLineDeadline::from_now_within(
-                        wait_deadline,
+                        status_deadline,
                     ),
                 )
                 .await
@@ -2706,7 +2735,7 @@ impl ClientSession {
                     backend,
                     request,
                     crate::session::multiline_framing::StatusLineDeadline::from_now_within(
-                        wait_deadline,
+                        status_deadline,
                     ),
                 )
                 .await
@@ -2720,7 +2749,7 @@ impl ClientSession {
                 backend,
                 request,
                 crate::session::multiline_framing::StatusLineDeadline::from_now_within(
-                    wait_deadline,
+                    status_deadline,
                 ),
             )
             .await
