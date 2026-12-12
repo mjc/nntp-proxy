@@ -16,6 +16,10 @@ impl ClientWriter {
         }
     }
 
+    pub(crate) fn is_attached(&self) -> bool {
+        self.inner.is_some()
+    }
+
     pub(crate) fn get_mut(&mut self) -> &mut tokio::net::tcp::OwnedWriteHalf {
         self.inner
             .as_mut()

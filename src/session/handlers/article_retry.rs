@@ -621,15 +621,26 @@ impl ClientSession {
         };
 
         let owned_request = std::mem::replace(request, RequestContext::from_verb_args(b"", b""));
-        let (tx, rx) = oneshot::channel();
-        let queued =
-            QueuedPipelineRequest::new(owned_request, detached_writer, self.client_addr, tx);
+        let (tx, mut rx) = oneshot::channel();
+        let queued = QueuedPipelineRequest::with_deadline(
+            owned_request,
+            detached_writer,
+            self.client_addr,
+            tx,
+            budget.deadline(),
+        );
+        let lookup = Arc::clone(&queued.lookup);
 
         let needs_worker_spawn = match queue.try_enqueue(queued) {
             EnqueueOutcome::Enqueued { needs_worker_spawn } => needs_worker_spawn,
             EnqueueOutcome::Rejected(returned) => {
-                *request = returned.request;
-                io.client_writer.restore_detached(returned.client_writer);
+                drop(returned);
+                io.client_writer.restore_detached(
+                    lookup
+                        .take_writer()
+                        .expect("rejected request owns its writer"),
+                );
+                *request = lookup.into_request();
                 drop(guard);
                 return Ok(PipelineAttemptDecision::FallbackDirect);
             }
@@ -650,18 +661,30 @@ impl ClientSession {
             });
         }
 
-        let outcome = rx.await;
+        let outcome = match tokio::time::timeout_at(budget.deadline(), &mut rx).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                if let Some(writer) = lookup.take_writer() {
+                    rx.close();
+                    io.client_writer.restore_detached(writer);
+                    *request = lookup.into_request();
+                    return Ok(PipelineAttemptDecision::NoRetryableBackend);
+                }
+                // The worker owns the response. Its status read uses the same
+                // deadline, but delivery may already have started.
+                rx.await
+            }
+        };
         guard.complete();
+        *request = lookup.into_request();
 
         match outcome {
             Ok(PipelineRequestOutcome::Completed {
-                request: returned_req,
                 client_writer,
                 status_code,
                 wire_len,
                 sent_wire_len,
             }) => {
-                *request = returned_req;
                 io.client_writer.restore_detached(client_writer);
                 self.record_user_command();
                 self.record_user_bytes_transferred(sent_wire_len, wire_len as u64);
@@ -678,12 +701,10 @@ impl ClientSession {
                 Ok(PipelineAttemptDecision::Completed)
             }
             Ok(PipelineRequestOutcome::ArticleNotFound {
-                request: returned_req,
                 client_writer,
                 status_code,
                 sent_wire_len,
             }) => {
-                *request = returned_req;
                 io.client_writer.restore_detached(client_writer);
                 *io.client_to_backend_bytes = io
                     .client_to_backend_bytes
@@ -700,12 +721,10 @@ impl ClientSession {
                 Ok(PipelineAttemptDecision::RetryNext { confirmed_430 })
             }
             Ok(PipelineRequestOutcome::LookupRefused {
-                request: returned_req,
                 client_writer,
                 status_code,
                 sent_wire_len,
             }) => {
-                *request = returned_req;
                 io.client_writer.restore_detached(client_writer);
                 *io.client_to_backend_bytes = io
                     .client_to_backend_bytes
@@ -722,12 +741,10 @@ impl ClientSession {
                 })
             }
             Ok(PipelineRequestOutcome::BackendRetryable {
-                request: returned_req,
                 client_writer,
                 sent_wire_len,
                 reason,
             }) => {
-                *request = returned_req;
                 io.client_writer.restore_detached(client_writer);
                 if sent_wire_len > 0 {
                     *io.client_to_backend_bytes = io
@@ -746,12 +763,10 @@ impl ClientSession {
                 })
             }
             Ok(PipelineRequestOutcome::TransferError {
-                request: returned_req,
                 client_writer,
                 error,
                 sent_wire_len,
             }) => {
-                *request = returned_req;
                 io.client_writer.restore_detached(client_writer);
                 if sent_wire_len > 0 {
                     *io.client_to_backend_bytes = io
@@ -2418,6 +2433,20 @@ mod tests {
 
         #[tokio::test]
         async fn article_retry_budget_bounds_repeated_pipeline_backpressure_delay() {
+            assert_pipeline_wait_budget(PipelineAdmission::Backpressure).await;
+        }
+
+        #[tokio::test]
+        async fn queued_lookup_reclaims_writer_when_worker_stays_busy() {
+            assert_pipeline_wait_budget(PipelineAdmission::Queued).await;
+        }
+
+        enum PipelineAdmission {
+            Backpressure,
+            Queued,
+        }
+
+        async fn assert_pipeline_wait_budget(admission: PipelineAdmission) {
             let backend_stat = Arc::new(AtomicUsize::new(0));
             let backend_body = Arc::new(AtomicUsize::new(0));
             let backend_port = spawn_stat_and_body_server(
@@ -2439,12 +2468,20 @@ mod tests {
                 provider,
                 0,
                 AvailabilitySlot::new(0).unwrap(),
-                Some(queue),
+                Some(Arc::clone(&queue)),
             );
             let router = Arc::new(router);
             // Hold pending guards above pipeline_window + hard_limit (1 + 1 = 2)
             // so route_article_or_delay returns BackpressureDelay on every iteration.
-            let _held_guards: Vec<_> = (0..4)
+            let guard_count = match admission {
+                PipelineAdmission::Backpressure => 4,
+                PipelineAdmission::Queued => 0,
+            };
+            let _busy = match admission {
+                PipelineAdmission::Backpressure => None,
+                PipelineAdmission::Queued => Some(queue.enter_busy()),
+            };
+            let _held_guards: Vec<_> = (0..guard_count)
                 .map(|_| {
                     BackendSelector::guard_for_manual_backend(
                         Arc::clone(&router),
@@ -2505,7 +2542,7 @@ mod tests {
             assert!(
                 elapsed >= budget_duration
                     && elapsed < budget_duration + std::time::Duration::from_secs(1),
-                "repeated pipeline BackpressureDelay must settle at lookup budget, elapsed={elapsed:?}"
+                "pipeline wait must settle at lookup budget, elapsed={elapsed:?}"
             );
 
             drop(client_writer);
@@ -2515,8 +2552,14 @@ mod tests {
             assert_eq!(
                 StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
                 503,
-                "backpressure budget expiry must return 503, got: {line}"
+                "pipeline budget expiry must return 503, got: {line}"
             );
+            if let PipelineAdmission::Queued = admission {
+                let mut expired = queue.try_pop().expect("request waited behind busy worker");
+                assert!(!expired.is_client_waiting());
+                assert!(!expired.claim_writer(), "worker must not send a late reply");
+                assert_eq!(request.message_id(), Some("<bp@example.com>"));
+            }
             router.shutdown_pipeline_queues();
         }
 
@@ -2572,6 +2615,18 @@ mod tests {
 
         #[tokio::test]
         async fn silent_backend_article_lookup_settles_at_article_deadline_without_fresh_retry() {
+            assert_silent_lookup_deadline(None).await;
+        }
+
+        #[tokio::test]
+        async fn silent_pipeline_backend_respects_original_lookup_deadline() {
+            let queue = Arc::new(crate::router::backend_queue::BackendQueue::new(2, 4, 8));
+            assert_silent_lookup_deadline(Some(queue)).await;
+        }
+
+        async fn assert_silent_lookup_deadline(
+            queue: Option<Arc<crate::router::backend_queue::BackendQueue>>,
+        ) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let body_attempts = Arc::new(AtomicUsize::new(0));
@@ -2623,11 +2678,12 @@ mod tests {
             warm.release();
 
             let mut router = BackendSelector::new();
-            router.add_backend_with_slot(
+            router.add_backend_with_slot_and_queue(
                 ServerName::try_new("silent-backend".to_string()).unwrap(),
                 provider,
                 0,
                 AvailabilitySlot::new(0).unwrap(),
+                queue,
             );
             let router = Arc::new(router);
 
@@ -2640,6 +2696,7 @@ mod tests {
                 MetricsCollector::new(1),
             )
             .with_cache(Arc::clone(&cache))
+            .with_active_clients(Arc::new(AtomicUsize::new(3)))
             .build();
 
             let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2699,6 +2756,7 @@ mod tests {
                 503,
                 "silent lookup settling at article deadline must return 503, got: {line}"
             );
+            router.shutdown_pipeline_queues();
             server_task.abort();
         }
 
