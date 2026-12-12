@@ -71,9 +71,11 @@ enum FirstReadOutcome {
     Failed(&'static str),
 }
 
+#[derive(Clone, Copy)]
 enum WriteRequestsOutcome {
     Sent,
     Empty,
+    Deadline,
     Failed,
 }
 
@@ -261,6 +263,10 @@ async fn run_active_burst(
             conn.release_idle();
             return None;
         }
+        WriteRequestsOutcome::Deadline => {
+            conn.fail_client();
+            return None;
+        }
         WriteRequestsOutcome::Failed => {
             state.fail_all_in_flight("backend pipeline initial write failed");
             return None;
@@ -268,29 +274,6 @@ async fn run_active_burst(
     }
 
     while let Some(mut front) = state.in_flight.pop_front() {
-        // Refill at most one extra request per turn when all connections are busy
-        // and level-balanced depth permits stacking onto this connection.
-        let worker_in_flight = state.in_flight_counter.current();
-        if worker_in_flight < state.effective_max_window
-            && !ctx.queue.is_shutdown()
-            && ctx.queue.can_busy_worker_pipeline(worker_in_flight)
-            && let Some(extra) = ctx.queue.try_pop_for_busy_worker(worker_in_flight)
-            && matches_write_failed(
-                write_queued_request(&mut state, &mut conn, extra, front.queued.lookup.deadline)
-                    .await,
-            )
-        {
-            #[cfg(target_os = "linux")]
-            state.release_empty_splice_cursor();
-            state.in_flight_counter.resolve(1);
-            front.queued.fail_backend_retryable(
-                front.sent_wire_len,
-                "backend pipeline refill write failed",
-            );
-            state.fail_all_in_flight("backend pipeline refill write failed");
-            return None;
-        }
-
         if tokio::time::Instant::now() >= front.queued.lookup.deadline
             || !front.queued.claim_writer()
         {
@@ -300,6 +283,34 @@ async fn run_active_burst(
                 .fail_backend_retryable(front.sent_wire_len, "pipeline lookup expired");
             state.retire_for_client(conn);
             return None;
+        }
+
+        // Refill at most one extra request per turn when all connections are busy
+        // and level-balanced depth permits stacking onto this connection.
+        let worker_in_flight = state.in_flight_counter.current();
+        if worker_in_flight < state.effective_max_window
+            && !ctx.queue.is_shutdown()
+            && ctx.queue.can_busy_worker_pipeline(worker_in_flight)
+            && let Some(extra) = ctx.queue.try_pop_for_busy_worker(worker_in_flight)
+        {
+            let refill =
+                write_queued_request(&mut state, &mut conn, extra, front.queued.lookup.deadline)
+                    .await;
+            if matches_write_failed(refill) {
+                #[cfg(target_os = "linux")]
+                state.release_empty_splice_cursor();
+                state.in_flight_counter.resolve(1);
+                front.queued.fail_backend_retryable(
+                    front.sent_wire_len,
+                    "backend pipeline refill write failed",
+                );
+                if matches!(refill, WriteRequestsOutcome::Deadline) {
+                    state.retire_for_client(conn);
+                } else {
+                    state.fail_all_in_flight("backend pipeline refill write failed");
+                }
+                return None;
+            }
         }
 
         let tls_passthrough_eligible = !ctx.cache.stores_payload_responses()
@@ -745,7 +756,7 @@ async fn complete_spliced_in_flight_response(
 fn matches_write_failed(outcome: WriteRequestsOutcome) -> bool {
     match outcome {
         WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => false,
-        WriteRequestsOutcome::Failed => true,
+        WriteRequestsOutcome::Deadline | WriteRequestsOutcome::Failed => true,
     }
 }
 
@@ -852,10 +863,22 @@ async fn write_coalesced_requests(
             error = %error,
             "Backend pipeline upstream write failed"
         );
+        let deadline_elapsed = tokio::time::Instant::now() >= deadline;
         for req in requests.drain(..) {
-            req.fail_backend_retryable(0, "backend pipeline write failed");
+            if deadline_elapsed {
+                req.interrupt(
+                    0,
+                    crate::router::backend_queue::PipelineInterruption::OtherClient,
+                );
+            } else {
+                req.fail_backend_retryable(0, "backend pipeline write failed");
+            }
         }
-        return WriteRequestsOutcome::Failed;
+        return if deadline_elapsed {
+            WriteRequestsOutcome::Deadline
+        } else {
+            WriteRequestsOutcome::Failed
+        };
     }
 
     state
