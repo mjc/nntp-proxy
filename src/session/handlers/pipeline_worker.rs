@@ -73,6 +73,7 @@ enum FirstReadOutcome {
 
 enum WriteRequestsOutcome {
     Sent,
+    Empty,
     Failed,
 }
 
@@ -254,9 +255,16 @@ async fn run_active_burst(
         last_activity_at: std::time::Instant::now(),
     };
 
-    if matches_write_failed(write_initial_requests(&mut state, &mut conn, first_req).await) {
-        state.fail_all_in_flight("backend pipeline initial write failed");
-        return None;
+    match write_initial_requests(&mut state, &mut conn, first_req).await {
+        WriteRequestsOutcome::Sent => {}
+        WriteRequestsOutcome::Empty => {
+            conn.release_idle();
+            return None;
+        }
+        WriteRequestsOutcome::Failed => {
+            state.fail_all_in_flight("backend pipeline initial write failed");
+            return None;
+        }
     }
 
     while let Some(mut front) = state.in_flight.pop_front() {
@@ -290,8 +298,7 @@ async fn run_active_burst(
             front
                 .queued
                 .fail_backend_retryable(front.sent_wire_len, "pipeline lookup expired");
-            state.fail_all_in_flight("expired response ahead of pipeline siblings");
-            conn.fail_client();
+            state.retire_for_client(conn);
             return None;
         }
 
@@ -737,7 +744,7 @@ async fn complete_spliced_in_flight_response(
 
 fn matches_write_failed(outcome: WriteRequestsOutcome) -> bool {
     match outcome {
-        WriteRequestsOutcome::Sent => false,
+        WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => false,
         WriteRequestsOutcome::Failed => true,
     }
 }
@@ -758,7 +765,6 @@ async fn write_initial_requests(
 ) -> WriteRequestsOutcome {
     state.last_activity_at = std::time::Instant::now();
     let mut pending_batch: SmallVec<[QueuedPipelineRequest; 2]> = SmallVec::new();
-    let deadline = first_req.lookup.deadline;
     pending_batch.push(first_req);
 
     if state.effective_max_window > 1
@@ -770,7 +776,7 @@ async fn write_initial_requests(
         pending_batch.push(extra);
     }
 
-    write_coalesced_requests(state, conn, &mut pending_batch, deadline).await
+    write_coalesced_requests(state, conn, &mut pending_batch, None).await
 }
 
 async fn write_queued_request(
@@ -784,14 +790,14 @@ async fn write_queued_request(
     }
     let mut single: SmallVec<[QueuedPipelineRequest; 2]> = SmallVec::new();
     single.push(req);
-    write_coalesced_requests(state, conn, &mut single, deadline).await
+    write_coalesced_requests(state, conn, &mut single, Some(deadline)).await
 }
 
 async fn write_coalesced_requests(
     state: &mut ActiveBurstState<'_>,
     conn: &mut ConnectionGuard,
     requests: &mut SmallVec<[QueuedPipelineRequest; 2]>,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
 ) -> WriteRequestsOutcome {
     for index in (0..requests.len()).rev() {
         if tokio::time::Instant::now() >= requests[index].lookup.deadline
@@ -803,8 +809,16 @@ async fn write_coalesced_requests(
         }
     }
     if requests.is_empty() {
-        return WriteRequestsOutcome::Sent;
+        return WriteRequestsOutcome::Empty;
     }
+
+    let deadline = deadline.unwrap_or_else(|| {
+        requests
+            .iter()
+            .map(|request| request.lookup.deadline)
+            .min()
+            .expect("non-empty pipeline batch has a deadline")
+    });
 
     state.write_buf.clear();
     let mut sent_count = 0usize;
