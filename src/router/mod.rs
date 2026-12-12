@@ -140,6 +140,17 @@ impl SuppressedBackends {
         self.bits |= backend_id.availability_bit();
     }
 
+    /// Preserve any earlier failures when a temporary routing exclusion expires.
+    pub(crate) fn defer_pending(&mut self, pending: usize) -> usize {
+        let deferred = pending & !self.bits;
+        self.bits |= pending;
+        deferred
+    }
+
+    pub(crate) fn resume_deferred(&mut self, deferred: usize) {
+        self.bits &= !deferred;
+    }
+
     #[must_use]
     pub fn contains(self, backend_id: BackendId) -> bool {
         self.bits & backend_id.availability_bit() != 0
