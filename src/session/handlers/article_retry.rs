@@ -1230,7 +1230,7 @@ mod tests {
                     let mut backend_to_client_bytes = BackendToClientBytes::zero();
                     let mut transfer_mode = PassthroughTransferMode::Buffered;
 
-                    session
+                    let route = session
                         .route_and_execute_request(
                             Arc::clone(&router),
                             &mut request,
@@ -1241,9 +1241,25 @@ mod tests {
                                 backend_to_client_bytes: &mut backend_to_client_bytes,
                                 transfer_mode: &mut transfer_mode,
                             },
-                        )
-                        .await
-                        .expect("route_and_execute_request should answer client cleanly");
+                        );
+                    // A saturated tier waits in the router before a pool checkout exists.
+                    // Bound each idle clock jump so loopback I/O can become ready between timers.
+                    let result = if held_guards.is_empty() {
+                        route.await
+                    } else {
+                        tokio::time::pause();
+                        let mut tick = tokio::time::interval(Duration::from_millis(1));
+                        tokio::pin!(route);
+                        let result = loop {
+                            tokio::select! {
+                                result = &mut route => break result,
+                                _ = tick.tick() => {}
+                            }
+                        };
+                        tokio::time::resume();
+                        result
+                    };
+                    result.expect("route_and_execute_request should answer client cleanly");
 
                     if let Some(lease) = backend_connection.take() {
                         lease.complete_success();

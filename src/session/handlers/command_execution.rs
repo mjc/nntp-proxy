@@ -6497,6 +6497,7 @@ mod tests {
                     ]);
 
                     let held = if backup_outcome == BackupSweepOutcome::PoolExhausted {
+                        provider2.advance_on_blocked_checkout();
                         Some(
                             provider2
                                 .checkout_connection_guard()

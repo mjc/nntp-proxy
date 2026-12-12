@@ -1227,6 +1227,20 @@ impl DeadpoolConnectionProvider {
         self.checkout_waiters.notify.notified()
     }
 
+    // Pausing throughout a loopback test can time out a healthy socket before it is readable.
+    #[cfg(test)]
+    pub(crate) fn advance_on_blocked_checkout(&self) {
+        let provider = self.clone();
+        tokio::spawn(async move {
+            while !provider.has_checkout_waiters() {
+                provider.idle_lease_release_notified().await;
+            }
+            tokio::time::pause();
+            tokio::time::advance(crate::constants::timeout::CONNECTION).await;
+            tokio::time::resume();
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn has_owner_waiting_to_reclaim(&self) -> bool {
         self.stateful_loans.has_owner_waiting_to_reclaim()
