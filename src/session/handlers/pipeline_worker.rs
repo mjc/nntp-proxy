@@ -197,6 +197,7 @@ struct ActiveBurstState<'a> {
     ctx: &'a PipelineWorkerContext,
     effective_max_window: usize,
     disposition: BurstDisposition,
+    refill_until: tokio::time::Instant,
     in_flight: &'a mut VecDeque<InFlightPipelineRequest>,
     write_buf: &'a mut SmallVec<[u8; 512]>,
     transfer_mode: &'a mut PassthroughTransferMode,
@@ -296,6 +297,7 @@ async fn run_active_burst(
         ctx,
         effective_max_window,
         disposition: BurstDisposition::Continue,
+        refill_until: tokio::time::Instant::now(),
         in_flight: &mut scratch.in_flight,
         write_buf: &mut scratch.write_buf,
         transfer_mode: &mut scratch.transfer_mode,
@@ -335,6 +337,8 @@ async fn run_active_burst(
             return None;
         }
 
+        // Include upstream write stalls in the same grace period as the first read.
+        state.refill_until = tokio::time::Instant::now() + PIPELINE_SILENCE_GRACE;
         // Refill at most one extra request per turn when all connections are busy
         // and level-balanced depth permits stacking onto this connection.
         let worker_in_flight = state.in_flight_counter.current();
@@ -587,10 +591,11 @@ async fn wait_for_pipeline_input(
     mut input: PipelineInput<'_>,
 ) -> Result<(), PipelineReadFailure> {
     let deadline = status_deadline.resolve();
-    let refill_until = deadline.min(tokio::time::Instant::now() + PIPELINE_SILENCE_GRACE);
-    loop {
+    let refill_until = deadline.min(state.refill_until);
+    while matches!(state.disposition, BurstDisposition::Continue) {
         let depth = state.in_flight_counter.current();
-        let can_refill = depth < state.effective_max_window
+        let can_refill = tokio::time::Instant::now() < refill_until
+            && depth < state.effective_max_window
             && !state.ctx.queue.is_shutdown()
             && state.ctx.queue.can_accept_depth(depth);
         let notified = state.ctx.queue.pipeline_notified();
@@ -948,7 +953,21 @@ async fn write_queued_request(
     }
     let mut single: SmallVec<[QueuedPipelineRequest; 2]> = SmallVec::new();
     single.push(req);
-    write_coalesced_requests(state, conn, &mut single, Some(deadline)).await
+    let capped = state.refill_until < deadline.instant();
+    let limit = if capped {
+        PipelineWriteDeadline::Lookup(state.refill_until)
+    } else {
+        deadline
+    };
+    let result = write_coalesced_requests(state, conn, &mut single, Some(limit)).await;
+    if capped && matches!(result, WriteRequestsOutcome::Deadline) {
+        // The refill may be partially written. The front can still receive its
+        // reply, but no further commands may be written on this socket.
+        state.interrupt_siblings();
+        state.disposition = BurstDisposition::RetireAfterFront;
+        return WriteRequestsOutcome::Empty;
+    }
+    result
 }
 
 async fn write_coalesced_requests(

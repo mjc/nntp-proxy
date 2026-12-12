@@ -1076,13 +1076,19 @@ impl ClientSession {
                         if window.has_changed().is_err() {
                             return Probe::Inconclusive;
                         }
-                        if !provider.has_checkout_waiters()
-                            && provider.status_counts().available > 0
-                        {
+                        let status = provider.status_counts();
+                        if status.size < 2 {
+                            return Probe::Inconclusive;
+                        }
+                        if !provider.has_checkout_waiters() && status.available > 0 {
                             match provider.try_checkout_spare_connection_guard(0).await {
                                 Err(crate::connection_error::ConnectionError::PoolExhausted {
                                     ..
                                 }) => {}
+                                Ok(idle) if window.has_changed().is_err() => {
+                                    idle.release();
+                                    return Probe::Inconclusive;
+                                }
                                 result => break result,
                             }
                         }

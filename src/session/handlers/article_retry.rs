@@ -352,7 +352,6 @@ impl ClientSession {
         let mut probes = None;
         let mut first_attempt = true;
         let mut deferred = 0;
-        let mut refreshed_speculative_missing_bits = None;
         let mut retry_stat_sweep_done = false;
         trace!(
             "Client {} availability routing: missing_bits={:08b}, backend_count={}",
@@ -410,19 +409,15 @@ impl ClientSession {
                     let pending = probes.wait_for_eligible(router, &mut state).await;
                     deferred = unavailable_backends.defer_pending(pending);
                 }
-                let local_missing_bits = availability.missing_bits();
-                if refreshed_speculative_missing_bits != Some(local_missing_bits)
-                    && probes.as_ref().is_some_and(|probes| probes.targeted != 0)
+                // A detached STAT can finish during a backpressure delay even
+                // when this request has made no local progress since the last dispatch.
+                if probes.as_ref().is_some_and(|probes| probes.targeted != 0)
+                    && let Some(msg_id) = request.message_id_value()
+                    && let Some(cached) = self.cache.get_request_message_id(msg_id.as_str()).await
                 {
-                    if let Some(msg_id) = request.message_id_value()
-                        && let Some(cached) =
-                            self.cache.get_request_message_id(msg_id.as_str()).await
-                    {
-                        availability = ArticleAvailability::from_missing_bits(
-                            availability.missing_bits() | cached.to_availability().missing_bits(),
-                        );
-                    }
-                    refreshed_speculative_missing_bits = Some(availability.missing_bits());
+                    availability = ArticleAvailability::from_missing_bits(
+                        availability.missing_bits() | cached.to_availability().missing_bits(),
+                    );
                 }
                 if availability.all_exhausted(router.availability_mask()) {
                     break;

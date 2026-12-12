@@ -45,7 +45,7 @@ async fn accept_backend(listener: &TcpListener) -> BufReader<TcpStream> {
 async fn silent_front_releases_full_window_sibling_before_lookup_deadline() {
     timeout(
         Duration::from_secs(8),
-        check_silent_front(PassthroughTransferMode::Buffered, 2),
+        check_silent_front(PassthroughTransferMode::Buffered, 2, Refill::Normal),
     )
     .await
     .unwrap();
@@ -56,13 +56,32 @@ async fn silent_front_releases_full_window_sibling_before_lookup_deadline() {
 async fn silent_front_releases_splice_refill_before_lookup_deadline() {
     timeout(
         Duration::from_secs(8),
-        check_silent_front(PassthroughTransferMode::SpliceLargeBodies, 4),
+        check_silent_front(
+            PassthroughTransferMode::SpliceLargeBodies,
+            4,
+            Refill::Normal,
+        ),
     )
     .await
     .unwrap();
 }
 
-async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usize) {
+enum Refill {
+    Normal,
+    Blocked,
+}
+
+#[tokio::test]
+async fn blocked_refill_cannot_extend_silent_front_grace() {
+    timeout(
+        Duration::from_secs(8),
+        check_silent_front(PassthroughTransferMode::Buffered, 4, Refill::Blocked),
+    )
+    .await
+    .unwrap();
+}
+
+async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usize, refill: Refill) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider =
         DeadpoolConnectionProvider::builder("127.0.0.1", listener.local_addr().unwrap().port())
@@ -133,7 +152,26 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
     ));
     read_body(&mut stalled, "<healthy@example.com>").await;
 
-    // Advance only after both commands have reached the same live socket.
+    // Force a partial upstream write with one oversized test command instead
+    // of filling the send buffer with thousands of small commands.
+    let (third_writer, _third_client) = client().await;
+    let (third_tx, third_result) = oneshot::channel();
+    if matches!(refill, Refill::Blocked) {
+        let third = QueuedPipelineRequest::with_deadline(
+            RequestContext::from_verb_args(b"BODY", &vec![b'x'; 16 * 1024 * 1024]),
+            third_writer,
+            addr,
+            third_tx,
+            deadline,
+        );
+        assert!(matches!(
+            queue.try_enqueue(third),
+            EnqueueOutcome::Enqueued { .. }
+        ));
+        assert!(!stalled.fill_buf().await.unwrap().is_empty());
+    }
+
+    // Advance only after the upstream writes have started.
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(3)).await;
     let outcome = timeout(Duration::from_millis(100), second_result)
@@ -141,6 +179,16 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
         .expect("sibling should not inherit the front lookup's 20 s wait")
         .unwrap();
     tokio::time::resume();
+    if matches!(refill, Refill::Blocked) {
+        assert!(matches!(
+            third_result.await.unwrap(),
+            PipelineRequestOutcome::BackendRetryable {
+                reason: PipelineInterruption::OtherClient,
+                sent_wire_len: 0,
+                ..
+            }
+        ));
+    }
     let PipelineRequestOutcome::BackendRetryable {
         client_writer,
         reason: PipelineInterruption::OtherClient,

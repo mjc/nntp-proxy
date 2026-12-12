@@ -1116,10 +1116,21 @@ impl DeadpoolConnectionProvider {
                     }
                 },
             })?;
-        Ok(crate::pool::connection_guard::IdleConnection::new(
+        let idle = crate::pool::connection_guard::IdleConnection::new(
             PooledConnection::new(conn, lease),
             self.clone(),
-        ))
+        );
+        // Recycling may discard an unhealthy socket and hand us the last
+        // healthy one. Recheck before committing it to background work.
+        let status = self.pool.status();
+        if status.available < reserve || status.size < 2 || self.has_checkout_waiters() {
+            idle.release();
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.to_string(),
+                max_size: self.max_size(),
+            });
+        }
+        Ok(idle)
     }
 
     fn apply_target_resize_locked(&self, new_target: usize) {
@@ -2650,6 +2661,23 @@ mod tests {
             2,
             "Pool max_size should not drop below half (2) of original (4)"
         );
+    }
+
+    #[tokio::test]
+    async fn speculative_checkout_preserves_the_only_warm_socket() {
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 2, None);
+        provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .release();
+        assert!(matches!(
+            provider.try_checkout_spare_connection_guard(0).await,
+            Err(crate::connection_error::ConnectionError::PoolExhausted { .. })
+        ));
+        assert_eq!(provider.status_counts().available, 1);
+        assert_eq!(provider.status_counts().size, 1);
     }
 
     /// Verify no cooldown when cooldown is disabled (None)
