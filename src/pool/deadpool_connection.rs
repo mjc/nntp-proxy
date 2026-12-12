@@ -141,6 +141,17 @@ impl PoolSlotTracker {
         }
     }
 
+    pub(crate) fn try_acquire_spare_lease(self: &Arc<Self>) -> Option<CheckoutLease> {
+        let mut state = self.lock_state();
+        let idle = state.live.saturating_sub(state.checked_out_leases);
+        if state.can_acquire_lease() && idle > 1 {
+            state.checked_out_leases += 1;
+            Some(CheckoutLease(Arc::clone(self)))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn try_reserve_setup(self: &Arc<Self>) -> Option<InSetupGuard> {
         let mut state = self.lock_state();
         let effective = state.effective_max_size();

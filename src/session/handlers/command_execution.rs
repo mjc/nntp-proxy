@@ -301,12 +301,30 @@ enum RetryStatProbeOutcome {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
+enum StatProbeCheckoutPolicy {
+    WaitWithinBudget,
+    SpareIdleOnly,
+}
+
+struct StatProbeStart<'a> {
+    router: &'a Arc<BackendSelector>,
+    id: BackendId,
+    stat: &'a RequestContext,
+    budget: Option<ArticleLookupBudget>,
+    transport_failure: RetryStatProbeOutcome,
+    checkout_policy: StatProbeCheckoutPolicy,
+}
+
 /// One bounded task per targeted backend. Dropping the handles lets outstanding
 /// exchanges finish and return clean sockets even after a sibling delivers a hit.
 #[derive(Default)]
 pub(super) struct StatPrefetch {
     pending: usize,
+    pub(super) targeted: usize,
     tasks: FuturesUnordered<tokio::task::JoinHandle<(BackendId, RetryStatProbeOutcome)>>,
+    #[cfg(test)]
+    detached_tasks: Vec<tokio::task::JoinHandle<(BackendId, RetryStatProbeOutcome)>>,
 }
 
 impl StatPrefetch {
@@ -398,6 +416,9 @@ impl StatPrefetch {
     async fn finish(mut self) -> Result<(), tokio::task::JoinError> {
         while let Some(task) = self.tasks.next().await {
             task?;
+        }
+        for task in self.detached_tasks {
+            task.await?;
         }
         Ok(())
     }
@@ -898,7 +919,7 @@ impl ClientSession {
             return None;
         }
         let stat = Self::stat_probe_request(request)?;
-        let targeted = prefetch.as_ref().map_or(0, |p| p.pending);
+        let targeted = prefetch.as_ref().map_or(0, |p| p.targeted);
         let mut candidates = Self::stat_candidates(
             router,
             state.availability,
@@ -918,11 +939,14 @@ impl ClientSession {
         for id in first.into_iter().chain(second).chain(candidates) {
             self.start_stat_probe(
                 &mut probes,
-                router,
-                id,
-                &stat,
-                state.lookup_budget,
-                RetryStatProbeOutcome::Unavailable,
+                StatProbeStart {
+                    router,
+                    id,
+                    stat: &stat,
+                    budget: state.lookup_budget,
+                    transport_failure: RetryStatProbeOutcome::Unavailable,
+                    checkout_policy: StatProbeCheckoutPolicy::WaitWithinBudget,
+                },
             );
         }
         Some(probes)
@@ -956,51 +980,65 @@ impl ClientSession {
             // primary misses. Allow a direct fetch without repeating STAT.
             self.start_stat_probe(
                 &mut probes,
-                router,
-                id,
-                &stat,
-                budget,
-                RetryStatProbeOutcome::Inconclusive,
+                StatProbeStart {
+                    router,
+                    id,
+                    stat: &stat,
+                    budget,
+                    transport_failure: RetryStatProbeOutcome::Inconclusive,
+                    checkout_policy: StatProbeCheckoutPolicy::SpareIdleOnly,
+                },
             );
         }
         Some(probes)
     }
 
-    fn start_stat_probe(
-        &self,
-        probes: &mut StatPrefetch,
-        router: &Arc<BackendSelector>,
-        id: BackendId,
-        stat: &RequestContext,
-        budget: Option<ArticleLookupBudget>,
-        transport_failure: RetryStatProbeOutcome,
-    ) {
+    fn start_stat_probe(&self, probes: &mut StatPrefetch, start: StatProbeStart<'_>) {
+        let StatProbeStart {
+            router,
+            id,
+            stat,
+            budget,
+            transport_failure,
+            checkout_policy,
+        } = start;
         let router = Arc::clone(router);
         let cache = Arc::clone(&self.cache);
         let buffer_pool = self.buffer_pool.clone();
         let metrics = self.metrics.clone();
         let stat = stat.clone_for_background_probe();
         let deadline = budget.map(ArticleLookupBudget::deadline);
-        probes.pending |= id.availability_bit();
-        probes.tasks.push(tokio::spawn(async move {
+        let backend_bit = id.availability_bit();
+        probes.targeted |= backend_bit;
+        let task = tokio::spawn(async move {
             let outcome = async {
                 use RetryStatProbeOutcome as Probe;
                 let _guard = BackendSelector::guard_for_manual_backend(router.clone(), id);
                 let provider = router.backend_provider(id).expect("registered backend");
-                let conn = match provider
-                    .checkout_connection_guard_for_request_with_wait_deadline(&stat, deadline)
-                    .await
-                {
-                    Ok(conn) if budget.is_some_and(ArticleLookupBudget::is_exhausted) => {
-                        conn.release();
-                        return Probe::Inconclusive;
+                let connection = match checkout_policy {
+                    StatProbeCheckoutPolicy::SpareIdleOnly => {
+                        provider.try_checkout_spare_connection_guard().await
                     }
-                    Ok(conn) => conn.activate(),
+                    StatProbeCheckoutPolicy::WaitWithinBudget => {
+                        provider
+                            .checkout_connection_guard_for_request_with_wait_deadline(
+                                &stat, deadline,
+                            )
+                            .await
+                    }
+                };
+                let conn = match connection {
+                    Ok(conn) => conn,
                     Err(crate::connection_error::ConnectionError::PoolExhausted { .. }) => {
                         return Probe::Inconclusive;
                     }
                     Err(_) => return transport_failure,
                 };
+                if budget.is_some_and(ArticleLookupBudget::is_exhausted) {
+                    conn.release();
+                    return Probe::Inconclusive;
+                }
+                let conn = conn.activate();
                 let status_deadline =
                     crate::session::multiline_framing::StatusLineDeadline::from_now_within(
                         deadline,
@@ -1042,12 +1080,24 @@ impl ClientSession {
                         Probe::Missing
                     }
                     Some(_) => Probe::Fetch,
-                    None => Probe::Unavailable,
+                    None => transport_failure,
                 }
             }
             .await;
             (id, outcome)
-        }));
+        });
+        match checkout_policy {
+            StatProbeCheckoutPolicy::WaitWithinBudget => {
+                probes.pending |= backend_bit;
+                probes.tasks.push(task);
+            }
+            StatProbeCheckoutPolicy::SpareIdleOnly => {
+                #[cfg(test)]
+                probes.detached_tasks.push(task);
+                #[cfg(not(test))]
+                drop(task);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -3415,6 +3465,16 @@ mod tests {
         RequestContext::parse(line).expect("valid request line")
     }
 
+    async fn warm_idle_connections(provider: &DeadpoolConnectionProvider, count: usize) {
+        let mut connections = Vec::with_capacity(count);
+        for _ in 0..count {
+            connections.push(provider.checkout_connection_guard().await.unwrap());
+        }
+        for connection in connections {
+            connection.release();
+        }
+    }
+
     fn finalize_backend_connection(backend_connection: &mut Option<BackendLease>) {
         if let Some(lease) = backend_connection.take() {
             lease.complete_success();
@@ -4013,6 +4073,12 @@ mod tests {
         let session = test_session();
         let (port0, stat0, body0) = spawn_stat_missing_probe_server().await;
         let (port1, stat1, body1) = spawn_stat_missing_probe_server().await;
+        let backup = DeadpoolConnectionProvider::builder("127.0.0.1", port1)
+            .max_connections(2)
+            .stat_missing(true)
+            .build()
+            .unwrap();
+        warm_idle_connections(&backup, 2).await;
         let router = router_with_tiered_backends([
             (
                 DeadpoolConnectionProvider::builder("127.0.0.1", port0)
@@ -4022,14 +4088,7 @@ mod tests {
                     .unwrap(),
                 0,
             ),
-            (
-                DeadpoolConnectionProvider::builder("127.0.0.1", port1)
-                    .max_connections(1)
-                    .stat_missing(true)
-                    .build()
-                    .unwrap(),
-                1,
-            ),
+            (backup, 1),
         ]);
 
         let request = request_context(b"BODY <missing@example.com>\r\n");
@@ -4191,6 +4250,12 @@ mod tests {
         let (port0, stat0, body0) = spawn_stat_missing_probe_server().await;
         let (port1, stat1, body1) = spawn_stat_missing_probe_server().await;
         let (port2, stat2, body2) = spawn_stat_missing_probe_server().await;
+        let backup = DeadpoolConnectionProvider::builder("127.0.0.1", port1)
+            .max_connections(2)
+            .stat_missing(true)
+            .build()
+            .unwrap();
+        warm_idle_connections(&backup, 2).await;
         let router = router_with_tiered_backends([
             (
                 DeadpoolConnectionProvider::builder("127.0.0.1", port0)
@@ -4200,14 +4265,7 @@ mod tests {
                     .unwrap(),
                 0,
             ),
-            (
-                DeadpoolConnectionProvider::builder("127.0.0.1", port1)
-                    .max_connections(1)
-                    .stat_missing(true)
-                    .build()
-                    .unwrap(),
-                1,
-            ),
+            (backup, 1),
             (
                 DeadpoolConnectionProvider::builder("127.0.0.1", port2)
                     .max_connections(1)
@@ -4308,10 +4366,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speculative_stat_skips_a_saturated_backup_pool() {
+        let session = test_session();
+        let (primary_port, _, _) = spawn_stat_missing_probe_server().await;
+        let (backup_port, backup_stats, _) = spawn_stat_missing_probe_server().await;
+        let backup = DeadpoolConnectionProvider::builder("127.0.0.1", backup_port)
+            .max_connections(2)
+            .stat_missing(true)
+            .build()
+            .unwrap();
+        let held = [
+            backup.checkout_connection_guard().await.unwrap(),
+            backup.checkout_connection_guard().await.unwrap(),
+        ];
+        let router = router_with_tiered_backends([
+            (
+                DeadpoolConnectionProvider::builder("127.0.0.1", primary_port)
+                    .max_connections(1)
+                    .build()
+                    .unwrap(),
+                0,
+            ),
+            (backup, 1),
+        ]);
+        let request = request_context(b"BODY <saturated@example.com>\r\n");
+        let availability = ArticleAvailability::new();
+        let prefetch = session
+            .spawn_non_primary_tier_stat_prefetch(
+                &router,
+                &request,
+                &availability,
+                SuppressedBackends::empty(),
+                None,
+            )
+            .expect("eligible backup should be considered for speculative STAT");
+        tokio::time::timeout(Duration::from_secs(1), prefetch.finish())
+            .await
+            .expect("saturated pool must not queue speculative work")
+            .expect("speculative STAT task panicked");
+        assert_eq!(backup_stats.load(Ordering::SeqCst), 0);
+        assert_eq!(availability.missing_bits(), 0);
+        drop(held);
+    }
+
+    #[tokio::test]
     async fn route_and_execute_request_dispatches_lower_tier_stat_prefetch_at_most_once() {
         let session = test_session();
         let (port0, stat0, body0) = spawn_stat_missing_probe_server().await;
         let (port1, stat1, body1) = spawn_stat_missing_probe_server().await;
+        let backup = DeadpoolConnectionProvider::builder("127.0.0.1", port1)
+            .max_connections(2)
+            .stat_missing(true)
+            .build()
+            .unwrap();
+        warm_idle_connections(&backup, 2).await;
         let router = router_with_tiered_backends([
             (
                 DeadpoolConnectionProvider::builder("127.0.0.1", port0)
@@ -4321,14 +4429,7 @@ mod tests {
                     .unwrap(),
                 0,
             ),
-            (
-                DeadpoolConnectionProvider::builder("127.0.0.1", port1)
-                    .max_connections(1)
-                    .stat_missing(true)
-                    .build()
-                    .unwrap(),
-                1,
-            ),
+            (backup, 1),
         ]);
 
         let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
@@ -4454,6 +4555,12 @@ mod tests {
 
         let (port0, stat0, body0) = spawn_stat_missing_probe_server().await;
         let (port1, stat1, body1) = spawn_stat_missing_probe_server().await;
+        let backup = DeadpoolConnectionProvider::builder("127.0.0.1", port1)
+            .max_connections(2)
+            .stat_missing(true)
+            .build()
+            .unwrap();
+        warm_idle_connections(&backup, 2).await;
         let router = router_with_tiered_backends([
             (
                 DeadpoolConnectionProvider::builder("127.0.0.1", port0)
@@ -4463,14 +4570,7 @@ mod tests {
                     .unwrap(),
                 0,
             ),
-            (
-                DeadpoolConnectionProvider::builder("127.0.0.1", port1)
-                    .max_connections(1)
-                    .stat_missing(true)
-                    .build()
-                    .unwrap(),
-                1,
-            ),
+            (backup, 1),
         ]);
 
         let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
@@ -6778,10 +6878,11 @@ mod tests {
                         .build()
                         .unwrap();
                     let p1_prov = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
-                        .max_connections(1)
+                        .max_connections(2)
                         .stat_missing(true)
                         .build()
                         .unwrap();
+                    warm_idle_connections(&p1_prov, 2).await;
                     let router = router_with_tiered_backends([(p0_prov, 0), (p1_prov.clone(), 1)]);
                     let req = request_context(b"BODY <pf@example.com>\r\n");
                     let availability = ArticleAvailability::new();
@@ -7442,6 +7543,9 @@ mod tests {
                                 .stat_missing(stat_enabled)
                                 .build()
                                 .unwrap();
+                        if tier > 0 && stat_enabled {
+                            warm_idle_connections(&prov, 2).await;
+                        }
                         router.add_backend_with_slot(
                             crate::types::ServerName::try_new(format!("pf-b{idx}")).unwrap(),
                             prov,

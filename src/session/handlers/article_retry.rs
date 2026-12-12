@@ -352,6 +352,7 @@ impl ClientSession {
         let mut probes = None;
         let mut first_attempt = true;
         let mut deferred = 0;
+        let mut refreshed_speculative_availability = false;
         let mut retry_stat_sweep_done = false;
         trace!(
             "Client {} availability routing: missing_bits={:08b}, backend_count={}",
@@ -393,8 +394,19 @@ impl ClientSession {
             first_attempt = false;
 
             if has_confirmed_430 {
-                // Pending probes only restrict this dispatch. A failed fetch can
-                // still use the next result without repeating its STAT.
+                if !refreshed_speculative_availability
+                    && probes.as_ref().is_some_and(|probes| probes.targeted != 0)
+                {
+                    refreshed_speculative_availability = true;
+                    if let Some(msg_id) = request.message_id_value()
+                        && let Some(cached) =
+                            self.cache.get_request_message_id(msg_id.as_str()).await
+                    {
+                        availability = ArticleAvailability::from_missing_bits(
+                            availability.missing_bits() | cached.to_availability().missing_bits(),
+                        );
+                    }
+                }
                 unavailable_backends.resume_deferred(deferred);
                 let mut state = ArticleAttemptState {
                     availability: &mut availability,
@@ -1980,10 +1992,16 @@ mod tests {
                 )
                 .await;
                 let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
-                    .max_connections(1)
+                    .max_connections(if idx == 1 { 2 } else { 1 })
                     .stat_missing(true)
                     .build()
                     .unwrap();
+                if idx == 1 {
+                    let first = provider.checkout_connection_guard().await.unwrap();
+                    let second = provider.checkout_connection_guard().await.unwrap();
+                    first.release();
+                    second.release();
+                }
                 if idx == 2 && matches!(peer, Peer::BusySibling | Peer::EarlierTimeout) {
                     held = Some(provider.checkout_connection_guard().await.unwrap());
                 }
@@ -2020,8 +2038,7 @@ mod tests {
             } else {
                 Duration::from_secs(5)
             };
-            // Keep the busy slot held until the client has its response. A
-            // wait-for-all sweep cannot deliver a same-tier hit in this state.
+            // Keep the busy single-slot backend unavailable until delivery.
             tokio::time::timeout(
                 Duration::from_secs(2),
                 session.execute_article_retry_loop_with_budget(
@@ -2054,25 +2071,162 @@ mod tests {
             if let Some(conn) = held {
                 conn.release();
             }
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while router.backend_load(BackendId::from_index(2)).unwrap().get() != 0
-                    || (peer == Peer::BusySibling && stats[2].load(Ordering::SeqCst) == 0)
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("outstanding STAT did not settle");
+            assert_eq!(
+                router.backend_load(BackendId::from_index(2)).unwrap().get(),
+                0,
+                "speculative work must not queue behind a busy backup"
+            );
             assert_eq!(stats[1].load(Ordering::SeqCst), 1);
             assert_eq!(
                 stats[2].load(Ordering::SeqCst),
-                usize::from(peer != Peer::EarlierTimeout)
+                0,
+                "backup retry must not duplicate a speculative STAT or queue behind a busy pool"
             );
             assert_eq!(bodies[1].load(Ordering::SeqCst), usize::from(success));
             assert_eq!(
                 bodies[2].load(Ordering::SeqCst),
-                usize::from(peer == Peer::EarlierRefusal)
+                usize::from(matches!(
+                    peer,
+                    Peer::EarlierMiss | Peer::EarlierRefusal | Peer::RecoveredBackup
+                )),
+                "client retry attempts should preserve the earlier refusal behavior"
             );
+        }
+
+        #[tokio::test]
+        async fn blocked_backup_stat_does_not_block_direct_retry_or_use_last_idle_slot() {
+            let primary_stats = Arc::new(AtomicUsize::new(0));
+            let primary_bodies = Arc::new(AtomicUsize::new(0));
+            let primary_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Missing430,
+                b"430 No such article\r\n",
+                Arc::clone(&primary_stats),
+                Arc::clone(&primary_bodies),
+            )
+            .await;
+
+            let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backup_port = backup_listener.local_addr().unwrap().port();
+            let backup_stats = Arc::new(AtomicUsize::new(0));
+            let backup_bodies = Arc::new(AtomicUsize::new(0));
+            let server_stats = Arc::clone(&backup_stats);
+            let server_bodies = Arc::clone(&backup_bodies);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = backup_listener.accept().await {
+                    let stats = Arc::clone(&server_stats);
+                    let bodies = Arc::clone(&server_bodies);
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut reader = BufReader::new(reader);
+                        if writer.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    stats.fetch_add(1, Ordering::SeqCst);
+                                    std::future::pending::<()>().await;
+                                }
+                                Some(crate::protocol::RequestKind::Body) => {
+                                    bodies.fetch_add(1, Ordering::SeqCst);
+                                    let response = crate::session::build_test_multiline_response(
+                                        "222 0 <gating@example.com> body follows\r\n",
+                                        7,
+                                    );
+                                    let _ = writer.write_all(&response).await;
+                                }
+                                Some(crate::protocol::RequestKind::Quit) => {
+                                    let _ = writer.write_all(b"205 Bye\r\n").await;
+                                    break;
+                                }
+                                _ => {
+                                    let _ = writer.write_all(b"200 OK\r\n").await;
+                                }
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+
+            let backup = DeadpoolConnectionProvider::builder("127.0.0.1", backup_port)
+                .max_connections(2)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let first = backup.checkout_connection_guard().await.unwrap();
+            let second = backup.checkout_connection_guard().await.unwrap();
+            first.release();
+            second.release();
+
+            let mut router = BackendSelector::new();
+            router.add_backend_with_slot(
+                ServerName::try_new("primary".to_string()).unwrap(),
+                DeadpoolConnectionProvider::builder("127.0.0.1", primary_port)
+                    .max_connections(1)
+                    .stat_missing(true)
+                    .build()
+                    .unwrap(),
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("backup".to_string()).unwrap(),
+                backup,
+                1,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            let router = Arc::new(router);
+            let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::from_secs(60)));
+            let session = ClientSession::builder(
+                ClientAddress::from("127.0.0.1:9999".parse::<SocketAddr>().unwrap()),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(2),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (proxy, _) = listener.accept().await.unwrap();
+            let mut writer = crate::session::ClientWriter::new(proxy.into_split().1);
+            let mut request = RequestContext::parse(b"BODY <gating@example.com>\r\n").unwrap();
+            session
+                .execute_article_retry_loop_with_budget(
+                    &router,
+                    &mut request,
+                    None,
+                    &mut RequestExecutionIo {
+                        client_writer: &mut writer,
+                        backend_connection: &mut None,
+                        client_to_backend_bytes: &mut ClientToBackendBytes::zero(),
+                        backend_to_client_bytes: &mut BackendToClientBytes::zero(),
+                        transfer_mode: &mut PassthroughTransferMode::Buffered,
+                    },
+                    ArticleLookupBudget::from_duration(Duration::from_secs(3)),
+                )
+                .await
+                .unwrap();
+
+            let mut status = String::new();
+            BufReader::new(client).read_line(&mut status).await.unwrap();
+            assert_eq!(StatusCode::parse(status.as_bytes()).unwrap().as_u16(), 222);
+            assert_eq!(primary_stats.load(Ordering::SeqCst), 0);
+            assert_eq!(primary_bodies.load(Ordering::SeqCst), 1);
+            assert_eq!(backup_stats.load(Ordering::SeqCst), 1);
+            assert_eq!(backup_bodies.load(Ordering::SeqCst), 1);
+            let cached = cache
+                .get(&MessageId::new("<gating@example.com>".to_string()).unwrap())
+                .await;
+            assert!(!cached.is_some_and(|entry| {
+                entry
+                    .availability()
+                    .is_missing_slot(AvailabilitySlot::new(1).unwrap())
+            }));
         }
 
         #[tokio::test]

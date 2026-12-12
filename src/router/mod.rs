@@ -140,13 +140,14 @@ impl SuppressedBackends {
         self.bits |= backend_id.availability_bit();
     }
 
-    /// Preserve any earlier failures when a temporary routing exclusion expires.
+    /// Temporarily defer foreground probe targets while preserving earlier failures.
     pub(crate) fn defer_pending(&mut self, pending: usize) -> usize {
         let deferred = pending & !self.bits;
         self.bits |= pending;
         deferred
     }
 
+    /// Remove the temporary exclusions once foreground probes settle.
     pub(crate) fn resume_deferred(&mut self, deferred: usize) {
         self.bits &= !deferred;
     }

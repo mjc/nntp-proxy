@@ -1044,6 +1044,76 @@ impl DeadpoolConnectionProvider {
         ))
     }
 
+    /// Check out an already-idle connection only when another idle slot remains
+    /// available for ordinary requests.
+    pub async fn try_checkout_spare_connection_guard(
+        &self,
+    ) -> Result<
+        crate::pool::connection_guard::IdleConnection,
+        crate::connection_error::ConnectionError,
+    > {
+        use crate::connection_error::ConnectionError;
+
+        if self.pool.is_closed() || self.pool.status().available <= 1 {
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.to_string(),
+                max_size: self.max_size(),
+            });
+        }
+
+        let slot_tracker = &self.resize_state.slot_tracker;
+        let Some(lease) = slot_tracker.try_acquire_spare_lease() else {
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.to_string(),
+                max_size: self.max_size(),
+            });
+        };
+
+        let mut timeouts = self.pool.timeouts();
+        timeouts.wait = Some(std::time::Duration::ZERO);
+        // An idle object may be discarded during recycling; do not let this
+        // speculative checkout replace it by opening a new backend connection.
+        timeouts.create = Some(std::time::Duration::ZERO);
+        let conn = self
+            .pool
+            .timeout_get(&timeouts)
+            .await
+            .map_err(|error| match error {
+                deadpool::managed::PoolError::Backend(conn_err) => conn_err,
+                deadpool::managed::PoolError::Timeout(managed::TimeoutType::Wait) => {
+                    ConnectionError::PoolExhausted {
+                        backend: self.name.to_string(),
+                        max_size: self.max_size(),
+                    }
+                }
+                deadpool::managed::PoolError::Timeout(
+                    managed::TimeoutType::Create | managed::TimeoutType::Recycle,
+                ) => ConnectionError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Backend '{}' connection setup timed out", self.name),
+                )),
+                deadpool::managed::PoolError::Closed => ConnectionError::PoolClosed {
+                    backend: self.name.to_string(),
+                },
+                deadpool::managed::PoolError::NoRuntimeSpecified => {
+                    ConnectionError::IoError(std::io::Error::other(format!(
+                        "Backend '{}' pool has no async runtime",
+                        self.name
+                    )))
+                }
+                deadpool::managed::PoolError::PostCreateHook(hook) => match hook {
+                    deadpool::managed::HookError::Backend(conn_err) => conn_err,
+                    deadpool::managed::HookError::Message(message) => {
+                        ConnectionError::IoError(std::io::Error::other(message.to_string()))
+                    }
+                },
+            })?;
+        Ok(crate::pool::connection_guard::IdleConnection::new(
+            PooledConnection::new(conn, lease),
+            self.clone(),
+        ))
+    }
+
     fn apply_target_resize_locked(&self, new_target: usize) {
         let effective = self
             .resize_state
