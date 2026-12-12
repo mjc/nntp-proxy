@@ -834,6 +834,78 @@ async fn cross_client_pipelining_splices_large_768k_bodies_with_exact_payloads()
 }
 
 #[tokio::test]
+async fn stalled_front_writer_releases_single_backend_for_undelivered_sibling() -> Result<()> {
+    async fn next_body(reader: &mut BufReader<tokio::net::TcpStream>) -> Result<String> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            anyhow::ensure!(reader.read_line(&mut line).await? > 0, "unexpected EOF");
+            let reply = match line.trim_end() {
+                "MODE READER" => "200 Reader mode\r\n",
+                "COMPRESS DEFLATE" => "500 Unsupported\r\n",
+                "DATE" => "111 20261203000000\r\n",
+                command => return Ok(command.to_owned()),
+            };
+            reader.get_mut().write_all(reply.as_bytes()).await?;
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let (front_tx, front_rx) = tokio::sync::oneshot::channel();
+    let backend = tokio::spawn(async move {
+        let mut first = BufReader::new(listener.accept().await?.0);
+        first.get_mut().write_all(b"200 Ready\r\n").await?;
+        assert_eq!(next_body(&mut first).await?, "BODY <stall@example.com>");
+        front_tx.send(()).unwrap();
+        assert_eq!(next_body(&mut first).await?, "BODY <fast@example.com>");
+        // Leave the first response incomplete. An unbounded drain would also
+        // prevent the worker from serving the second request.
+        let mut payload = b"222 0 <stall@example.com> body follows\r\n".to_vec();
+        payload.extend_from_slice(&b"0123456789abcdef\r\n".repeat(128 * 1024));
+        let _ = first.get_mut().write_all(&payload).await;
+        let mut fresh = BufReader::new(listener.accept().await?.0);
+        fresh.get_mut().write_all(b"200 Ready\r\n").await?;
+        assert_eq!(next_body(&mut fresh).await?, "BODY <fast@example.com>");
+        fresh
+            .get_mut()
+            .write_all(&build_body_response("<fast@example.com>"))
+            .await?;
+        Result::<()>::Ok(())
+    });
+    let mut config = Config {
+        servers: vec![pipeline_server("Shared", "127.0.0.1", port, 1, 0)],
+        ..Default::default()
+    };
+    config.memory.socket_send_buffer_size = 32 * 1024;
+    let proxy = NntpProxy::new(config, RoutingMode::PerCommand).await?;
+    let proxy_port = spawn_test_proxy_on_random_port(proxy, true).await?;
+    let mut slow = connect_and_read_greeting(proxy_port).await?;
+    let mut fast = connect_and_read_greeting(proxy_port).await?;
+    socket2::SockRef::from(&slow).set_recv_buffer_size(32 * 1024)?;
+    slow.write_all(b"BODY <stall@example.com>\r\n").await?;
+    tokio::time::timeout(Duration::from_secs(3), front_rx).await??;
+    fast.write_all(b"BODY <fast@example.com>\r\n").await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), slow.peek(&mut [0])).await??,
+        1
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(9), fast.peek(&mut [0])).await??,
+        1
+    );
+    let response = TestResponseReader::new()
+        .read_response(&mut fast, RequestKind::Body)
+        .await?;
+    assert_eq!(
+        response.as_bytes(),
+        build_body_response("<fast@example.com>")
+    );
+    backend.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn stalled_pipelined_client_bounds_retained_buffers_without_starving_fast_client()
 -> Result<()> {
     fn one_mib_body_for(msg_id: &str) -> Vec<u8> {

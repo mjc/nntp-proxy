@@ -751,13 +751,18 @@ impl ClientSession {
                         .client_to_backend_bytes
                         .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
                 }
-                debug!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    reason,
-                    "Backend pipeline attempt failed before client delivery; retrying next backend"
-                );
-                unavailable_backends.suppress(backend_id);
+                // A sibling's client write failure leaves this provider eligible
+                // for a fresh connection within the original lookup budget.
+                if let crate::router::backend_queue::PipelineInterruption::Backend(reason) = reason
+                {
+                    debug!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        reason,
+                        "Backend pipeline attempt failed before client delivery; retrying next backend"
+                    );
+                    unavailable_backends.suppress(backend_id);
+                }
                 Ok(PipelineAttemptDecision::RetryNext {
                     confirmed_430: false,
                 })

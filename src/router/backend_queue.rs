@@ -42,12 +42,12 @@ pub(crate) enum PipelineRequestOutcome {
         status_code: StatusCode,
         sent_wire_len: u64,
     },
-    /// The backend failed before any bytes were written to `client_writer`, so
-    /// the client session can retry another backend cleanly.
+    /// No bytes reached this client. Only a backend failure should exclude
+    /// the provider from this request's next attempt.
     BackendRetryable {
         client_writer: ClientWriter,
         sent_wire_len: u64,
-        reason: &'static str,
+        reason: PipelineInterruption,
     },
     /// Transferring or flushing the response to `client_writer` failed.
     TransferError {
@@ -55,6 +55,11 @@ pub(crate) enum PipelineRequestOutcome {
         error: ResponseTransferError,
         sent_wire_len: u64,
     },
+}
+
+pub(crate) enum PipelineInterruption {
+    Backend(&'static str),
+    OtherClient,
 }
 
 /// The session can reclaim the writer until the worker starts reading this
@@ -217,7 +222,11 @@ impl QueuedPipelineRequest {
         });
     }
 
-    pub(crate) fn fail_backend_retryable(mut self, sent_wire_len: u64, reason: &'static str) {
+    pub(crate) fn fail_backend_retryable(self, sent_wire_len: u64, reason: &'static str) {
+        self.interrupt(sent_wire_len, PipelineInterruption::Backend(reason));
+    }
+
+    pub(crate) fn interrupt(mut self, sent_wire_len: u64, reason: PipelineInterruption) {
         if !self.claim_writer() {
             return;
         }

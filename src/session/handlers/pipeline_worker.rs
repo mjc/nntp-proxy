@@ -27,7 +27,7 @@ use crate::session::handlers::record_backend_response_metrics;
 #[cfg(target_os = "linux")]
 use crate::session::multiline_framing::{
     SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
-    forward_spliced_passthrough_response,
+    forward_spliced_with_policy,
 };
 use crate::session::multiline_framing::{
     StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
@@ -35,6 +35,7 @@ use crate::session::multiline_framing::{
 };
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
+use crate::stream::write_idle::PipelineWriter;
 use crate::types::BackendId;
 
 /// Shared dependencies for one backend's cross-client pipeline workers.
@@ -195,6 +196,19 @@ impl ActiveBurstState<'_> {
         }
         self.burst_pipelined_responses = 0;
         self.saw_multi_in_flight = false;
+    }
+
+    fn retire_for_client(&mut self, conn: ConnectionGuard) {
+        conn.fail_client();
+        // Only the front request has lent its writer. The others can safely
+        // retry on a fresh socket with their original deadlines.
+        while let Some(item) = self.in_flight.pop_front() {
+            self.in_flight_counter.resolve(1);
+            item.queued.interrupt(
+                item.sent_wire_len,
+                crate::router::backend_queue::PipelineInterruption::OtherClient,
+            );
+        }
     }
 
     fn fail_all_in_flight(&mut self, reason: &'static str) {
@@ -529,9 +543,10 @@ async fn complete_tls_in_flight_response(
     }
 
     let backend_id = state.ctx.backend_id;
+    let mut writer = PipelineWriter::new(front.queued.client_writer.get_mut());
     let outcome = forward_tls_passthrough_response(TlsForwardRequest {
         conn,
-        writer: front.queued.client_writer.get_mut(),
+        writer: &mut writer,
         request: &front.queued.lookup.request,
         pool: &state.ctx.buffer_pool,
         backend_id,
@@ -547,7 +562,7 @@ async fn complete_tls_in_flight_response(
             bytes_written,
             ..
         }) => {
-            if let Err(io_err) = front.queued.client_writer.get_mut().flush().await {
+            if let Err(io_err) = writer.flush().await {
                 state.in_flight_counter.resolve(1);
                 state.ctx.metrics.record_pipeline_complete();
                 state.burst_pipelined_responses += 1;
@@ -619,7 +634,7 @@ async fn complete_tls_in_flight_response(
                     return Some(conn);
                 }
                 if is_client_error {
-                    conn.fail_client();
+                    state.retire_for_client(conn);
                 } else {
                     conn.fail_backend();
                 }
@@ -652,16 +667,19 @@ async fn complete_spliced_in_flight_response(
     }
 
     let backend_id = state.ctx.backend_id;
-    let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
-        conn,
-        client_tcp: front.queued.client_writer.as_tcp_stream(),
-        request: &front.queued.lookup.request,
-        pool: &state.ctx.buffer_pool,
-        backend_id,
-        cursor,
-        sample_timing: false,
-        status_deadline,
-    })
+    let outcome = forward_spliced_with_policy(
+        SplicedForwardRequest {
+            conn,
+            client_tcp: front.queued.client_writer.as_tcp_stream(),
+            request: &front.queued.lookup.request,
+            pool: &state.ctx.buffer_pool,
+            backend_id,
+            cursor,
+            sample_timing: false,
+            status_deadline,
+        },
+        crate::stream::write_idle::WritePolicy::Pipeline,
+    )
     .await;
 
     match outcome {
@@ -703,7 +721,7 @@ async fn complete_spliced_in_flight_response(
             }
             SplicedForwardError::AfterClientDelivery { conn, error } => {
                 if error.is_client_write_error() {
-                    conn.fail_client();
+                    state.retire_for_client(conn);
                 } else {
                     conn.fail_backend();
                 }
@@ -1052,14 +1070,15 @@ async fn complete_in_flight_response(
         return None;
     };
 
+    let mut writer = PipelineWriter::new(front.queued.client_writer.get_mut());
     let write_outcome = if retain_for_cache {
         let mut captured = crate::pool::ChunkedResponse::default();
         receiving
-            .capture_and_write(front.queued.client_writer.get_mut(), &mut captured)
+            .capture_and_write(&mut writer, &mut captured)
             .await
     } else {
         receiving
-            .write(front.queued.client_writer.get_mut())
+            .write(&mut writer)
             .await
             .map(|bytes| (bytes, None))
     };
@@ -1073,6 +1092,7 @@ async fn complete_in_flight_response(
                 | ResponseTransferError::ClientWrite(_) => {
                     (conn_after.response_is_complete(), true)
                 }
+                ResponseTransferError::ClientWriteUnpreserved(_) => (false, true),
                 _ => (false, false),
             };
             state.in_flight_counter.resolve(1);
@@ -1085,7 +1105,7 @@ async fn complete_in_flight_response(
                 return retire_if_session_fatal(conn_after, status_code);
             }
             if is_client_error {
-                conn_after.fail_client();
+                state.retire_for_client(conn_after);
             } else {
                 conn_after.fail_backend();
             }
@@ -1110,7 +1130,7 @@ async fn complete_in_flight_response(
         captured,
     );
 
-    if let Err(io_err) = front.queued.client_writer.get_mut().flush().await {
+    if let Err(io_err) = writer.flush().await {
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;

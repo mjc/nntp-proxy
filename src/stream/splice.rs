@@ -404,10 +404,16 @@ impl SplicePipePair {
     ///
     /// # Panics
     /// Panics if `len > self.p1_buffered`.
-    pub(crate) async fn splice_to_tcp(
+    pub(crate) async fn splice_to_tcp(&mut self, tcp: &TcpStream, len: usize) -> io::Result<usize> {
+        self.splice_to_tcp_with_policy(tcp, len, super::write_idle::WritePolicy::Dedicated)
+            .await
+    }
+
+    pub(crate) async fn splice_to_tcp_with_policy(
         &mut self,
         tcp: &TcpStream,
         mut len: usize,
+        policy: super::write_idle::WritePolicy,
     ) -> io::Result<usize> {
         assert!(
             len <= self.p1_buffered,
@@ -416,8 +422,7 @@ impl SplicePipePair {
         );
         let mut total = 0;
         while len > 0 {
-            tcp.writable().await?;
-            match tcp.try_io(Interest::WRITABLE, || {
+            let write = tcp.async_io(Interest::WRITABLE, || {
                 loop {
                     match splice(
                         &self.p1_read,
@@ -432,21 +437,17 @@ impl SplicePipePair {
                         Err(err) => return Err(io::Error::from(err)),
                     }
                 }
-            }) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "splice from pipe p1 to tcp socket wrote 0 bytes",
-                    ));
-                }
-                Ok(w) => {
-                    self.p1_buffered -= w;
-                    len -= w;
-                    total += w;
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(err) => return Err(err),
+            });
+            let written = policy.write_once(write).await?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "splice from pipe p1 to tcp socket wrote 0 bytes",
+                ));
             }
+            self.p1_buffered -= written;
+            len -= written;
+            total += written;
         }
         Ok(total)
     }

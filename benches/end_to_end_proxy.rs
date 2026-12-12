@@ -160,6 +160,10 @@ impl BenchProxy {
             .unwrap();
         spawn_proxy(proxy_listener, proxy, mode);
 
+        Self::connect(proxy_addr, body_len).await
+    }
+
+    async fn connect(proxy_addr: std::net::SocketAddr, body_len: usize) -> Self {
         let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
         stream.set_nodelay(true).unwrap();
         let mut read_buffer = Vec::with_capacity(body_len + 512);
@@ -243,6 +247,42 @@ fn bench_roundtrip(bencher: Bencher, body_len: usize, cache: Option<Cache>, warm
             let bytes = rt.block_on(proxy.article_roundtrip());
             black_box(bytes)
         });
+}
+
+#[divan::bench(args = [ARTICLE_64K, ARTICLE_768K])]
+fn shared_pipeline(bencher: Bencher, body_len: usize) {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let (mut first, mut second, metrics) = rt.block_on(async {
+        let backend = bind_localhost().await;
+        let mut config = bench_config(backend.local_addr().unwrap().port(), None);
+        config.servers[0].max_connections = MaxConnections::try_new(1).unwrap();
+        config.servers[0].backend_pipelining = true;
+        spawn_backend(backend, article_response(body_len).into());
+        let listener = bind_localhost().await;
+        let addr = listener.local_addr().unwrap();
+        let proxy = NntpProxy::new(config, RoutingMode::PerCommand)
+            .await
+            .unwrap();
+        let metrics = proxy.metrics().clone();
+        spawn_proxy(listener, proxy, RoutingMode::PerCommand);
+        let first = BenchProxy::connect(addr, body_len).await;
+        let second = BenchProxy::connect(addr, body_len).await;
+        (first, second, metrics)
+    });
+    bencher
+        .counter(divan::counter::BytesCount::new(body_len * 2))
+        .bench_local(|| {
+            let (a, b) = rt.block_on(async {
+                tokio::join!(first.article_roundtrip(), second.article_roundtrip())
+            });
+            assert_eq!((a, b), (first.response_len, second.response_len));
+        });
+    let snapshot = metrics.snapshot(None);
+    assert!(snapshot.pipeline_batches.get() > 0);
+    assert_eq!(
+        snapshot.pipeline_requests_completed.get(),
+        snapshot.pipeline_requests_queued.get()
+    );
 }
 
 fn bench_window(bencher: Bencher, body_len: usize, mode: RoutingMode) {

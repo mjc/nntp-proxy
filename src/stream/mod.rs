@@ -7,6 +7,7 @@ mod connection_stream;
 #[cfg(target_os = "linux")]
 mod splice;
 mod unbuffered_tls;
+pub(crate) mod write_idle;
 
 pub use connection_stream::{AsyncStream, ConnectionStream};
 #[cfg(target_os = "linux")]
