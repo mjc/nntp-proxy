@@ -21,6 +21,7 @@ use crate::session::routing::{
 use crate::session::{ClientSession, backend};
 use crate::types::{BackendId, BackendToClientBytes, ClientToBackendBytes};
 use anyhow::Result;
+use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -370,7 +371,15 @@ impl StatPrefetch {
         router: &BackendSelector,
         state: &mut ArticleAttemptState<'_>,
     ) -> usize {
-        while self.pending != 0 && self.waiting_on_current_tier(router, state) {
+        while self.pending != 0 {
+            // An eligible peer can still be under backpressure. Include every
+            // completed probe on each dispatch, even when we need not wait.
+            if self.settle_one(router, state).now_or_never().is_some() {
+                continue;
+            }
+            if !self.waiting_on_current_tier(router, state) {
+                break;
+            }
             if let Some(budget) = state.lookup_budget {
                 if tokio::time::timeout_at(budget.deadline(), self.settle_one(router, state))
                     .await
@@ -907,7 +916,14 @@ impl ClientSession {
         release_backend_lease(state.backend_connection);
         let mut probes = prefetch.unwrap_or_default();
         for id in first.into_iter().chain(second).chain(candidates) {
-            self.start_stat_probe(&mut probes, router, id, &stat, state.lookup_budget);
+            self.start_stat_probe(
+                &mut probes,
+                router,
+                id,
+                &stat,
+                state.lookup_budget,
+                RetryStatProbeOutcome::Unavailable,
+            );
         }
         Some(probes)
     }
@@ -936,7 +952,16 @@ impl ClientSession {
         let stat = Self::stat_probe_request(request)?;
         let mut probes = StatPrefetch::default();
         for id in candidates {
-            self.start_stat_probe(&mut probes, router, id, &stat, budget);
+            // A speculative connection failure may be stale by the time the
+            // primary misses. Allow a direct fetch without repeating STAT.
+            self.start_stat_probe(
+                &mut probes,
+                router,
+                id,
+                &stat,
+                budget,
+                RetryStatProbeOutcome::Inconclusive,
+            );
         }
         Some(probes)
     }
@@ -948,6 +973,7 @@ impl ClientSession {
         id: BackendId,
         stat: &RequestContext,
         budget: Option<ArticleLookupBudget>,
+        transport_failure: RetryStatProbeOutcome,
     ) {
         let router = Arc::clone(router);
         let cache = Arc::clone(&self.cache);
@@ -973,7 +999,7 @@ impl ClientSession {
                     Err(crate::connection_error::ConnectionError::PoolExhausted { .. }) => {
                         return Probe::Inconclusive;
                     }
-                    Err(_) => return Probe::Unavailable,
+                    Err(_) => return transport_failure,
                 };
                 let status_deadline =
                     crate::session::multiline_framing::StatusLineDeadline::from_now_within(
@@ -998,7 +1024,7 @@ impl ClientSession {
                     {
                         return Probe::Inconclusive;
                     }
-                    Err(_) => return Probe::Unavailable,
+                    Err(_) => return transport_failure,
                 };
                 let completion = complete_stat_probe(exchange).await;
                 completion.record_backend_metrics(&metrics, id, &stat);
@@ -3941,6 +3967,45 @@ mod tests {
             "first attempt should go directly to BODY/ARTICLE/HEAD without STAT probe"
         );
         finalize_backend_connection(&mut backend_connection);
+    }
+
+    #[tokio::test]
+    async fn ready_stat_hit_joins_dispatch_even_with_an_eligible_peer() {
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let router = router_with_tiered_backends([(provider.clone(), 0), (provider, 0)]);
+        let id = BackendId::from_index(1);
+        let mut probes = super::StatPrefetch {
+            pending: id.availability_bit(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        probes.tasks.push(tokio::spawn(async move {
+            rx.await.unwrap();
+            (id, super::RetryStatProbeOutcome::Fetch)
+        }));
+        let mut state = ArticleAttemptState {
+            availability: &mut ArticleAvailability::new(),
+            client_to_backend_bytes: &mut ClientToBackendBytes::zero(),
+            backend_connection: &mut None,
+            unavailable_backends: &mut SuppressedBackends::empty(),
+            lookup_budget: None,
+        };
+        assert_eq!(
+            probes.wait_for_eligible(&router, &mut state).await,
+            id.availability_bit()
+        );
+        tx.send(()).unwrap();
+        while !probes
+            .tasks
+            .iter()
+            .all(tokio::task::JoinHandle::is_finished)
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(probes.wait_for_eligible(&router, &mut state).await, 0);
     }
 
     #[tokio::test]

@@ -1608,7 +1608,9 @@ mod tests {
                             match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
                                 Some(crate::protocol::RequestKind::Stat) => {
                                     stat_attempts.fetch_add(1, Ordering::SeqCst);
-                                    if w.write_all(stat_reply).await.is_err() {
+                                    if stat_reply.is_empty()
+                                        || w.write_all(stat_reply).await.is_err()
+                                    {
                                         break;
                                     }
                                 }
@@ -1920,6 +1922,7 @@ mod tests {
         #[derive(Clone, Copy, PartialEq)]
         enum Peer {
             BusySibling,
+            RecoveredBackup,
             EarlierMiss,
             EarlierRefusal,
             EarlierTimeout,
@@ -1928,6 +1931,11 @@ mod tests {
         #[tokio::test]
         async fn retry_uses_prefetched_hit_while_another_backup_is_busy() {
             check_prefetched_hit(Peer::BusySibling).await;
+        }
+
+        #[tokio::test]
+        async fn failed_stat_prefetch_allows_a_fresh_body_without_another_stat() {
+            check_prefetched_hit(Peer::RecoveredBackup).await;
         }
 
         #[tokio::test]
@@ -1958,7 +1966,9 @@ mod tests {
                     } else {
                         Tier0StepOutcome::Missing430
                     },
-                    if hit {
+                    if hit && peer == Peer::RecoveredBackup {
+                        b""
+                    } else if hit {
                         b"223 0 <gating@example.com> status\r\n"
                     } else if refused {
                         b"451 Local error\r\n"
@@ -2033,7 +2043,10 @@ mod tests {
             .unwrap();
             let mut status = String::new();
             BufReader::new(client).read_line(&mut status).await.unwrap();
-            let success = matches!(peer, Peer::BusySibling | Peer::EarlierMiss);
+            let success = matches!(
+                peer,
+                Peer::BusySibling | Peer::EarlierMiss | Peer::RecoveredBackup
+            );
             assert_eq!(
                 StatusCode::parse(status.as_bytes()).unwrap().as_u16(),
                 if success { 222 } else { 503 }
