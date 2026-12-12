@@ -1044,6 +1044,95 @@ impl DeadpoolConnectionProvider {
         ))
     }
 
+    /// Wake one opportunistic probe without joining the foreground checkout queue.
+    pub(crate) fn slot_available(&self) -> tokio::sync::futures::Notified<'_> {
+        self.resize_state.slot_tracker.idle.notified()
+    }
+
+    /// Claim a warm socket without creating one or taking a slot from a waiting request.
+    pub(crate) async fn try_checkout_spare_connection_guard(
+        &self,
+        reserve: usize,
+    ) -> Result<
+        crate::pool::connection_guard::IdleConnection,
+        crate::connection_error::ConnectionError,
+    > {
+        use crate::connection_error::ConnectionError;
+
+        if self.pool.is_closed()
+            || self.pool.status().available <= reserve
+            || self.has_checkout_waiters()
+        {
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.to_string(),
+                max_size: self.max_size(),
+            });
+        }
+
+        let slot_tracker = &self.resize_state.slot_tracker;
+        let Some(lease) = slot_tracker.try_acquire_spare_lease(reserve) else {
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.to_string(),
+                max_size: self.max_size(),
+            });
+        };
+
+        let mut timeouts = self.pool.timeouts();
+        timeouts.wait = Some(std::time::Duration::ZERO);
+        // An idle object may be discarded during recycling; do not let this
+        // speculative checkout replace it by opening a new backend connection.
+        timeouts.create = Some(std::time::Duration::ZERO);
+        let conn = self
+            .pool
+            .timeout_get(&timeouts)
+            .await
+            .map_err(|error| match error {
+                deadpool::managed::PoolError::Backend(conn_err) => conn_err,
+                deadpool::managed::PoolError::Timeout(managed::TimeoutType::Wait) => {
+                    ConnectionError::PoolExhausted {
+                        backend: self.name.to_string(),
+                        max_size: self.max_size(),
+                    }
+                }
+                deadpool::managed::PoolError::Timeout(
+                    managed::TimeoutType::Create | managed::TimeoutType::Recycle,
+                ) => ConnectionError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Backend '{}' connection setup timed out", self.name),
+                )),
+                deadpool::managed::PoolError::Closed => ConnectionError::PoolClosed {
+                    backend: self.name.to_string(),
+                },
+                deadpool::managed::PoolError::NoRuntimeSpecified => {
+                    ConnectionError::IoError(std::io::Error::other(format!(
+                        "Backend '{}' pool has no async runtime",
+                        self.name
+                    )))
+                }
+                deadpool::managed::PoolError::PostCreateHook(hook) => match hook {
+                    deadpool::managed::HookError::Backend(conn_err) => conn_err,
+                    deadpool::managed::HookError::Message(message) => {
+                        ConnectionError::IoError(std::io::Error::other(message.to_string()))
+                    }
+                },
+            })?;
+        let idle = crate::pool::connection_guard::IdleConnection::new(
+            PooledConnection::new(conn, lease),
+            self.clone(),
+        );
+        // Recycling may discard an unhealthy socket and hand us the last
+        // healthy one. Recheck before committing it to background work.
+        let status = self.pool.status();
+        if status.available < reserve || status.size < 2 || self.has_checkout_waiters() {
+            idle.release();
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.to_string(),
+                max_size: self.max_size(),
+            });
+        }
+        Ok(idle)
+    }
+
     fn apply_target_resize_locked(&self, new_target: usize) {
         let effective = self
             .resize_state
@@ -2572,6 +2661,23 @@ mod tests {
             2,
             "Pool max_size should not drop below half (2) of original (4)"
         );
+    }
+
+    #[tokio::test]
+    async fn speculative_checkout_preserves_the_only_warm_socket() {
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 2, None);
+        provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .release();
+        assert!(matches!(
+            provider.try_checkout_spare_connection_guard(0).await,
+            Err(crate::connection_error::ConnectionError::PoolExhausted { .. })
+        ));
+        assert_eq!(provider.status_counts().available, 1);
+        assert_eq!(provider.status_counts().size, 1);
     }
 
     /// Verify no cooldown when cooldown is disabled (None)
