@@ -6376,7 +6376,6 @@ mod tests {
                         lookup_budget: None,
                     };
 
-                    tokio::time::pause();
                     let result = session
                         .try_backend_for_article(
                             &router,
@@ -6388,7 +6387,6 @@ mod tests {
                         .await
                         .unwrap();
                     finalize_backend_connection(&mut backend_connection);
-                    tokio::time::resume();
 
                     match reply {
                         StatProbeWireReply::Clean430 => {
@@ -6531,13 +6529,11 @@ mod tests {
                         lookup_budget: None,
                     };
 
-                    tokio::time::pause();
                     session
                         .parallel_retry_stat_sweep(&router, &request, &mut state)
                         .await
                         .unwrap();
                     drop(held);
-                    tokio::time::resume();
 
                     let backup_id = BackendId::from_index(2);
                     let backup_slot = crate::cache::AvailabilitySlot::new(2).unwrap();
