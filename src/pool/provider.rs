@@ -1044,17 +1044,25 @@ impl DeadpoolConnectionProvider {
         ))
     }
 
-    /// Check out an already-idle connection only when another idle slot remains
-    /// available for ordinary requests.
-    pub async fn try_checkout_spare_connection_guard(
+    /// Wake one opportunistic probe without joining the foreground checkout queue.
+    pub(crate) fn slot_available(&self) -> tokio::sync::futures::Notified<'_> {
+        self.resize_state.slot_tracker.idle.notified()
+    }
+
+    /// Claim a warm socket without creating one or taking a slot from a waiting request.
+    pub(crate) async fn try_checkout_spare_connection_guard(
         &self,
+        reserve: usize,
     ) -> Result<
         crate::pool::connection_guard::IdleConnection,
         crate::connection_error::ConnectionError,
     > {
         use crate::connection_error::ConnectionError;
 
-        if self.pool.is_closed() || self.pool.status().available <= 1 {
+        if self.pool.is_closed()
+            || self.pool.status().available <= reserve
+            || self.has_checkout_waiters()
+        {
             return Err(ConnectionError::PoolExhausted {
                 backend: self.name.to_string(),
                 max_size: self.max_size(),
@@ -1062,7 +1070,7 @@ impl DeadpoolConnectionProvider {
         }
 
         let slot_tracker = &self.resize_state.slot_tracker;
-        let Some(lease) = slot_tracker.try_acquire_spare_lease() else {
+        let Some(lease) = slot_tracker.try_acquire_spare_lease(reserve) else {
             return Err(ConnectionError::PoolExhausted {
                 backend: self.name.to_string(),
                 max_size: self.max_size(),

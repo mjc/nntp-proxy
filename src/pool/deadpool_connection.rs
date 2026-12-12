@@ -60,6 +60,7 @@ pub(crate) struct PoolSlotTracker {
     /// Serializes return/retirement decisions with deadpool's internal queue so a
     /// concurrent normal return cannot be discarded before a claimed retirement calls `Object::take`.
     return_lock: std::sync::Mutex<()>,
+    pub(crate) idle: tokio::sync::Notify,
     notify: tokio::sync::Notify,
     epoch: tokio::time::Instant,
     #[cfg(test)]
@@ -88,6 +89,7 @@ impl PoolSlotTracker {
                 notify_revision: 0,
             }),
             return_lock: std::sync::Mutex::new(()),
+            idle: tokio::sync::Notify::new(),
             notify: tokio::sync::Notify::new(),
             epoch: tokio::time::Instant::now(),
             #[cfg(test)]
@@ -141,10 +143,13 @@ impl PoolSlotTracker {
         }
     }
 
-    pub(crate) fn try_acquire_spare_lease(self: &Arc<Self>) -> Option<CheckoutLease> {
+    pub(crate) fn try_acquire_spare_lease(
+        self: &Arc<Self>,
+        reserve: usize,
+    ) -> Option<CheckoutLease> {
         let mut state = self.lock_state();
         let idle = state.live.saturating_sub(state.checked_out_leases);
-        if state.can_acquire_lease() && idle > 1 {
+        if state.can_acquire_lease() && idle > reserve {
             state.checked_out_leases += 1;
             Some(CheckoutLease(Arc::clone(self)))
         } else {
@@ -240,6 +245,7 @@ impl Drop for CheckoutLease {
             state.notify_revision = state.notify_revision.wrapping_add(1);
         }
         self.0.notify_waiters();
+        self.0.idle.notify_one();
     }
 }
 

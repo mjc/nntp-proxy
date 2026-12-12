@@ -25,6 +25,7 @@ use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tracing::{debug, trace, warn};
 
@@ -301,10 +302,10 @@ enum RetryStatProbeOutcome {
     Unavailable,
 }
 
-#[derive(Clone, Copy)]
 enum StatProbeCheckoutPolicy {
-    WaitWithinBudget,
+    WaitWithinBudget(Option<tokio::sync::watch::Sender<()>>),
     SpareIdleOnly,
+    RetryIdle(tokio::sync::watch::Receiver<()>),
 }
 
 struct StatProbeStart<'a> {
@@ -320,6 +321,8 @@ struct StatProbeStart<'a> {
 /// exchanges finish and return clean sockets even after a sibling delivers a hit.
 #[derive(Default)]
 pub(super) struct StatPrefetch {
+    // Only checkout failures before any command reached the server can be retried.
+    skipped: Option<Arc<AtomicUsize>>,
     pending: usize,
     pub(super) targeted: usize,
     tasks: FuturesUnordered<tokio::task::JoinHandle<(BackendId, RetryStatProbeOutcome)>>,
@@ -936,6 +939,14 @@ impl ClientSession {
         }
         release_backend_lease(state.backend_connection);
         let mut probes = prefetch.unwrap_or_default();
+        // A retry can overlap an idle backup with a queued primary checkout.
+        // Dropping the last sender ends that opportunity before the primary
+        // response arrives. No foreground request joins a backup task.
+        let skipped = probes
+            .skipped
+            .take()
+            .map_or(0, |mask| mask.load(Ordering::Relaxed));
+        let window = (skipped != 0).then(|| tokio::sync::watch::channel(()).0);
         for id in first.into_iter().chain(second).chain(candidates) {
             self.start_stat_probe(
                 &mut probes,
@@ -945,9 +956,40 @@ impl ClientSession {
                     stat: &stat,
                     budget: state.lookup_budget,
                     transport_failure: RetryStatProbeOutcome::Unavailable,
-                    checkout_policy: StatProbeCheckoutPolicy::WaitWithinBudget,
+                    checkout_policy: StatProbeCheckoutPolicy::WaitWithinBudget(window.clone()),
                 },
             );
+        }
+        if probes.pending != 0
+            && let Some(window) = window
+        {
+            for id in Self::stat_candidates(
+                router,
+                state.availability,
+                *state.unavailable_backends,
+                router.tiers().filter(|t| *t > 0),
+            ) {
+                if skipped & id.availability_bit() == 0
+                    || router
+                        .backend_provider(id)
+                        .expect("registered backend")
+                        .max_size()
+                        < 2
+                {
+                    continue;
+                }
+                self.start_stat_probe(
+                    &mut probes,
+                    StatProbeStart {
+                        router,
+                        id,
+                        stat: &stat,
+                        budget: state.lookup_budget,
+                        transport_failure: RetryStatProbeOutcome::Inconclusive,
+                        checkout_policy: StatProbeCheckoutPolicy::RetryIdle(window.subscribe()),
+                    },
+                );
+            }
         }
         Some(probes)
     }
@@ -1010,26 +1052,62 @@ impl ClientSession {
         let deadline = budget.map(ArticleLookupBudget::deadline);
         let backend_bit = id.availability_bit();
         probes.targeted |= backend_bit;
+        let skipped = match checkout_policy {
+            StatProbeCheckoutPolicy::SpareIdleOnly => {
+                Some(probes.skipped.get_or_insert_with(Default::default).clone())
+            }
+            _ => None,
+        };
+        let foreground = matches!(
+            checkout_policy,
+            StatProbeCheckoutPolicy::WaitWithinBudget(_)
+        );
         let task = tokio::spawn(async move {
             let outcome = async {
                 use RetryStatProbeOutcome as Probe;
-                let _guard = BackendSelector::guard_for_manual_backend(router.clone(), id);
+                let pending = foreground
+                    .then(|| BackendSelector::guard_for_manual_backend(router.clone(), id));
                 let provider = router.backend_provider(id).expect("registered backend");
                 let connection = match checkout_policy {
                     StatProbeCheckoutPolicy::SpareIdleOnly => {
-                        provider.try_checkout_spare_connection_guard().await
+                        provider.try_checkout_spare_connection_guard(1).await
                     }
-                    StatProbeCheckoutPolicy::WaitWithinBudget => {
-                        provider
+                    StatProbeCheckoutPolicy::RetryIdle(mut window) => loop {
+                        if window.has_changed().is_err() {
+                            return Probe::Inconclusive;
+                        }
+                        if !provider.has_checkout_waiters()
+                            && provider.status_counts().available > 0
+                        {
+                            match provider.try_checkout_spare_connection_guard(0).await {
+                                Err(crate::connection_error::ConnectionError::PoolExhausted {
+                                    ..
+                                }) => {}
+                                result => break result,
+                            }
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = window.changed() => return Probe::Inconclusive,
+                            () = provider.slot_available() => {}
+                        }
+                    },
+                    StatProbeCheckoutPolicy::WaitWithinBudget(window) => {
+                        let result = provider
                             .checkout_connection_guard_for_request_with_wait_deadline(
                                 &stat, deadline,
                             )
-                            .await
+                            .await;
+                        drop(window);
+                        result
                     }
                 };
                 let conn = match connection {
                     Ok(conn) => conn,
                     Err(crate::connection_error::ConnectionError::PoolExhausted { .. }) => {
+                        if let Some(skipped) = skipped {
+                            skipped.fetch_or(backend_bit, Ordering::Relaxed);
+                        }
                         return Probe::Inconclusive;
                     }
                     Err(_) => return transport_failure,
@@ -1038,6 +1116,9 @@ impl ClientSession {
                     conn.release();
                     return Probe::Inconclusive;
                 }
+                let _guard = pending.unwrap_or_else(|| {
+                    BackendSelector::guard_for_manual_backend(router.clone(), id)
+                });
                 let conn = conn.activate();
                 let status_deadline =
                     crate::session::multiline_framing::StatusLineDeadline::from_now_within(
@@ -1086,17 +1167,14 @@ impl ClientSession {
             .await;
             (id, outcome)
         });
-        match checkout_policy {
-            StatProbeCheckoutPolicy::WaitWithinBudget => {
-                probes.pending |= backend_bit;
-                probes.tasks.push(task);
-            }
-            StatProbeCheckoutPolicy::SpareIdleOnly => {
-                #[cfg(test)]
-                probes.detached_tasks.push(task);
-                #[cfg(not(test))]
-                drop(task);
-            }
+        if foreground {
+            probes.pending |= backend_bit;
+            probes.tasks.push(task);
+        } else {
+            #[cfg(test)]
+            probes.detached_tasks.push(task);
+            #[cfg(not(test))]
+            drop(task);
         }
     }
 
@@ -4363,6 +4441,89 @@ mod tests {
         let msg_id =
             MessageId::new("<primary-only@example.com>".to_string()).expect("valid message id");
         assert!(session.cache.get(&msg_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn skipped_backup_stat_only_runs_while_primary_checkout_is_pending() {
+        for first_ready in [0, 1] {
+            let session = test_session();
+            let (primary_port, primary_stats, _) = spawn_stat_missing_probe_server().await;
+            let (backup_port, backup_stats, backup_bodies) =
+                spawn_stat_missing_probe_server().await;
+            let primary = DeadpoolConnectionProvider::builder("127.0.0.1", primary_port)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let backup = DeadpoolConnectionProvider::builder("127.0.0.1", backup_port)
+                .max_connections(2)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let primary_conn = primary.checkout_connection_guard().await.unwrap();
+            let backup_conn = backup.checkout_connection_guard().await.unwrap();
+            let other_backup = backup.checkout_connection_guard().await.unwrap();
+            let router = router_with_tiered_backends([
+                (primary.clone(), 0),
+                (backup.clone(), 1),
+                (primary.clone(), 0),
+            ]);
+            let request = request_context(b"BODY <skipped@example.com>\r\n");
+            let mut availability = ArticleAvailability::new();
+            let mut prefetch = session
+                .spawn_non_primary_tier_stat_prefetch(
+                    &router,
+                    &request,
+                    &availability,
+                    SuppressedBackends::empty(),
+                    None,
+                )
+                .unwrap();
+            for task in prefetch.detached_tasks.drain(..) {
+                task.await.unwrap();
+            }
+            assert_eq!(backup_stats.load(Ordering::SeqCst), 0);
+            availability
+                .record_missing_slot(router.availability_slot(BackendId::from_index(2)).unwrap());
+            let mut state = ArticleAttemptState {
+                availability: &mut availability,
+                client_to_backend_bytes: &mut ClientToBackendBytes::zero(),
+                backend_connection: &mut None,
+                unavailable_backends: &mut SuppressedBackends::empty(),
+                lookup_budget: Some(super::ArticleLookupBudget::start()),
+            };
+            let probes = session
+                .parallel_retry_stat_sweep(&router, &request, &mut state, Some(prefetch))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !primary.has_checkout_waiters() {
+                    primary.idle_lease_release_notified().await;
+                }
+                assert!(!backup.has_checkout_waiters());
+                if first_ready == 1 {
+                    backup_conn.release();
+                    while backup_stats.load(Ordering::SeqCst) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    primary_conn.release();
+                    probes.finish().await.unwrap();
+                } else {
+                    primary_conn.release();
+                    probes.finish().await.unwrap();
+                    backup_conn.release();
+                }
+                other_backup.release();
+            })
+            .await
+            .expect("a backup must never hold up a primary checkout");
+            assert_eq!(primary_stats.load(Ordering::SeqCst), 1);
+            assert_eq!(backup_stats.load(Ordering::SeqCst), first_ready);
+            assert_eq!(backup_bodies.load(Ordering::SeqCst), 0);
+            assert!(
+                !availability
+                    .is_missing_slot(router.availability_slot(BackendId::from_index(1)).unwrap())
+            );
+        }
     }
 
     #[tokio::test]

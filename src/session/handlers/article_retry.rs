@@ -394,20 +394,6 @@ impl ClientSession {
             first_attempt = false;
 
             if has_confirmed_430 {
-                let local_missing_bits = availability.missing_bits();
-                if refreshed_speculative_missing_bits != Some(local_missing_bits)
-                    && probes.as_ref().is_some_and(|probes| probes.targeted != 0)
-                {
-                    if let Some(msg_id) = request.message_id_value()
-                        && let Some(cached) =
-                            self.cache.get_request_message_id(msg_id.as_str()).await
-                    {
-                        availability = ArticleAvailability::from_missing_bits(
-                            availability.missing_bits() | cached.to_availability().missing_bits(),
-                        );
-                    }
-                    refreshed_speculative_missing_bits = Some(availability.missing_bits());
-                }
                 unavailable_backends.resume_deferred(deferred);
                 let mut state = ArticleAttemptState {
                     availability: &mut availability,
@@ -423,6 +409,20 @@ impl ClientSession {
                 if let Some(probes) = &mut probes {
                     let pending = probes.wait_for_eligible(router, &mut state).await;
                     deferred = unavailable_backends.defer_pending(pending);
+                }
+                let local_missing_bits = availability.missing_bits();
+                if refreshed_speculative_missing_bits != Some(local_missing_bits)
+                    && probes.as_ref().is_some_and(|probes| probes.targeted != 0)
+                {
+                    if let Some(msg_id) = request.message_id_value()
+                        && let Some(cached) =
+                            self.cache.get_request_message_id(msg_id.as_str()).await
+                    {
+                        availability = ArticleAvailability::from_missing_bits(
+                            availability.missing_bits() | cached.to_availability().missing_bits(),
+                        );
+                    }
+                    refreshed_speculative_missing_bits = Some(availability.missing_bits());
                 }
                 if availability.all_exhausted(router.availability_mask()) {
                     break;
