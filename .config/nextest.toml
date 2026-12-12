@@ -6,9 +6,11 @@
 # a clear "timed out" message in the output.
 
 [profile.default]
+test-threads = 4
 slow-timeout = { period = "30s", terminate-after = 1 }
 
 [profile.ci]
+test-threads = 4
 slow-timeout = { period = "30s", terminate-after = 1 }
 
 [profile.ci.junit]
