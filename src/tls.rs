@@ -434,13 +434,13 @@ impl TlsManager {
         added_count
     }
 
-    /// Build the ring `CryptoProvider` with 10-round AES-128-GCM preferred over
+    /// Build the AWS-LC `CryptoProvider` with 10-round AES-128-GCM preferred over
     /// 14-round AES-256-GCM so servers that honor client cipher preference pick
     /// the faster hardware-accelerated suite.
-    fn optimized_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        use rustls::crypto::ring::cipher_suite;
+    fn optimized_aws_lc_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        use rustls::crypto::aws_lc_rs::cipher_suite;
 
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         if let Some(idx) = provider
             .cipher_suites
             .iter()
@@ -452,7 +452,7 @@ impl TlsManager {
         Arc::new(provider)
     }
 
-    /// Create optimized client configuration using ring crypto provider
+    /// Create optimized client configuration using the AWS-LC crypto provider
     fn create_optimized_config_inner(
         root_store: RootCertStore,
         config: &TlsConfig,
@@ -460,12 +460,12 @@ impl TlsManager {
         use anyhow::Context;
         use rustls_backend::NoVerifier;
 
-        let provider = Self::optimized_ring_provider();
+        let provider = Self::optimized_aws_lc_provider();
         let mut client_config = if config.tls_verify_cert {
-            debug!("TLS: Certificate verification enabled with ring crypto provider");
+            debug!("TLS: Certificate verification enabled with AWS-LC crypto provider");
             ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
-                .context("Failed to create TLS config with ring provider")?
+                .context("Failed to create TLS config with AWS-LC provider")?
                 .with_root_certificates(root_store)
                 .with_no_client_auth()
         } else {
@@ -475,7 +475,7 @@ impl TlsManager {
             // Use custom verifier that accepts all certificates
             ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
-                .context("Failed to create TLS config with ring provider")?
+                .context("Failed to create TLS config with AWS-LC provider")?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(NoVerifier))
                 .with_no_client_auth()

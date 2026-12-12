@@ -1075,7 +1075,7 @@ mod tests {
         crate::tls::TlsManager,
         Arc<rustls::ClientConfig>,
     ) {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .expect("server tls versions")
