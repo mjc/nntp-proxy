@@ -126,6 +126,7 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
         deadline,
     );
     let lookup = Arc::clone(&second.lookup);
+    let block_write = matches!(refill, Refill::Blocked);
     let run = |ctx: PipelineWorkerContext, req| async move {
         let mut scratch = WorkerScratch {
             in_flight: VecDeque::new(),
@@ -138,6 +139,11 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
             .await
             .unwrap()
             .activate();
+        if block_write {
+            socket2::SockRef::from(conn.get().underlying_tcp_stream())
+                .set_send_buffer_size(4096)
+                .unwrap();
+        }
         let _busy = ctx.queue.enter_busy();
         run_active_burst(&ctx, conn, req, window, &mut scratch).await
     };
@@ -154,11 +160,14 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
 
     // Force a partial upstream write with one oversized test command instead
     // of filling the send buffer with thousands of small commands.
-    let (third_writer, _third_client) = client().await;
-    let (third_tx, third_result) = oneshot::channel();
-    if matches!(refill, Refill::Blocked) {
+    let blocked = if block_write {
+        socket2::SockRef::from(stalled.get_ref())
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let (third_writer, third_client) = client().await;
+        let (third_tx, third_result) = oneshot::channel();
         let third = QueuedPipelineRequest::with_deadline(
-            RequestContext::from_verb_args(b"BODY", &vec![b'x'; 16 * 1024 * 1024]),
+            RequestContext::from_verb_args(b"BODY", &vec![b'x'; 2 * 1024 * 1024]),
             third_writer,
             addr,
             third_tx,
@@ -169,7 +178,10 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
             EnqueueOutcome::Enqueued { .. }
         ));
         assert!(!stalled.fill_buf().await.unwrap().is_empty());
-    }
+        Some((third_result, third_client))
+    } else {
+        None
+    };
 
     // Advance only after the upstream writes have started.
     tokio::time::pause();
@@ -179,7 +191,7 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
         .expect("sibling should not inherit the front lookup's 20 s wait")
         .unwrap();
     tokio::time::resume();
-    if matches!(refill, Refill::Blocked) {
+    if let Some((third_result, _client)) = blocked {
         assert!(matches!(
             third_result.await.unwrap(),
             PipelineRequestOutcome::BackendRetryable {
