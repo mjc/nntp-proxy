@@ -349,7 +349,9 @@ impl ClientSession {
         let mut availability = availability.unwrap_or_default();
         let mut unavailable_backends = initial_suppressed;
         let mut has_confirmed_430 = availability.has_availability_info();
-        let mut non_primary_tier_prefetch_started = false;
+        let mut probes = None;
+        let mut first_attempt = true;
+        let mut deferred = 0;
         let mut retry_stat_sweep_done = false;
         trace!(
             "Client {} availability routing: missing_bits={:08b}, backend_count={}",
@@ -379,30 +381,36 @@ impl ClientSession {
                 return Ok(());
             }
 
-            if !has_confirmed_430 && !non_primary_tier_prefetch_started {
-                self.spawn_non_primary_tier_stat_prefetch(
+            if first_attempt && !has_confirmed_430 {
+                probes = self.spawn_non_primary_tier_stat_prefetch(
                     router,
                     request,
                     &availability,
                     unavailable_backends,
+                    Some(budget),
                 );
-                non_primary_tier_prefetch_started = true;
             }
+            first_attempt = false;
 
-            if has_confirmed_430 && !retry_stat_sweep_done {
-                self.parallel_retry_stat_sweep(
-                    router,
-                    request,
-                    &mut ArticleAttemptState {
-                        availability: &mut availability,
-                        client_to_backend_bytes: io.client_to_backend_bytes,
-                        backend_connection: io.backend_connection,
-                        unavailable_backends: &mut unavailable_backends,
-                        lookup_budget: Some(budget),
-                    },
-                )
-                .await?;
-                retry_stat_sweep_done = true;
+            if has_confirmed_430 {
+                // Pending probes only restrict this dispatch. A failed fetch can
+                // still use the next result without repeating its STAT.
+                unavailable_backends.resume_deferred(deferred);
+                let mut state = ArticleAttemptState {
+                    availability: &mut availability,
+                    client_to_backend_bytes: io.client_to_backend_bytes,
+                    backend_connection: io.backend_connection,
+                    unavailable_backends: &mut unavailable_backends,
+                    lookup_budget: Some(budget),
+                };
+                if !retry_stat_sweep_done {
+                    probes = self.parallel_retry_stat_sweep(router, request, &mut state, probes);
+                    retry_stat_sweep_done = true;
+                }
+                if let Some(probes) = &mut probes {
+                    let pending = probes.wait_for_eligible(router, &mut state).await;
+                    deferred = unavailable_backends.defer_pending(pending);
+                }
                 if availability.all_exhausted(router.availability_mask()) {
                     break;
                 }
@@ -465,7 +473,7 @@ impl ClientSession {
                         unavailable_backends: &mut unavailable_backends,
                         lookup_budget: Some(budget),
                     },
-                    has_confirmed_430,
+                    has_confirmed_430 && probes.is_none(),
                     *io.transfer_mode,
                 )
                 .await;
@@ -1600,7 +1608,9 @@ mod tests {
                             match RequestContext::parse(line.as_bytes()).map(|req| req.kind()) {
                                 Some(crate::protocol::RequestKind::Stat) => {
                                     stat_attempts.fetch_add(1, Ordering::SeqCst);
-                                    if w.write_all(stat_reply).await.is_err() {
+                                    if stat_reply.is_empty()
+                                        || w.write_all(stat_reply).await.is_err()
+                                    {
                                         break;
                                     }
                                 }
@@ -1889,8 +1899,7 @@ mod tests {
                             "backup tier must never receive BODY attempts without confirmed tier-0 430s"
                         );
                     } else {
-                        // Even with 430s, tier 1 gets at most 1 prefetch + 1 retry sweep STAT (+1 if escalated).
-                        assert!(t1_stats <= 3);
+                        assert!(t1_stats <= 1, "duplicate backup STAT after a miss");
                     }
 
                     // Fatal / unavailable / PoolExhausted backends never record 430 bits.
@@ -1908,6 +1917,162 @@ mod tests {
                     router.shutdown_pipeline_queues();
                 });
             }
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Peer {
+            BusySibling,
+            RecoveredBackup,
+            EarlierMiss,
+            EarlierRefusal,
+            EarlierTimeout,
+        }
+
+        #[tokio::test]
+        async fn retry_uses_prefetched_hit_while_another_backup_is_busy() {
+            check_prefetched_hit(Peer::BusySibling).await;
+        }
+
+        #[tokio::test]
+        async fn failed_stat_prefetch_allows_a_fresh_body_without_another_stat() {
+            check_prefetched_hit(Peer::RecoveredBackup).await;
+        }
+
+        #[tokio::test]
+        async fn prefetched_hit_requires_a_confirmed_miss_in_every_earlier_tier() {
+            for peer in [
+                Peer::EarlierMiss,
+                Peer::EarlierRefusal,
+                Peer::EarlierTimeout,
+            ] {
+                check_prefetched_hit(peer).await;
+            }
+        }
+
+        async fn check_prefetched_hit(peer: Peer) {
+            let mut router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            let stats = [0; 3].map(|_| Arc::new(AtomicUsize::new(0)));
+            let bodies = [0; 3].map(|_| Arc::new(AtomicUsize::new(0)));
+            let mut held = None;
+            for idx in 0..3 {
+                let hit = idx == 1;
+                let refused = idx == 2 && peer == Peer::EarlierRefusal;
+                let port = spawn_stat_and_body_server(
+                    if hit {
+                        Tier0StepOutcome::Hit222
+                    } else if refused {
+                        Tier0StepOutcome::Refusal451
+                    } else {
+                        Tier0StepOutcome::Missing430
+                    },
+                    if hit && peer == Peer::RecoveredBackup {
+                        b""
+                    } else if hit {
+                        b"223 0 <gating@example.com> status\r\n"
+                    } else if refused {
+                        b"451 Local error\r\n"
+                    } else {
+                        b"430 Missing\r\n"
+                    },
+                    stats[idx].clone(),
+                    bodies[idx].clone(),
+                )
+                .await;
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .stat_missing(true)
+                    .build()
+                    .unwrap();
+                if idx == 2 && matches!(peer, Peer::BusySibling | Peer::EarlierTimeout) {
+                    held = Some(provider.checkout_connection_guard().await.unwrap());
+                }
+                router.add_backend_with_slot(
+                    ServerName::try_new(format!("b{idx}")).unwrap(),
+                    provider,
+                    if hit && peer != Peer::BusySibling {
+                        2
+                    } else {
+                        u8::from(idx != 0)
+                    },
+                    AvailabilitySlot::new(idx).unwrap(),
+                );
+            }
+            let router = Arc::new(router);
+            let addr: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(3),
+            )
+            .build();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (proxy, _) = listener.accept().await.unwrap();
+            let mut writer = crate::session::ClientWriter::new(proxy.into_split().1);
+            let mut request = RequestContext::parse(b"BODY <gating@example.com>\r\n").unwrap();
+            let mut lease = None;
+            let budget = if peer == Peer::EarlierTimeout {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(5)
+            };
+            // Keep the busy slot held until the client has its response. A
+            // wait-for-all sweep cannot deliver a same-tier hit in this state.
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                session.execute_article_retry_loop_with_budget(
+                    &router,
+                    &mut request,
+                    None,
+                    &mut RequestExecutionIo {
+                        client_writer: &mut writer,
+                        backend_connection: &mut lease,
+                        client_to_backend_bytes: &mut ClientToBackendBytes::zero(),
+                        backend_to_client_bytes: &mut BackendToClientBytes::zero(),
+                        transfer_mode: &mut PassthroughTransferMode::Buffered,
+                    },
+                    ArticleLookupBudget::from_duration(budget),
+                ),
+            )
+            .await
+            .expect("eligible fetch stalled")
+            .unwrap();
+            let mut status = String::new();
+            BufReader::new(client).read_line(&mut status).await.unwrap();
+            let success = matches!(
+                peer,
+                Peer::BusySibling | Peer::EarlierMiss | Peer::RecoveredBackup
+            );
+            assert_eq!(
+                StatusCode::parse(status.as_bytes()).unwrap().as_u16(),
+                if success { 222 } else { 503 }
+            );
+            if let Some(conn) = held {
+                conn.release();
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while router.backend_load(BackendId::from_index(2)).unwrap().get() != 0
+                    || (peer == Peer::BusySibling && stats[2].load(Ordering::SeqCst) == 0)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("outstanding STAT did not settle");
+            assert_eq!(stats[1].load(Ordering::SeqCst), 1);
+            assert_eq!(
+                stats[2].load(Ordering::SeqCst),
+                usize::from(peer != Peer::EarlierTimeout)
+            );
+            assert_eq!(bodies[1].load(Ordering::SeqCst), usize::from(success));
+            assert_eq!(
+                bodies[2].load(Ordering::SeqCst),
+                usize::from(peer == Peer::EarlierRefusal)
+            );
         }
 
         #[tokio::test]
@@ -2864,7 +3029,7 @@ mod tests {
             let sweep_budget = Duration::from_secs(2);
             let started = tokio::time::Instant::now();
             session
-                .parallel_retry_stat_sweep(
+                .drain_retry_stat_sweep(
                     &router,
                     &request,
                     &mut crate::session::handlers::command_execution::ArticleAttemptState {

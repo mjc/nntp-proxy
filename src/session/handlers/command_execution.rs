@@ -21,6 +21,7 @@ use crate::session::routing::{
 use crate::session::{ClientSession, backend};
 use crate::types::{BackendId, BackendToClientBytes, ClientToBackendBytes};
 use anyhow::Result;
+use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -294,10 +295,112 @@ impl From<SessionError> for BackendReadAttemptError {
 }
 
 enum RetryStatProbeOutcome {
-    Missing(BackendId),
-    Present,
+    Missing,
+    Fetch,
     Inconclusive,
-    Unavailable(BackendId),
+    Unavailable,
+}
+
+/// One bounded task per targeted backend. Dropping the handles lets outstanding
+/// exchanges finish and return clean sockets even after a sibling delivers a hit.
+#[derive(Default)]
+pub(super) struct StatPrefetch {
+    pending: usize,
+    tasks: FuturesUnordered<tokio::task::JoinHandle<(BackendId, RetryStatProbeOutcome)>>,
+}
+
+impl StatPrefetch {
+    // Only a tier exhausted by authoritative misses permits looking at the next
+    // tier. A transiently blocked tier must still stop routing with a 503.
+    fn waiting_on_current_tier(
+        &self,
+        router: &BackendSelector,
+        state: &ArticleAttemptState<'_>,
+    ) -> bool {
+        for tier in router.tiers() {
+            let mut active = false;
+            let mut waiting = false;
+            for id in router.backend_ids_in_tier(tier) {
+                if !router
+                    .availability_slot(id)
+                    .is_some_and(|slot| state.availability.should_try_slot(slot))
+                {
+                    continue;
+                }
+                active = true;
+                if state.unavailable_backends.contains(id) {
+                    continue;
+                }
+                if self.pending & id.availability_bit() == 0 {
+                    return false;
+                }
+                waiting = true;
+            }
+            if active {
+                return waiting;
+            }
+        }
+        false
+    }
+
+    async fn settle_one(&mut self, router: &BackendSelector, state: &mut ArticleAttemptState<'_>) {
+        let Some(result) = self.tasks.next().await else {
+            return;
+        };
+        let Ok((id, outcome)) = result else {
+            // A lost task is not evidence of a miss. Fall back to direct routing.
+            if self.tasks.is_empty() {
+                self.pending = 0;
+            }
+            return;
+        };
+        self.pending &= !id.availability_bit();
+        match outcome {
+            RetryStatProbeOutcome::Missing => {
+                state
+                    .availability
+                    .record_missing_slot(router.availability_slot(id).expect("registered backend"));
+            }
+            RetryStatProbeOutcome::Unavailable => state.unavailable_backends.suppress(id),
+            RetryStatProbeOutcome::Fetch | RetryStatProbeOutcome::Inconclusive => {}
+        }
+    }
+
+    pub(super) async fn wait_for_eligible(
+        &mut self,
+        router: &BackendSelector,
+        state: &mut ArticleAttemptState<'_>,
+    ) -> usize {
+        while self.pending != 0 {
+            // An eligible peer can still be under backpressure. Include every
+            // completed probe on each dispatch, even when we need not wait.
+            if self.settle_one(router, state).now_or_never().is_some() {
+                continue;
+            }
+            if !self.waiting_on_current_tier(router, state) {
+                break;
+            }
+            if let Some(budget) = state.lookup_budget {
+                if tokio::time::timeout_at(budget.deadline(), self.settle_one(router, state))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            } else {
+                self.settle_one(router, state).await;
+            }
+        }
+        self.pending
+    }
+
+    #[cfg(test)]
+    async fn finish(mut self) -> Result<(), tokio::task::JoinError> {
+        while let Some(task) = self.tasks.next().await {
+            task?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) enum BackendAttemptOutcome<'pool> {
@@ -762,81 +865,152 @@ impl ClientSession {
         Ok(BackendAttemptResult::Success)
     }
 
-    pub(super) async fn parallel_retry_stat_sweep(
+    fn stat_candidates<'a>(
+        router: &'a BackendSelector,
+        availability: &'a crate::cache::ArticleAvailability,
+        unavailable: SuppressedBackends,
+        tiers: impl Iterator<Item = u8> + 'a,
+    ) -> impl Iterator<Item = BackendId> + 'a {
+        tiers
+            .flat_map(|tier| router.backend_ids_in_tier(tier))
+            .filter(move |&id| {
+                !unavailable.contains(id)
+                    && router
+                        .availability_slot(id)
+                        .is_some_and(|slot| availability.should_try_slot(slot))
+                    && router
+                        .backend_provider(id)
+                        .is_some_and(|p| p.stat_missing_enabled())
+            })
+    }
+
+    pub(super) fn parallel_retry_stat_sweep(
         &self,
         router: &Arc<BackendSelector>,
         request: &RequestContext,
         state: &mut ArticleAttemptState<'_>,
-    ) -> Result<(), SessionError> {
-        if !request.has_message_id()
-            || request.is_stat()
-            || !matches!(
-                request.kind(),
-                RequestKind::Article | RequestKind::Body | RequestKind::Head
-            )
-        {
-            return Ok(());
+        prefetch: Option<StatPrefetch>,
+    ) -> Option<StatPrefetch> {
+        if !matches!(
+            request.kind(),
+            RequestKind::Article | RequestKind::Body | RequestKind::Head
+        ) {
+            return None;
         }
-
-        let Some(stat_request) = Self::stat_probe_request(request) else {
-            return Ok(());
-        };
-
-        let mut candidates = Vec::new();
-        for tier in router.tiers() {
-            for backend_id in router.backend_ids_in_tier(tier) {
-                if state.unavailable_backends.contains(backend_id)
-                    || !router
-                        .availability_slot(backend_id)
-                        .is_some_and(|slot| state.availability.should_try_slot(slot))
-                {
-                    continue;
-                }
-                let Some(provider) = router.backend_provider(backend_id) else {
-                    continue;
-                };
-                if provider.stat_missing_enabled() {
-                    candidates.push((backend_id, provider.clone()));
-                }
-            }
+        let stat = Self::stat_probe_request(request)?;
+        let targeted = prefetch.as_ref().map_or(0, |p| p.pending);
+        let mut candidates = Self::stat_candidates(
+            router,
+            state.availability,
+            *state.unavailable_backends,
+            router.tiers(),
+        )
+        .filter(|id| targeted & id.availability_bit() == 0);
+        // A single unprobed candidate can still use the direct STAT + fetch
+        // exchange without releasing and reacquiring a pool slot.
+        let first = candidates.next();
+        let second = candidates.next();
+        if prefetch.is_none() && second.is_none() {
+            return None;
         }
-
-        if candidates.len() < 2 {
-            return Ok(());
-        }
-
         release_backend_lease(state.backend_connection);
-        let sweep_deadline = state.lookup_budget.map(ArticleLookupBudget::deadline);
-        let mut probes = FuturesUnordered::new();
-        for (backend_id, provider) in candidates {
-            let router = Arc::clone(router);
-            let stat_request = stat_request.clone_for_background_probe();
-            probes.push(async move {
-                let _guard = BackendSelector::guard_for_manual_backend(router, backend_id);
+        let mut probes = prefetch.unwrap_or_default();
+        for id in first.into_iter().chain(second).chain(candidates) {
+            self.start_stat_probe(
+                &mut probes,
+                router,
+                id,
+                &stat,
+                state.lookup_budget,
+                RetryStatProbeOutcome::Unavailable,
+            );
+        }
+        Some(probes)
+    }
+
+    pub(super) fn spawn_non_primary_tier_stat_prefetch(
+        &self,
+        router: &Arc<BackendSelector>,
+        request: &RequestContext,
+        availability: &crate::cache::ArticleAvailability,
+        unavailable_backends: SuppressedBackends,
+        budget: Option<ArticleLookupBudget>,
+    ) -> Option<StatPrefetch> {
+        if !router.has_non_primary_tiers()
+            || !matches!(request.kind(), RequestKind::Article | RequestKind::Body)
+        {
+            return None;
+        }
+        let mut candidates = Self::stat_candidates(
+            router,
+            availability,
+            unavailable_backends,
+            router.tiers().filter(|tier| *tier > 0),
+        )
+        .peekable();
+        candidates.peek()?;
+        let stat = Self::stat_probe_request(request)?;
+        let mut probes = StatPrefetch::default();
+        for id in candidates {
+            // A speculative connection failure may be stale by the time the
+            // primary misses. Allow a direct fetch without repeating STAT.
+            self.start_stat_probe(
+                &mut probes,
+                router,
+                id,
+                &stat,
+                budget,
+                RetryStatProbeOutcome::Inconclusive,
+            );
+        }
+        Some(probes)
+    }
+
+    fn start_stat_probe(
+        &self,
+        probes: &mut StatPrefetch,
+        router: &Arc<BackendSelector>,
+        id: BackendId,
+        stat: &RequestContext,
+        budget: Option<ArticleLookupBudget>,
+        transport_failure: RetryStatProbeOutcome,
+    ) {
+        let router = Arc::clone(router);
+        let cache = Arc::clone(&self.cache);
+        let buffer_pool = self.buffer_pool.clone();
+        let metrics = self.metrics.clone();
+        let stat = stat.clone_for_background_probe();
+        let deadline = budget.map(ArticleLookupBudget::deadline);
+        probes.pending |= id.availability_bit();
+        probes.tasks.push(tokio::spawn(async move {
+            let outcome = async {
+                use RetryStatProbeOutcome as Probe;
+                let _guard = BackendSelector::guard_for_manual_backend(router.clone(), id);
+                let provider = router.backend_provider(id).expect("registered backend");
                 let conn = match provider
-                    .checkout_connection_guard_for_request_with_wait_deadline(
-                        &stat_request,
-                        sweep_deadline,
-                    )
+                    .checkout_connection_guard_for_request_with_wait_deadline(&stat, deadline)
                     .await
                 {
+                    Ok(conn) if budget.is_some_and(ArticleLookupBudget::is_exhausted) => {
+                        conn.release();
+                        return Probe::Inconclusive;
+                    }
                     Ok(conn) => conn.activate(),
                     Err(crate::connection_error::ConnectionError::PoolExhausted { .. }) => {
-                        return RetryStatProbeOutcome::Inconclusive;
+                        return Probe::Inconclusive;
                     }
-                    Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
+                    Err(_) => return transport_failure,
                 };
-                let buffer = self.buffer_pool.acquire();
                 let status_deadline =
                     crate::session::multiline_framing::StatusLineDeadline::from_now_within(
-                        sweep_deadline,
+                        deadline,
                     );
                 let exchange = match backend::execute_request_exchange_with_deadline(
                     conn,
-                    &stat_request,
-                    buffer,
-                    &self.buffer_pool,
-                    backend_id,
+                    &stat,
+                    buffer_pool.acquire(),
+                    &buffer_pool,
+                    id,
                     status_deadline,
                 )
                 .await
@@ -846,149 +1020,49 @@ impl ClientSession {
                         if err
                             .downcast_ref::<crate::session::multiline_framing::StatusLineTimeout>()
                             .is_some()
-                            || sweep_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) =>
+                            || deadline.is_some_and(|d| tokio::time::Instant::now() >= d) =>
                     {
-                        return RetryStatProbeOutcome::Inconclusive;
+                        return Probe::Inconclusive;
                     }
-                    Err(_) => return RetryStatProbeOutcome::Unavailable(backend_id),
+                    Err(_) => return transport_failure,
                 };
-
                 let completion = complete_stat_probe(exchange).await;
-                completion.record_backend_metrics(&self.metrics, backend_id, &stat_request);
-                let Some(status_code) = completion.clean_status() else {
-                    return RetryStatProbeOutcome::Unavailable(backend_id);
-                };
-
-                if status_code.as_u16() == 430 {
-                    RetryStatProbeOutcome::Missing(backend_id)
-                } else {
-                    RetryStatProbeOutcome::Present
-                }
-            });
-        }
-
-        while let Some(outcome) = probes.next().await {
-            match outcome {
-                RetryStatProbeOutcome::Missing(backend_id) => {
-                    let missing = AuthoritativeArticleMissing {
-                        backend_id,
-                        availability_slot: router
-                            .availability_slot(backend_id)
-                            .expect("probe backend is registered"),
-                    };
-                    self.record_authoritative_missing_for_request(
-                        &missing,
-                        request,
-                        state.availability,
-                    )
-                    .await;
-                }
-                RetryStatProbeOutcome::Present | RetryStatProbeOutcome::Inconclusive => {}
-                RetryStatProbeOutcome::Unavailable(backend_id) => {
-                    state.unavailable_backends.suppress(backend_id);
+                completion.record_backend_metrics(&metrics, id, &stat);
+                match completion.clean_status() {
+                    Some(status) if status.as_u16() == 430 => {
+                        metrics.record_error_4xx(id);
+                        if let Some(msg_id) = stat.message_id_value() {
+                            cache
+                                .record_availability_missing(
+                                    msg_id,
+                                    router.availability_slot(id).expect("registered backend"),
+                                )
+                                .await;
+                        }
+                        Probe::Missing
+                    }
+                    Some(_) => Probe::Fetch,
+                    None => Probe::Unavailable,
                 }
             }
-        }
-
-        Ok(())
+            .await;
+            (id, outcome)
+        }));
     }
 
-    pub(super) fn spawn_non_primary_tier_stat_prefetch(
+    #[cfg(test)]
+    pub(super) async fn drain_retry_stat_sweep(
         &self,
         router: &Arc<BackendSelector>,
         request: &RequestContext,
-        availability: &crate::cache::ArticleAvailability,
-        unavailable_backends: SuppressedBackends,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        if !router.has_non_primary_tiers()
-            || !matches!(request.kind(), RequestKind::Article | RequestKind::Body)
-            || request.is_stat()
-            || !request.has_message_id()
-        {
-            return None;
-        }
-
-        let mut candidates = Vec::new();
-        for tier in router.tiers().filter(|tier| *tier > 0) {
-            for backend_id in router.backend_ids_in_tier(tier) {
-                if unavailable_backends.contains(backend_id)
-                    || !router
-                        .availability_slot(backend_id)
-                        .is_some_and(|slot| availability.should_try_slot(slot))
-                {
-                    continue;
-                }
-                let Some(provider) = router.backend_provider(backend_id) else {
-                    continue;
-                };
-                if provider.stat_missing_enabled() {
-                    candidates.push((backend_id, provider.clone()));
-                }
+        state: &mut ArticleAttemptState<'_>,
+    ) -> Result<(), SessionError> {
+        if let Some(mut probes) = self.parallel_retry_stat_sweep(router, request, state, None) {
+            while !probes.tasks.is_empty() {
+                probes.settle_one(router, state).await;
             }
         }
-        if candidates.is_empty() {
-            return None;
-        }
-
-        let stat_request = Self::stat_probe_request(request)?;
-        let msg_id_text = request.message_id().map(str::to_owned)?;
-
-        let router = Arc::clone(router);
-        let cache = Arc::clone(&self.cache);
-        let buffer_pool = self.buffer_pool.clone();
-        let metrics = self.metrics.clone();
-        Some(tokio::spawn(async move {
-            let mut probes = FuturesUnordered::new();
-            for (backend_id, provider) in candidates {
-                let router = Arc::clone(&router);
-                let cache = Arc::clone(&cache);
-                let stat_request = stat_request.clone_for_background_probe();
-                let msg_id_text = msg_id_text.clone();
-                let buffer_pool = buffer_pool.clone();
-                let metrics = metrics.clone();
-                probes.push(async move {
-                    let availability_slot = router
-                        .availability_slot(backend_id)
-                        .expect("probe backend is registered");
-                    let _guard = BackendSelector::guard_for_manual_backend(router, backend_id);
-                    let conn = match provider
-                        .checkout_connection_guard_for_request(&stat_request)
-                        .await
-                    {
-                        Ok(conn) => conn.activate(),
-                        Err(_) => return,
-                    };
-                    let buffer = buffer_pool.acquire();
-                    let exchange = match backend::execute_request_exchange(
-                        conn,
-                        &stat_request,
-                        buffer,
-                        &buffer_pool,
-                        backend_id,
-                    )
-                    .await
-                    {
-                        Ok(exchange) => exchange,
-                        Err(_) => return,
-                    };
-                    let completion = complete_stat_probe(exchange).await;
-                    completion.record_backend_metrics(&metrics, backend_id, &stat_request);
-                    let Some(status_code) = completion.clean_status() else {
-                        return;
-                    };
-
-                    if status_code.as_u16() == 430 {
-                        metrics.record_error_4xx(backend_id);
-                        if let Ok(msg_id) = crate::types::MessageId::new(msg_id_text) {
-                            cache
-                                .record_availability_missing(msg_id, availability_slot)
-                                .await;
-                        }
-                    }
-                });
-            }
-            while probes.next().await.is_some() {}
-        }))
+        Ok(())
     }
 
     async fn write_successful_retry_response(
@@ -3896,6 +3970,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ready_stat_hit_joins_dispatch_even_with_an_eligible_peer() {
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let router = router_with_tiered_backends([(provider.clone(), 0), (provider, 0)]);
+        let id = BackendId::from_index(1);
+        let mut probes = super::StatPrefetch {
+            pending: id.availability_bit(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        probes.tasks.push(tokio::spawn(async move {
+            rx.await.unwrap();
+            (id, super::RetryStatProbeOutcome::Fetch)
+        }));
+        let mut state = ArticleAttemptState {
+            availability: &mut ArticleAvailability::new(),
+            client_to_backend_bytes: &mut ClientToBackendBytes::zero(),
+            backend_connection: &mut None,
+            unavailable_backends: &mut SuppressedBackends::empty(),
+            lookup_budget: None,
+        };
+        assert_eq!(
+            probes.wait_for_eligible(&router, &mut state).await,
+            id.availability_bit()
+        );
+        tx.send(()).unwrap();
+        while !probes
+            .tasks
+            .iter()
+            .all(tokio::task::JoinHandle::is_finished)
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(probes.wait_for_eligible(&router, &mut state).await, 0);
+    }
+
+    #[tokio::test]
     async fn retry_stat_sweep_marks_missing_across_multiple_backends() {
         let session = test_session();
         let (port0, stat0, body0) = spawn_stat_missing_probe_server().await;
@@ -3933,7 +4046,7 @@ mod tests {
         };
 
         session
-            .parallel_retry_stat_sweep(&router, &request, &mut state)
+            .drain_retry_stat_sweep(&router, &request, &mut state)
             .await
             .expect("parallel retry STAT sweep should succeed");
 
@@ -3983,7 +4096,7 @@ mod tests {
         };
 
         session
-            .parallel_retry_stat_sweep(&router, &request, &mut state)
+            .drain_retry_stat_sweep(&router, &request, &mut state)
             .await
             .expect("parallel retry STAT sweep should succeed");
 
@@ -4043,7 +4156,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(2),
-            session.parallel_retry_stat_sweep(&router, &request, &mut state),
+            session.drain_retry_stat_sweep(&router, &request, &mut state),
         )
         .await
         .expect("parallel retry STAT sweep should not hang")
@@ -4114,6 +4227,7 @@ mod tests {
             &request,
             &availability,
             unavailable_backends,
+            None,
         );
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -4182,6 +4296,7 @@ mod tests {
             &request,
             &availability,
             unavailable_backends,
+            None,
         );
 
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -6524,7 +6639,7 @@ mod tests {
                     };
 
                     session
-                        .parallel_retry_stat_sweep(&router, &request, &mut state)
+                        .drain_retry_stat_sweep(&router, &request, &mut state)
                         .await
                         .unwrap();
                     drop(held);
@@ -6690,10 +6805,11 @@ mod tests {
                             &req,
                             &availability,
                             SuppressedBackends::empty(),
+                            None,
                         )
                         .expect("tier-1 stat_missing backend must spawn prefetch task");
 
-                    tokio::time::timeout(Duration::from_secs(2), prefetch_handle)
+                    tokio::time::timeout(Duration::from_secs(2), prefetch_handle.finish())
                         .await
                         .expect("prefetch task timed out")
                         .expect("prefetch task panicked");
@@ -6811,7 +6927,7 @@ mod tests {
             };
 
             session
-                .parallel_retry_stat_sweep(&router, &req, &mut state)
+                .drain_retry_stat_sweep(&router, &req, &mut state)
                 .await
                 .unwrap();
             drop(held_prov2);
@@ -7166,7 +7282,7 @@ mod tests {
                         let mut backend_connection = None;
                         let mut suppressed = SuppressedBackends::empty();
                         session
-                            .parallel_retry_stat_sweep(
+                            .drain_retry_stat_sweep(
                                 &router,
                                 &request,
                                 &mut ArticleAttemptState {
@@ -7366,6 +7482,7 @@ mod tests {
                         &req,
                         &availability,
                         SuppressedBackends::empty(),
+                        None,
                     );
 
                     let b1_expected = u64::from(b1_stat_enabled && !b1_known_missing);
@@ -7381,7 +7498,7 @@ mod tests {
                         let handle = prefetch_handle.expect(
                             "prefetch must spawn when an eligible non-primary backend exists",
                         );
-                        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                        tokio::time::timeout(std::time::Duration::from_secs(2), handle.finish())
                             .await
                             .expect("non-primary STAT prefetch timed out")
                             .expect("non-primary STAT prefetch panicked");
