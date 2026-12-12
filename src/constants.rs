@@ -146,6 +146,9 @@ pub mod timeout {
     /// transfer and body progress rules.
     pub const ARTICLE_LOOKUP: Duration = Duration::from_secs(20);
 
+    /// Leave siblings time to reconnect within their original lookup budget.
+    pub const PIPELINE_WRITE_IDLE: Duration = Duration::from_secs(5);
+
     /// Minimum remaining article-lookup budget required to start a fresh
     /// same-backend retry after an initial backend failure.
     pub const MIN_FRESH_RETRY_BUDGET: Duration = Duration::from_millis(250);

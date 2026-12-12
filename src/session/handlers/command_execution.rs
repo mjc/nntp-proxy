@@ -1460,7 +1460,6 @@ impl ClientSession {
         RequestResponseMetadata::new(status_code, wire_len)
     }
 
-    #[cfg(target_os = "linux")]
     fn record_passthrough_response_completion(
         &self,
         backend_id: BackendId,
@@ -1484,7 +1483,6 @@ impl ClientSession {
         metadata
     }
 
-    #[cfg(target_os = "linux")]
     fn record_already_sent_passthrough_completion(
         &self,
         backend_id: BackendId,
@@ -4689,7 +4687,7 @@ mod tests {
         assert_eq!(written, good_response);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn setup_timeout_uses_the_next_backend() {
         let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stalled_addr = stalled_listener.local_addr().unwrap();
@@ -4772,12 +4770,10 @@ mod tests {
             "setup timeout finished before its deadline"
         );
 
+        tokio::time::pause();
         tokio::time::advance(crate::constants::timeout::CONNECTION + Duration::from_millis(1))
             .await;
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        tokio::time::advance(Duration::from_millis(10)).await;
+        tokio::time::resume();
 
         let (retry_socket, _) = tokio::select! {
             accepted = stalled_listener.accept() => accepted.unwrap(),
@@ -4795,21 +4791,16 @@ mod tests {
             "the setup retry finished before its deadline"
         );
 
+        tokio::time::pause();
         tokio::time::advance(crate::constants::timeout::CONNECTION + Duration::from_millis(1))
             .await;
-        for _ in 0..32 {
-            if attempt.is_finished() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            attempt.is_finished(),
-            "the next backend was not reached after the setup deadline"
-        );
+        tokio::time::resume();
 
         let (first, second, unavailable_bits, written, read, backend_id) =
-            attempt.await.expect("backend fallback panicked");
+            tokio::time::timeout(Duration::from_secs(2), attempt)
+                .await
+                .expect("the next backend was not reached after the setup deadline")
+                .expect("backend fallback panicked");
         let first = first.expect("setup timeout should stay a backend failure");
         assert!(matches!(first, BackendAttemptResult::BackendUnavailable));
         assert_eq!(unavailable_bits, 0b0000_0001);
@@ -6378,7 +6369,6 @@ mod tests {
                         lookup_budget: None,
                     };
 
-                    tokio::time::pause();
                     let result = session
                         .try_backend_for_article(
                             &router,
@@ -6390,7 +6380,6 @@ mod tests {
                         .await
                         .unwrap();
                     finalize_backend_connection(&mut backend_connection);
-                    tokio::time::resume();
 
                     match reply {
                         StatProbeWireReply::Clean430 => {
@@ -6508,6 +6497,7 @@ mod tests {
                     ]);
 
                     let held = if backup_outcome == BackupSweepOutcome::PoolExhausted {
+                        provider2.advance_on_blocked_checkout();
                         Some(
                             provider2
                                 .checkout_connection_guard()
@@ -6533,13 +6523,11 @@ mod tests {
                         lookup_budget: None,
                     };
 
-                    tokio::time::pause();
                     session
                         .parallel_retry_stat_sweep(&router, &request, &mut state)
                         .await
                         .unwrap();
                     drop(held);
-                    tokio::time::resume();
 
                     let backup_id = BackendId::from_index(2);
                     let backup_slot = crate::cache::AvailabilitySlot::new(2).unwrap();

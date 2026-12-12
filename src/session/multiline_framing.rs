@@ -389,24 +389,30 @@ impl std::error::Error for StatusLineTimeout {}
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StatusLineDeadline {
     deadline: Option<tokio::time::Instant>,
+    outer_deadline_is_limit: bool,
 }
 
 impl StatusLineDeadline {
     /// Start unarmed; the first blocking status-line read pins `now + BACKEND_READ`.
     pub(crate) const fn default_backend_read() -> Self {
-        Self { deadline: None }
+        Self {
+            deadline: None,
+            outer_deadline_is_limit: false,
+        }
     }
 
     /// Pin a deadline at `min(now + BACKEND_READ, outer_deadline)`.
     pub(crate) fn from_now_within(outer_deadline: Option<tokio::time::Instant>) -> Self {
         let backend_deadline =
             tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+        let outer_deadline_is_limit = outer_deadline.is_some_and(|outer| outer <= backend_deadline);
         let deadline = match outer_deadline {
             Some(outer) => backend_deadline.min(outer),
             None => backend_deadline,
         };
         Self {
             deadline: Some(deadline),
+            outer_deadline_is_limit,
         }
     }
 
@@ -419,6 +425,10 @@ impl StatusLineDeadline {
 
     pub(crate) const fn as_mut_option(&mut self) -> &mut Option<tokio::time::Instant> {
         &mut self.deadline
+    }
+
+    pub(crate) const fn is_limited_by_outer_deadline(&self) -> bool {
+        self.outer_deadline_is_limit
     }
 }
 
@@ -2983,6 +2993,9 @@ impl<'a> StreamingResponse<'a> {
                     let write_result = writer.write_all(bytes).await;
                     self.timing.client_write_wait += write_started.elapsed();
                     if let Err(error) = write_result {
+                        if crate::stream::write_idle::is_pipeline_stall(&error) {
+                            return Err(crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(error));
+                        }
                         let cleanup = self.drain().await;
                         return Err(
                             crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
@@ -3028,6 +3041,9 @@ impl<'a> StreamingResponse<'a> {
                 let mut stats = ResponseWriteStats::default();
                 stats.add_buffered_response(response);
                 if let Err(error) = response.write_all_to_recording(writer).await {
+                    if crate::stream::write_idle::is_pipeline_stall(&error) {
+                        return Err(crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(error));
+                    }
                     let cleanup = self.observe().await.map(|_| ());
                     return Err(
                         crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
@@ -5309,29 +5325,33 @@ impl std::fmt::Debug for SplicedForwardError {
 
 #[cfg(target_os = "linux")]
 async fn write_all_tcp(
+    policy: crate::stream::write_idle::WritePolicy,
     client_tcp: &tokio::net::TcpStream,
     mut bytes: &[u8],
 ) -> std::io::Result<()> {
     while !bytes.is_empty() {
-        client_tcp.writable().await?;
-        match client_tcp.try_write(bytes) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "failed to write response bytes to client tcp socket",
-                ));
-            }
-            Ok(n) => bytes = &bytes[n..],
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(err) => return Err(err),
+        let n = policy
+            .write_once(async {
+                loop {
+                    client_tcp.writable().await?;
+                    match client_tcp.try_write(bytes) {
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        result => return result,
+                    }
+                }
+            })
+            .await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
         }
+        bytes = &bytes[n..];
     }
     Ok(())
 }
@@ -5428,6 +5448,7 @@ async fn fallback_from_spliced_cursor_with_initial<'pool>(
 
 #[cfg(target_os = "linux")]
 struct SplicedClientContext<'a, 'pool> {
+    policy: crate::stream::write_idle::WritePolicy,
     client_tcp: &'a tokio::net::TcpStream,
     request: &'a crate::protocol::RequestContext,
     pool: &'pool crate::pool::BufferPool,
@@ -5445,12 +5466,11 @@ enum SplicedClientWriteStep<'pool> {
 
 #[cfg(target_os = "linux")]
 async fn write_pipe_prefix_fallback(
+    ctx: &SplicedClientContext<'_, '_>,
     pipe: &mut crate::stream::SplicePipePair,
-    client_tcp: &tokio::net::TcpStream,
     mut remaining: usize,
-    pool: &crate::pool::BufferPool,
 ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-    let mut buf = pool.acquire();
+    let mut buf = ctx.pool.acquire();
     while remaining > 0 {
         let n = match buf.read_from_splice_pipe_up_to(pipe, remaining) {
             Ok(0) => {
@@ -5472,7 +5492,7 @@ async fn write_pipe_prefix_fallback(
                 );
             }
         };
-        if let Err(err) = write_all_tcp(client_tcp, &buf[..n]).await {
+        if let Err(err) = write_all_tcp(ctx.policy, ctx.client_tcp, &buf[..n]).await {
             return Err(
                 crate::session::response_transfer::ResponseTransferError::from_client_write(err),
             );
@@ -5492,9 +5512,7 @@ async fn send_pipe_prefix_to_client<'a, 'pool>(
     client_splice_denied: &mut bool,
 ) -> SplicedClientWriteStep<'pool> {
     if *client_splice_denied {
-        return match write_pipe_prefix_fallback(&mut cursor.pipe, ctx.client_tcp, to_send, ctx.pool)
-            .await
-        {
+        return match write_pipe_prefix_fallback(ctx, &mut cursor.pipe, to_send).await {
             Ok(()) => SplicedClientWriteStep::Sent { cursor, conn },
             Err(error) => SplicedClientWriteStep::Return(Err(Box::new(
                 SplicedForwardError::AfterClientDelivery { conn, error },
@@ -5507,10 +5525,16 @@ async fn send_pipe_prefix_to_client<'a, 'pool>(
     let splice_res = if let Some(err) = cursor.injected_client_splice_error.take() {
         Err(err)
     } else {
-        cursor.pipe.splice_to_tcp(ctx.client_tcp, to_send).await
+        cursor
+            .pipe
+            .splice_to_tcp_with_policy(ctx.client_tcp, to_send, ctx.policy)
+            .await
     };
     #[cfg(not(test))]
-    let splice_res = cursor.pipe.splice_to_tcp(ctx.client_tcp, to_send).await;
+    let splice_res = cursor
+        .pipe
+        .splice_to_tcp_with_policy(ctx.client_tcp, to_send, ctx.policy)
+        .await;
 
     match splice_res {
         Ok(_) => SplicedClientWriteStep::Sent { cursor, conn },
@@ -5535,14 +5559,7 @@ async fn send_pipe_prefix_to_client<'a, 'pool>(
                     );
                 }
                 *client_splice_denied = true;
-                return match write_pipe_prefix_fallback(
-                    &mut cursor.pipe,
-                    ctx.client_tcp,
-                    to_send,
-                    ctx.pool,
-                )
-                .await
-                {
+                return match write_pipe_prefix_fallback(ctx, &mut cursor.pipe, to_send).await {
                     Ok(()) => SplicedClientWriteStep::Sent { cursor, conn },
                     Err(error) => SplicedClientWriteStep::Return(Err(Box::new(
                         SplicedForwardError::AfterClientDelivery { conn, error },
@@ -5588,6 +5605,14 @@ enum InitialSpliceScan {
 #[cfg(target_os = "linux")]
 pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
     params: SplicedForwardRequest<'a, 'pool>,
+) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
+    forward_spliced_with_policy(params, crate::stream::write_idle::WritePolicy::Dedicated).await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
+    params: SplicedForwardRequest<'a, 'pool>,
+    policy: crate::stream::write_idle::WritePolicy,
 ) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
     let SplicedForwardRequest {
         mut conn,
@@ -5840,6 +5865,7 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
     let mut bytes_received: u64 = 0;
     let mut client_splice_denied = false;
     let client_ctx = SplicedClientContext {
+        policy,
         client_tcp,
         request,
         pool,
@@ -5847,7 +5873,7 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
     };
 
     let initial_pipe_to_send = if let Some(rewritten_buf) = rewritten_status {
-        if let Err(err) = write_all_tcp(client_tcp, &rewritten_buf).await {
+        if let Err(err) = write_all_tcp(policy, client_tcp, &rewritten_buf).await {
             cursor.release_or_drop(pool);
             return Err(Box::new(SplicedForwardError::AfterClientDelivery {
                 conn,
@@ -6452,6 +6478,50 @@ async fn process_tls_plaintext_slice<W: AsyncWrite + Unpin>(
     }
 }
 
+async fn finish_tls_write_error(
+    mut conn: crate::pool::ConnectionGuard,
+    progress: &mut TlsForwardProgress,
+    pool: &crate::pool::BufferPool,
+    backend_id: crate::types::BackendId,
+    error: std::io::Error,
+    response_complete: bool,
+) -> Box<TlsForwardError> {
+    use crate::session::response_transfer::ResponseTransferError;
+    // A stalled pipeline writer already exhausted its idle allowance. Waiting
+    // for an incomplete response to drain could block the same siblings again.
+    if !response_complete && crate::stream::write_idle::is_pipeline_stall(&error) {
+        return finish_tls_transfer_error(
+            conn,
+            progress,
+            ResponseTransferError::ClientWriteUnpreserved(error),
+        );
+    }
+    let cleanup = if response_complete {
+        Ok(())
+    } else {
+        let tls = conn
+            .stream_mut()
+            .as_tls_stream_mut()
+            .expect("verified uncompressed TLS stream");
+        drain_tls_multiline(
+            tls,
+            &mut progress.framer,
+            pool,
+            backend_id,
+            &mut progress.bytes_received,
+        )
+        .await
+    };
+    if cleanup.is_ok() {
+        conn.mark_response_complete();
+    }
+    finish_tls_transfer_error(
+        conn,
+        progress,
+        ResponseTransferError::from_client_write_after_cleanup(error, cleanup),
+    )
+}
+
 fn finish_tls_transfer_error(
     conn: crate::pool::ConnectionGuard,
     progress: &TlsForwardProgress,
@@ -6582,27 +6652,15 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                 response_complete,
                 ..
             } => {
-                let cleanup = if response_complete {
-                    Ok(())
-                } else {
-                    let tls = conn
-                        .stream_mut()
-                        .as_tls_stream_mut()
-                        .expect("verified uncompressed TLS stream");
-                    drain_tls_multiline(
-                        tls,
-                        &mut progress.framer,
-                        pool,
-                        backend_id,
-                        &mut progress.bytes_received,
-                    )
-                    .await
-                };
-                if cleanup.is_ok() {
-                    conn.mark_response_complete();
-                }
-                let err = ResponseTransferError::from_client_write_after_cleanup(io_err, cleanup);
-                return Err(finish_tls_transfer_error(conn, &progress, err));
+                return Err(finish_tls_write_error(
+                    conn,
+                    &mut progress,
+                    pool,
+                    backend_id,
+                    io_err,
+                    response_complete,
+                )
+                .await);
             }
             TlsRecordAction::FramingError(err) => {
                 return Err(finish_tls_transfer_error(
@@ -6915,30 +6973,15 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                         crate::stream::WireBatchRemainder::MayContainCompleteRecord,
                     );
                 }
-                let transfer_err = if was_complete {
-                    conn.mark_response_complete();
-                    ResponseTransferError::from_client_write(io_err)
-                } else {
-                    let cleanup = {
-                        let tls = conn
-                            .stream_mut()
-                            .as_tls_stream_mut()
-                            .expect("verified uncompressed TLS stream");
-                        drain_tls_multiline(
-                            tls,
-                            &mut progress.framer,
-                            pool,
-                            backend_id,
-                            &mut progress.bytes_received,
-                        )
-                        .await
-                    };
-                    if cleanup.is_ok() {
-                        conn.mark_response_complete();
-                    }
-                    ResponseTransferError::from_client_write_after_cleanup(io_err, cleanup)
-                };
-                return Err(finish_tls_transfer_error(conn, &progress, transfer_err));
+                return Err(finish_tls_write_error(
+                    conn,
+                    &mut progress,
+                    pool,
+                    backend_id,
+                    io_err,
+                    was_complete,
+                )
+                .await);
             }
             if response_complete {
                 {
@@ -12306,7 +12349,13 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(written, art2.len() as u64);
-            write_all_tcp(client_writer_mut, &w_buf).await.unwrap();
+            write_all_tcp(
+                crate::stream::write_idle::WritePolicy::Dedicated,
+                client_writer_mut,
+                &w_buf,
+            )
+            .await
+            .unwrap();
             let _ = &mut client_writer_mut;
             let conn = exchange3.into_connection();
             assert!(!conn.has_pending_bytes());
@@ -13242,9 +13291,9 @@ mod tests {
         fn test_tls_acceptor() -> TlsAcceptor {
             let certs = vec![CertificateDer::from(TEST_CERT_DER)];
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER));
-            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
+            let config = rustls::ServerConfig::builder_with_provider(
+                crate::tls::TlsManager::optimized_ring_provider(),
+            )
             .with_safe_default_protocol_versions()
             .expect("tls versions")
             .with_no_client_auth()
@@ -13263,40 +13312,22 @@ mod tests {
 
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
+                tcp.set_nodelay(true).unwrap();
                 let mut tls = acceptor.accept(tcp).await.unwrap();
                 tls.write_all(b"200 Ready\r\n").await.unwrap();
                 tls.flush().await.unwrap();
-                let mut buf = [0u8; 256];
-                // Answer pool setup probes (`MODE READER`, `COMPRESS`, `DATE`) if sent
-                // before the test begins writing responses.
-                loop {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_millis(50),
-                        tokio::io::AsyncReadExt::read(&mut tls, &mut buf),
-                    )
-                    .await
-                    {
-                        Ok(Ok(0)) | Err(_) => break,
-                        Ok(Ok(n)) => {
-                            let cmd = &buf[..n];
-                            if let Some(req) = RequestContext::parse(cmd) {
-                                match req.kind() {
-                                    crate::protocol::RequestKind::Compress => {
-                                        tls.write_all(b"500 Not supported\r\n").await.unwrap();
-                                    }
-                                    crate::protocol::RequestKind::Mode => {
-                                        tls.write_all(b"200 Posting allowed\r\n").await.unwrap();
-                                    }
-                                    crate::protocol::RequestKind::Date => {
-                                        tls.write_all(b"111 20260520000000\r\n").await.unwrap();
-                                    }
-                                    _ => break,
-                                }
-                                tls.flush().await.unwrap();
-                            }
-                        }
-                        Ok(Err(e)) => panic!("unexpected TLS test server read error: {e}"),
-                    }
+                // A scheduling gap between probes does not mean setup is finished.
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut reader = BufReader::new(&mut tls);
+                for (command, reply) in [
+                    ("MODE READER", "200 Posting allowed\r\n"),
+                    ("COMPRESS DEFLATE", "500 Not supported\r\n"),
+                ] {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert_eq!(line.trim_end(), command);
+                    reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                    reader.get_mut().flush().await.unwrap();
                 }
                 tls
             });
@@ -13678,6 +13709,49 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn stalled_tls_pipeline_writer_retires_incomplete_reply_without_draining() {
+            use crate::stream::write_idle::{PipelineWriter, is_pipeline_stall};
+            use tokio::io::AsyncReadExt;
+
+            let (conn, mut server) = tls_connection_pair().await;
+            server
+                .write_all(b"222 0 <stall@example>\r\npartial\r\n")
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+            let (mut tx, mut rx) = tokio::io::duplex(1);
+            let mut writer = PipelineWriter::new(&mut tx);
+            let request = RequestContext::parse(b"BODY <stall@example>\r\n").unwrap();
+            let pool = BufferPool::new(BufferSize::try_new(4096).unwrap(), 2);
+            let transfer = forward_tls_passthrough_response(TlsForwardRequest {
+                conn,
+                writer: &mut writer,
+                request: &request,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
+            });
+            let stop_reading = async {
+                rx.read_u8().await.unwrap();
+                tokio::time::pause();
+                tokio::time::Instant::now()
+            };
+            let (result, start) = tokio::join!(transfer, stop_reading);
+            let TlsForwardError::AfterClientDelivery { conn, error } = *result.err().unwrap()
+            else {
+                panic!("a partial reply cannot be retried");
+            };
+            assert!(
+                matches!(error, ResponseTransferError::ClientWriteUnpreserved(ref e) if is_pipeline_stall(e))
+            );
+            assert!(!conn.response_is_complete());
+            let idle = crate::constants::timeout::PIPELINE_WRITE_IDLE;
+            assert!((idle..idle + std::time::Duration::from_millis(10)).contains(&start.elapsed()));
+            conn.fail_client();
+        }
+
+        #[tokio::test]
         async fn forward_tls_passthrough_drains_backend_on_client_disconnect() {
             let (conn, mut server) = tls_connection_pair().await;
             let mut payload = b"220 0 <disc@example>\r\n".to_vec();
@@ -13932,7 +14006,9 @@ mod tests {
             // status deadline as if 10s of status wait already elapsed.
             server.write_all(b"220 0 ").await.unwrap();
             server.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // Wait for ciphertext without consuming it before Tokio can skip time.
+            let tcp = conn.get().underlying_tcp_stream();
+            assert_eq!(tcp.peek(&mut [0]).await.unwrap(), 1);
             tokio::time::pause();
 
             let request = RequestContext::parse(b"ARTICLE <partial-tls@example>\r\n").unwrap();
@@ -13985,7 +14061,9 @@ mod tests {
                 .await
                 .unwrap();
             server.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // Wait for ciphertext without consuming it before Tokio can skip time.
+            let tcp = conn.get().underlying_tcp_stream();
+            assert_eq!(tcp.peek(&mut [0]).await.unwrap(), 1);
             tokio::time::pause();
 
             let body_delay =
@@ -14705,9 +14783,14 @@ mod tests {
                     let start = tokio::time::Instant::now();
                     let outer = start + std::time::Duration::from_millis(outer_ms);
                     let mut clamped = StatusLineDeadline::from_now_within(Some(outer));
-                    let expected_clamped =
-                        (start + crate::constants::timeout::BACKEND_READ).min(outer);
+                    let backend_deadline = start + crate::constants::timeout::BACKEND_READ;
+                    let expected_clamped = backend_deadline.min(outer);
                     assert_eq!(clamped.resolve(), expected_clamped);
+                    assert_eq!(
+                        clamped.is_limited_by_outer_deadline(),
+                        outer <= backend_deadline,
+                        "the limiting deadline source must remain observable"
+                    );
 
                     tokio::time::advance(std::time::Duration::from_millis(
                         advance_before_resolve_ms,
@@ -14723,6 +14806,7 @@ mod tests {
                     let lazy_anchor = tokio::time::Instant::now();
                     let expected_lazy = lazy_anchor + crate::constants::timeout::BACKEND_READ;
                     assert_eq!(lazy.resolve(), expected_lazy);
+                    assert!(!lazy.is_limited_by_outer_deadline());
 
                     tokio::time::advance(std::time::Duration::from_millis(
                         advance_after_resolve_ms,

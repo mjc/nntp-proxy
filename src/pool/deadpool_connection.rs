@@ -2797,6 +2797,8 @@ mod tests {
         // and confirm cancellation creates a fresh future cooldown with zero leaked in_flight.
         tokio::time::pause();
         tokio::time::advance(DEFAULT_ADDR_COOLDOWN + Duration::from_secs(1)).await;
+        // Let the loopback server observe AUTHINFO before the setup timer can expire.
+        tokio::time::resume();
         let phase3_start = tokio::time::Instant::now();
         assert!(
             !manager

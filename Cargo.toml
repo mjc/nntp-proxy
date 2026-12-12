@@ -79,8 +79,8 @@ unicode-width = "0.2.3"  # Display-width measurement for allocation-free log wra
 nutype = { version = "0.8", features = ["serde"] }  # Validated newtypes with automatic derives
 derive_more = { version = "2.1", features = ["deref", "deref_mut", "display", "from", "into", "as_ref"] }  # Common derive macros
 
-# TLS dependencies - pure Rust TLS via rustls + ring (unbuffered client stream)
-rustls = { version = "0.23.46", features = ["ring", "std"], default-features = false }  # Pure Rust TLS with ring only
+# Rustls handles TLS. Its ring provider also compiles C and assembly.
+rustls = { version = "0.23.49", features = ["ring", "std"], default-features = false }
 rustls-native-certs = "0.8"  # Load system CA certificates
 rustls-pki-types = "1.16"  # PKI types for rustls
 webpki-roots = "1.0.12"  # Mozilla CA certificate bundle fallback

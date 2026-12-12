@@ -14,10 +14,7 @@ set -euo pipefail
 #   - Windows (x86_64): cargo-zigbuild with Zig linker + ring crypto
 #   - macOS (universal): native cargo build with lipo (macOS host only)
 #
-# TLS crypto providers:
-#   - Linux: aws-lc-rs (faster, uses AWS-LC via CMAKE)
-#   - Windows: ring (pure Rust, avoids CMAKE conflicts)
-#   - macOS: aws-lc-rs (native builds work fine)
+# All targets use rustls with ring, which requires a C toolchain.
 # ============================================================================
 
 # Check for jq if version argument is not provided

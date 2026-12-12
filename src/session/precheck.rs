@@ -1365,7 +1365,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn execute_backend_query_times_out_silent_backend_retires_lease_and_skips_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1455,7 +1455,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn execute_backend_query_times_out_partial_status_and_stalled_body() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1541,7 +1541,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn execute_backend_query_allows_slow_setup_beyond_precheck_query_timeout() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
@@ -1601,7 +1601,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn silent_backend_bounds_racing_and_non_racing_tiers_without_recording_miss_or_skipping_tier()
      {
         use crate::pool::DeadpoolConnectionProvider;

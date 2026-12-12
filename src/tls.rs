@@ -437,9 +437,13 @@ impl TlsManager {
     /// Build the ring `CryptoProvider` with 10-round AES-128-GCM preferred over
     /// 14-round AES-256-GCM so servers that honor client cipher preference pick
     /// the faster hardware-accelerated suite.
-    fn optimized_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    pub(crate) fn optimized_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
         use rustls::crypto::ring::cipher_suite;
 
+        #[expect(
+            deprecated,
+            reason = "ring lacks post-quantum algorithms, but avoids the AWS-LC build dependency"
+        )]
         let mut provider = rustls::crypto::ring::default_provider();
         if let Some(idx) = provider
             .cipher_suites

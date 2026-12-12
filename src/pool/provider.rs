@@ -1227,6 +1227,20 @@ impl DeadpoolConnectionProvider {
         self.checkout_waiters.notify.notified()
     }
 
+    // Pausing throughout a loopback test can time out a healthy socket before it is readable.
+    #[cfg(test)]
+    pub(crate) fn advance_on_blocked_checkout(&self) {
+        let provider = self.clone();
+        tokio::spawn(async move {
+            while !provider.has_checkout_waiters() {
+                provider.idle_lease_release_notified().await;
+            }
+            tokio::time::pause();
+            tokio::time::advance(crate::constants::timeout::CONNECTION).await;
+            tokio::time::resume();
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn has_owner_waiting_to_reclaim(&self) -> bool {
         self.stateful_loans.has_owner_waiting_to_reclaim()
@@ -3745,18 +3759,32 @@ mod tests {
         assert_eq!(pass, "AUTHINFO PASS p\r\n", "unexpected cmd: {pass}");
         stream.write_all(pass_reply).await.unwrap();
         if keep_open {
-            let mode = read_auth_line_until_cr(&mut stream).await;
-            if mode == "MODE READER\r\n" {
-                let _ = stream.write_all(b"200 Posting allowed\r\n").await;
+            // Compression discovery may be skipped on later connections.
+            // Reply only to commands the provider actually sends.
+            loop {
+                let command = read_auth_line_until_cr(&mut stream).await;
+                let reply: &[u8] = match command.trim_end() {
+                    "" => break,
+                    "MODE READER" => b"200 Posting allowed\r\n",
+                    "COMPRESS DEFLATE" => b"500 Not supported\r\n",
+                    "DATE" => b"111 20261212120000\r\n",
+                    other => panic!("unexpected setup command: {other}"),
+                };
+                if stream.write_all(reply).await.is_err() {
+                    break;
+                }
             }
-            let _ = stream.write_all(b"500 Not supported\r\n").await;
-            // Hold healthy socket open until client closes.
-            let mut buf = [0u8; 64];
-            while stream.read(&mut buf).await.unwrap_or(0) > 0 {}
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    // Keep real TCP handshakes off the auto-advancing clock.
+    async fn advance_capacity_clock(duration: std::time::Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
     async fn capacity_limit_482_coalesces_concurrent_dials_and_admits_single_periodic_canary() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3829,7 +3857,7 @@ mod tests {
         assert_eq!(accept_count.load(Ordering::SeqCst), 1);
 
         // During cooldown: repeated non-blocking and pooled checkouts must NOT dial TCP.
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        advance_capacity_clock(std::time::Duration::from_secs(2)).await;
         for _ in 0..3 {
             let Err(err) = provider.try_checkout_connection_guard().await else {
                 panic!("expected 482 during cooldown");
@@ -3848,7 +3876,7 @@ mod tests {
 
         // Advance past cooldown and spawn 3 concurrent checkouts; only 1 canary must dial.
         auth_mode.store(1, Ordering::SeqCst);
-        tokio::time::advance(
+        advance_capacity_clock(
             std::time::Duration::from_secs(3) + std::time::Duration::from_millis(1),
         )
         .await;
@@ -3880,7 +3908,7 @@ mod tests {
 
         // Advance past second cooldown; canary succeeds -> full scaling to max_connections resumes.
         auth_mode.store(2, Ordering::SeqCst);
-        tokio::time::advance(cooldown + std::time::Duration::from_millis(1)).await;
+        advance_capacity_clock(cooldown + std::time::Duration::from_millis(1)).await;
         let c1 = provider.get_pooled_connection().await.unwrap();
         let c2 = provider.get_pooled_connection().await.unwrap();
         let c3 = provider.get_pooled_connection().await.unwrap();
@@ -3892,7 +3920,7 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn capacity_limit_482_keeps_healthy_pooled_and_active_leases_selectable() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3962,7 +3990,7 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn capacity_limit_482_cancelled_canary_releases_slot_for_next_caller() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4021,7 +4049,7 @@ mod tests {
             .unwrap();
 
         let _ = provider.get_pooled_connection().await.unwrap_err();
-        tokio::time::advance(cooldown + std::time::Duration::from_millis(1)).await;
+        advance_capacity_clock(cooldown + std::time::Duration::from_millis(1)).await;
 
         let p = provider.clone();
         let mut canary = tokio::spawn(async move { p.get_pooled_connection().await });
@@ -4038,7 +4066,7 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn non_482_auth_and_canary_errors_do_not_activate_or_extend_capacity_gate() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4105,7 +4133,7 @@ mod tests {
             err,
             crate::connection_error::ConnectionError::ConnectionLimitExceeded { .. }
         ));
-        tokio::time::advance(cooldown + std::time::Duration::from_millis(1)).await;
+        advance_capacity_clock(cooldown + std::time::Duration::from_millis(1)).await;
 
         mode.store(0, Ordering::SeqCst);
         let err = provider.get_pooled_connection().await.unwrap_err();

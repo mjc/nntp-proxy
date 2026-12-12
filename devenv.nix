@@ -4,18 +4,6 @@ let
   linux = pkgs.stdenv.hostPlatform.isLinux;
   rustToolchain = config.languages.rust.toolchainPackage;
   llvmTools = "${rustToolchain}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin";
-  # Nixpkgs' compiler and profiling runtime disagree; use one complete toolchain.
-  cargoLlvmCov = (pkgs.cargo-llvm-cov.override {
-    rustPlatform = pkgs.makeRustPlatform {
-      cargo = rustToolchain;
-      rustc = rustToolchain;
-    };
-  }).overrideAttrs (old: {
-    env = old.env // {
-      LLVM_COV = "${llvmTools}/llvm-cov";
-      LLVM_PROFDATA = "${llvmTools}/llvm-profdata";
-    };
-  });
 in
 {
   languages.rust = {
@@ -37,7 +25,7 @@ in
       cargo-mutants
       cargo-careful
       cargo-outdated
-      cargoLlvmCov
+      cargo-llvm-cov
       shellcheck
       actionlint
       zizmor
@@ -47,6 +35,9 @@ in
     ++ lib.optionals linux [ perf heaptrack ];
 
   env = {
+    # Match coverage data to the compiler selected by rust-toolchain.toml.
+    LLVM_COV = "${llvmTools}/llvm-cov";
+    LLVM_PROFDATA = "${llvmTools}/llvm-profdata";
     CARGO_TERM_COLOR = "always";
     GH_PAGER = "cat";
     NIX_HARDENING_DISABLE = "fortify";

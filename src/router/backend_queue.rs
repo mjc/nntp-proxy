@@ -5,9 +5,12 @@
 //! requests onto pooled backend connections using a continuous sliding window
 //! while streaming responses directly to each client's write half.
 
+use crossbeam::atomic::AtomicCell;
 use crossbeam::queue::SegQueue;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Notify, oneshot};
+use tokio::time::Instant;
 
 use crate::protocol::{RequestContext, StatusCode};
 use crate::session::ClientWriter;
@@ -18,7 +21,6 @@ use crate::types::ClientAddress;
 pub(crate) enum PipelineRequestOutcome {
     /// The backend response was streamed and flushed to `client_writer`.
     Completed {
-        request: RequestContext,
         client_writer: ClientWriter,
         status_code: StatusCode,
         wire_len: usize,
@@ -27,7 +29,6 @@ pub(crate) enum PipelineRequestOutcome {
     /// The backend returned an authoritative `430` response; nothing was written
     /// to `client_writer`, so the client session should retry the next backend/tier.
     ArticleNotFound {
-        request: RequestContext,
         client_writer: ClientWriter,
         status_code: StatusCode,
         sent_wire_len: u64,
@@ -37,31 +38,55 @@ pub(crate) enum PipelineRequestOutcome {
     /// client session should suppress only this backend and fail over within
     /// the same tier (or reply 503 if the tier cannot finish).
     LookupRefused {
-        request: RequestContext,
         client_writer: ClientWriter,
         status_code: StatusCode,
         sent_wire_len: u64,
     },
-    /// The backend failed before any bytes were written to `client_writer`, so
-    /// the client session can retry another backend cleanly.
+    /// No bytes reached this client. Only a backend failure should exclude
+    /// the provider from this request's next attempt.
     BackendRetryable {
-        request: RequestContext,
         client_writer: ClientWriter,
         sent_wire_len: u64,
-        reason: &'static str,
+        reason: PipelineInterruption,
     },
     /// Transferring or flushing the response to `client_writer` failed.
     TransferError {
-        request: RequestContext,
         client_writer: ClientWriter,
         error: ResponseTransferError,
         sent_wire_len: u64,
     },
 }
 
+pub(crate) enum PipelineInterruption {
+    Backend(&'static str),
+    OtherClient,
+}
+
+/// The session can reclaim the writer until the worker starts reading this
+/// reply. Once claimed, only the worker may finish or fail the transfer.
+pub(crate) struct PipelineLookup {
+    pub(crate) request: RequestContext,
+    pub(crate) deadline: Instant,
+    writer: AtomicCell<Option<ClientWriter>>,
+}
+
+impl PipelineLookup {
+    pub(crate) fn take_writer(&self) -> Option<ClientWriter> {
+        self.writer.take()
+    }
+
+    pub(crate) fn into_request(self: Arc<Self>) -> RequestContext {
+        match Arc::try_unwrap(self) {
+            Ok(lookup) => lookup.request,
+            // Expiry can leave an unsent or in-flight request with the worker.
+            Err(shared) => shared.request.clone_for_background_probe(),
+        }
+    }
+}
+
 /// A single client request queued for cross-client backend pipelining.
 pub(crate) struct QueuedPipelineRequest {
-    pub(crate) request: RequestContext,
+    pub(crate) lookup: Arc<PipelineLookup>,
     pub(crate) client_writer: ClientWriter,
     pub(crate) client_addr: ClientAddress,
     pub(crate) return_tx: oneshot::Sender<PipelineRequestOutcome>,
@@ -70,23 +95,46 @@ pub(crate) struct QueuedPipelineRequest {
 impl std::fmt::Debug for QueuedPipelineRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QueuedPipelineRequest")
-            .field("kind", &self.request.kind())
-            .field("verb", &self.request.verb())
+            .field("kind", &self.lookup.request.kind())
+            .field("verb", &self.lookup.request.verb())
             .field("client_addr", &self.client_addr)
             .finish_non_exhaustive()
     }
 }
 
 impl QueuedPipelineRequest {
+    #[cfg(test)]
+    fn new(
+        request: RequestContext,
+        writer: ClientWriter,
+        addr: ClientAddress,
+        tx: oneshot::Sender<PipelineRequestOutcome>,
+    ) -> Self {
+        Self::with_deadline(
+            request,
+            writer,
+            addr,
+            tx,
+            Instant::now() + crate::constants::timeout::ARTICLE_LOOKUP,
+        )
+    }
+
     #[must_use]
-    pub(crate) const fn new(
+    pub(crate) fn with_deadline(
         request: RequestContext,
         client_writer: ClientWriter,
         client_addr: ClientAddress,
         return_tx: oneshot::Sender<PipelineRequestOutcome>,
+        deadline: Instant,
     ) -> Self {
+        let mut client_writer = client_writer;
+        let writer = AtomicCell::new(client_writer.take_detached());
         Self {
-            request,
+            lookup: Arc::new(PipelineLookup {
+                request,
+                deadline,
+                writer,
+            }),
             client_writer,
             client_addr,
             return_tx,
@@ -99,6 +147,15 @@ impl QueuedPipelineRequest {
         !self.return_tx.is_closed()
     }
 
+    pub(crate) fn claim_writer(&mut self) -> bool {
+        if let Some(writer) = self.lookup.take_writer() {
+            self.client_writer.restore_detached(writer);
+            true
+        } else {
+            self.client_writer.is_attached()
+        }
+    }
+
     pub(crate) fn complete_success(
         self,
         status_code: StatusCode,
@@ -106,13 +163,13 @@ impl QueuedPipelineRequest {
         sent_wire_len: u64,
     ) {
         let Self {
-            request,
+            lookup,
             client_writer,
             return_tx,
             ..
         } = self;
+        drop(lookup);
         let _ = return_tx.send(PipelineRequestOutcome::Completed {
-            request,
             client_writer,
             status_code,
             wire_len,
@@ -122,13 +179,13 @@ impl QueuedPipelineRequest {
 
     pub(crate) fn complete_article_not_found(self, status_code: StatusCode, sent_wire_len: u64) {
         let Self {
-            request,
+            lookup,
             client_writer,
             return_tx,
             ..
         } = self;
+        drop(lookup);
         let _ = return_tx.send(PipelineRequestOutcome::ArticleNotFound {
-            request,
             client_writer,
             status_code,
             sent_wire_len,
@@ -137,13 +194,13 @@ impl QueuedPipelineRequest {
 
     pub(crate) fn complete_lookup_refused(self, status_code: StatusCode, sent_wire_len: u64) {
         let Self {
-            request,
+            lookup,
             client_writer,
             return_tx,
             ..
         } = self;
+        drop(lookup);
         let _ = return_tx.send(PipelineRequestOutcome::LookupRefused {
-            request,
             client_writer,
             status_code,
             sent_wire_len,
@@ -152,13 +209,13 @@ impl QueuedPipelineRequest {
 
     pub(crate) fn complete_transfer_error(self, error: ResponseTransferError, sent_wire_len: u64) {
         let Self {
-            request,
+            lookup,
             client_writer,
             return_tx,
             ..
         } = self;
+        drop(lookup);
         let _ = return_tx.send(PipelineRequestOutcome::TransferError {
-            request,
             client_writer,
             error,
             sent_wire_len,
@@ -166,14 +223,21 @@ impl QueuedPipelineRequest {
     }
 
     pub(crate) fn fail_backend_retryable(self, sent_wire_len: u64, reason: &'static str) {
+        self.interrupt(sent_wire_len, PipelineInterruption::Backend(reason));
+    }
+
+    pub(crate) fn interrupt(mut self, sent_wire_len: u64, reason: PipelineInterruption) {
+        if !self.claim_writer() {
+            return;
+        }
         let Self {
-            request,
+            lookup,
             client_writer,
             return_tx,
             ..
         } = self;
+        drop(lookup);
         let _ = return_tx.send(PipelineRequestOutcome::BackendRetryable {
-            request,
             client_writer,
             sent_wire_len,
             reason,
@@ -583,7 +647,7 @@ mod tests {
         ));
         match queue.try_enqueue(second) {
             EnqueueOutcome::Rejected(returned) => {
-                assert_eq!(returned.request.verb(), b"BODY");
+                assert_eq!(returned.lookup.request.verb(), b"BODY");
             }
             EnqueueOutcome::Enqueued { .. } => panic!("expected queue full rejection"),
         }
@@ -671,7 +735,7 @@ mod tests {
                                 EnqueueOutcome::Rejected(returned) => {
                                     assert!(was_full, "enqueue rejected while queue had capacity");
                                     assert_eq!(
-                                        returned.request.message_id(),
+                                        returned.lookup.request.message_id(),
                                         Some(format!("<article-{id}@example.com>").as_str())
                                     );
                                 }
@@ -714,7 +778,7 @@ mod tests {
                                         let req = popped
                                             .expect("eligible busy worker must pop FIFO item");
                                         assert_eq!(
-                                            req.request.message_id(),
+                                            req.lookup.request.message_id(),
                                             Some(
                                                 format!("<article-{expected_id}@example.com>")
                                                     .as_str()
@@ -747,7 +811,7 @@ mod tests {
                                     .await
                                     .expect("non-empty queue must yield FIFO item");
                                 assert_eq!(
-                                    req.request.message_id(),
+                                    req.lookup.request.message_id(),
                                     Some(format!("<article-{expected_id}@example.com>").as_str())
                                 );
                             }
