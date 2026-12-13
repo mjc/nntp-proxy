@@ -687,12 +687,15 @@ impl ClientSession {
                             } else {
                                 tokio::time::sleep(delay).await;
                             }
+                            let before_bits = state.availability.missing_bits();
                             self.refresh_request_availability_with_detached(
                                 request,
                                 detached_missing,
                                 state.availability,
                             );
-                            if state.availability.all_exhausted(router.availability_mask()) {
+                            if state.availability.missing_bits() != before_bits {
+                                // Restart admission in the retry loop so a newly active tier
+                                // honors WaitForTierSlot/pipeline policy or exits on 430.
                                 return Ok(BackendAttemptResult::BackendUnavailable);
                             }
                             let route_request = crate::router::RouteRequest::new(self.client_id)
@@ -730,12 +733,15 @@ impl ClientSession {
                 } else {
                     tokio::time::sleep(delay).await;
                 }
+                let before_bits = state.availability.missing_bits();
                 self.refresh_request_availability_with_detached(
                     request,
                     detached_missing,
                     state.availability,
                 );
-                if state.availability.all_exhausted(router.availability_mask()) {
+                if state.availability.missing_bits() != before_bits {
+                    // Restart admission in the retry loop so a newly active tier
+                    // honors WaitForTierSlot/pipeline policy or exits on 430.
                     return Ok(BackendAttemptResult::BackendUnavailable);
                 }
                 let route_request = crate::router::RouteRequest::new(self.client_id)
@@ -1267,11 +1273,11 @@ impl ClientSession {
                 completion.record_backend_metrics(&metrics, id, &stat);
                 match completion.clean_status() {
                     Some(status) if status.as_u16() == 430 => {
-                        metrics.record_error_4xx(id);
                         let slot = router.availability_slot(id).expect("registered backend");
                         if let Some(detached_missing) = &detached_missing {
                             detached_missing.fetch_or(slot.bit(), Ordering::Release);
                         }
+                        metrics.record_error_4xx(id);
                         if let Some(msg_id) = stat.message_id_value() {
                             cache.record_availability_missing(msg_id, slot).await;
                         }

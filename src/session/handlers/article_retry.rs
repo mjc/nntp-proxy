@@ -5667,7 +5667,8 @@ mod tests {
                     let router = Arc::new(router);
 
                     // Hold pending guards on Tier-0 backend 1 so the retry loop hits multiple
-                    // pipeline BackpressureDelay iterations while the detached Tier-1 STAT finishes.
+                    // pipeline BackpressureDelay iterations until the detached Tier-1 STAT
+                    // actually publishes its 430 into the availability refresh index.
                     let held_guards: Vec<_> = (0..4)
                         .map(|_| {
                             BackendSelector::guard_for_manual_backend(
@@ -5676,8 +5677,21 @@ mod tests {
                             )
                         })
                         .collect();
+                    let releaser_cache = Arc::clone(&cache);
                     let releaser = tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let slot2 = AvailabilitySlot::new(2).unwrap();
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                        loop {
+                            let published = releaser_cache
+                                .availability_for_request_message_id(msg)
+                                .is_some_and(|avail| !avail.should_try_slot(slot2));
+                            if published || tokio::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        // Allow at least one backpressure iteration after publication before release.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                         drop(held_guards);
                     });
 
@@ -5905,16 +5919,6 @@ mod tests {
                     })
                     .collect();
 
-                // A concurrent request records an authoritative 430 for shared slot 0.
-                let cache_writer = Arc::clone(&cache);
-                let writer_task = tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(45)).await;
-                    let msg_id = MessageId::from_borrowed(msg).unwrap();
-                    cache_writer
-                        .record_availability_missing(msg_id, AvailabilitySlot::new(0).unwrap())
-                        .await;
-                });
-
                 let session = ClientSession::builder(
                     ClientAddress::from("127.0.0.1:19851".parse::<SocketAddr>().unwrap()),
                     BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
@@ -5939,6 +5943,23 @@ mod tests {
                 let mut c2b = ClientToBackendBytes::zero();
                 let mut b2c = BackendToClientBytes::zero();
                 let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                // Record the concurrent 430 only after the initial cache lookup has missed
+                // and routing has entered the backpressure wait.
+                let cache_writer = Arc::clone(&cache);
+                let writer_task = tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    while cache_writer.lookup_counts().1 == 0
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let msg_id = MessageId::from_borrowed(msg).unwrap();
+                    cache_writer
+                        .record_availability_missing(msg_id, AvailabilitySlot::new(0).unwrap())
+                        .await;
+                });
 
                 session
                     .route_and_execute_request(
@@ -6186,19 +6207,6 @@ mod tests {
                 BackendId::from_index(1),
             );
 
-            // Concurrent requests confirm 430 on both Tier-0 slots while guards stay held.
-            let writer_cache = Arc::clone(&cache);
-            let writer = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                let msg_id = MessageId::from_borrowed(msg).unwrap();
-                writer_cache
-                    .record_availability_missing(msg_id.clone(), AvailabilitySlot::new(0).unwrap())
-                    .await;
-                writer_cache
-                    .record_availability_missing(msg_id, AvailabilitySlot::new(1).unwrap())
-                    .await;
-            });
-
             let session = ClientSession::builder(
                 ClientAddress::from("127.0.0.1:19853".parse::<SocketAddr>().unwrap()),
                 BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
@@ -6222,6 +6230,25 @@ mod tests {
             let mut c2b = ClientToBackendBytes::zero();
             let mut b2c = BackendToClientBytes::zero();
             let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            // Record concurrent 430s on both Tier-0 slots only after the initial cache
+            // lookup has missed and direct routing has entered WaitForTierSlot.
+            let writer_cache = Arc::clone(&cache);
+            let writer = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while writer_cache.lookup_counts().1 == 0 && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let msg_id = MessageId::from_borrowed(msg).unwrap();
+                writer_cache
+                    .record_availability_missing(msg_id.clone(), AvailabilitySlot::new(0).unwrap())
+                    .await;
+                writer_cache
+                    .record_availability_missing(msg_id, AvailabilitySlot::new(1).unwrap())
+                    .await;
+            });
 
             let started = tokio::time::Instant::now();
             session
@@ -6344,6 +6371,7 @@ mod tests {
             );
             let router = Arc::new(router);
 
+            let metrics = MetricsCollector::new(3);
             let held_guards: Vec<_> = (0..4)
                 .map(|_| {
                     BackendSelector::guard_for_manual_backend(
@@ -6352,8 +6380,19 @@ mod tests {
                     )
                 })
                 .collect();
+            let releaser_metrics = metrics.clone();
             let releaser = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                // `errors_4xx` is recorded strictly after `detached_missing.fetch_or(Release)`.
+                while releaser_metrics.snapshot(None).backend_stats[2]
+                    .errors_4xx
+                    .get()
+                    == 0
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 drop(held_guards);
             });
 
@@ -6361,7 +6400,7 @@ mod tests {
                 ClientAddress::from("127.0.0.1:19854".parse::<SocketAddr>().unwrap()),
                 BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
                 Arc::new(AuthHandler::new(None, None).unwrap()),
-                MetricsCollector::new(3),
+                metrics,
             )
             .with_cache(Arc::clone(&cache))
             .with_active_clients(Arc::new(AtomicUsize::new(8)))
