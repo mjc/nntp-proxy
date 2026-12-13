@@ -8202,4 +8202,180 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn direct_tls_handshake_eof_retries_once_while_cert_failure_skips_retry() {
+        use super::ArticleLookupBudget;
+        use crate::protocol::RequestKind;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // 1. Transient EOF during TLS handshake (peer closes TCP before ServerHello) retries once and recovers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts_for_server = Arc::clone(&accept_count);
+        let acceptor = crate::session::multiline_framing::test_tls_acceptor();
+
+        let eof_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                let idx = accepts_for_server.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if idx == 0 {
+                        // Drop TCP socket mid-handshake before TLS completes.
+                        drop(stream);
+                        return;
+                    }
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(tls);
+                    if reader.get_mut().write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let _ = reader.get_mut().flush().await;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let reply = match RequestContext::parse(line.as_bytes()).map(|r| r.kind()) {
+                            Some(RequestKind::Compress) => b"500 unsupported\r\n".as_slice(),
+                            Some(RequestKind::Body) => {
+                                b"222 0 <tls-eof@example.com> body\r\npayload\r\n.\r\n".as_slice()
+                            }
+                            _ => b"200 ok\r\n".as_slice(),
+                        };
+                        if reader.get_mut().write_all(reply).await.is_err() {
+                            break;
+                        }
+                        let _ = reader.get_mut().flush().await;
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .tls_config(
+                crate::tls::TlsConfig::builder()
+                    .enabled(true)
+                    .verify_cert(false)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let router = router_with_backend(provider);
+        let session = test_session();
+        let (mut client_writer, mut client_read, _client_write) = client_writer_pair().await;
+        let mut request = request_context(b"BODY <tls-eof@example.com>\r\n");
+        let mut availability = ArticleAvailability::new();
+        let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+        let mut backend_connection = None;
+        let mut unavailable_backends = SuppressedBackends::empty();
+        let mut state = ArticleAttemptState {
+            availability: &mut availability,
+            client_to_backend_bytes: &mut client_to_backend_bytes,
+            backend_connection: &mut backend_connection,
+            unavailable_backends: &mut unavailable_backends,
+            lookup_budget: Some(ArticleLookupBudget::start()),
+        };
+
+        let result = session
+            .try_backend_for_article_with_transfer_mode(
+                &router,
+                &mut request,
+                &mut client_writer,
+                &mut state,
+                false,
+                crate::session::handlers::PassthroughTransferMode::Buffered,
+            )
+            .await;
+        assert!(matches!(result, Ok(BackendAttemptResult::Success)));
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            2,
+            "transient EOF during TLS handshake must retry once and recover"
+        );
+        if let Some(lease) = backend_connection.take() {
+            lease.complete_success();
+        }
+        drop(client_writer);
+        let mut reader = BufReader::new(&mut client_read);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).await.unwrap();
+        assert_eq!(
+            StatusCode::parse(status_line.as_bytes()).map(|c| c.as_u16()),
+            Some(222)
+        );
+        eof_server.abort();
+
+        // 2. Permanent TLS certificate verification failure must skip same-backend retry.
+        let cert_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cert_port = cert_listener.local_addr().unwrap().port();
+        let cert_accepts = Arc::new(AtomicUsize::new(0));
+        let cert_accepts_server = Arc::clone(&cert_accepts);
+        let cert_acceptor = crate::session::multiline_framing::test_tls_acceptor();
+
+        let cert_server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = cert_listener.accept().await else {
+                    break;
+                };
+                cert_accepts_server.fetch_add(1, Ordering::SeqCst);
+                let acceptor = cert_acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+
+        let strict_provider = DeadpoolConnectionProvider::builder("127.0.0.1", cert_port)
+            .max_connections(1)
+            .tls_config(
+                crate::tls::TlsConfig::builder()
+                    .enabled(true)
+                    .verify_cert(true)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let strict_router = router_with_backend(strict_provider);
+        let (mut client_writer2, _client_read2, _client_write2) = client_writer_pair().await;
+        let mut request2 = request_context(b"BODY <tls-cert@example.com>\r\n");
+        let mut availability2 = ArticleAvailability::new();
+        let mut c2b2 = ClientToBackendBytes::zero();
+        let mut backend_conn2 = None;
+        let mut unavailable2 = SuppressedBackends::empty();
+        let mut state2 = ArticleAttemptState {
+            availability: &mut availability2,
+            client_to_backend_bytes: &mut c2b2,
+            backend_connection: &mut backend_conn2,
+            unavailable_backends: &mut unavailable2,
+            lookup_budget: Some(ArticleLookupBudget::start()),
+        };
+
+        let result2 = session
+            .try_backend_for_article_with_transfer_mode(
+                &strict_router,
+                &mut request2,
+                &mut client_writer2,
+                &mut state2,
+                false,
+                crate::session::handlers::PassthroughTransferMode::Buffered,
+            )
+            .await;
+        assert!(matches!(
+            result2,
+            Ok(BackendAttemptResult::BackendUnavailable)
+        ));
+        assert_eq!(
+            cert_accepts.load(Ordering::SeqCst),
+            1,
+            "certificate verification failure must not retry on the same backend"
+        );
+        cert_server.abort();
+    }
 }

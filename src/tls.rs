@@ -347,11 +347,17 @@ impl TlsManager {
         UnbufferedTlsStream::connect(stream, Arc::clone(&self.client_config), domain)
             .await
             .map_err(|e| {
-                ConnectionError::TlsHandshake {
-                    backend: backend_name.to_string(),
-                    source: Box::new(e),
+                if crate::connection_error::is_connection_error_kind(e.kind())
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                {
+                    ConnectionError::IoError(e).into()
+                } else {
+                    ConnectionError::TlsHandshake {
+                        backend: backend_name.to_string(),
+                        source: Box::new(e),
+                    }
+                    .into()
                 }
-                .into()
             })
     }
 

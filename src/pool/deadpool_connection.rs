@@ -1453,9 +1453,12 @@ impl TcpManager {
             let tls_stream = tls_manager
                 .handshake(tcp_stream, &self.host, &self.name)
                 .await
-                .map_err(|e| ConnectionError::TlsHandshake {
-                    backend: self.name.clone(),
-                    source: e.into(),
+                .map_err(|e| match e.downcast::<ConnectionError>() {
+                    Ok(conn_err) => conn_err,
+                    Err(other) => ConnectionError::TlsHandshake {
+                        backend: self.name.clone(),
+                        source: other.into(),
+                    },
                 })?;
             Ok((ConnectionStream::tls(tls_stream), addr_guard))
         } else {
