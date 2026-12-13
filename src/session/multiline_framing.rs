@@ -7022,6 +7022,11 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
 }
 
 #[cfg(test)]
+pub(crate) fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+    tests::tls_passthrough_tests::test_tls_acceptor()
+}
+
+#[cfg(test)]
 mod tests {
     mod contract_fixtures {
         include!(concat!(
@@ -13232,7 +13237,7 @@ mod tests {
         }
     }
 
-    mod tls_passthrough_tests {
+    pub(crate) mod tls_passthrough_tests {
         use super::*;
         use crate::pool::{BufferPool, DeadpoolConnectionProvider};
         use crate::protocol::{RequestContext, StatusCode};
@@ -13288,7 +13293,7 @@ mod tests {
             0xc6, 0x0d, 0xeb, 0x10, 0x3b, 0x74, 0x8d, 0x18, 0x94, 0xf4, 0xcd, 0xe6,
         ];
 
-        fn test_tls_acceptor() -> TlsAcceptor {
+        pub(crate) fn test_tls_acceptor() -> TlsAcceptor {
             let certs = vec![CertificateDer::from(TEST_CERT_DER)];
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER));
             let config = rustls::ServerConfig::builder_with_provider(

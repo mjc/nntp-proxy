@@ -2609,34 +2609,64 @@ mod tests {
                 .max_connections(1)
                 .build()
                 .unwrap();
+            let tier0_peer_provider = DeadpoolConnectionProvider::builder("127.0.0.1", tier0_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
             let tier1_provider = DeadpoolConnectionProvider::builder("127.0.0.1", tier1_port)
                 .max_connections(1)
                 .build()
                 .unwrap();
 
-            // Pre-open tier0's single connection before pausing virtual time so
+            // Pre-open both tier-0 connections before pausing virtual time so
             // TCP setup does not race with paused-time auto-advance.
             let held_conn = tier0_provider.checkout_connection_guard().await.unwrap();
+            let held_peer_conn = tier0_peer_provider
+                .checkout_connection_guard()
+                .await
+                .unwrap();
 
-            let mut router =
-                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            // WaitForTierSlot applies to multi-backend least-loaded tiers when every
+            // eligible backend in the tier already has pending >= max_connections.
+            let mut router = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded);
             router.add_backend_with_slot(
-                ServerName::try_new("tier0".to_string()).unwrap(),
+                ServerName::try_new("tier0-a".to_string()).unwrap(),
                 tier0_provider.clone(),
                 0,
                 AvailabilitySlot::new(0).unwrap(),
             );
             router.add_backend_with_slot(
+                ServerName::try_new("tier0-b".to_string()).unwrap(),
+                tier0_peer_provider,
+                0,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            router.add_backend_with_slot(
                 ServerName::try_new("tier1".to_string()).unwrap(),
                 tier1_provider,
                 1,
-                AvailabilitySlot::new(1).unwrap(),
+                AvailabilitySlot::new(2).unwrap(),
             );
             let router = Arc::new(router);
-            // Hold a pending command guard on tier0 so route_article_or_wait returns WaitForTierSlot.
+            // Hold pending command guards on both tier-0 peers so route_article_or_wait returns WaitForTierSlot.
             let held_pending = BackendSelector::guard_for_manual_backend(
                 Arc::clone(&router),
                 BackendId::from_index(0),
+            );
+            let _held_peer_pending = BackendSelector::guard_for_manual_backend(
+                Arc::clone(&router),
+                BackendId::from_index(1),
+            );
+            let avail_check = ArticleAvailability::new();
+            assert!(
+                matches!(
+                    router.route_article_or_wait(
+                        &crate::router::RouteRequest::new(crate::types::ClientId::new())
+                            .with_availability(&avail_check)
+                    ),
+                    Ok(crate::router::ArticleDispatchDecision::WaitForTierSlot)
+                ),
+                "multi-backend saturated least-loaded tier 0 must enter WaitForTierSlot"
             );
 
             let cache = Arc::new(UnifiedCache::availability(std::time::Duration::from_secs(
@@ -2647,7 +2677,7 @@ mod tests {
                 ClientAddress::from(addr),
                 BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
                 Arc::new(AuthHandler::new(None, None).unwrap()),
-                MetricsCollector::new(2),
+                MetricsCollector::new(3),
             )
             .with_cache(Arc::clone(&cache))
             .build();
@@ -2763,6 +2793,7 @@ mod tests {
                 222,
                 "lookup should succeed once tier 0 slot frees before budget expires, got: {line2}"
             );
+            held_peer_conn.release();
         }
 
         #[tokio::test]

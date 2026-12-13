@@ -34,18 +34,22 @@ macro_rules! retry_once {
 }
 
 /// Retry an async expression once on failure only when `$allow_retry` evaluates
-/// to `true` after the first failure (for example, when enough lookup budget
-/// remains for a fresh retry).
+/// to `true` for the first error (for example, when the error is retryable on
+/// the same backend and enough lookup budget remains for a fresh retry).
 macro_rules! retry_once_if {
-    ($expr:expr, $allow_retry:expr $(, $key:ident = $val:expr)* $(,)?) => {{
+    ($expr:expr, |$err:ident| $allow_retry:expr $(, $key:ident = $val:expr)* $(,)?) => {{
         match $expr {
             Ok(val) => Ok(val),
             Err(first_error) => {
-                if !($allow_retry) {
+                let retry_allowed = {
+                    let $err = &first_error;
+                    $allow_retry
+                };
+                if !retry_allowed {
                     tracing::debug!(
                         $($key = %$val,)*
                         error = ?first_error,
-                        "Backend error; skipping fresh retry because remaining lookup budget is exhausted"
+                        "Backend error; skipping same-backend retry"
                     );
                     Err(first_error)
                 } else {
@@ -59,7 +63,11 @@ macro_rules! retry_once_if {
                     };
                     tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
 
-                    if !($allow_retry) {
+                    let retry_still_allowed = {
+                        let $err = &first_error;
+                        $allow_retry
+                    };
+                    if !retry_still_allowed {
                         Err(first_error)
                     } else {
                         match $expr {
@@ -73,6 +81,9 @@ macro_rules! retry_once_if {
                 }
             }
         }
+    }};
+    ($expr:expr, $allow_retry:expr $(, $key:ident = $val:expr)* $(,)?) => {{
+        $crate::session::retry::retry_once_if!($expr, |_err| $allow_retry $(, $key = $val)*)
     }};
 }
 
@@ -137,6 +148,38 @@ mod tests {
         let result = super::retry_once_if!(numbered_fail(&counter), false);
         assert_eq!(result, Err("error 0".to_string()));
         assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_once_if_error_predicate_skips_without_jitter_and_retries_transient() {
+        let skipped_counter = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let skipped = super::retry_once_if!(numbered_fail(&skipped_counter), |err| !err
+            .contains("error 0"));
+        assert_eq!(skipped, Err("error 0".to_string()));
+        assert_eq!(skipped_counter.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::ZERO,
+            "skipped retry must not sleep for jitter"
+        );
+
+        let recover_counter = AtomicU32::new(0);
+        let recovered =
+            super::retry_once_if!(fallible_op(&recover_counter, 1), |err| *err == "stale");
+        assert_eq!(recovered, Ok("success"));
+        assert_eq!(recover_counter.load(Ordering::SeqCst), 2);
+
+        let double_counter = AtomicU32::new(0);
+        let double_err = super::retry_once_if!(numbered_fail(&double_counter), |err| {
+            err.contains("error")
+        });
+        assert_eq!(
+            double_err,
+            Err("error 0".to_string()),
+            "double failure must return original first error"
+        );
+        assert_eq!(double_counter.load(Ordering::SeqCst), 2);
     }
 
     #[test]

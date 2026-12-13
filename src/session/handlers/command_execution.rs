@@ -119,6 +119,15 @@ fn bounded_slot_wait_deadline(
     }
 }
 
+fn should_retry_same_backend(
+    error: &anyhow::Error,
+    lookup_budget: Option<ArticleLookupBudget>,
+) -> bool {
+    crate::session::session_error::same_backend_retry_for_anyhow(error)
+        == crate::connection_error::SameBackendRetry::RetryOnce
+        && lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry)
+}
+
 /// Mutable state for an article backend attempt loop
 ///
 /// Groups the mutable parameters that track retry state across
@@ -1304,7 +1313,7 @@ impl ClientSession {
                 lookup_budget,
             )
             .await,
-            lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
+            |err| should_retry_same_backend(err, lookup_budget),
             client = self.client_addr,
             backend = backend_id.as_index()
         );
@@ -1507,7 +1516,7 @@ impl ClientSession {
                 lookup_budget,
             )
             .await,
-            lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
+            |err| should_retry_same_backend(err, lookup_budget),
             client = self.client_addr,
             backend = backend_id.as_index()
         );
@@ -1813,7 +1822,7 @@ impl ClientSession {
                 lookup_budget,
             )
             .await,
-            lookup_budget.is_none_or(ArticleLookupBudget::allows_fresh_retry),
+            |err| should_retry_same_backend(err, lookup_budget),
             client = self.client_addr,
             backend = backend_id.as_index()
         ) {
@@ -7850,6 +7859,346 @@ mod tests {
                     s1.abort();
                     s2.abort();
                 });
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum DirectRetryPath {
+        Buffered,
+        Tls,
+        #[cfg(target_os = "linux")]
+        Splice,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SetupOrExchangeScenario {
+        CapacityRefusal482,
+        AuthFailure502,
+        PoolExhausted,
+        TransientEofRecovers,
+        AfterClientDeliveryEof,
+    }
+
+    async fn run_direct_retry_scenario(path: DirectRetryPath, scenario: SetupOrExchangeScenario) {
+        use super::ArticleLookupBudget;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let use_tls = matches!(path, DirectRetryPath::Tls);
+        let transfer_mode = match path {
+            DirectRetryPath::Buffered | DirectRetryPath::Tls => {
+                crate::session::handlers::PassthroughTransferMode::Buffered
+            }
+            #[cfg(target_os = "linux")]
+            DirectRetryPath::Splice => {
+                crate::session::handlers::PassthroughTransferMode::SpliceLargeBodies
+            }
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accepts_for_server = Arc::clone(&accept_count);
+        let body_commands = Arc::new(AtomicUsize::new(0));
+        let bodies_for_server = Arc::clone(&body_commands);
+        let acceptor = use_tls.then(crate::session::multiline_framing::test_tls_acceptor);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                let conn_idx = accepts_for_server.fetch_add(1, Ordering::SeqCst);
+                let bodies = Arc::clone(&bodies_for_server);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Some(acceptor) = acceptor {
+                        let Ok(tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        serve_retry_scenario_stream(tls, conn_idx, scenario, bodies).await;
+                    } else {
+                        serve_retry_scenario_stream(stream, conn_idx, scenario, bodies).await;
+                    }
+                });
+            }
+        });
+
+        async fn serve_retry_scenario_stream<S>(
+            stream: S,
+            conn_idx: usize,
+            scenario: SetupOrExchangeScenario,
+            bodies: Arc<AtomicUsize>,
+        ) where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            use crate::protocol::RequestKind;
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let mut reader = BufReader::new(stream);
+            if reader.get_mut().write_all(b"200 Ready\r\n").await.is_err() {
+                return;
+            }
+            let _ = reader.get_mut().flush().await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let parsed = RequestContext::parse(line.as_bytes());
+                        let kind = parsed.as_ref().map(RequestContext::kind);
+                        match kind {
+                            Some(RequestKind::AuthInfo) => {
+                                let upper = line.to_ascii_uppercase();
+                                let reply = if upper.contains("USER") {
+                                    b"381 Password required\r\n".as_slice()
+                                } else {
+                                    match scenario {
+                                        SetupOrExchangeScenario::CapacityRefusal482 => {
+                                            b"482 Too many connections\r\n".as_slice()
+                                        }
+                                        SetupOrExchangeScenario::AuthFailure502 => {
+                                            b"502 Authentication failed\r\n".as_slice()
+                                        }
+                                        _ => b"281 Authentication accepted\r\n".as_slice(),
+                                    }
+                                };
+                                if reader.get_mut().write_all(reply).await.is_err() {
+                                    break;
+                                }
+                                let _ = reader.get_mut().flush().await;
+                            }
+                            Some(RequestKind::Mode) => {
+                                if reader.get_mut().write_all(b"200 reader\r\n").await.is_err() {
+                                    break;
+                                }
+                                let _ = reader.get_mut().flush().await;
+                            }
+                            Some(RequestKind::Compress) => {
+                                if reader
+                                    .get_mut()
+                                    .write_all(b"500 unsupported\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                let _ = reader.get_mut().flush().await;
+                            }
+                            Some(RequestKind::Body) => {
+                                bodies.fetch_add(1, Ordering::SeqCst);
+                                match scenario {
+                                    SetupOrExchangeScenario::TransientEofRecovers
+                                        if conn_idx == 0 =>
+                                    {
+                                        // Drop before sending any response bytes.
+                                        return;
+                                    }
+                                    SetupOrExchangeScenario::AfterClientDeliveryEof => {
+                                        // Deliver status + partial multiline body, then EOF.
+                                        let _ = reader
+                                            .get_mut()
+                                            .write_all(
+                                                b"222 0 <after@example.com> body\r\npartial chunk\r\n",
+                                            )
+                                            .await;
+                                        let _ = reader.get_mut().flush().await;
+                                        return;
+                                    }
+                                    _ => {
+                                        let _ = reader
+                                            .get_mut()
+                                            .write_all(
+                                                b"222 0 <ok@example.com> body\r\npayload\r\n.\r\n",
+                                            )
+                                            .await;
+                                        let _ = reader.get_mut().flush().await;
+                                    }
+                                }
+                            }
+                            _ => {
+                                if reader.get_mut().write_all(b"200 ok\r\n").await.is_err() {
+                                    break;
+                                }
+                                let _ = reader.get_mut().flush().await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut builder = DeadpoolConnectionProvider::builder("127.0.0.1", port).max_connections(1);
+        if matches!(
+            scenario,
+            SetupOrExchangeScenario::CapacityRefusal482 | SetupOrExchangeScenario::AuthFailure502
+        ) {
+            builder = builder.username("user").password("pass");
+        }
+        if use_tls {
+            builder = builder.tls_config(
+                crate::tls::TlsConfig::builder()
+                    .enabled(true)
+                    .verify_cert(false)
+                    .build(),
+            );
+        }
+        let provider = builder.build().unwrap();
+        let held = if matches!(scenario, SetupOrExchangeScenario::PoolExhausted) {
+            Some(provider.checkout_connection_guard().await.unwrap())
+        } else {
+            None
+        };
+
+        let router = router_with_backend(provider.clone());
+        let session = test_session();
+        let (mut client_writer, mut client_read, _client_write) = client_writer_pair().await;
+
+        let mut request = request_context(b"BODY <retry-policy@example.com>\r\n");
+        let mut availability = ArticleAvailability::new();
+        let mut client_to_backend_bytes = ClientToBackendBytes::zero();
+        let mut backend_connection = None;
+        let mut unavailable_backends = SuppressedBackends::empty();
+
+        let (result, elapsed) = if matches!(scenario, SetupOrExchangeScenario::PoolExhausted) {
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            let mut state = ArticleAttemptState {
+                availability: &mut availability,
+                client_to_backend_bytes: &mut client_to_backend_bytes,
+                backend_connection: &mut backend_connection,
+                unavailable_backends: &mut unavailable_backends,
+                lookup_budget: Some(ArticleLookupBudget::start()),
+            };
+            let res = session
+                .try_backend_for_article_with_transfer_mode(
+                    &router,
+                    &mut request,
+                    &mut client_writer,
+                    &mut state,
+                    false,
+                    transfer_mode,
+                )
+                .await;
+            let elapsed = started.elapsed();
+            tokio::time::resume();
+            (res, elapsed)
+        } else {
+            let started = tokio::time::Instant::now();
+            let mut state = ArticleAttemptState {
+                availability: &mut availability,
+                client_to_backend_bytes: &mut client_to_backend_bytes,
+                backend_connection: &mut backend_connection,
+                unavailable_backends: &mut unavailable_backends,
+                lookup_budget: Some(ArticleLookupBudget::start()),
+            };
+            let res = session
+                .try_backend_for_article_with_transfer_mode(
+                    &router,
+                    &mut request,
+                    &mut client_writer,
+                    &mut state,
+                    false,
+                    transfer_mode,
+                )
+                .await;
+            (res, started.elapsed())
+        };
+
+        if let Some(lease) = backend_connection.take() {
+            lease.complete_success();
+        }
+        drop(client_writer);
+
+        match scenario {
+            SetupOrExchangeScenario::CapacityRefusal482
+            | SetupOrExchangeScenario::AuthFailure502 => {
+                assert!(matches!(
+                    result,
+                    Ok(BackendAttemptResult::BackendUnavailable)
+                ));
+                assert_eq!(
+                    accept_count.load(Ordering::SeqCst),
+                    1,
+                    "setup refusal must not retry on the same backend"
+                );
+                assert_eq!(unavailable_backends.bits(), 0b0000_0001);
+            }
+            SetupOrExchangeScenario::PoolExhausted => {
+                assert!(matches!(
+                    result,
+                    Ok(BackendAttemptResult::BackendUnavailable)
+                ));
+                assert!(
+                    elapsed >= crate::constants::timeout::ARTICLE_POOL_WAIT
+                        && elapsed
+                            < crate::constants::timeout::ARTICLE_POOL_WAIT
+                                + Duration::from_millis(500),
+                    "PoolExhausted must fail after a single ARTICLE_POOL_WAIT without retry, elapsed={elapsed:?}"
+                );
+                assert_eq!(
+                    accept_count.load(Ordering::SeqCst),
+                    1,
+                    "only the held connection should have been opened"
+                );
+                assert_eq!(unavailable_backends.bits(), 0b0000_0001);
+            }
+            SetupOrExchangeScenario::TransientEofRecovers => {
+                assert!(
+                    matches!(result, Ok(BackendAttemptResult::Success)),
+                    "transient EOF before delivery must recover on single retry"
+                );
+                assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+                assert_eq!(body_commands.load(Ordering::SeqCst), 2);
+                let mut client_reader = BufReader::new(&mut client_read);
+                let mut status_line = String::new();
+                client_reader.read_line(&mut status_line).await.unwrap();
+                assert_eq!(
+                    StatusCode::parse(status_line.as_bytes()).map(|c| c.as_u16()),
+                    Some(222)
+                );
+            }
+            SetupOrExchangeScenario::AfterClientDeliveryEof => {
+                let err = result.err().expect("after-delivery EOF must return error");
+                assert!(
+                    err.blocks_another_response(),
+                    "after-delivery EOF must block another response, got {err:?}"
+                );
+                assert_eq!(
+                    accept_count.load(Ordering::SeqCst),
+                    1,
+                    "after-delivery EOF must never retry on the same backend"
+                );
+                assert_eq!(body_commands.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        if let Some(held) = held {
+            held.release();
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_retry_skips_refusals_and_pool_exhaustion_across_buffered_tls_and_splice() {
+        let paths = [
+            DirectRetryPath::Buffered,
+            DirectRetryPath::Tls,
+            #[cfg(target_os = "linux")]
+            DirectRetryPath::Splice,
+        ];
+        let scenarios = [
+            SetupOrExchangeScenario::CapacityRefusal482,
+            SetupOrExchangeScenario::AuthFailure502,
+            SetupOrExchangeScenario::PoolExhausted,
+            SetupOrExchangeScenario::TransientEofRecovers,
+            SetupOrExchangeScenario::AfterClientDeliveryEof,
+        ];
+        for path in paths {
+            for scenario in scenarios {
+                run_direct_retry_scenario(path, scenario).await;
             }
         }
     }
