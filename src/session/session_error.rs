@@ -46,18 +46,23 @@ impl SessionError {
         let Self::Backend(error) = self else {
             return false;
         };
-        let Some(transfer) =
-            error.downcast_ref::<crate::session::response_transfer::ResponseTransferError>()
-        else {
-            return false;
-        };
-        if let crate::session::response_transfer::ResponseTransferError::ClientWrite(_)
-        | crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(_) =
-            transfer
-        {
-            return true;
-        }
-        false
+        error.chain().any(|cause| {
+            let Some(transfer) =
+                cause.downcast_ref::<crate::session::response_transfer::ResponseTransferError>()
+            else {
+                return false;
+            };
+            match transfer {
+                crate::session::response_transfer::ResponseTransferError::ClientWrite(_)
+                | crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(
+                    _,
+                ) => true,
+                crate::session::response_transfer::ResponseTransferError::ClientDisconnect(_)
+                | crate::session::response_transfer::ResponseTransferError::DeliveredPrefix(_)
+                | crate::session::response_transfer::ResponseTransferError::BackendEof { .. }
+                | crate::session::response_transfer::ResponseTransferError::Io(_) => false,
+            }
+        })
     }
 
     /// The client may already have response bytes, so another response must not
@@ -69,18 +74,64 @@ impl SessionError {
         let Self::Backend(error) = self else {
             return false;
         };
-        let Some(transfer) =
-            error.downcast_ref::<crate::session::response_transfer::ResponseTransferError>()
-        else {
-            return false;
-        };
-        if let crate::session::response_transfer::ResponseTransferError::DeliveredPrefix(_) =
-            transfer
-        {
-            return true;
-        }
-        false
+        error.chain().any(|cause| {
+            let Some(transfer) =
+                cause.downcast_ref::<crate::session::response_transfer::ResponseTransferError>()
+            else {
+                return false;
+            };
+            match transfer {
+                crate::session::response_transfer::ResponseTransferError::DeliveredPrefix(_) => {
+                    true
+                }
+                crate::session::response_transfer::ResponseTransferError::ClientDisconnect(_)
+                | crate::session::response_transfer::ResponseTransferError::ClientWrite(_)
+                | crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(
+                    _,
+                )
+                | crate::session::response_transfer::ResponseTransferError::BackendEof { .. }
+                | crate::session::response_transfer::ResponseTransferError::Io(_) => false,
+            }
+        })
     }
+
+    /// Classify whether a direct attempt may retry once on the same backend.
+    pub(crate) fn same_backend_retry(&self) -> crate::connection_error::SameBackendRetry {
+        match self {
+            Self::ClientDisconnect(_) => crate::connection_error::SameBackendRetry::Skip,
+            Self::Backend(error) => same_backend_retry_for_anyhow(error),
+        }
+    }
+}
+
+/// Classify an `anyhow::Error` chain for direct same-backend retries while
+/// preserving typed error causes across any `.context(...)` wrappers.
+pub(crate) fn same_backend_retry_for_anyhow(
+    error: &anyhow::Error,
+) -> crate::connection_error::SameBackendRetry {
+    use crate::connection_error::{ConnectionError, SameBackendRetry};
+    use crate::session::response_transfer::ResponseTransferError;
+
+    for cause in error.chain() {
+        if let Some(conn_err) = cause.downcast_ref::<ConnectionError>() {
+            return conn_err.same_backend_retry();
+        }
+        if let Some(session_err) = cause.downcast_ref::<SessionError>() {
+            return session_err.same_backend_retry();
+        }
+        if let Some(transfer_err) = cause.downcast_ref::<ResponseTransferError>() {
+            return match transfer_err {
+                ResponseTransferError::ClientDisconnect(_)
+                | ResponseTransferError::ClientWrite(_)
+                | ResponseTransferError::ClientWriteUnpreserved(_)
+                | ResponseTransferError::DeliveredPrefix(_) => SameBackendRetry::Skip,
+                ResponseTransferError::BackendEof { .. } => SameBackendRetry::RetryOnce,
+                ResponseTransferError::Io(inner) => same_backend_retry_for_anyhow(inner),
+            };
+        }
+    }
+
+    SameBackendRetry::RetryOnce
 }
 
 impl std::error::Error for SessionError {
@@ -271,5 +322,92 @@ mod tests {
             rendered.contains("client already received response bytes"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn same_backend_retry_preserves_typed_causes_through_context_wrappers() {
+        use crate::connection_error::{ConnectionError, SameBackendRetry};
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let non_retryable = [
+            anyhow::Error::new(ConnectionError::ConnectionLimitExceeded {
+                backend: "b".to_string(),
+                response: "482 too many".to_string(),
+            })
+            .context("checkout failed"),
+            anyhow::Error::new(ConnectionError::AuthenticationFailed {
+                backend: "b".to_string(),
+                response: "502 bad auth".to_string(),
+            })
+            .context("checkout failed"),
+            anyhow::Error::new(ConnectionError::PoolExhausted {
+                backend: "b".to_string(),
+                max_size: 4,
+            })
+            .context("checkout failed"),
+            anyhow::Error::new(
+                ResponseTransferError::BackendEof {
+                    backend_id: crate::types::BackendId::from_index(0),
+                    bytes_received: 64,
+                }
+                .after_client_delivery(),
+            )
+            .context("after client delivery"),
+            anyhow::Error::new(ResponseTransferError::Io(
+                anyhow::Error::new(ConnectionError::PoolExhausted {
+                    backend: "b".to_string(),
+                    max_size: 2,
+                })
+                .context("nested"),
+            ))
+            .context("outer"),
+            anyhow::Error::new(SessionError::ClientDisconnect(std::io::Error::from(
+                ErrorKind::BrokenPipe,
+            )))
+            .context("disconnect"),
+        ];
+        for err in &non_retryable {
+            assert_eq!(
+                same_backend_retry_for_anyhow(err),
+                SameBackendRetry::Skip,
+                "expected Skip for wrapped error: {err:#}"
+            );
+        }
+
+        // Wrapped DeliveredPrefix must also still block another response via SessionError.
+        let wrapped_delivered = SessionError::Backend(
+            anyhow::Error::new(
+                ResponseTransferError::BackendEof {
+                    backend_id: crate::types::BackendId::from_index(0),
+                    bytes_received: 16,
+                }
+                .after_client_delivery(),
+            )
+            .context("stream interrupted"),
+        );
+        assert!(wrapped_delivered.blocks_another_response());
+        assert_eq!(
+            wrapped_delivered.same_backend_retry(),
+            SameBackendRetry::Skip
+        );
+
+        let retryable = [
+            anyhow::Error::new(ConnectionError::IoError(std::io::Error::from(
+                ErrorKind::ConnectionReset,
+            )))
+            .context("stale socket"),
+            anyhow::Error::new(ResponseTransferError::BackendEof {
+                backend_id: crate::types::BackendId::from_index(0),
+                bytes_received: 0,
+            })
+            .context("pre-delivery eof"),
+        ];
+        for err in &retryable {
+            assert_eq!(
+                same_backend_retry_for_anyhow(err),
+                SameBackendRetry::RetryOnce,
+                "expected RetryOnce for wrapped error: {err:#}"
+            );
+        }
     }
 }

@@ -99,7 +99,44 @@ pub enum ConnectionError {
     CompressionRequired { backend: String, response: String },
 }
 
+/// Whether a backend connection error warrants one immediate retry on the same
+/// backend before failing over to another peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameBackendRetry {
+    /// Transient transport or I/O error where a fresh socket on the same
+    /// backend may recover immediately.
+    RetryOnce,
+    /// Capacity refusal (`482`), pool exhaustion/closure, or permanent setup
+    /// and authentication failure where retrying the same backend immediately
+    /// adds delay and contention without helping.
+    Skip,
+}
+
 impl ConnectionError {
+    /// Classify whether a direct attempt may retry once on the same backend.
+    #[must_use]
+    pub fn same_backend_retry(&self) -> SameBackendRetry {
+        match self {
+            Self::IoError(err) if err.kind() == ErrorKind::ConnectionRefused => {
+                SameBackendRetry::Skip
+            }
+            Self::IoError(_) => SameBackendRetry::RetryOnce,
+            Self::AuthenticationFailed { .. }
+            | Self::ConnectionLimitExceeded { .. }
+            | Self::InvalidGreeting { .. }
+            | Self::PoolExhausted { .. }
+            | Self::PoolClosed { .. }
+            | Self::TlsHandshake { .. }
+            | Self::DnsNoAddresses { .. }
+            | Self::DnsResolverInit { .. }
+            | Self::DnsResolverBuild { .. }
+            | Self::DnsLookup { .. }
+            | Self::PasswordRequired { .. }
+            | Self::UnexpectedAuthResponse { .. }
+            | Self::CompressionRequired { .. } => SameBackendRetry::Skip,
+        }
+    }
+
     pub fn dns_resolver_init(
         backend: impl Into<String>,
         source: impl StdError + Send + Sync + 'static,
@@ -262,6 +299,71 @@ mod tests {
         assert!(msg.contains("Failed to resolve example.com:119"));
         assert!(msg.contains("dns-backend"));
         assert!(err.source().is_some());
+    }
+
+    #[test]
+    fn same_backend_retry_policy_skips_refusals_and_pool_exhaustion() {
+        let non_retryable = [
+            ConnectionError::ConnectionLimitExceeded {
+                backend: "b".to_string(),
+                response: "482 limit".to_string(),
+            },
+            ConnectionError::AuthenticationFailed {
+                backend: "b".to_string(),
+                response: "502 denied".to_string(),
+            },
+            ConnectionError::PasswordRequired {
+                backend: "b".to_string(),
+            },
+            ConnectionError::UnexpectedAuthResponse {
+                backend: "b".to_string(),
+                response: "500 bad".to_string(),
+            },
+            ConnectionError::PoolExhausted {
+                backend: "b".to_string(),
+                max_size: 2,
+            },
+            ConnectionError::PoolClosed {
+                backend: "b".to_string(),
+            },
+            ConnectionError::InvalidGreeting {
+                backend: "b".to_string(),
+                greeting: "502 unavailable".to_string(),
+            },
+            ConnectionError::CompressionRequired {
+                backend: "b".to_string(),
+                response: "500 unsupported".to_string(),
+            },
+            ConnectionError::TlsHandshake {
+                backend: "b".to_string(),
+                source: Box::new(std::io::Error::other("bad cert")),
+            },
+            ConnectionError::DnsNoAddresses {
+                address: "news.invalid:119".to_string(),
+            },
+            ConnectionError::IoError(std::io::Error::from(ErrorKind::ConnectionRefused)),
+        ];
+        for err in &non_retryable {
+            assert_eq!(
+                err.same_backend_retry(),
+                SameBackendRetry::Skip,
+                "expected Skip for {err:?}"
+            );
+        }
+
+        let retryable = [
+            ConnectionError::IoError(std::io::Error::from(ErrorKind::ConnectionReset)),
+            ConnectionError::IoError(std::io::Error::from(ErrorKind::UnexpectedEof)),
+            ConnectionError::IoError(std::io::Error::from(ErrorKind::BrokenPipe)),
+            ConnectionError::IoError(std::io::Error::from(ErrorKind::TimedOut)),
+        ];
+        for err in &retryable {
+            assert_eq!(
+                err.same_backend_retry(),
+                SameBackendRetry::RetryOnce,
+                "expected RetryOnce for {err:?}"
+            );
+        }
     }
 
     proptest::proptest! {
