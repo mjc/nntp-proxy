@@ -15208,6 +15208,6 @@ mod contracts {
         let transfer = streaming.write(writer);
         #[cfg(response_contract = "response_twice")]
         let _conflicting = response.status_code();
-        std::hint::black_box(transfer);
+        drop(transfer);
     }
 }
