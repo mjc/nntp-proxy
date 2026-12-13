@@ -728,6 +728,16 @@ impl UnifiedCache {
         )))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hybrid_disk_for_test(
+        config: HybridCacheConfig,
+        layout: AvailabilityLayout,
+    ) -> anyhow::Result<Self> {
+        Ok(Self::new(UnifiedCacheKind::Hybrid(
+            HybridArticleCache::new_disk_for_test(config, layout).await?,
+        )))
+    }
+
     fn new(kind: UnifiedCacheKind) -> Self {
         Self {
             kind,
@@ -802,6 +812,45 @@ impl UnifiedCache {
                     .await
                     .map(hybrid_codec::DiskCachedArticle::into_cached_article)
             }
+        }
+    }
+
+    /// Refresh authoritative missing-provider bits for a validated request
+    /// message-id string (`<...>`) without cloning cached payloads, touching
+    /// disk storage, or counting a cache lookup.
+    #[must_use]
+    pub(crate) fn availability_for_request_message_id(
+        &self,
+        message_id: &str,
+    ) -> Option<ArticleAvailability> {
+        match &self.kind {
+            UnifiedCacheKind::Availability(index) => {
+                index.availability_for_request_message_id(message_id)
+            }
+            UnifiedCacheKind::Memory(cache) => {
+                let key = message_id.strip_prefix('<')?.strip_suffix('>')?;
+                cache.availability_by_cache_key(key)
+            }
+            UnifiedCacheKind::Hybrid(cache) => {
+                let key = message_id.strip_prefix('<')?.strip_suffix('>')?;
+                cache.availability_by_cache_key(key)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn lookup_counts(&self) -> (u64, u64, u64) {
+        match &self.kind {
+            UnifiedCacheKind::Availability(index) => {
+                let (hits, misses) = index.lookup_counts();
+                (hits, misses, 0)
+            }
+            UnifiedCacheKind::Memory(cache) => {
+                let (hits, misses) = cache.lookup_counts();
+                (hits, misses, 0)
+            }
+            UnifiedCacheKind::Hybrid(cache) => cache.lookup_counts(),
         }
     }
 

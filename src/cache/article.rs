@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::availability::ArticleAvailability;
+use super::availability_index::RecentMissingAvailability;
 use super::ttl;
 use super::{AvailabilityLayout, AvailabilityMask, AvailabilitySlot};
 
@@ -1008,6 +1009,7 @@ fn retained_article_number(
 #[derive(Clone, Debug)]
 pub struct ArticleCache {
     cache: Arc<Cache<Arc<str>, CachedArticle>>,
+    recent_missing: Arc<RecentMissingAvailability>,
     hits: Arc<AtomicU64>,
     misses: Arc<AtomicU64>,
     capacity: u64,
@@ -1098,6 +1100,7 @@ impl ArticleCache {
 
         Self {
             cache: Arc::new(cache),
+            recent_missing: Arc::new(RecentMissingAvailability::new()),
             hits: Arc::new(AtomicU64::new(0)),
             misses: Arc::new(AtomicU64::new(0)),
             capacity: max_capacity,
@@ -1129,6 +1132,22 @@ impl ArticleCache {
         // moka::Cache<Arc<str>, V> supports get(&str) via Borrow<str> trait
         // This is zero-allocation: no Arc<str> is created for the lookup
         self.get_by_cache_key(message_id.without_brackets()).await
+    }
+
+    /// Read recent authoritative 430 bits without touching moka, cloning payloads,
+    /// or mutating cache hit/miss counters.
+    #[must_use]
+    pub(crate) fn availability_by_cache_key(&self, key: &str) -> Option<ArticleAvailability> {
+        self.recent_missing.lookup(key, self.ttl_millis)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn lookup_counts(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
     }
 
     /// Get an article by the cache key form of a message ID (without brackets).
@@ -1472,13 +1491,14 @@ impl ArticleCache {
         message_id: MessageId<'_>,
         slot: AvailabilitySlot,
     ) {
-        let key: Arc<str> = message_id.without_brackets().into();
-        let misses = &self.misses;
+        let key_str = message_id.without_brackets();
+        self.recent_missing
+            .record_missing(key_str, slot, self.ttl_millis);
+        let key: Arc<str> = key_str.into();
         let ttl_millis = self.ttl_millis;
 
         // Use atomic upsert - this provides key-level locking
-        let entry = self
-            .cache
+        self.cache
             .entry(key)
             .and_upsert_with(move |maybe_entry| {
                 std::future::ready(Self::merge_availability_missing_entry(
@@ -1488,11 +1508,6 @@ impl ArticleCache {
                 ))
             })
             .await;
-
-        // Track misses for new entries
-        if entry.is_fresh() {
-            misses.fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     /// Get cache statistics
@@ -1510,7 +1525,35 @@ impl ArticleCache {
     /// Only use this in tests where you need precise control over cache state.
     #[cfg(test)]
     pub(crate) async fn insert(&self, message_id: MessageId<'_>, entry: CachedArticle) {
-        let key: Arc<str> = message_id.without_brackets().into();
+        let key_str = message_id.without_brackets();
+        if entry.backend_availability.has_availability_info() {
+            let mut recorded_bits = 0usize;
+            for &(slot, timestamp) in &entry.negative_timestamps {
+                if entry.backend_availability.is_missing_slot(slot) {
+                    self.recent_missing.record_missing_at(
+                        key_str,
+                        slot,
+                        timestamp,
+                        self.ttl_millis,
+                    );
+                    recorded_bits |= slot.bit();
+                }
+            }
+            let remaining = entry.backend_availability.missing_bits() & !recorded_bits;
+            for index in 0..super::MAX_BACKENDS {
+                if let Some(slot) = AvailabilitySlot::new(index)
+                    && remaining & slot.bit() != 0
+                {
+                    self.recent_missing.record_missing_at(
+                        key_str,
+                        slot,
+                        entry.inserted_at,
+                        self.ttl_millis,
+                    );
+                }
+            }
+        }
+        let key: Arc<str> = key_str.into();
         self.cache.insert(key, entry).await;
     }
 

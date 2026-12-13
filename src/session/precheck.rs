@@ -549,13 +549,12 @@ async fn query_all_backends_racing(
     deps: &OwnedDeps,
     request: &RequestContext,
     msg_id: &MessageId<'_>,
-    initial_availability: &ArticleAvailability,
+    availability: &mut ArticleAvailability,
 ) -> RacingQueryOutcome {
     let mut results = Vec::with_capacity(deps.router.backend_count().get());
 
     for tier in deps.router.tiers() {
-        let mut pending =
-            spawn_racing_backend_queries_for_tier(deps, request, tier, initial_availability);
+        let mut pending = spawn_racing_backend_queries_for_tier(deps, request, tier, availability);
         let tier_results_start = results.len();
 
         while let Some(result) = pending.next().await {
@@ -584,8 +583,10 @@ async fn query_all_backends_racing(
                     return RacingQueryOutcome::Hit(id, response);
                 }
                 QueryResult::Missing(backend) => {
+                    let slot = backend.availability_slot();
+                    availability.record_missing_slot(slot);
                     deps.cache
-                        .record_availability_missing(msg_id.to_owned(), backend.availability_slot())
+                        .record_availability_missing(msg_id.to_owned(), slot)
                         .await;
                     results.push(QueryResult::Missing(backend));
                 }
@@ -696,13 +697,16 @@ pub(crate) async fn precheck(
     deps: &PrecheckDeps<'_>,
     request: &RequestContext,
     msg_id: &MessageId<'_>,
-    availability: &ArticleAvailability,
+    availability: &mut ArticleAvailability,
 ) -> Option<PrecheckResponse> {
     // Check cache first - if we have a complete article, return it immediately
-    if let Some(cached) = deps.cache.get(msg_id).await
-        && cached.is_complete_article()
-    {
-        return Some(PrecheckResponse::Cached(cached));
+    if let Some(cached) = deps.cache.get(msg_id).await {
+        if cached.is_complete_article() {
+            return Some(PrecheckResponse::Cached(cached));
+        }
+        *availability = ArticleAvailability::from_missing_bits(
+            availability.missing_bits() | cached.to_availability().missing_bits(),
+        );
     }
 
     let owned = deps.clone_deps();
@@ -1753,7 +1757,8 @@ mod tests {
         // Racing tier query
         let t1 = tokio::time::Instant::now();
         let racing =
-            query_all_backends_racing(&deps, &request, &msg_id, &ArticleAvailability::new()).await;
+            query_all_backends_racing(&deps, &request, &msg_id, &mut ArticleAvailability::new())
+                .await;
         let racing_elapsed = t1.elapsed();
         assert!(
             matches!(racing, RacingQueryOutcome::Inconclusive),
@@ -2400,15 +2405,25 @@ mod tests {
                 let req = RequestContext::parse(b"STAT <pc-race@example.com>\r\n").unwrap();
                 let msg_id =
                     crate::types::MessageId::new("<pc-race@example.com>".to_string()).unwrap();
-                let empty_avail = crate::cache::ArticleAvailability::new();
+                let mut caller_avail = crate::cache::ArticleAvailability::new();
 
-                let res = precheck(&precheck_deps, &req, &msg_id, &empty_avail).await;
+                let res = precheck(&precheck_deps, &req, &msg_id, &mut caller_avail).await;
                 let any_hit = b0_outcome == 0 || b1_outcome == 0;
                 assert_eq!(
                     res.is_some(),
                     any_hit,
                     "precheck must return Some iff at least one backend answered 223"
                 );
+                if res.is_none() {
+                    for (idx, outcome) in [b0_outcome, b1_outcome].into_iter().enumerate() {
+                        let slot = crate::cache::AvailabilitySlot::new(idx).unwrap();
+                        assert_eq!(
+                            !caller_avail.should_try_slot(slot),
+                            outcome == 1,
+                            "precheck fallback must carry confirmed 430 directly in caller availability"
+                        );
+                    }
+                }
 
                 // When racing returns early on a hit, let the sibling background probe settle.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

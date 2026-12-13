@@ -59,6 +59,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use super::availability::ArticleAvailability;
+use super::availability_index::RecentMissingAvailability;
 use super::hybrid_codec::{CacheableStatusCode, DiskCachedArticle};
 use super::ttl;
 use super::{AvailabilityLayout, AvailabilitySlot};
@@ -142,6 +144,7 @@ impl Default for HybridCacheConfig {
 /// foyer requires keys to implement the `Code` trait for disk serialization.
 pub struct HybridArticleCache {
     cache: HybridCache<String, DiskCachedArticle>,
+    recent_missing: RecentMissingAvailability,
     hits: AtomicU64,
     misses: AtomicU64,
     disk_hits: AtomicU64,
@@ -327,6 +330,7 @@ impl HybridArticleCache {
         let ttl_millis = ttl::CacheTtlMillis::from_duration(config.ttl);
         Ok(Self {
             cache,
+            recent_missing: RecentMissingAvailability::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
@@ -352,6 +356,23 @@ impl HybridArticleCache {
         }
         entry.expire_stale_availability(self.ttl_millis);
         (!entry.is_expired(self.ttl_millis)).then_some(entry)
+    }
+
+    /// Read recent authoritative 430 bits without touching foyer RAM/disk storage,
+    /// cloning payloads, or mutating cache hit/miss/disk counters.
+    #[must_use]
+    pub(crate) fn availability_by_cache_key(&self, key: &str) -> Option<ArticleAvailability> {
+        self.recent_missing.lookup(key, self.ttl_millis)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn lookup_counts(&self) -> (u64, u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+            self.disk_hits.load(Ordering::Relaxed),
+        )
     }
 
     /// Get an article from the cache
@@ -549,7 +570,10 @@ impl HybridArticleCache {
         message_id: MessageId<'_>,
         slot: AvailabilitySlot,
     ) {
-        let key = message_id.without_brackets().to_string();
+        let key_str = message_id.without_brackets();
+        self.recent_missing
+            .record_missing(key_str, slot, self.ttl_millis);
+        let key = key_str.to_string();
         let _mutation_guard = self.mutation_lock(&key).lock().await;
 
         // Get existing entry or create a typed missing entry.
@@ -759,6 +783,7 @@ impl HybridArticleCache {
 
         Ok(Self {
             cache,
+            recent_missing: RecentMissingAvailability::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
@@ -767,6 +792,61 @@ impl HybridArticleCache {
             availability_epoch: AvailabilityLayout::synthetic(crate::cache::MAX_BACKENDS)
                 .availability_epoch(),
             layout: AvailabilityLayout::synthetic(crate::cache::MAX_BACKENDS),
+            mutation_locks: (0..16).map(|_| Mutex::new(())).collect(),
+        })
+    }
+
+    /// Create a real psync-backed foyer disk cache with compact 1 MiB blocks for fast tests.
+    pub(crate) async fn new_disk_for_test(
+        config: HybridCacheConfig,
+        availability_layout: AvailabilityLayout,
+    ) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&config.disk_path)?;
+        let disk_capacity_usize: usize = config.disk_capacity.try_into()?;
+        let memory_capacity_usize: usize = config.memory_capacity.try_into()?;
+        let device = FsDeviceBuilder::new(&config.disk_path)
+            .with_capacity(disk_capacity_usize)
+            .build()?;
+        let foyer_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_name("foyer-test-io")
+            .enable_all()
+            .build()?;
+        let cache = HybridCacheBuilder::new()
+            .with_name(HYBRID_CACHE_NAME)
+            .with_policy(HybridCachePolicy::WriteOnInsertion)
+            .memory(memory_capacity_usize)
+            .with_shards(config.shards)
+            .with_eviction_config(LruConfig {
+                high_priority_pool_ratio: 0.1,
+            })
+            .with_weighter(|key: &String, value| hybrid_entry_weight(key, value))
+            .storage()
+            .with_io_engine_config(PsyncIoEngineConfig::new())
+            .with_engine_config(
+                BlockEngineConfig::new(device)
+                    .with_block_size(1024 * 1024)
+                    .with_indexer_shards(1)
+                    .with_flushers(1)
+                    .with_reclaimers(1),
+            )
+            .with_recover_mode(RecoverMode::Quiet)
+            .with_spawner(Spawner::from(foyer_runtime))
+            .build()
+            .await?;
+
+        let ttl_millis = ttl::CacheTtlMillis::from_duration(config.ttl);
+        Ok(Self {
+            cache,
+            recent_missing: RecentMissingAvailability::new(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            disk_hits: AtomicU64::new(0),
+            config,
+            ttl_millis,
+            availability_epoch: availability_layout.availability_epoch(),
+            layout: availability_layout,
             mutation_locks: (0..16).map(|_| Mutex::new(())).collect(),
         })
     }

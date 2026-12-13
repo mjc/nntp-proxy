@@ -343,6 +343,9 @@ struct StatProbeStart<'a> {
 pub(super) struct StatPrefetch {
     // Only checkout failures before any command reached the server can be retried.
     skipped: Option<Arc<AtomicUsize>>,
+    // Authoritative 430 slot bits confirmed by detached probes for this request.
+    // Keeps this request immune to cache eviction or zero-TTL retention.
+    detached_missing: Option<Arc<AtomicUsize>>,
     pending: usize,
     pub(super) targeted: usize,
     tasks: FuturesUnordered<tokio::task::JoinHandle<(BackendId, RetryStatProbeOutcome)>>,
@@ -351,6 +354,14 @@ pub(super) struct StatPrefetch {
 }
 
 impl StatPrefetch {
+    pub(super) const fn has_pending(&self) -> bool {
+        self.pending != 0
+    }
+
+    pub(super) fn detached_missing_mask(&self) -> Option<&AtomicUsize> {
+        self.detached_missing.as_deref()
+    }
+
     // Only a tier exhausted by authoritative misses permits looking at the next
     // tier. A transiently blocked tier must still stop routing with a 503.
     fn waiting_on_current_tier(
@@ -488,6 +499,12 @@ impl ResponseRetention {
     }
 }
 
+pub(super) struct AttemptDispatchOptions<'a> {
+    pub(super) is_retry_attempt: bool,
+    pub(super) transfer_mode: super::PassthroughTransferMode,
+    pub(super) detached_missing: Option<&'a AtomicUsize>,
+}
+
 impl ClientSession {
     fn cached_batch_connection_is_healthy(
         &self,
@@ -548,17 +565,21 @@ impl ClientSession {
         state: &mut ArticleAttemptState<'_>,
         is_retry_attempt: bool,
     ) -> Result<BackendAttemptResult, SessionError> {
-        self.try_backend_for_article_with_transfer_mode(
+        self.try_backend_for_article_with_options(
             router,
             request,
             client_writer,
             state,
-            is_retry_attempt,
-            super::PassthroughTransferMode::Buffered,
+            AttemptDispatchOptions {
+                is_retry_attempt,
+                transfer_mode: super::PassthroughTransferMode::Buffered,
+                detached_missing: None,
+            },
         )
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn try_backend_for_article_with_transfer_mode(
         &self,
         router: &Arc<BackendSelector>,
@@ -568,6 +589,33 @@ impl ClientSession {
         is_retry_attempt: bool,
         transfer_mode: super::PassthroughTransferMode,
     ) -> Result<BackendAttemptResult, SessionError> {
+        self.try_backend_for_article_with_options(
+            router,
+            request,
+            client_writer,
+            state,
+            AttemptDispatchOptions {
+                is_retry_attempt,
+                transfer_mode,
+                detached_missing: None,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn try_backend_for_article_with_options(
+        &self,
+        router: &Arc<BackendSelector>,
+        request: &mut RequestContext,
+        client_writer: &mut crate::session::ClientWriter,
+        state: &mut ArticleAttemptState<'_>,
+        options: AttemptDispatchOptions<'_>,
+    ) -> Result<BackendAttemptResult, SessionError> {
+        let AttemptDispatchOptions {
+            is_retry_attempt,
+            transfer_mode,
+            detached_missing,
+        } = options;
         let route_request = crate::router::RouteRequest::new(self.client_id)
             .with_availability(state.availability)
             .suppressing_backends(*state.unavailable_backends);
@@ -591,6 +639,17 @@ impl ClientSession {
                     {
                         return Ok(BackendAttemptResult::NoRetryableBackend);
                     }
+                    self.refresh_request_availability_with_detached(
+                        request,
+                        detached_missing,
+                        state.availability,
+                    );
+                    if state.availability.all_exhausted(router.availability_mask()) {
+                        return Ok(BackendAttemptResult::BackendUnavailable);
+                    }
+                    let route_request = crate::router::RouteRequest::new(self.client_id)
+                        .with_availability(state.availability)
+                        .suppressing_backends(*state.unavailable_backends);
                     match router.route_article_or_wait(&route_request) {
                         Ok(crate::router::ArticleDispatchDecision::Selected(backend)) => {
                             break backend;
@@ -604,7 +663,7 @@ impl ClientSession {
                                 {
                                     return Ok(BackendAttemptResult::NoRetryableBackend);
                                 }
-                                match router.route(route_request.clone()) {
+                                match router.route(route_request) {
                                     Ok(backend) => break backend,
                                     Err(err) => {
                                         debug!(
@@ -628,7 +687,18 @@ impl ClientSession {
                             } else {
                                 tokio::time::sleep(delay).await;
                             }
-                            match router.route(route_request.clone()) {
+                            self.refresh_request_availability_with_detached(
+                                request,
+                                detached_missing,
+                                state.availability,
+                            );
+                            if state.availability.all_exhausted(router.availability_mask()) {
+                                return Ok(BackendAttemptResult::BackendUnavailable);
+                            }
+                            let route_request = crate::router::RouteRequest::new(self.client_id)
+                                .with_availability(state.availability)
+                                .suppressing_backends(*state.unavailable_backends);
+                            match router.route(route_request) {
                                 Ok(backend) => break backend,
                                 Err(err) => {
                                     debug!(
@@ -660,6 +730,17 @@ impl ClientSession {
                 } else {
                     tokio::time::sleep(delay).await;
                 }
+                self.refresh_request_availability_with_detached(
+                    request,
+                    detached_missing,
+                    state.availability,
+                );
+                if state.availability.all_exhausted(router.availability_mask()) {
+                    return Ok(BackendAttemptResult::BackendUnavailable);
+                }
+                let route_request = crate::router::RouteRequest::new(self.client_id)
+                    .with_availability(state.availability)
+                    .suppressing_backends(*state.unavailable_backends);
                 match router.route(route_request) {
                     Ok(backend) => backend,
                     Err(err) => {
@@ -1082,6 +1163,12 @@ impl ClientSession {
             checkout_policy,
             StatProbeCheckoutPolicy::WaitWithinBudget(_)
         );
+        let detached_missing = (!foreground).then(|| {
+            probes
+                .detached_missing
+                .get_or_insert_with(Default::default)
+                .clone()
+        });
         let task = tokio::spawn(async move {
             let outcome = async {
                 use RetryStatProbeOutcome as Probe;
@@ -1181,13 +1268,12 @@ impl ClientSession {
                 match completion.clean_status() {
                     Some(status) if status.as_u16() == 430 => {
                         metrics.record_error_4xx(id);
+                        let slot = router.availability_slot(id).expect("registered backend");
+                        if let Some(detached_missing) = &detached_missing {
+                            detached_missing.fetch_or(slot.bit(), Ordering::Release);
+                        }
                         if let Some(msg_id) = stat.message_id_value() {
-                            cache
-                                .record_availability_missing(
-                                    msg_id,
-                                    router.availability_slot(id).expect("registered backend"),
-                                )
-                                .await;
+                            cache.record_availability_missing(msg_id, slot).await;
                         }
                         Probe::Missing
                     }
