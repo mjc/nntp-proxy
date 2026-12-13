@@ -53,8 +53,6 @@ macro_rules! retry_once_if {
                     );
                     Err(first_error)
                 } else {
-                    tracing::warn!($($key = %$val,)* error = ?first_error, "Backend error, retrying once");
-
                     // Jittered backoff: 1–9ms prevents thundering-herd retries
                     let jitter_ms = {
                         use rand::RngExt as _;
@@ -68,8 +66,14 @@ macro_rules! retry_once_if {
                         $allow_retry
                     };
                     if !retry_still_allowed {
+                        tracing::debug!(
+                            $($key = %$val,)*
+                            error = ?first_error,
+                            "Backend error; skipping same-backend retry after backoff"
+                        );
                         Err(first_error)
                     } else {
+                        tracing::warn!($($key = %$val,)* error = ?first_error, "Backend error, retrying once");
                         match $expr {
                             Ok(val) => Ok(val),
                             Err(_retry_error) => {
