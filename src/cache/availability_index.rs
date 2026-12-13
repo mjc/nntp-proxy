@@ -18,13 +18,16 @@
 //! stripes; article state is never thread-local. Concurrent metric totals are
 //! approximate across shards, and exact when writes have quiesced.
 
-use super::{AvailabilityIdentity, AvailabilityLayout, AvailabilitySlot, MAX_BACKENDS};
+use super::{
+    ArticleAvailability, AvailabilityIdentity, AvailabilityLayout, AvailabilitySlot, MAX_BACKENDS,
+};
 use super::{CachedArticle, ttl};
 use crate::io_util::atomic_replace_file;
 #[cfg(test)]
 use crate::types::BackendId;
 use crate::types::MessageId;
 use anyhow::{Context, Result};
+use smallvec::SmallVec;
 use std::fs;
 use std::hash::Hasher;
 use std::mem::size_of;
@@ -671,6 +674,20 @@ impl ArticlePartition<'_> {
         }
     }
 
+    fn lookup_availability(self, key: &str, now: u64) -> Option<ArticleAvailability> {
+        let mut shard = self
+            .shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = shard
+            .filter
+            .lookup_missing_bits(self.fingerprint, key, self.bucket, now);
+        shard.counters.evictions += result.evicted as u64;
+        drop(shard);
+        (result.missing_bits != 0)
+            .then(|| ArticleAvailability::from_missing_bits(result.missing_bits))
+    }
+
     fn record_missing(self, key: &str, bits: CurrentProviderBits, now: u64) {
         let mut shard = self
             .shard
@@ -833,6 +850,16 @@ impl AvailabilityIndex {
         self.lookup_by_key(key)
     }
 
+    /// Read unexpired 430 bits for retry refreshes without distorting cache hit/miss counters.
+    #[must_use]
+    pub(crate) fn availability_for_request_message_id(
+        &self,
+        message_id: &str,
+    ) -> Option<ArticleAvailability> {
+        let key = message_id.strip_prefix('<')?.strip_suffix('>')?;
+        self.lookup_availability_by_key(key)
+    }
+
     pub(crate) fn record_availability_missing(
         &self,
         message_id: &MessageId<'_>,
@@ -984,6 +1011,21 @@ impl AvailabilityIndex {
             .sum()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn lookup_counts(&self) -> (u64, u64) {
+        self.shards.iter().fold((0, 0), |(hits, misses), shard| {
+            let initial_misses = shard.initial_misses.load(Ordering::Relaxed);
+            let shard = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                hits + shard.counters.hits,
+                misses + shard.counters.misses + initial_misses,
+            )
+        })
+    }
+
     fn lookup_by_key(&self, key: &str) -> Option<CachedArticle> {
         if self.populated.get().is_none() {
             COUNTER_STRIPE.with(|stripe| {
@@ -995,6 +1037,12 @@ impl AvailabilityIndex {
         }
         self.partition(ArticleFingerprint::from_key(key))
             .lookup(key, ttl::now_millis())
+    }
+
+    fn lookup_availability_by_key(&self, key: &str) -> Option<ArticleAvailability> {
+        self.populated.get()?;
+        self.partition(ArticleFingerprint::from_key(key))
+            .lookup_availability(key, ttl::now_millis())
     }
 
     fn insert_missing_bits(&self, key: &str, missing_bits: usize) {
@@ -1219,6 +1267,205 @@ fn matching_slots(
         }
     }
     mask
+}
+
+const RECENT_AVAILABILITY_SHARDS: usize = 32;
+const RECENT_AVAILABILITY_BUCKETS_PER_SHARD: usize = 128;
+const RECENT_AVAILABILITY_BUCKET_SLOTS: usize = 4;
+
+#[derive(Debug, Default)]
+struct RecentAvailabilityEntry {
+    hash: u64,
+    key: Option<Box<str>>,
+    missing_bits: usize,
+    latest_at: ttl::CacheTimestampMillis,
+    timestamps: SmallVec<[(AvailabilitySlot, ttl::CacheTimestampMillis); 2]>,
+}
+
+impl RecentAvailabilityEntry {
+    fn clear(&mut self) {
+        self.hash = 0;
+        self.key = None;
+        self.missing_bits = 0;
+        self.latest_at = ttl::CacheTimestampMillis::new(0);
+        self.timestamps.clear();
+    }
+
+    fn prune_expired(&mut self, now: u64, ttl_millis: ttl::CacheTtlMillis) {
+        let mut missing_bits = 0usize;
+        let mut latest_at = ttl::CacheTimestampMillis::new(0);
+        self.timestamps.retain(|entry| {
+            let (slot, ts) = *entry;
+            if now.saturating_sub(ts.get()) < ttl_millis.get() {
+                missing_bits |= slot.bit();
+                latest_at = latest_at.max(ts);
+                true
+            } else {
+                false
+            }
+        });
+        if missing_bits == 0 {
+            self.clear();
+        } else {
+            self.missing_bits = missing_bits;
+            self.latest_at = latest_at;
+        }
+    }
+
+    fn record_slot(&mut self, slot: AvailabilitySlot, timestamp: ttl::CacheTimestampMillis) {
+        self.missing_bits |= slot.bit();
+        self.latest_at = self.latest_at.max(timestamp);
+        if let Some((_, existing)) = self
+            .timestamps
+            .iter_mut()
+            .find(|(recorded, _)| *recorded == slot)
+        {
+            *existing = (*existing).max(timestamp);
+        } else {
+            self.timestamps.push((slot, timestamp));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RecentAvailabilityShard {
+    buckets: Box<[[RecentAvailabilityEntry; RECENT_AVAILABILITY_BUCKET_SLOTS]]>,
+}
+
+impl RecentAvailabilityShard {
+    fn new() -> Self {
+        let buckets = (0..RECENT_AVAILABILITY_BUCKETS_PER_SHARD)
+            .map(|_| std::array::from_fn(|_| RecentAvailabilityEntry::default()))
+            .collect();
+        Self { buckets }
+    }
+}
+
+/// Lazily allocated in-memory index of recent authoritative `430` observations
+/// for payload-storing caches (`Memory` and `Hybrid`).
+///
+/// Retry loops consult this index to pick up detached STAT probe and concurrent
+/// request `430`s without cloning cached payloads, reading foyer disk storage,
+/// or mutating cache hit/miss counters.
+#[derive(Debug, Default)]
+pub(crate) struct RecentMissingAvailability {
+    shards: OnceLock<Box<[Mutex<RecentAvailabilityShard>]>>,
+}
+
+impl RecentMissingAvailability {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            shards: OnceLock::new(),
+        }
+    }
+
+    fn allocate_shards() -> Box<[Mutex<RecentAvailabilityShard>]> {
+        (0..RECENT_AVAILABILITY_SHARDS)
+            .map(|_| Mutex::new(RecentAvailabilityShard::new()))
+            .collect()
+    }
+
+    fn locate(hash: u64) -> (usize, usize) {
+        let shard = (hash as usize) % RECENT_AVAILABILITY_SHARDS;
+        let bucket = block_index(hash, RECENT_AVAILABILITY_BUCKETS_PER_SHARD);
+        (shard, bucket)
+    }
+
+    pub(crate) fn record_missing(
+        &self,
+        key: &str,
+        slot: AvailabilitySlot,
+        ttl_millis: ttl::CacheTtlMillis,
+    ) {
+        self.record_missing_at(key, slot, ttl::CacheTimestampMillis::now(), ttl_millis);
+    }
+
+    pub(crate) fn record_missing_at(
+        &self,
+        key: &str,
+        slot: AvailabilitySlot,
+        timestamp: ttl::CacheTimestampMillis,
+        ttl_millis: ttl::CacheTtlMillis,
+    ) {
+        if key.is_empty() || ttl_millis.get() == 0 {
+            return;
+        }
+        let now = ttl::now_millis();
+        if now.saturating_sub(timestamp.get()) >= ttl_millis.get() {
+            return;
+        }
+
+        let (hash, _) = hash_key(key.as_bytes());
+        let (shard_index, bucket_index) = Self::locate(hash);
+        let shards = self.shards.get_or_init(Self::allocate_shards);
+        let mut shard = shards[shard_index]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = &mut shard.buckets[bucket_index];
+
+        for entry in bucket.iter_mut() {
+            if entry.hash == hash && entry.key.as_deref() == Some(key) {
+                entry.prune_expired(now, ttl_millis);
+                if entry.hash == 0 {
+                    entry.hash = hash;
+                    entry.key = Some(key.into());
+                }
+                entry.record_slot(slot, timestamp);
+                return;
+            }
+        }
+
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (index, entry) in bucket.iter_mut().enumerate() {
+            if entry.hash != 0 && now.saturating_sub(entry.latest_at.get()) >= ttl_millis.get() {
+                entry.clear();
+            }
+            if entry.hash == 0 {
+                victim = index;
+                break;
+            }
+            if entry.latest_at.get() < oldest {
+                oldest = entry.latest_at.get();
+                victim = index;
+            }
+        }
+
+        let entry = &mut bucket[victim];
+        entry.clear();
+        entry.hash = hash;
+        entry.key = Some(key.into());
+        entry.record_slot(slot, timestamp);
+    }
+
+    #[must_use]
+    pub(crate) fn lookup(
+        &self,
+        key: &str,
+        ttl_millis: ttl::CacheTtlMillis,
+    ) -> Option<ArticleAvailability> {
+        if key.is_empty() || ttl_millis.get() == 0 {
+            return None;
+        }
+        let shards = self.shards.get()?;
+        let now = ttl::now_millis();
+        let (hash, _) = hash_key(key.as_bytes());
+        let (shard_index, bucket_index) = Self::locate(hash);
+        let mut shard = shards[shard_index]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = &mut shard.buckets[bucket_index];
+
+        for entry in bucket.iter_mut() {
+            if entry.hash == hash && entry.key.as_deref() == Some(key) {
+                entry.prune_expired(now, ttl_millis);
+                return (entry.missing_bits != 0)
+                    .then(|| ArticleAvailability::from_missing_bits(entry.missing_bits));
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2045,5 +2292,231 @@ mod tests {
                 .sum::<usize>(),
             6
         );
+    }
+
+    #[test]
+    fn availability_index_refresh_preserves_lookup_counters_and_respects_expiry() {
+        let now = ttl::hold_now_millis(10_000);
+        let index = AvailabilityIndex::with_ttl(Duration::from_millis(50));
+        let msg_id = MessageId::from_borrowed("<refresh-idx@example.com>").unwrap();
+        let slot0 = AvailabilitySlot::new(0).unwrap();
+
+        assert!(
+            index
+                .availability_for_request_message_id(msg_id.as_str())
+                .is_none()
+        );
+        assert_eq!(
+            index.lookup_counts(),
+            (0, 0),
+            "unpopulated availability refresh must not increment initial_misses"
+        );
+
+        index.record_availability_missing(&msg_id, slot0);
+        for _ in 0..10 {
+            let avail = index
+                .availability_for_request_message_id(msg_id.as_str())
+                .expect("fresh 430 should be visible");
+            assert!(!avail.should_try_slot(slot0));
+        }
+        assert_eq!(
+            index.lookup_counts(),
+            (0, 0),
+            "populated availability refreshes must not mutate hit/miss counters"
+        );
+
+        // Advance past the full TTL so all generations rotate out.
+        now.set(10_100);
+        assert!(
+            index
+                .availability_for_request_message_id(msg_id.as_str())
+                .is_none(),
+            "expired 430 must not be returned by availability refresh"
+        );
+        assert_eq!(index.lookup_counts(), (0, 0));
+    }
+
+    #[test]
+    fn recent_missing_availability_tracks_per_slot_expiry_exact_key_and_zero_ttl() {
+        let now = ttl::hold_now_millis(20_000);
+        let recent = RecentMissingAvailability::new();
+        let ttl_50 = ttl::CacheTtlMillis::new(50);
+        let slot0 = AvailabilitySlot::new(0).unwrap();
+        let slot1 = AvailabilitySlot::new(1).unwrap();
+
+        // Zero TTL never retains entries.
+        recent.record_missing("zero-ttl@example.com", slot0, ttl::CacheTtlMillis::new(0));
+        assert!(
+            recent
+                .lookup("zero-ttl@example.com", ttl::CacheTtlMillis::new(0))
+                .is_none()
+        );
+
+        // Slot 0 recorded at t=20_000, slot 1 at t=20_030.
+        recent.record_missing("per-slot@example.com", slot0, ttl_50);
+        now.set(20_030);
+        recent.record_missing("per-slot@example.com", slot1, ttl_50);
+
+        // Distinct key must not collide.
+        assert!(recent.lookup("other@example.com", ttl_50).is_none());
+
+        // At t=20_049 both slots are fresh.
+        now.set(20_049);
+        let both = recent.lookup("per-slot@example.com", ttl_50).unwrap();
+        assert!(!both.should_try_slot(slot0));
+        assert!(!both.should_try_slot(slot1));
+
+        // At t=20_050 slot 0 has expired while slot 1 remains fresh.
+        now.set(20_050);
+        let only_slot1 = recent.lookup("per-slot@example.com", ttl_50).unwrap();
+        assert!(only_slot1.should_try_slot(slot0));
+        assert!(!only_slot1.should_try_slot(slot1));
+
+        // At t=20_080 both slots have expired.
+        now.set(20_080);
+        assert!(recent.lookup("per-slot@example.com", ttl_50).is_none());
+    }
+
+    #[tokio::test]
+    async fn unified_cache_availability_refresh_avoids_disk_reads_and_counter_distortion() {
+        use super::super::{CacheStatsProvider, HybridCacheConfig, UnifiedCache};
+        use crate::config::CompressionCodec;
+
+        let msg = "<refresh-unified@example.com>";
+        let msg_id = MessageId::from_borrowed(msg).unwrap();
+        let slot0 = AvailabilitySlot::new(0).unwrap();
+        let slot1 = AvailabilitySlot::new(1).unwrap();
+        let head_payload = b"221 0 <refresh-unified@example.com>\r\nSubject: cached\r\n\r\n.\r\n";
+
+        // 1. Availability-only mode
+        let avail_cache = UnifiedCache::availability(Duration::from_secs(60));
+        assert!(avail_cache.get_request_message_id(msg).await.is_none());
+        avail_cache
+            .record_availability_missing(msg_id.clone(), slot0)
+            .await;
+        let before = avail_cache.lookup_counts();
+        for _ in 0..16 {
+            let fresh = avail_cache
+                .availability_for_request_message_id(msg)
+                .expect("availability mode refresh sees 430");
+            assert!(!fresh.should_try_slot(slot0));
+            assert!(fresh.should_try_slot(slot1));
+        }
+        assert_eq!(avail_cache.lookup_counts(), before);
+
+        // 2. Memory mode with cached HEAD payload
+        let mem_cache = UnifiedCache::memory(256 * 1024, Duration::from_secs(60));
+        mem_cache
+            .upsert_test_response(
+                msg_id.clone(),
+                head_payload.to_vec(),
+                BackendId::from_index(1),
+                ttl::CacheTier::new(0),
+            )
+            .await;
+        mem_cache
+            .record_backend_stat(
+                msg_id.clone(),
+                BackendId::from_index(1),
+                ttl::CacheTier::new(0),
+            )
+            .await;
+        assert!(
+            mem_cache.availability_for_request_message_id(msg).is_none(),
+            "positive payload/STAT writes must never mark any backend missing"
+        );
+        assert!(mem_cache.get_request_message_id(msg).await.is_some());
+        mem_cache
+            .record_availability_missing(msg_id.clone(), slot0)
+            .await;
+        let before = mem_cache.lookup_counts();
+        for _ in 0..16 {
+            let fresh = mem_cache
+                .availability_for_request_message_id(msg)
+                .expect("memory mode refresh sees 430");
+            assert!(!fresh.should_try_slot(slot0));
+            assert!(fresh.should_try_slot(slot1));
+        }
+        assert_eq!(mem_cache.lookup_counts(), before);
+
+        // 3. Hybrid foyer disk mode: persist HEAD + slot0 430 to disk, reopen so entry lives on disk only.
+        let dir = TempDir::new().unwrap();
+        let layout_a = AvailabilityLayout::synthetic(4);
+        let hybrid_config = HybridCacheConfig {
+            memory_capacity: 256 * 1024,
+            disk_capacity: 4 * 1024 * 1024,
+            disk_path: dir.path().to_path_buf(),
+            ttl: Duration::from_secs(60),
+            compression: CompressionCodec::None,
+            shards: 1,
+        };
+        let writer = UnifiedCache::hybrid_disk_for_test(hybrid_config.clone(), layout_a.clone())
+            .await
+            .unwrap();
+        writer
+            .upsert_test_response(
+                msg_id.clone(),
+                head_payload.to_vec(),
+                BackendId::from_index(1),
+                ttl::CacheTier::new(0),
+            )
+            .await;
+        writer
+            .record_availability_missing(msg_id.clone(), slot0)
+            .await;
+        writer.close().await.unwrap();
+
+        // Reopen with same layout: initial lookup reads from disk once; refreshes never read disk.
+        let reader = UnifiedCache::hybrid_disk_for_test(hybrid_config.clone(), layout_a)
+            .await
+            .unwrap();
+        let loaded = reader
+            .get_request_message_id(msg)
+            .await
+            .expect("reopened hybrid cache should load persisted HEAD from disk");
+        assert!(!loaded.availability().should_try_slot(slot0));
+        assert_eq!(reader.lookup_counts(), (1, 0, 1));
+        let disk_before = reader.display_stats().disk.unwrap();
+
+        // Detached/concurrent 430 arrives for slot 1.
+        reader
+            .record_availability_missing(msg_id.clone(), slot1)
+            .await;
+        let counts_after_record = reader.lookup_counts();
+        let disk_after_record = reader.display_stats().disk.unwrap();
+
+        for _ in 0..16 {
+            let fresh = reader
+                .availability_for_request_message_id(msg)
+                .expect("hybrid mode refresh sees new 430");
+            assert!(!fresh.should_try_slot(slot1));
+        }
+        assert_eq!(
+            reader.lookup_counts(),
+            counts_after_record,
+            "hybrid availability refreshes must not increment hits/misses/disk_hits"
+        );
+        let disk_after_refresh = reader.display_stats().disk.unwrap();
+        assert_eq!(disk_after_refresh.disk_hits, disk_before.disk_hits);
+        assert_eq!(disk_after_refresh.read_ios, disk_after_record.read_ios);
+        assert_eq!(disk_after_refresh.bytes_read, disk_after_record.bytes_read);
+        reader.close().await.unwrap();
+
+        // Reopen with a different layout epoch: stale disk availability is cleared and not in refresh.
+        let layout_b = AvailabilityLayout::synthetic(3);
+        let wrong_epoch = UnifiedCache::hybrid_disk_for_test(hybrid_config, layout_b)
+            .await
+            .unwrap();
+        let loaded_wrong_epoch = wrong_epoch
+            .get_request_message_id(msg)
+            .await
+            .expect("payload remains readable after layout change");
+        assert!(loaded_wrong_epoch.availability().should_try_slot(slot0));
+        assert!(
+            wrong_epoch
+                .availability_for_request_message_id(msg)
+                .is_none()
+        );
+        wrong_epoch.close().await.unwrap();
     }
 }

@@ -162,6 +162,34 @@ impl ClientSession {
         ArticleAvailability::from_missing_bits(availability.missing_bits())
     }
 
+    pub(super) fn refresh_request_availability_with_detached(
+        &self,
+        request: &RequestContext,
+        detached_missing: Option<&std::sync::atomic::AtomicUsize>,
+        availability: &mut ArticleAvailability,
+    ) {
+        let mut missing_bits = availability.missing_bits();
+        if let Some(detached) = detached_missing {
+            missing_bits |= detached.load(Ordering::Acquire);
+        }
+        if let Some(message_id) = request.message_id()
+            && let Some(fresh) = self.cache.availability_for_request_message_id(message_id)
+        {
+            missing_bits |= fresh.missing_bits();
+        }
+        if missing_bits != availability.missing_bits() {
+            *availability = ArticleAvailability::from_missing_bits(missing_bits);
+        }
+    }
+
+    fn refresh_request_availability(
+        &self,
+        request: &RequestContext,
+        availability: &mut ArticleAvailability,
+    ) {
+        self.refresh_request_availability_with_detached(request, None, availability);
+    }
+
     async fn try_adaptive_precheck(
         &self,
         router: &Arc<BackendSelector>,
@@ -185,10 +213,7 @@ impl ClientSession {
         release_backend_lease(io.backend_connection);
         let deps = self.precheck_deps(router);
         let Some(response) = precheck::precheck(&deps, request, &msg_id, availability).await else {
-            if let Some(cached) = self.cache.get_request_message_id(msg_id.as_str()).await {
-                let merged = availability.missing_bits() | cached.to_availability().missing_bits();
-                *availability = ArticleAvailability::from_missing_bits(merged);
-            }
+            self.refresh_request_availability(request, availability);
             return Ok(false);
         };
 
@@ -381,6 +406,7 @@ impl ClientSession {
                 return Ok(());
             }
 
+            let is_first_attempt = first_attempt;
             if first_attempt && !has_confirmed_430 {
                 probes = self.spawn_non_primary_tier_stat_prefetch(
                     router,
@@ -391,6 +417,20 @@ impl ClientSession {
                 );
             }
             first_attempt = false;
+
+            if !is_first_attempt {
+                // Pick up detached STAT probe and concurrent-request 430s before
+                // dispatching another probe or backend attempt, without triggering
+                // a full payload lookup or mutating cache hit/miss counters.
+                self.refresh_request_availability_with_detached(
+                    request,
+                    probes.as_ref().and_then(|p| p.detached_missing_mask()),
+                    &mut availability,
+                );
+                if availability.all_exhausted(router.availability_mask()) {
+                    break;
+                }
+            }
 
             if has_confirmed_430 {
                 unavailable_backends.resume_deferred(deferred);
@@ -406,18 +446,16 @@ impl ClientSession {
                     retry_stat_sweep_done = true;
                 }
                 if let Some(probes) = &mut probes {
+                    let had_pending = probes.has_pending();
                     let pending = probes.wait_for_eligible(router, &mut state).await;
                     deferred = unavailable_backends.defer_pending(pending);
-                }
-                // A detached STAT can finish during a backpressure delay even
-                // when this request has made no local progress since the last dispatch.
-                if probes.as_ref().is_some_and(|probes| probes.targeted != 0)
-                    && let Some(msg_id) = request.message_id_value()
-                    && let Some(cached) = self.cache.get_request_message_id(msg_id.as_str()).await
-                {
-                    availability = ArticleAvailability::from_missing_bits(
-                        availability.missing_bits() | cached.to_availability().missing_bits(),
-                    );
+                    if had_pending {
+                        self.refresh_request_availability_with_detached(
+                            request,
+                            probes.detached_missing_mask(),
+                            &mut availability,
+                        );
+                    }
                 }
                 if availability.all_exhausted(router.availability_mask()) {
                     break;
@@ -470,7 +508,7 @@ impl ClientSession {
             }
 
             let attempt = self
-                .try_backend_for_article_with_transfer_mode(
+                .try_backend_for_article_with_options(
                     router,
                     request,
                     io.client_writer,
@@ -481,8 +519,11 @@ impl ClientSession {
                         unavailable_backends: &mut unavailable_backends,
                         lookup_budget: Some(budget),
                     },
-                    has_confirmed_430 && probes.is_none(),
-                    *io.transfer_mode,
+                    super::command_execution::AttemptDispatchOptions {
+                        is_retry_attempt: has_confirmed_430 && probes.is_none(),
+                        transfer_mode: *io.transfer_mode,
+                        detached_missing: probes.as_ref().and_then(|p| p.detached_missing_mask()),
+                    },
                 )
                 .await;
             match attempt {
@@ -5374,6 +5415,1042 @@ mod tests {
                 alice_totals(&metrics),
                 (expected_cmds, expected_sent, expected_recv),
                 "local 503 after refusals must count 1 user command and delivered downstream bytes"
+            );
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum RefreshCacheMode {
+            Availability,
+            Memory,
+            Hybrid,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum RefreshIdState {
+            Fresh,
+            Replayed,
+        }
+
+        async fn build_refresh_test_cache(
+            mode: RefreshCacheMode,
+            id_state: RefreshIdState,
+            msg: &str,
+        ) -> (Arc<UnifiedCache>, Option<tempfile::TempDir>) {
+            use crate::cache::{AvailabilityLayout, HybridCacheConfig, ttl};
+            use crate::config::CompressionCodec;
+
+            let msg_id = MessageId::from_borrowed(msg).unwrap();
+            let head_payload = format!("221 0 {msg}\r\nSubject: cached\r\n\r\n.\r\n");
+
+            match mode {
+                RefreshCacheMode::Availability => {
+                    let cache = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
+                    if matches!(id_state, RefreshIdState::Replayed) {
+                        // Seed another ID so the index is already populated.
+                        let other = MessageId::from_borrowed("<other-seed@example.com>").unwrap();
+                        cache
+                            .record_availability_missing(other, AvailabilitySlot::new(0).unwrap())
+                            .await;
+                    }
+                    (cache, None)
+                }
+                RefreshCacheMode::Memory => {
+                    let cache = Arc::new(UnifiedCache::memory(512 * 1024, Duration::from_secs(60)));
+                    if matches!(id_state, RefreshIdState::Replayed) {
+                        cache
+                            .upsert_test_response(
+                                msg_id,
+                                head_payload.into_bytes(),
+                                BackendId::from_index(1),
+                                ttl::CacheTier::new(0),
+                            )
+                            .await;
+                        cache.sync().await;
+                    }
+                    (cache, None)
+                }
+                RefreshCacheMode::Hybrid => {
+                    let dir = tempfile::tempdir().unwrap();
+                    let layout = AvailabilityLayout::synthetic(3);
+                    let config = HybridCacheConfig {
+                        memory_capacity: 512 * 1024,
+                        disk_capacity: 4 * 1024 * 1024,
+                        disk_path: dir.path().to_path_buf(),
+                        ttl: Duration::from_secs(60),
+                        compression: CompressionCodec::None,
+                        shards: 1,
+                    };
+                    if matches!(id_state, RefreshIdState::Replayed) {
+                        let writer =
+                            UnifiedCache::hybrid_disk_for_test(config.clone(), layout.clone())
+                                .await
+                                .unwrap();
+                        writer
+                            .upsert_test_response(
+                                msg_id,
+                                head_payload.into_bytes(),
+                                BackendId::from_index(1),
+                                ttl::CacheTier::new(0),
+                            )
+                            .await;
+                        writer.close().await.unwrap();
+                    }
+                    let cache = Arc::new(
+                        UnifiedCache::hybrid_disk_for_test(config, layout)
+                            .await
+                            .unwrap(),
+                    );
+                    (cache, Some(dir))
+                }
+            }
+        }
+
+        async fn spawn_delayed_stat_and_body_server(
+            stat_delay: Duration,
+            stat_reply: &'static [u8],
+            body_reply: &'static [u8],
+            stat_count: Arc<AtomicUsize>,
+            body_count: Arc<AtomicUsize>,
+        ) -> u16 {
+            use crate::protocol::RequestKind;
+            use tokio::io::AsyncReadExt;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let stat_count = Arc::clone(&stat_count);
+                    let body_count = Arc::clone(&body_count);
+                    tokio::spawn(async move {
+                        let _ = stream.write_all(b"200 ready\r\n").await;
+                        let mut buf = [0u8; 512];
+                        let mut pending = Vec::new();
+                        while let Ok(n) = stream.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            pending.extend_from_slice(&buf[..n]);
+                            while let Some(pos) = memchr::memmem::find(&pending, b"\r\n") {
+                                let line: Vec<u8> = pending.drain(..pos + 2).collect();
+                                let kind = RequestContext::parse(&line).map(|r| r.kind());
+                                match kind {
+                                    Some(RequestKind::Stat) => {
+                                        stat_count.fetch_add(1, Ordering::SeqCst);
+                                        if !stat_delay.is_zero() {
+                                            tokio::time::sleep(stat_delay).await;
+                                        }
+                                        if stream.write_all(stat_reply).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Some(RequestKind::Body | RequestKind::Article) => {
+                                        body_count.fetch_add(1, Ordering::SeqCst);
+                                        if stream.write_all(body_reply).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Some(RequestKind::Date) => {
+                                        if stream
+                                            .write_all(b"111 20260526120000\r\n")
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Some(RequestKind::Quit) => {
+                                        let _ = stream.write_all(b"205 Goodbye\r\n").await;
+                                        return;
+                                    }
+                                    _ => {
+                                        if stream.write_all(b"200 OK\r\n").await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            port
+        }
+
+        #[tokio::test]
+        async fn retry_backpressure_refreshes_delayed_detached_430_across_all_cache_modes() {
+            use crate::cache::CacheStatsProvider;
+
+            for mode in [
+                RefreshCacheMode::Availability,
+                RefreshCacheMode::Memory,
+                RefreshCacheMode::Hybrid,
+            ] {
+                for id_state in [RefreshIdState::Fresh, RefreshIdState::Replayed] {
+                    let msg = "<retry-refresh-detached@example.com>";
+                    let (cache, _dir) = build_refresh_test_cache(mode, id_state, msg).await;
+
+                    let b0_stat = Arc::new(AtomicUsize::new(0));
+                    let b0_body = Arc::new(AtomicUsize::new(0));
+                    let b1_stat = Arc::new(AtomicUsize::new(0));
+                    let b1_body = Arc::new(AtomicUsize::new(0));
+                    let b2_stat = Arc::new(AtomicUsize::new(0));
+                    let b2_body = Arc::new(AtomicUsize::new(0));
+
+                    let p0 = spawn_delayed_stat_and_body_server(
+                        Duration::ZERO,
+                        b"430 No such article\r\n",
+                        b"430 No such article\r\n",
+                        Arc::clone(&b0_stat),
+                        Arc::clone(&b0_body),
+                    )
+                    .await;
+                    let p1 = spawn_delayed_stat_and_body_server(
+                        Duration::ZERO,
+                        b"430 No such article\r\n",
+                        b"430 No such article\r\n",
+                        Arc::clone(&b1_stat),
+                        Arc::clone(&b1_body),
+                    )
+                    .await;
+                    let p2 = spawn_delayed_stat_and_body_server(
+                        Duration::from_millis(45),
+                        b"430 No such article\r\n",
+                        b"430 No such article\r\n",
+                        Arc::clone(&b2_stat),
+                        Arc::clone(&b2_body),
+                    )
+                    .await;
+
+                    let mut router = BackendSelector::with_strategy(
+                        BackendSelectionStrategy::WeightedRoundRobin,
+                    );
+                    let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                        .max_connections(2)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    let prov1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                        .max_connections(1)
+                        .build()
+                        .unwrap();
+                    let prov2 = DeadpoolConnectionProvider::builder("127.0.0.1", p2)
+                        .max_connections(2)
+                        .stat_missing(true)
+                        .build()
+                        .unwrap();
+                    // Warm two idle connections on Tier-1 backup so SpareIdleOnly detached STAT runs.
+                    let warm_a = prov2.checkout_connection_guard().await.unwrap();
+                    let warm_b = prov2.checkout_connection_guard().await.unwrap();
+                    warm_a.release();
+                    warm_b.release();
+
+                    let queue1 = Arc::new(crate::router::backend_queue::BackendQueue::new(1, 1, 8));
+                    router.add_backend_with_slot(
+                        ServerName::try_new("t0-fast-430".to_string()).unwrap(),
+                        prov0,
+                        0,
+                        AvailabilitySlot::new(0).unwrap(),
+                    );
+                    router.add_backend_with_slot_and_queue(
+                        ServerName::try_new("t0-bp-430".to_string()).unwrap(),
+                        prov1,
+                        0,
+                        AvailabilitySlot::new(1).unwrap(),
+                        Some(Arc::clone(&queue1)),
+                    );
+                    router.add_backend_with_slot(
+                        ServerName::try_new("t1-detached-430".to_string()).unwrap(),
+                        prov2,
+                        1,
+                        AvailabilitySlot::new(2).unwrap(),
+                    );
+                    let router = Arc::new(router);
+
+                    // Hold pending guards on Tier-0 backend 1 so the retry loop hits multiple
+                    // pipeline BackpressureDelay iterations until the detached Tier-1 STAT
+                    // actually publishes its 430 into the availability refresh index.
+                    let held_guards: Vec<_> = (0..4)
+                        .map(|_| {
+                            BackendSelector::guard_for_manual_backend(
+                                Arc::clone(&router),
+                                BackendId::from_index(1),
+                            )
+                        })
+                        .collect();
+                    let releaser_cache = Arc::clone(&cache);
+                    let releaser = tokio::spawn(async move {
+                        let slot2 = AvailabilitySlot::new(2).unwrap();
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                        loop {
+                            let published = releaser_cache
+                                .availability_for_request_message_id(msg)
+                                .is_some_and(|avail| !avail.should_try_slot(slot2));
+                            if published || tokio::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        // Allow at least one backpressure iteration after publication before release.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        drop(held_guards);
+                    });
+
+                    let session = ClientSession::builder(
+                        ClientAddress::from("127.0.0.1:19850".parse::<SocketAddr>().unwrap()),
+                        BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                        Arc::new(AuthHandler::new(None, None).unwrap()),
+                        MetricsCollector::new(3),
+                    )
+                    .with_cache(Arc::clone(&cache))
+                    .with_active_clients(Arc::new(AtomicUsize::new(8)))
+                    .build();
+
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let client = TcpStream::connect(listener.local_addr().unwrap())
+                        .await
+                        .unwrap();
+                    let (proxy_side, _) = listener.accept().await.unwrap();
+                    let (_pr, pw) = proxy_side.into_split();
+                    let (mut client_read, _cw) = client.into_split();
+                    let mut client_writer = crate::session::ClientWriter::new(pw);
+                    let cmd = format!("BODY {msg}\r\n");
+                    let mut request = RequestContext::parse(cmd.as_bytes()).unwrap();
+                    let mut backend_connection = None;
+                    let mut c2b = ClientToBackendBytes::zero();
+                    let mut b2c = BackendToClientBytes::zero();
+                    let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                    let disk_before = cache.display_stats().disk;
+                    session
+                        .route_and_execute_request(
+                            Arc::clone(&router),
+                            &mut request,
+                            RequestExecutionIo {
+                                client_writer: &mut client_writer,
+                                backend_connection: &mut backend_connection,
+                                client_to_backend_bytes: &mut c2b,
+                                backend_to_client_bytes: &mut b2c,
+                                transfer_mode: &mut transfer_mode,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    releaser.await.unwrap();
+                    if let Some(lease) = backend_connection.take() {
+                        lease.complete_success();
+                    }
+                    drop(client_writer);
+
+                    let reply = crate::session::multiline_framing::TestResponseReader::new()
+                        .read_response(&mut client_read, request.kind())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        StatusCode::parse(reply.as_bytes()).unwrap().as_u16(),
+                        430,
+                        "mode={mode:?} id_state={id_state:?}: all backends confirmed 430"
+                    );
+                    assert_eq!(
+                        b1_stat.load(Ordering::SeqCst) + b1_body.load(Ordering::SeqCst),
+                        1,
+                        "mode={mode:?} id_state={id_state:?}: tier-0 sibling must still be checked before concluding 430"
+                    );
+                    assert_eq!(
+                        b2_stat.load(Ordering::SeqCst),
+                        1,
+                        "mode={mode:?} id_state={id_state:?}: detached backup STAT must run once without repeat STAT"
+                    );
+                    assert_eq!(
+                        b2_body.load(Ordering::SeqCst),
+                        0,
+                        "mode={mode:?} id_state={id_state:?}: backup BODY must be skipped once detached 430 is refreshed"
+                    );
+
+                    let (hits, misses, disk_hits) = cache.lookup_counts();
+                    match (mode, id_state) {
+                        (RefreshCacheMode::Availability, _) => {
+                            assert_eq!(
+                                (hits, misses, disk_hits),
+                                (0, 1, 0),
+                                "availability mode must count only the single initial lookup"
+                            );
+                        }
+                        (RefreshCacheMode::Memory, RefreshIdState::Fresh) => {
+                            assert_eq!(
+                                (hits, misses, disk_hits),
+                                (0, 1, 0),
+                                "fresh memory retries must count only the single initial lookup"
+                            );
+                        }
+                        (RefreshCacheMode::Memory, RefreshIdState::Replayed) => {
+                            assert_eq!(
+                                (hits, misses, disk_hits),
+                                (1, 0, 0),
+                                "replayed memory retries must not reload cached HEAD payload"
+                            );
+                        }
+                        (RefreshCacheMode::Hybrid, RefreshIdState::Fresh) => {
+                            assert_eq!(
+                                (hits, misses, disk_hits),
+                                (0, 1, 0),
+                                "fresh hybrid retries must not read disk or distort counters"
+                            );
+                            let disk_after = cache.display_stats().disk.unwrap();
+                            let disk_before = disk_before.unwrap();
+                            assert_eq!(
+                                disk_after.read_ios, disk_before.read_ios,
+                                "fresh hybrid retries must perform zero additional foyer disk reads"
+                            );
+                            assert_eq!(
+                                disk_after.bytes_read, disk_before.bytes_read,
+                                "fresh hybrid retries must read zero additional bytes from disk"
+                            );
+                        }
+                        (RefreshCacheMode::Hybrid, RefreshIdState::Replayed) => {
+                            assert_eq!(
+                                (hits, misses, disk_hits),
+                                (1, 0, 1),
+                                "replayed hybrid retries must read disk only on the single initial lookup"
+                            );
+                            let disk_after = cache.display_stats().disk.unwrap();
+                            let disk_before = disk_before.unwrap();
+                            assert_eq!(
+                                disk_after.read_ios - disk_before.read_ios,
+                                1,
+                                "replayed hybrid retries must perform exactly one foyer disk read (the initial lookup)"
+                            );
+                        }
+                    }
+
+                    cache.close().await.unwrap();
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn retry_backpressure_picks_up_concurrent_430_and_shared_slot_without_probes() {
+            for mode in [
+                RefreshCacheMode::Availability,
+                RefreshCacheMode::Memory,
+                RefreshCacheMode::Hybrid,
+            ] {
+                let msg = "<concurrent-slot-refresh@example.com>";
+                let (cache, _dir) =
+                    build_refresh_test_cache(mode, RefreshIdState::Fresh, msg).await;
+
+                let b0_body = Arc::new(AtomicUsize::new(0));
+                let b1_body = Arc::new(AtomicUsize::new(0));
+                let b2_body = Arc::new(AtomicUsize::new(0));
+                let unused_stat = Arc::new(AtomicUsize::new(0));
+
+                let p0 = spawn_delayed_stat_and_body_server(
+                    Duration::ZERO,
+                    b"430 No such article\r\n",
+                    b"430 No such article\r\n",
+                    Arc::clone(&unused_stat),
+                    Arc::clone(&b0_body),
+                )
+                .await;
+                let p1 = spawn_delayed_stat_and_body_server(
+                    Duration::ZERO,
+                    b"430 No such article\r\n",
+                    b"430 No such article\r\n",
+                    Arc::clone(&unused_stat),
+                    Arc::clone(&b1_body),
+                )
+                .await;
+                let p2 = spawn_delayed_stat_and_body_server(
+                    Duration::ZERO,
+                    b"223 0 <concurrent-slot-refresh@example.com> status\r\n",
+                    b"222 0 <concurrent-slot-refresh@example.com>\r\nfrom-backup\r\n.\r\n",
+                    Arc::clone(&unused_stat),
+                    Arc::clone(&b2_body),
+                )
+                .await;
+
+                // Two Tier-0 backends share AvailabilitySlot 0; Tier-1 uses AvailabilitySlot 1.
+                // stat_missing is OFF (no probes launched).
+                let mut router =
+                    BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+                let q0 = Arc::new(crate::router::backend_queue::BackendQueue::new(1, 1, 8));
+                let q1 = Arc::new(crate::router::backend_queue::BackendQueue::new(1, 1, 8));
+                router.add_backend_with_slot_and_queue(
+                    ServerName::try_new("t0-shared-a".to_string()).unwrap(),
+                    DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                        .max_connections(1)
+                        .build()
+                        .unwrap(),
+                    0,
+                    AvailabilitySlot::new(0).unwrap(),
+                    Some(Arc::clone(&q0)),
+                );
+                router.add_backend_with_slot_and_queue(
+                    ServerName::try_new("t0-shared-b".to_string()).unwrap(),
+                    DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                        .max_connections(1)
+                        .build()
+                        .unwrap(),
+                    0,
+                    AvailabilitySlot::new(0).unwrap(),
+                    Some(Arc::clone(&q1)),
+                );
+                router.add_backend_with_slot(
+                    ServerName::try_new("t1-hit".to_string()).unwrap(),
+                    DeadpoolConnectionProvider::builder("127.0.0.1", p2)
+                        .max_connections(2)
+                        .build()
+                        .unwrap(),
+                    1,
+                    AvailabilitySlot::new(1).unwrap(),
+                );
+                let router = Arc::new(router);
+
+                // Force BackpressureDelay on both Tier-0 backends.
+                let _held: Vec<_> = [0usize, 1]
+                    .into_iter()
+                    .flat_map(|idx| {
+                        let router = Arc::clone(&router);
+                        (0..4).map(move |_| {
+                            BackendSelector::guard_for_manual_backend(
+                                Arc::clone(&router),
+                                BackendId::from_index(idx),
+                            )
+                        })
+                    })
+                    .collect();
+
+                let session = ClientSession::builder(
+                    ClientAddress::from("127.0.0.1:19851".parse::<SocketAddr>().unwrap()),
+                    BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                    Arc::new(AuthHandler::new(None, None).unwrap()),
+                    MetricsCollector::new(3),
+                )
+                .with_cache(Arc::clone(&cache))
+                .with_active_clients(Arc::new(AtomicUsize::new(8)))
+                .build();
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (proxy_side, _) = listener.accept().await.unwrap();
+                let (_pr, pw) = proxy_side.into_split();
+                let (mut client_read, _cw) = client.into_split();
+                let mut client_writer = crate::session::ClientWriter::new(pw);
+                let cmd = format!("BODY {msg}\r\n");
+                let mut request = RequestContext::parse(cmd.as_bytes()).unwrap();
+                let mut backend_connection = None;
+                let mut c2b = ClientToBackendBytes::zero();
+                let mut b2c = BackendToClientBytes::zero();
+                let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                // Record the concurrent 430 only after the initial cache lookup has missed
+                // and routing has entered the backpressure wait.
+                let cache_writer = Arc::clone(&cache);
+                let writer_task = tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    while cache_writer.lookup_counts().1 == 0
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let msg_id = MessageId::from_borrowed(msg).unwrap();
+                    cache_writer
+                        .record_availability_missing(msg_id, AvailabilitySlot::new(0).unwrap())
+                        .await;
+                });
+
+                session
+                    .route_and_execute_request(
+                        Arc::clone(&router),
+                        &mut request,
+                        RequestExecutionIo {
+                            client_writer: &mut client_writer,
+                            backend_connection: &mut backend_connection,
+                            client_to_backend_bytes: &mut c2b,
+                            backend_to_client_bytes: &mut b2c,
+                            transfer_mode: &mut transfer_mode,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                writer_task.await.unwrap();
+                if let Some(lease) = backend_connection.take() {
+                    lease.complete_success();
+                }
+                drop(client_writer);
+
+                let reply = crate::session::multiline_framing::TestResponseReader::new()
+                    .read_response(&mut client_read, request.kind())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    StatusCode::parse(reply.as_bytes()).unwrap().as_u16(),
+                    222,
+                    "mode={mode:?}: concurrent 430 on shared slot 0 must unblock Tier-1 hit"
+                );
+                assert_eq!(
+                    b0_body.load(Ordering::SeqCst) + b1_body.load(Ordering::SeqCst),
+                    0,
+                    "mode={mode:?}: both Tier-0 backends sharing slot 0 must be skipped"
+                );
+                assert_eq!(b2_body.load(Ordering::SeqCst), 1);
+
+                let (hits, misses, disk_hits) = cache.lookup_counts();
+                assert_eq!(
+                    (hits, misses, disk_hits),
+                    (0, 1, 0),
+                    "mode={mode:?}: retries must count only the single initial lookup"
+                );
+
+                cache.close().await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn retry_refresh_ignores_non_430_and_preserves_lookup_deadline() {
+            use crate::cache::ttl;
+
+            for mode in [
+                RefreshCacheMode::Availability,
+                RefreshCacheMode::Memory,
+                RefreshCacheMode::Hybrid,
+            ] {
+                let msg = "<deadline-non-430@example.com>";
+                let (cache, _dir) =
+                    build_refresh_test_cache(mode, RefreshIdState::Fresh, msg).await;
+                let msg_id = MessageId::from_borrowed(msg).unwrap();
+
+                // Non-430 cache writes (STAT / positive status) must never mark a provider missing.
+                cache
+                    .record_backend_stat(
+                        msg_id.clone(),
+                        BackendId::from_index(0),
+                        ttl::CacheTier::new(0),
+                    )
+                    .await;
+                cache
+                    .record_backend_has_status(
+                        msg_id,
+                        StatusCode::new(222),
+                        BackendId::from_index(0),
+                        ttl::CacheTier::new(0),
+                    )
+                    .await;
+                assert!(
+                    cache.availability_for_request_message_id(msg).is_none(),
+                    "mode={mode:?}: non-430 writes must never rule out a backend"
+                );
+
+                // Under repeated BackpressureDelay, lookup deadline must stay unchanged and
+                // cache counters must not grow across retry iterations.
+                let unused_stat = Arc::new(AtomicUsize::new(0));
+                let unused_body = Arc::new(AtomicUsize::new(0));
+                let p0 = spawn_delayed_stat_and_body_server(
+                    Duration::ZERO,
+                    b"223 0 <deadline-non-430@example.com> status\r\n",
+                    b"222 0 <deadline-non-430@example.com>\r\npayload\r\n.\r\n",
+                    Arc::clone(&unused_stat),
+                    Arc::clone(&unused_body),
+                )
+                .await;
+
+                let mut router = BackendSelector::new();
+                let queue = Arc::new(crate::router::backend_queue::BackendQueue::new(1, 1, 8));
+                router.add_backend_with_slot_and_queue(
+                    ServerName::try_new("bp-deadline".to_string()).unwrap(),
+                    DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                        .max_connections(1)
+                        .build()
+                        .unwrap(),
+                    0,
+                    AvailabilitySlot::new(0).unwrap(),
+                    Some(queue),
+                );
+                let router = Arc::new(router);
+                let _held: Vec<_> = (0..4)
+                    .map(|_| {
+                        BackendSelector::guard_for_manual_backend(
+                            Arc::clone(&router),
+                            BackendId::from_index(0),
+                        )
+                    })
+                    .collect();
+
+                let session = ClientSession::builder(
+                    ClientAddress::from("127.0.0.1:19852".parse::<SocketAddr>().unwrap()),
+                    BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                    Arc::new(AuthHandler::new(None, None).unwrap()),
+                    MetricsCollector::new(1),
+                )
+                .with_cache(Arc::clone(&cache))
+                .with_active_clients(Arc::new(AtomicUsize::new(8)))
+                .build();
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (proxy_side, _) = listener.accept().await.unwrap();
+                let (_pr, pw) = proxy_side.into_split();
+                let (mut client_read, _cw) = client.into_split();
+                let mut client_writer = crate::session::ClientWriter::new(pw);
+                let cmd = format!("BODY {msg}\r\n");
+                let mut request = RequestContext::parse(cmd.as_bytes()).unwrap();
+                let mut backend_connection = None;
+                let mut c2b = ClientToBackendBytes::zero();
+                let mut b2c = BackendToClientBytes::zero();
+                let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+                let counts_before = cache.lookup_counts();
+                let budget_duration = Duration::from_millis(120);
+                let started = tokio::time::Instant::now();
+                session
+                    .execute_article_retry_loop_with_budget(
+                        &router,
+                        &mut request,
+                        None,
+                        &mut RequestExecutionIo {
+                            client_writer: &mut client_writer,
+                            backend_connection: &mut backend_connection,
+                            client_to_backend_bytes: &mut c2b,
+                            backend_to_client_bytes: &mut b2c,
+                            transfer_mode: &mut transfer_mode,
+                        },
+                        ArticleLookupBudget::from_duration(budget_duration),
+                    )
+                    .await
+                    .unwrap();
+                let elapsed = started.elapsed();
+                drop(client_writer);
+
+                let reply = crate::session::multiline_framing::TestResponseReader::new()
+                    .read_response(&mut client_read, request.kind())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    StatusCode::parse(reply.as_bytes()).unwrap().as_u16(),
+                    crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                    "mode={mode:?}: budget expiry under backpressure must return 503"
+                );
+                assert!(
+                    elapsed >= budget_duration && elapsed < Duration::from_secs(1),
+                    "mode={mode:?}: lookup deadline should remain bounded (elapsed={elapsed:?})"
+                );
+                assert_eq!(
+                    cache.lookup_counts(),
+                    counts_before,
+                    "mode={mode:?}: repeated backpressure retries must not mutate cache counters"
+                );
+
+                cache.close().await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_routing_wait_for_tier_slot_refreshes_concurrent_430_promptly() {
+            let msg = "<direct-wait-slot-refresh@example.com>";
+            let cache = Arc::new(UnifiedCache::memory(512 * 1024, Duration::from_secs(60)));
+            let unused_stat = Arc::new(AtomicUsize::new(0));
+            let b0_body = Arc::new(AtomicUsize::new(0));
+            let b1_body = Arc::new(AtomicUsize::new(0));
+            let b2_body = Arc::new(AtomicUsize::new(0));
+
+            let p0 = spawn_delayed_stat_and_body_server(
+                Duration::ZERO,
+                b"430 No such article\r\n",
+                b"430 No such article\r\n",
+                Arc::clone(&unused_stat),
+                Arc::clone(&b0_body),
+            )
+            .await;
+            let p1 = spawn_delayed_stat_and_body_server(
+                Duration::ZERO,
+                b"430 No such article\r\n",
+                b"430 No such article\r\n",
+                Arc::clone(&unused_stat),
+                Arc::clone(&b1_body),
+            )
+            .await;
+            let p2 = spawn_delayed_stat_and_body_server(
+                Duration::ZERO,
+                b"223 0 <direct-wait-slot-refresh@example.com> status\r\n",
+                b"222 0 <direct-wait-slot-refresh@example.com>\r\ndirect-tier1\r\n.\r\n",
+                Arc::clone(&unused_stat),
+                Arc::clone(&b2_body),
+            )
+            .await;
+
+            // LeastLoaded without BackendQueue exercises the direct WaitForTierSlot loop.
+            let mut router = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded);
+            for (idx, (port, tier)) in [(p0, 0), (p1, 0), (p2, 1)].into_iter().enumerate() {
+                router.add_backend_with_slot(
+                    ServerName::try_new(format!("direct-b{idx}")).unwrap(),
+                    DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                        .max_connections(1)
+                        .build()
+                        .unwrap(),
+                    tier,
+                    AvailabilitySlot::new(idx).unwrap(),
+                );
+            }
+            let router = Arc::new(router);
+
+            // Saturate both Tier-0 backends so direct routing enters WaitForTierSlot.
+            let _held_b0 = BackendSelector::guard_for_manual_backend(
+                Arc::clone(&router),
+                BackendId::from_index(0),
+            );
+            let _held_b1 = BackendSelector::guard_for_manual_backend(
+                Arc::clone(&router),
+                BackendId::from_index(1),
+            );
+
+            let session = ClientSession::builder(
+                ClientAddress::from("127.0.0.1:19853".parse::<SocketAddr>().unwrap()),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(3),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_pr, pw) = proxy_side.into_split();
+            let (mut client_read, _cw) = client.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(pw);
+            let cmd = format!("BODY {msg}\r\n");
+            let mut request = RequestContext::parse(cmd.as_bytes()).unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            // Record concurrent 430s on both Tier-0 slots only after the initial cache
+            // lookup has missed and direct routing has entered WaitForTierSlot.
+            let writer_cache = Arc::clone(&cache);
+            let writer = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while writer_cache.lookup_counts().1 == 0 && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let msg_id = MessageId::from_borrowed(msg).unwrap();
+                writer_cache
+                    .record_availability_missing(msg_id.clone(), AvailabilitySlot::new(0).unwrap())
+                    .await;
+                writer_cache
+                    .record_availability_missing(msg_id, AvailabilitySlot::new(1).unwrap())
+                    .await;
+            });
+
+            let started = tokio::time::Instant::now();
+            session
+                .route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            writer.await.unwrap();
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let reply = crate::session::multiline_framing::TestResponseReader::new()
+                .read_response(&mut client_read, request.kind())
+                .await
+                .unwrap();
+            assert_eq!(StatusCode::parse(reply.as_bytes()).unwrap().as_u16(), 222);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "direct WaitForTierSlot must advance promptly on concurrent 430 (elapsed={elapsed:?})"
+            );
+            assert_eq!(
+                b0_body.load(Ordering::SeqCst) + b1_body.load(Ordering::SeqCst),
+                0
+            );
+            assert_eq!(b2_body.load(Ordering::SeqCst), 1);
+            assert_eq!(cache.lookup_counts(), (0, 1, 0));
+        }
+
+        #[tokio::test]
+        async fn detached_stat_430_survives_zero_ttl_cache_without_redundant_body() {
+            let msg = "<detached-zero-ttl@example.com>";
+            // Zero TTL disables retention in RecentMissingAvailability; the request's own
+            // detached STAT probe 430 must still be preserved via StatPrefetch::detached_missing.
+            let cache = Arc::new(UnifiedCache::memory(512 * 1024, Duration::ZERO));
+
+            let b0_stat = Arc::new(AtomicUsize::new(0));
+            let b0_body = Arc::new(AtomicUsize::new(0));
+            let b1_stat = Arc::new(AtomicUsize::new(0));
+            let b1_body = Arc::new(AtomicUsize::new(0));
+            let b2_stat = Arc::new(AtomicUsize::new(0));
+            let b2_body = Arc::new(AtomicUsize::new(0));
+
+            let p0 = spawn_delayed_stat_and_body_server(
+                Duration::ZERO,
+                b"430 No such article\r\n",
+                b"430 No such article\r\n",
+                Arc::clone(&b0_stat),
+                Arc::clone(&b0_body),
+            )
+            .await;
+            let p1 = spawn_delayed_stat_and_body_server(
+                Duration::ZERO,
+                b"430 No such article\r\n",
+                b"430 No such article\r\n",
+                Arc::clone(&b1_stat),
+                Arc::clone(&b1_body),
+            )
+            .await;
+            let p2 = spawn_delayed_stat_and_body_server(
+                Duration::from_millis(40),
+                b"430 No such article\r\n",
+                b"430 No such article\r\n",
+                Arc::clone(&b2_stat),
+                Arc::clone(&b2_body),
+            )
+            .await;
+
+            let mut router =
+                BackendSelector::with_strategy(BackendSelectionStrategy::WeightedRoundRobin);
+            let prov0 = DeadpoolConnectionProvider::builder("127.0.0.1", p0)
+                .max_connections(2)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let prov1 = DeadpoolConnectionProvider::builder("127.0.0.1", p1)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let prov2 = DeadpoolConnectionProvider::builder("127.0.0.1", p2)
+                .max_connections(2)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let warm_a = prov2.checkout_connection_guard().await.unwrap();
+            let warm_b = prov2.checkout_connection_guard().await.unwrap();
+            warm_a.release();
+            warm_b.release();
+
+            let queue1 = Arc::new(crate::router::backend_queue::BackendQueue::new(1, 1, 8));
+            router.add_backend_with_slot(
+                ServerName::try_new("zt-t0-fast".to_string()).unwrap(),
+                prov0,
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            router.add_backend_with_slot_and_queue(
+                ServerName::try_new("zt-t0-bp".to_string()).unwrap(),
+                prov1,
+                0,
+                AvailabilitySlot::new(1).unwrap(),
+                Some(queue1),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("zt-t1-detached".to_string()).unwrap(),
+                prov2,
+                1,
+                AvailabilitySlot::new(2).unwrap(),
+            );
+            let router = Arc::new(router);
+
+            let metrics = MetricsCollector::new(3);
+            let held_guards: Vec<_> = (0..4)
+                .map(|_| {
+                    BackendSelector::guard_for_manual_backend(
+                        Arc::clone(&router),
+                        BackendId::from_index(1),
+                    )
+                })
+                .collect();
+            let releaser_metrics = metrics.clone();
+            let releaser = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                // `errors_4xx` is recorded strictly after `detached_missing.fetch_or(Release)`.
+                while releaser_metrics.snapshot(None).backend_stats[2]
+                    .errors_4xx
+                    .get()
+                    == 0
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(held_guards);
+            });
+
+            let session = ClientSession::builder(
+                ClientAddress::from("127.0.0.1:19854".parse::<SocketAddr>().unwrap()),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                metrics,
+            )
+            .with_cache(Arc::clone(&cache))
+            .with_active_clients(Arc::new(AtomicUsize::new(8)))
+            .build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (proxy_side, _) = listener.accept().await.unwrap();
+            let (_pr, pw) = proxy_side.into_split();
+            let (mut client_read, _cw) = client.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(pw);
+            let cmd = format!("BODY {msg}\r\n");
+            let mut request = RequestContext::parse(cmd.as_bytes()).unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .unwrap();
+            releaser.await.unwrap();
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let reply = crate::session::multiline_framing::TestResponseReader::new()
+                .read_response(&mut client_read, request.kind())
+                .await
+                .unwrap();
+            assert_eq!(StatusCode::parse(reply.as_bytes()).unwrap().as_u16(), 430);
+            assert_eq!(b2_stat.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                b2_body.load(Ordering::SeqCst),
+                0,
+                "detached probe 430 must skip backup BODY even when cache retains nothing"
             );
         }
 
