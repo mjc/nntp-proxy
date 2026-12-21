@@ -23,12 +23,13 @@ use std::time::Duration;
 pub(super) const TOKIO_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-pub(crate) fn install_hotlap_tokio(builder: &mut tokio::runtime::Builder) {
-    static RECORDER: std::sync::OnceLock<Option<hotlap_tokio::TaskStitchRecorder>> =
-        std::sync::OnceLock::new();
+static HOTLAP_TOKIO_RECORDER: std::sync::OnceLock<Option<hotlap_tokio::TaskStitchRecorder>> =
+    std::sync::OnceLock::new();
 
+#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+pub(crate) fn install_hotlap_tokio(builder: &mut tokio::runtime::Builder) {
     if let Some(recorder) =
-        RECORDER.get_or_init(|| match hotlap_tokio::TaskStitchRecorder::from_env() {
+        HOTLAP_TOKIO_RECORDER.get_or_init(|| match hotlap_tokio::TaskStitchRecorder::from_env() {
             Ok(recorder) => recorder,
             Err(error) => {
                 tracing::warn!(error = %error, "Failed to initialize hotlap-tokio recorder");
@@ -37,6 +38,14 @@ pub(crate) fn install_hotlap_tokio(builder: &mut tokio::runtime::Builder) {
         })
     {
         recorder.install(builder);
+    }
+}
+
+/// Flush any buffered `hotlap-tokio` stitch log entries before process exit.
+pub fn flush_hotlap_tokio() {
+    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get() {
+        recorder.flush();
     }
 }
 
@@ -2678,5 +2687,10 @@ pub(crate) mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn flush_hotlap_tokio_is_callable_without_recorder() {
+        flush_hotlap_tokio();
     }
 }

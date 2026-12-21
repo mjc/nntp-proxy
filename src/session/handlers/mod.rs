@@ -90,8 +90,8 @@ impl BackendLease {
         self.connection.fail_backend();
     }
 
-    pub(super) fn has_checkout_waiters(&self) -> bool {
-        self.connection.provider().has_checkout_waiters()
+    pub(super) fn has_lease_waiters(&self) -> bool {
+        self.connection.provider().has_lease_waiters()
     }
 
     pub(super) fn idle_lease_release_notified(&self) -> tokio::sync::futures::Notified<'_> {

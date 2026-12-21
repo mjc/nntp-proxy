@@ -50,7 +50,23 @@ impl From<bool> for StatMissingPolicy {
 #[derive(Debug, Default)]
 struct CheckoutWaiters {
     count: AtomicUsize,
+    backpressure_count: AtomicUsize,
     notify: Notify,
+}
+
+/// Marks a task waiting on router backpressure so retained batch leases yield
+/// back to the pool even while no direct pool checkout is blocked.
+#[derive(Debug)]
+pub(crate) struct BackpressureWaitGuard {
+    waiters: Arc<CheckoutWaiters>,
+}
+
+impl Drop for BackpressureWaitGuard {
+    fn drop(&mut self) {
+        self.waiters
+            .backpressure_count
+            .fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug)]
@@ -669,19 +685,28 @@ impl DeadpoolConnectionProvider {
     async fn wait_for_slot_change(
         &self,
         deadline: tokio::time::Instant,
+        sleep: std::pin::Pin<&mut tokio::time::Sleep>,
         notified: impl Future<Output = ()>,
     ) -> Result<(), crate::connection_error::ConnectionError> {
         use crate::connection_error::ConnectionError;
 
-        let result = tokio::time::timeout_at(deadline, notified).await;
+        let notified_fired = tokio::select! {
+            biased;
+            () = notified => true,
+            () = sleep => false,
+        };
         if self.pool.is_closed() {
             return Err(ConnectionError::PoolClosed {
                 backend: self.name.to_string(),
             });
         }
         // Tokio can poll the notification first when both it and the timer
-        // are ready. An expired waiter must leave the slot for a live request.
-        if result.is_err() || tokio::time::Instant::now() >= deadline {
+        // are ready. An expired waiter must leave the slot for a live request
+        // and pass its single-slot wakeup to the next waiter.
+        if !notified_fired || tokio::time::Instant::now() >= deadline {
+            if notified_fired {
+                self.resize_state.slot_tracker.notify_one();
+            }
             return Err(ConnectionError::PoolExhausted {
                 backend: self.name.to_string(),
                 max_size: self.max_size(),
@@ -760,6 +785,8 @@ impl DeadpoolConnectionProvider {
                     };
                     self.checkout_waiters.notify.notify_waiters();
 
+                    let sleep = tokio::time::sleep_until(deadline);
+                    tokio::pin!(sleep);
                     loop {
                         let notified = slot_tracker.notified();
                         tokio::pin!(notified);
@@ -772,7 +799,8 @@ impl DeadpoolConnectionProvider {
                                 backend: self.name.to_string(),
                             });
                         }
-                        self.wait_for_slot_change(deadline, notified).await?;
+                        self.wait_for_slot_change(deadline, sleep.as_mut(), notified)
+                            .await?;
                     }
                 }
             };
@@ -836,6 +864,8 @@ impl DeadpoolConnectionProvider {
                         };
                         self.checkout_waiters.notify.notify_waiters();
 
+                        let sleep = tokio::time::sleep_until(deadline);
+                        tokio::pin!(sleep);
                         loop {
                             let notified = slot_tracker.notified();
                             tokio::pin!(notified);
@@ -852,7 +882,8 @@ impl DeadpoolConnectionProvider {
                                     backend: self.name.to_string(),
                                 });
                             }
-                            self.wait_for_slot_change(deadline, notified).await?;
+                            self.wait_for_slot_change(deadline, sleep.as_mut(), notified)
+                                .await?;
                         }
                         continue;
                     }
@@ -886,6 +917,10 @@ impl DeadpoolConnectionProvider {
                             };
                             self.checkout_waiters.notify.notify_waiters();
 
+                            let mut armed_sleep_until = deadline;
+                            let sleep = tokio::time::sleep_until(armed_sleep_until);
+                            tokio::pin!(sleep);
+                            let mut slot_notified_fired = false;
                             loop {
                                 let slot_notified = slot_tracker.notified();
                                 let gate_notified = capacity_gate.notified();
@@ -904,6 +939,9 @@ impl DeadpoolConnectionProvider {
 
                                 let now = tokio::time::Instant::now();
                                 if now >= deadline {
+                                    if slot_notified_fired {
+                                        slot_tracker.notify_one();
+                                    }
                                     return Err(conn_err);
                                 }
                                 let snap = capacity_gate.snapshot();
@@ -920,6 +958,9 @@ impl DeadpoolConnectionProvider {
                                     && !snap.canary_in_flight
                                     && snap.blocked_until.is_some_and(|until| now < until)
                                 {
+                                    if slot_notified_fired {
+                                        slot_tracker.notify_one();
+                                    }
                                     return Err(conn_err);
                                 }
                                 let sleep_until = if snap.canary_in_flight {
@@ -928,13 +969,15 @@ impl DeadpoolConnectionProvider {
                                     snap.blocked_until
                                         .map_or(deadline, |until| until.min(deadline))
                                 };
-                                let sleep = tokio::time::sleep_until(sleep_until);
-                                tokio::pin!(sleep);
-                                tokio::select! {
-                                    () = &mut slot_notified => {}
-                                    () = &mut gate_notified => {}
-                                    () = &mut sleep => {}
+                                if sleep_until != armed_sleep_until {
+                                    armed_sleep_until = sleep_until;
+                                    sleep.as_mut().reset(sleep_until);
                                 }
+                                slot_notified_fired = tokio::select! {
+                                    () = &mut slot_notified => true,
+                                    () = &mut gate_notified => false,
+                                    () = sleep.as_mut() => false,
+                                };
                             }
                             continue;
                         }
@@ -1345,6 +1388,27 @@ impl DeadpoolConnectionProvider {
     #[must_use]
     pub(crate) fn has_checkout_waiters(&self) -> bool {
         self.checkout_waiters.count.load(Ordering::SeqCst) > 0
+    }
+
+    #[must_use]
+    pub(crate) fn has_lease_waiters(&self) -> bool {
+        self.has_checkout_waiters()
+            || self
+                .checkout_waiters
+                .backpressure_count
+                .load(Ordering::SeqCst)
+                > 0
+    }
+
+    #[must_use]
+    pub(crate) fn enter_backpressure_wait(&self) -> BackpressureWaitGuard {
+        self.checkout_waiters
+            .backpressure_count
+            .fetch_add(1, Ordering::SeqCst);
+        self.checkout_waiters.notify.notify_waiters();
+        BackpressureWaitGuard {
+            waiters: Arc::clone(&self.checkout_waiters),
+        }
     }
 
     pub(crate) fn idle_lease_release_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -3525,6 +3589,162 @@ mod tests {
         drop(held1);
         let (s1_task, _s2) = accept_task.await.unwrap();
         s1_task.abort();
+    }
+
+    #[tokio::test]
+    async fn backpressure_wait_guard_wakes_idle_lease_without_checkout_waiters() {
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let lease_woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let lease_waker = Waker::from(Arc::clone(&lease_woken));
+        let mut lease_cx = Context::from_waker(&lease_waker);
+        let mut release_notified = Box::pin(provider.idle_lease_release_notified());
+        assert!(matches!(
+            release_notified.as_mut().poll(&mut lease_cx),
+            Poll::Pending
+        ));
+        assert!(!provider.has_checkout_waiters());
+        assert!(!provider.has_lease_waiters());
+
+        let guard = provider.enter_backpressure_wait();
+        assert!(
+            !provider.has_checkout_waiters(),
+            "backpressure waiters must stay distinct from pool checkout waiters"
+        );
+        assert!(
+            provider.has_lease_waiters(),
+            "backpressure waiters must trigger retained lease release"
+        );
+        assert!(
+            lease_woken.0.load(Ordering::SeqCst),
+            "entering backpressure wait must notify retained idle leases"
+        );
+        assert!(matches!(
+            release_notified.as_mut().poll(&mut lease_cx),
+            Poll::Ready(())
+        ));
+
+        drop(guard);
+        assert!(!provider.has_lease_waiters());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_slot_release_wakes_only_one_checkout_waiter() {
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 1, None);
+        let held = provider.get_pooled_connection().await.unwrap();
+
+        let slot_tracker = &provider.resize_state.slot_tracker;
+        let mut flags = Vec::new();
+        let mut futures = Vec::new();
+        for _ in 0..4 {
+            let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&flag));
+            let mut cx = Context::from_waker(&waker);
+            let mut notified = Box::pin(slot_tracker.notified());
+            assert!(matches!(notified.as_mut().poll(&mut cx), Poll::Pending));
+            flags.push(flag);
+            futures.push(notified);
+        }
+
+        drop(held);
+
+        let woken_count = flags
+            .iter()
+            .filter(|flag| flag.0.load(Ordering::SeqCst))
+            .count();
+        assert_eq!(
+            woken_count, 1,
+            "dropping a single slot lease must wake only one queued waiter"
+        );
+        let mut ready_count = 0;
+        for (notified, flag) in futures.iter_mut().zip(flags.iter()) {
+            let waker = Waker::from(Arc::clone(flag));
+            let mut cx = Context::from_waker(&waker);
+            if matches!(notified.as_mut().poll(&mut cx), Poll::Ready(())) {
+                ready_count += 1;
+            }
+        }
+        assert_eq!(ready_count, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_slot_waiter_relays_notify_one_to_live_waiter() {
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 1, None);
+        let held = provider.get_pooled_connection().await.unwrap();
+
+        tokio::time::pause();
+        let now = tokio::time::Instant::now();
+        let short_deadline = now + std::time::Duration::from_millis(50);
+        let long_deadline = now + std::time::Duration::from_secs(5);
+
+        let p1 = provider.clone();
+        let expired_waiter = tokio::spawn(async move {
+            p1.get_pooled_connection_with_wait_deadline(Some(short_deadline))
+                .await
+        });
+        // Ensure expired_waiter queues ahead of live_waiter on slot_tracker.notify.
+        while !provider.has_checkout_waiters() {
+            tokio::task::yield_now().await;
+        }
+
+        let p2 = provider.clone();
+        let live_waiter = tokio::spawn(async move {
+            p2.get_pooled_connection_with_wait_deadline(Some(long_deadline))
+                .await
+        });
+        while provider.checkout_waiters.count.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        // Advance past short_deadline and release the single held connection in the
+        // same step so the expired head waiter receives the notify_one() wakeup.
+        tokio::time::advance(std::time::Duration::from_millis(60)).await;
+        drop(held);
+
+        let expired_res = expired_waiter.await.unwrap();
+        assert!(
+            matches!(
+                expired_res,
+                Err(crate::connection_error::ConnectionError::PoolExhausted { .. })
+            ),
+            "expired waiter must reject late release, got {expired_res:?}"
+        );
+
+        let live_conn = tokio::time::timeout(std::time::Duration::from_secs(1), live_waiter)
+            .await
+            .expect("live waiter must receive relayed notify_one() wakeup")
+            .unwrap()
+            .expect("live waiter must acquire the released connection");
+        drop(live_conn);
     }
 
     #[tokio::test]

@@ -680,12 +680,16 @@ impl ClientSession {
                             let _ = tokio::time::timeout(slice, notified).await;
                         }
                         Ok(crate::router::ArticleDispatchDecision::BackpressureDelay(delay)) => {
-                            if let Some(budget) = state.lookup_budget {
-                                if !budget.sleep_capped(delay).await {
-                                    return Ok(BackendAttemptResult::NoRetryableBackend);
+                            {
+                                let _backpressure_wait =
+                                    router.enter_backpressure_wait(&route_request);
+                                if let Some(budget) = state.lookup_budget {
+                                    if !budget.sleep_capped(delay).await {
+                                        return Ok(BackendAttemptResult::NoRetryableBackend);
+                                    }
+                                } else {
+                                    tokio::time::sleep(delay).await;
                                 }
-                            } else {
-                                tokio::time::sleep(delay).await;
                             }
                             let before_bits = state.availability.missing_bits();
                             self.refresh_request_availability_with_detached(
@@ -726,12 +730,15 @@ impl ClientSession {
             }
             Ok(crate::router::ArticleDispatchDecision::BackpressureDelay(delay)) => {
                 release_backend_lease(state.backend_connection);
-                if let Some(budget) = state.lookup_budget {
-                    if !budget.sleep_capped(delay).await {
-                        return Ok(BackendAttemptResult::NoRetryableBackend);
+                {
+                    let _backpressure_wait = router.enter_backpressure_wait(&route_request);
+                    if let Some(budget) = state.lookup_budget {
+                        if !budget.sleep_capped(delay).await {
+                            return Ok(BackendAttemptResult::NoRetryableBackend);
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
                     }
-                } else {
-                    tokio::time::sleep(delay).await;
                 }
                 let before_bits = state.availability.missing_bits();
                 self.refresh_request_availability_with_detached(

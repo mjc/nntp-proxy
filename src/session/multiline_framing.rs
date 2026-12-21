@@ -91,6 +91,20 @@ struct BodyReadProgress {
     bytes_in_window: u64,
 }
 
+/// Poll `fut` once immediately before arming a `tokio::time::Sleep` timer so
+/// reads backed by already-buffered socket bytes avoid timer-wheel churn while
+/// preserving exact deadline semantics whenever the I/O parks.
+async fn await_with_deadline<F: std::future::Future>(
+    deadline: tokio::time::Instant,
+    fut: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    tokio::pin!(fut);
+    if let std::task::Poll::Ready(output) = futures::poll!(&mut fut) {
+        return Ok(output);
+    }
+    tokio::time::timeout_at(deadline, fut).await
+}
+
 impl BodyReadProgress {
     fn stalled_error(message: String) -> crate::session::response_transfer::ResponseTransferError {
         crate::session::response_transfer::ResponseTransferError::Io(anyhow::Error::from(
@@ -112,7 +126,7 @@ impl BodyReadProgress {
         let window = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW;
         let remaining = window.saturating_sub(self.active_read_wait_in_window);
         let started = tokio::time::Instant::now();
-        let timed = tokio::time::timeout(remaining, fut).await;
+        let timed = await_with_deadline(started + remaining, fut).await;
         let elapsed = started.elapsed();
         timing.upstream_body_read_wait += elapsed;
         self.active_read_wait_in_window += elapsed;
@@ -450,8 +464,8 @@ async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
         tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ
     });
     let read = match mode {
-        StatusReadMode::Initial => tokio::time::timeout_at(deadline, buffer.read_from(conn)).await,
-        StatusReadMode::Append => tokio::time::timeout_at(deadline, buffer.read_more(conn)).await,
+        StatusReadMode::Initial => await_with_deadline(deadline, buffer.read_from(conn)).await,
+        StatusReadMode::Append => await_with_deadline(deadline, buffer.read_more(conn)).await,
     };
     match read {
         Ok(result) => Ok(result?),
@@ -5195,9 +5209,7 @@ impl SplicedBackendCursor {
             return Ok(self.pipe.buffered());
         }
         let deadline = status_deadline.resolve();
-        match tokio::time::timeout_at(deadline, self.pipe.splice_from_tcp(backend_tcp, max_len))
-            .await
-        {
+        match await_with_deadline(deadline, self.pipe.splice_from_tcp(backend_tcp, max_len)).await {
             Ok(result) => result,
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,

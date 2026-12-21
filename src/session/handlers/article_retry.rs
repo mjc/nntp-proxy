@@ -651,6 +651,7 @@ impl ClientSession {
         let article_backend = match router.route_article_or_delay(&route_request) {
             Ok(ArticleRouteDecision::Selected(backend)) => backend,
             Ok(ArticleRouteDecision::BackpressureDelay(delay)) => {
+                let _backpressure_wait = router.enter_backpressure_wait(&route_request);
                 if !budget.sleep_capped(delay).await {
                     return Ok(PipelineAttemptDecision::NoRetryableBackend);
                 }

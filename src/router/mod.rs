@@ -1561,6 +1561,30 @@ impl BackendSelector {
         self.slot_available_notify.notified()
     }
 
+    /// Register a backpressure waiter on every eligible backend in the active
+    /// tier so retained batch leases yield back to the pool.
+    #[must_use]
+    pub(crate) fn enter_backpressure_wait(
+        &self,
+        request: &RouteRequest<'_, ArticleRoute<'_>>,
+    ) -> SmallVec<[crate::pool::BackpressureWaitGuard; 4]> {
+        let availability = request.mode.availability;
+        let mut guards = SmallVec::new();
+        for &tier in &self.sorted_tiers {
+            for backend in self.backends.iter().filter(|backend| backend.tier == tier) {
+                if !request.suppressed_backends.contains(backend.id)
+                    && availability.should_try_slot(backend.availability_slot)
+                {
+                    guards.push(backend.provider.enter_backpressure_wait());
+                }
+            }
+            if !guards.is_empty() {
+                break;
+            }
+        }
+        guards
+    }
+
     /// Record a successful article/body delivery duration for least-loaded
     /// service-time weighting.
     #[inline]
