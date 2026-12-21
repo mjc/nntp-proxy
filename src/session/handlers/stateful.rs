@@ -237,7 +237,7 @@ impl<R: tokio::io::AsyncRead> BufferedClientStream<R> {
 
     fn has_buffered_newline(&self) -> bool {
         (!self.reclaim_readahead.is_empty() && self.reclaim_readahead.contains(&b'\n'))
-            || memchr::memchr(b'\n', self.reader.buffer()).is_some()
+            || crate::protocol::byte_scan::find_lf(self.reader.buffer()).is_some()
     }
 }
 
@@ -279,7 +279,7 @@ impl StatefulCommandReader {
     }
 
     fn consume_chunk(&mut self, available: &[u8]) -> (usize, Option<StatefulClientLine>) {
-        let newline = memchr::memchr(b'\n', available);
+        let newline = crate::protocol::byte_scan::find_lf(available);
         let take = newline.map_or(available.len(), |pos| pos + 1);
 
         match &mut self.accumulation {

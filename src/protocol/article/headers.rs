@@ -94,7 +94,7 @@ impl<'a> Headers<'a> {
             }
 
             // Find colon separator
-            let colon_pos = memchr::memchr(b':', line).ok_or_else(|| {
+            let colon_pos = crate::protocol::byte_scan::find_byte(b':', line).ok_or_else(|| {
                 ParseError::InvalidHeader(format!(
                     "Header missing colon: {}",
                     String::from_utf8_lossy(line)
@@ -179,7 +179,7 @@ impl<'a> Headers<'a> {
             }
 
             // Find colon
-            let colon_pos = memchr::memchr(b':', line)?;
+            let colon_pos = crate::protocol::byte_scan::find_byte(b':', line)?;
             let header_name = &line[..colon_pos];
 
             // Case-insensitive comparison
@@ -290,7 +290,7 @@ impl<'a> Iterator for HeaderIter<'a> {
             }
 
             // Find colon
-            let colon_pos = memchr::memchr(b':', line)?;
+            let colon_pos = crate::protocol::byte_scan::find_byte(b':', line)?;
             let name = &line[..colon_pos];
             let mut value_start = colon_pos + 1;
 

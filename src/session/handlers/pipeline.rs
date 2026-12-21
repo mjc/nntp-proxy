@@ -271,7 +271,7 @@ impl ClientSession {
         if available.is_empty() {
             return Ok(ReadLineOutcome::Eof);
         }
-        if let Some(pos) = memchr::memchr(b'\n', available) {
+        if let Some(pos) = crate::protocol::byte_scan::find_lf(available) {
             let wire_len = pos + 1;
             if wire_len > crate::protocol::MAX_COMMAND_LINE_OCTETS {
                 reader.consume(wire_len);
@@ -290,7 +290,7 @@ impl ClientSession {
                 return Ok(ReadLineOutcome::Eof);
             }
 
-            let newline = memchr::memchr(b'\n', available);
+            let newline = crate::protocol::byte_scan::find_lf(available);
             let take = newline.map_or(available.len(), |pos| pos + 1);
             if len + take > crate::protocol::MAX_COMMAND_LINE_OCTETS {
                 reader.consume(take);
@@ -325,7 +325,7 @@ impl ClientSession {
                 return Ok(ReadLineOutcome::Oversized { wire_len });
             }
 
-            let newline = memchr::memchr(b'\n', available);
+            let newline = crate::protocol::byte_scan::find_lf(available);
             let take = newline.map_or(available.len(), |pos| pos + 1);
             reader.consume(take);
             wire_len += take;
@@ -340,7 +340,7 @@ impl ClientSession {
     where
         R: tokio::io::AsyncRead + Unpin,
     {
-        memchr::memchr(b'\n', reader.buffer()).is_some()
+        crate::protocol::byte_scan::find_lf(reader.buffer()).is_some()
     }
 
     pub(super) fn refill_available_client_bytes<R>(
