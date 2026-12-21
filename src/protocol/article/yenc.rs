@@ -5,15 +5,26 @@
 
 use super::ParseError;
 
-/// Decode a wire yEnc data line, removing one leading stuffed dot.
+/// Remove exactly one wire-level stuffed dot from a yEnc data line.
 #[inline]
-#[must_use]
-pub fn decode_yenc_line(input: &[u8]) -> Vec<u8> {
-    let input = if input.get(..2) == Some(b"..") {
+fn unstuff_wire_dot(input: &[u8]) -> &[u8] {
+    if input.get(..2) == Some(b"..") {
         &input[1..]
     } else {
         input
-    };
+    }
+}
+
+/// Decode a wire yEnc data line, removing one leading stuffed dot.
+///
+/// This is the lenient public decoder: a truncated escape or a raw control
+/// byte is dropped instead of reported. Structured article decoding uses the
+/// strict path so malformed payloads are rejected rather than silently
+/// shortened.
+#[inline]
+#[must_use]
+pub fn decode_yenc_line(input: &[u8]) -> Vec<u8> {
+    let input = unstuff_wire_dot(input);
     let mut bytes = input.iter().copied();
     let mut output = Vec::with_capacity(input.len());
     while let Some(byte) = bytes.next() {
@@ -30,39 +41,106 @@ pub fn decode_yenc_line(input: &[u8]) -> Vec<u8> {
     output
 }
 
+/// Decode one wire yEnc data line, handing decoded chunks to `sink`.
+///
+/// The fixed stack chunk keeps this allocation-free for both the checksumming
+/// validator and the `Vec` decoder.
+#[inline]
+fn decode_wire_line(line: &[u8], mut sink: impl FnMut(&[u8])) -> Result<usize, ParseError> {
+    let input = unstuff_wire_dot(line);
+    let mut bytes = input.iter().copied();
+    let mut chunk = [0u8; 512];
+    let mut chunk_len = 0usize;
+    let mut total = 0usize;
+    while let Some(byte) = bytes.next() {
+        let encoded = match byte {
+            b'\r' | b'\n' | 0 => {
+                return Err(ParseError::InvalidYenc(
+                    "Invalid raw byte in yEnc data line".to_string(),
+                ));
+            }
+            b'=' => bytes
+                .next()
+                .filter(|escaped| !matches!(escaped, 0 | b'\r' | b'\n'))
+                .ok_or_else(|| {
+                    ParseError::InvalidYenc("Invalid or incomplete yEnc escape".to_string())
+                })?
+                .wrapping_sub(64),
+            byte => byte,
+        };
+        chunk[chunk_len] = encoded.wrapping_sub(42);
+        chunk_len += 1;
+        if chunk_len == chunk.len() {
+            sink(&chunk);
+            total += chunk_len;
+            chunk_len = 0;
+        }
+    }
+    if chunk_len > 0 {
+        sink(&chunk[..chunk_len]);
+        total += chunk_len;
+    }
+    Ok(total)
+}
+
 /// yEnc header metadata extracted from =ybegin line
 #[derive(Debug, Clone)]
 struct YencHeader {
-    expected_size: usize,
-    is_multipart: bool,
+    /// Size of the complete file, not just this part.
+    file_size: usize,
+    /// One-based part number, present only for multipart bodies.
+    part: Option<usize>,
 }
 
 impl YencHeader {
-    /// Parse from line bytes
+    /// Parse and validate the required `=ybegin` parameters.
     #[inline]
     fn parse(line: &[u8]) -> Result<Self, ParseError> {
-        let line_str = String::from_utf8_lossy(line);
-
-        let expected_size = extract_param(&line_str, "size")
-            .and_then(|s| s.parse().ok())
+        let file_size = find_param(line, "size")
+            .and_then(parse_usize)
             .ok_or_else(|| {
-                ParseError::InvalidYenc("Missing 'size' parameter in =ybegin".to_string())
+                ParseError::InvalidYenc(
+                    "Missing or invalid 'size' parameter in =ybegin".to_string(),
+                )
             })?;
 
-        let is_multipart = extract_param(&line_str, "part").is_some();
+        if !matches!(find_param(line, "line").and_then(parse_usize), Some(width) if width > 0) {
+            return Err(ParseError::InvalidYenc(
+                "Missing or invalid 'line' parameter in =ybegin".to_string(),
+            ));
+        }
 
-        Ok(Self {
-            expected_size,
-            is_multipart,
-        })
+        match find_param(line, "name") {
+            None => {
+                return Err(ParseError::InvalidYenc(
+                    "Missing 'name' parameter in =ybegin".to_string(),
+                ));
+            }
+            Some([]) => {
+                return Err(ParseError::InvalidYenc(
+                    "Empty 'name' parameter in =ybegin".to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+
+        let part = parse_optional_usize(line, "part")?;
+        let total = parse_optional_usize(line, "total")?;
+        // Older multipart encoders omit the recommended total count.
+        if part == Some(0) || total.is_some_and(|count| part.is_none_or(|num| num > count)) {
+            return Err(ParseError::InvalidYenc(
+                "Invalid 'part'/'total' range in =ybegin".to_string(),
+            ));
+        }
+
+        Ok(Self { file_size, part })
     }
 }
 
 /// Inclusive, one-based byte range within the complete file.
 fn parse_part_size(line: &[u8], file_size: usize) -> Result<usize, ParseError> {
-    let line = String::from_utf8_lossy(line);
-    let begin = extract_param(&line, "begin").and_then(|v| v.parse::<usize>().ok());
-    let end = extract_param(&line, "end").and_then(|v| v.parse::<usize>().ok());
+    let begin = find_param(line, "begin").and_then(parse_usize);
+    let end = find_param(line, "end").and_then(parse_usize);
     match (begin, end) {
         (Some(begin), Some(end)) if begin > 0 && end >= begin && end <= file_size => {
             Ok(end - begin + 1)
@@ -76,23 +154,39 @@ fn parse_part_size(line: &[u8], file_size: usize) -> Result<usize, ParseError> {
 /// yEnc footer metadata extracted from =yend line
 #[derive(Debug, Clone)]
 struct YencFooter {
-    size: Option<usize>,
+    size: usize,
     crc32: Option<u32>,
 }
 
 impl YencFooter {
-    /// Parse from line bytes
+    /// Parse and validate the `=yend` parameters against the header.
     #[inline]
-    fn parse(line: &[u8], is_multipart: bool) -> Result<Self, ParseError> {
-        let line_str = String::from_utf8_lossy(line);
+    fn parse(line: &[u8], header: &YencHeader) -> Result<Self, ParseError> {
+        let size = find_param(line, "size")
+            .and_then(parse_usize)
+            .ok_or_else(|| {
+                ParseError::InvalidYenc("Missing or invalid 'size' parameter in =yend".to_string())
+            })?;
 
-        let size = extract_param(&line_str, "size").and_then(|s| s.parse().ok());
+        if parse_optional_usize(line, "part")? != header.part {
+            return Err(ParseError::InvalidYenc(
+                "Mismatched =ybegin and =yend part numbers".to_string(),
+            ));
+        }
 
-        let crc_param = if is_multipart { "pcrc32" } else { "crc32" };
-        let crc32 = extract_param(&line_str, crc_param)
-            .map(|s| {
-                u32::from_str_radix(s, 16)
-                    .map_err(|_| ParseError::InvalidYenc(format!("Invalid {crc_param} value: {s}")))
+        let crc_param = if header.part.is_some() {
+            "pcrc32"
+        } else {
+            "crc32"
+        };
+        let crc32 = find_param(line, crc_param)
+            .map(|value| {
+                parse_crc(value).ok_or_else(|| {
+                    ParseError::InvalidYenc(format!(
+                        "Invalid {crc_param} value: {}",
+                        String::from_utf8_lossy(value)
+                    ))
+                })
             })
             .transpose()?;
 
@@ -114,29 +208,43 @@ impl YencFooter {
     }
 }
 
-/// yEnc line classification
+/// yEnc line classification, shared by validation and decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum YencLine {
-    Part,
-    End,
-    Data,
+enum YencLine<'a> {
+    Begin(&'a [u8]),
+    Part(&'a [u8]),
+    End(&'a [u8]),
+    Data(&'a [u8]),
 }
 
-impl YencLine {
-    /// Classify a yenc line by its prefix
+impl<'a> YencLine<'a> {
+    /// Classify a yenc line by its metadata keyword.
+    ///
+    /// A keyword must be the whole token or be followed by a separator, so a
+    /// payload line such as `=ypartial` stays data.
     #[inline]
-    fn classify(line: &[u8]) -> Self {
-        if line.starts_with(b"=ypart ") {
-            Self::Part
-        } else if line.starts_with(b"=yend ") {
-            Self::End
+    fn classify(line: &'a [u8]) -> Self {
+        if is_metadata_token(line, b"=ybegin") {
+            Self::Begin(line)
+        } else if is_metadata_token(line, b"=ypart") {
+            Self::Part(line)
+        } else if is_metadata_token(line, b"=yend") {
+            Self::End(line)
         } else {
-            Self::Data
+            Self::Data(line)
         }
     }
 }
 
+#[inline]
+fn is_metadata_token(line: &[u8], token: &[u8]) -> bool {
+    matches!(line.strip_prefix(token), Some([] | [b' ' | b'\t', ..]))
+}
+
 /// Zero-allocation line iterator over an in-memory yEnc body slice.
+///
+/// Yields each CRLF-terminated line without its terminator. Every line,
+/// including the final one, must be CRLF-terminated.
 struct YencLines<'a> {
     rest: &'a [u8],
 }
@@ -149,21 +257,25 @@ impl<'a> YencLines<'a> {
 }
 
 impl<'a> Iterator for YencLines<'a> {
-    type Item = Result<&'a [u8], ParseError>;
+    type Item = Result<YencLine<'a>, ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.rest.is_empty() {
             return None;
         }
-        let end = memchr::memchr(b'\n', self.rest).map_or(self.rest.len(), |pos| pos + 1);
-        let (line, rest) = self.rest.split_at(end);
-        self.rest = rest;
-        if !matches!(line, [.., b'\r', b'\n']) {
-            return Some(Err(ParseError::InvalidYenc(
-                "yEnc line must end with CRLF".to_string(),
-            )));
-        }
-        Some(Ok(line))
+        let rest = self.rest;
+        let end = memchr::memchr(b'\n', rest).map_or(rest.len(), |pos| pos + 1);
+        let (line, remainder) = rest.split_at(end);
+        self.rest = remainder;
+        let content = match line {
+            [.., b'\r', b'\n'] => &line[..line.len() - 2],
+            _ => {
+                return Some(Err(ParseError::InvalidYenc(
+                    "yEnc line must end with CRLF".to_string(),
+                )));
+            }
+        };
+        Some(Ok(YencLine::classify(content)))
     }
 }
 
@@ -182,50 +294,64 @@ impl<'a> Iterator for YencLines<'a> {
 /// Returns `ParseError` when the body is missing required yEnc structure, has
 /// invalid footer/header metadata, or fails checksum/size validation.
 pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
+    decode_body(body, |_| {})
+}
+
+/// Keep the validator and decoder on the same metadata and escape rules.
+pub(super) fn decode_body(body: &[u8], mut emit: impl FnMut(&[u8])) -> Result<(), ParseError> {
     let mut lines = YencLines::new(body);
 
-    let mut header = None;
-    for line in lines.by_ref() {
-        let line = line?;
-        if matches!(line, [b'=', b'y', b'b', b'e', b'g', b'i', b'n', b' ', ..]) {
-            header = YencHeader::parse(line).ok();
-            if header.is_some() {
-                break;
+    // The body must open with `=ybegin`: scanning past leading lines would
+    // accept a body that decoding (which treats line one as the header) does
+    // not interpret the same way.
+    let header = match lines.next() {
+        Some(line) => match line? {
+            YencLine::Begin(header) => YencHeader::parse(header)?,
+            _ => {
+                return Err(ParseError::InvalidYenc(
+                    "yEnc body must start with =ybegin".to_string(),
+                ));
             }
+        },
+        None => {
+            return Err(ParseError::InvalidYenc(
+                "Missing =ybegin header".to_string(),
+            ));
         }
-    }
-    let header =
-        header.ok_or_else(|| ParseError::InvalidYenc("Missing =ybegin header".to_string()))?;
-
-    let mut expected_size = if header.is_multipart {
-        None
-    } else {
-        Some(header.expected_size)
     };
+
+    let mut expected_size = header.part.is_none().then_some(header.file_size);
     let mut checksum = crc32fast::Hasher::new();
     let mut decoded_size = 0usize;
     let mut footer = None;
     for line in lines {
-        let line = line?;
-        match YencLine::classify(line) {
-            YencLine::Part if header.is_multipart && expected_size.is_none() => {
-                expected_size = Some(parse_part_size(line, header.expected_size)?);
+        match line? {
+            YencLine::Begin(_) => {
+                return Err(ParseError::InvalidYenc(
+                    "Unexpected =ybegin header".to_string(),
+                ));
             }
-            YencLine::Part => {
+            YencLine::Part(line) if header.part.is_some() && expected_size.is_none() => {
+                expected_size = Some(parse_part_size(line, header.file_size)?);
+            }
+            YencLine::Part(_) => {
                 return Err(ParseError::InvalidYenc(
                     "Unexpected =ypart header".to_string(),
                 ));
             }
-            YencLine::End => {
-                footer = Some(YencFooter::parse(line, header.is_multipart)?);
+            YencLine::End(line) => {
+                footer = Some(YencFooter::parse(line, &header)?);
                 break;
             }
-            YencLine::Data => {
+            YencLine::Data(line) => {
                 if expected_size.is_none() {
                     return Err(ParseError::InvalidYenc("Missing =ypart header".to_string()));
                 }
                 decoded_size = decoded_size
-                    .checked_add(decode_and_checksum(line, &mut checksum))
+                    .checked_add(decode_wire_line(line, |chunk| {
+                        checksum.update(chunk);
+                        emit(chunk);
+                    })?)
                     .ok_or_else(|| ParseError::InvalidYenc("Decoded size overflow".to_string()))?;
             }
         }
@@ -234,9 +360,9 @@ pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
         footer.ok_or_else(|| ParseError::InvalidYenc("Missing =yend footer".to_string()))?;
     let expected_size = expected_size
         .ok_or_else(|| ParseError::InvalidYenc("Missing =ypart header".to_string()))?;
-    if footer.size != Some(expected_size) || decoded_size != expected_size {
+    if footer.size != expected_size || decoded_size != expected_size {
         return Err(ParseError::InvalidYenc(format!(
-            "Size mismatch: expected={expected_size}, footer={:?}, decoded={decoded_size}",
+            "Size mismatch: expected={expected_size}, footer={}, decoded={decoded_size}",
             footer.size
         )));
     }
@@ -245,51 +371,53 @@ pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Decode a yenc data line directly into a stack buffer and update checksum without heap allocations.
+/// Find a parameter value in a yEnc metadata line.
+///
+/// Parameters are read left to right. `name` consumes the remainder of the
+/// line, so words inside a file name such as `size=` or `part=` are never
+/// mistaken for metadata.
 #[inline]
-fn decode_and_checksum(line: &[u8], checksum: &mut crc32fast::Hasher) -> usize {
-    let input = line
-        .strip_suffix(b"\r\n")
-        .or_else(|| line.strip_suffix(b"\n"))
-        .unwrap_or(line);
-    let input = if input.get(..2) == Some(b"..") {
-        &input[1..]
-    } else {
-        input
-    };
-    let mut bytes = input.iter().copied();
-    let mut chunk = [0u8; 512];
-    let mut chunk_len = 0usize;
-    let mut total = 0usize;
-    while let Some(byte) = bytes.next() {
-        let encoded = match byte {
-            b'\r' | b'\n' | 0 => continue,
-            b'=' => match bytes.next() {
-                Some(escaped) => escaped.wrapping_sub(64),
-                None => break,
-            },
-            byte => byte,
+fn find_param<'a>(line: &'a [u8], param: &str) -> Option<&'a [u8]> {
+    for word in line.split(|&byte| byte == b' ' || byte == b'\t') {
+        let Some(eq) = memchr::memchr(b'=', word) else {
+            continue;
         };
-        chunk[chunk_len] = encoded.wrapping_sub(42);
-        chunk_len += 1;
-        if chunk_len == chunk.len() {
-            checksum.update(&chunk);
-            total += chunk_len;
-            chunk_len = 0;
+        let key = &word[..eq];
+        if key == param.as_bytes() {
+            return Some(&word[eq + 1..]);
+        }
+        if key == b"name" {
+            return None;
         }
     }
-    if chunk_len > 0 {
-        checksum.update(&chunk[..chunk_len]);
-        total += chunk_len;
-    }
-    total
+    None
 }
 
-/// Extract a parameter value from a yenc metadata line
+/// Parse an unsigned decimal parameter without allocating.
 #[inline]
-fn extract_param<'a>(line: &'a str, param: &str) -> Option<&'a str> {
-    line.split_whitespace()
-        .find_map(|word| word.strip_prefix(param)?.strip_prefix('='))
+fn parse_usize(value: &[u8]) -> Option<usize> {
+    if value.is_empty() || !value.iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+/// Parse a hexadecimal CRC32 parameter.
+#[inline]
+fn parse_crc(value: &[u8]) -> Option<u32> {
+    u32::from_str_radix(std::str::from_utf8(value).ok()?, 16).ok()
+}
+
+/// Parse an optional numeric metadata parameter, rejecting non-numeric text.
+#[inline]
+fn parse_optional_usize(line: &[u8], param: &str) -> Result<Option<usize>, ParseError> {
+    find_param(line, param)
+        .map(|value| {
+            parse_usize(value).ok_or_else(|| {
+                ParseError::InvalidYenc(format!("Invalid '{param}' parameter in yEnc metadata"))
+            })
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -528,14 +656,14 @@ mod tests {
     #[test]
     fn stuffed_leading_dots_contribute_to_the_yenc_checksum_once() {
         let mut actual = crc32fast::Hasher::new();
-        decode_and_checksum(b"..\r\n", &mut actual);
+        decode_wire_line(b"..", |chunk| actual.update(chunk)).unwrap();
 
         let mut expected = crc32fast::Hasher::new();
         expected.update(&[4]);
         assert_eq!(actual.finalize(), expected.finalize());
 
         let mut two_bytes = crc32fast::Hasher::new();
-        decode_and_checksum(b"...\r\n", &mut two_bytes);
+        decode_wire_line(b"...", |chunk| two_bytes.update(chunk)).unwrap();
         let mut expected_two_bytes = crc32fast::Hasher::new();
         expected_two_bytes.update(&[4, 4]);
         assert_eq!(two_bytes.finalize(), expected_two_bytes.finalize());
@@ -626,6 +754,105 @@ mod tests {
                 validate_yenc_structure(data),
                 Err(ParseError::InvalidYenc(_))
             ));
+        }
+    }
+
+    #[test]
+    fn yenc_name_contents_are_not_parameters() {
+        // `size=` and `part=` inside the file name must not change the header
+        // metadata; the real `size` before the name still applies.
+        let body = b"=ybegin line=128 size=6 name=archive size=999 part=2 of 3.zip\r\nklmnop\r\n=yend size=6\r\n";
+        validate_yenc_structure(body).expect("name contents are not parameters");
+    }
+
+    #[test]
+    fn yenc_rejects_missing_or_invalid_header_parameters() {
+        for header in [
+            "=ybegin size=6 name=file.bin\r\n",
+            "=ybegin line=128 name=file.bin\r\n",
+            "=ybegin line=128 size=6\r\n",
+            "=ybegin line=0 size=6 name=file.bin\r\n",
+            "=ybegin line=abc size=6 name=file.bin\r\n",
+            "=ybegin line=128 size=6 name=\r\n",
+            "=ybegin total=2 line=128 size=6 name=file.bin\r\n",
+            "=ybegin part=0 total=2 line=128 size=6 name=file.bin\r\n",
+            "=ybegin part=3 total=2 line=128 size=6 name=file.bin\r\n",
+            "=ybegin part=x total=2 line=128 size=6 name=file.bin\r\n",
+        ] {
+            let body = format!("{header}=ypart begin=1 end=6\r\nklmnop\r\n=yend size=6 part=1\r\n");
+            assert!(
+                validate_yenc_structure(body.as_bytes()).is_err(),
+                "accepted {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn yenc_multipart_part_numbers_must_match() {
+        let prefix = "=ybegin part=2 total=3 line=128 size=18 name=sample.bin\r\n=ypart begin=7 end=12\r\nklmnop\r\n";
+        let valid = format!("{prefix}=yend size=6 part=2\r\n");
+        assert!(validate_yenc_structure(valid.as_bytes()).is_ok());
+        assert!(validate_yenc_structure(valid.replace(" total=3", "").as_bytes()).is_ok());
+
+        for footer in [
+            "=yend size=6 part=1\r\n",
+            "=yend size=6\r\n",
+            "=yend size=6 part=x\r\n",
+            "=yend size=6 part=0\r\n",
+        ] {
+            let body = format!("{prefix}{footer}");
+            assert!(
+                validate_yenc_structure(body.as_bytes()).is_err(),
+                "accepted {footer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn yenc_rejects_dangling_escapes_and_invalid_raw_bytes() {
+        for data in [
+            "klmnop=\r\n",
+            "klmno=\0\r\n",
+            "klmno=\r\r\n",
+            "klm\0nop\r\n",
+            "klm\rnop\r\n",
+            "klm\nnop\r\n",
+        ] {
+            let body = format!("=ybegin line=128 size=6 name=file.bin\r\n{data}=yend size=6\r\n");
+            assert!(
+                matches!(
+                    validate_yenc_structure(body.as_bytes()),
+                    Err(ParseError::InvalidYenc(_))
+                ),
+                "accepted {data:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn yenc_validation_and_decoding_agree_on_leading_and_extra_lines() {
+        for body in [
+            b"garbage\r\n=ybegin line=128 size=6 name=file.bin\r\nklmnop\r\n=yend size=6\r\n"
+                .as_slice(),
+            b"=ybegin size=6 name=file.bin\r\n=ybegin line=128 size=6 name=file.bin\r\nklmnop\r\n=yend size=6\r\n"
+                .as_slice(),
+            b"=ybegin line=128 size=6 name=file.bin\r\n=ypart begin=1 end=6\r\n=ypart begin=1 end=6\r\nklmnop\r\n=yend size=6\r\n"
+                .as_slice(),
+            b"=ybegin part=1 total=2 line=128 size=6 name=file.bin\r\nklmnop\r\n=yend size=6 part=1\r\n"
+                .as_slice(),
+            b"=ybegin line=128 size=6 name=file.bin\r\nklmnop\r\n".as_slice(),
+        ] {
+            assert!(
+                validate_yenc_structure(body).is_err(),
+                "validated {body:?}"
+            );
+
+            let mut response = b"222 0 <agree@example.com> body\r\n".to_vec();
+            response.extend_from_slice(body);
+            let article = super::super::Article::parse(&response, false).unwrap();
+            let mut decoded = Vec::new();
+            assert!(!article.decode_into(&mut decoded), "decoded {body:?}");
+            assert!(decoded.is_empty(), "left partial output for {body:?}");
         }
     }
 }

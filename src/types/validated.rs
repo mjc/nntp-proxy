@@ -68,12 +68,15 @@ pub struct HostName(String);
 )]
 pub struct ServerName(String);
 
-/// Validated username (non-empty, non-whitespace).
+/// Validated username (non-empty).
+///
+/// The value is preserved byte-for-byte as UTF-8: leading, trailing, and
+/// Unicode spaces are significant credential characters and are never
+/// trimmed or treated as aliases.
 ///
 /// Debug output is redacted; callers must use `as_str()` when the cleartext
 /// value is intentionally required.
 #[nutype(
-    sanitize(trim),
     validate(not_empty),
     derive(
         Clone,
@@ -96,13 +99,15 @@ impl fmt::Debug for Username {
     }
 }
 
-/// Validated password (non-empty, non-whitespace).
+/// Validated password (non-empty).
 ///
-/// Leading and trailing whitespace is trimmed to preserve the existing config
-/// and authentication behavior. Debug output is redacted; callers must use
-/// `as_str()` when the cleartext value is intentionally required.
+/// The value is preserved byte-for-byte as UTF-8: leading, trailing, and
+/// Unicode spaces are significant credential characters and are never
+/// trimmed or treated as aliases.
+///
+/// Debug output is redacted; callers must use `as_str()` when the cleartext
+/// value is intentionally required.
 #[nutype(
-    sanitize(trim),
     validate(not_empty),
     derive(Clone, PartialEq, Eq, Hash, AsRef, TryFrom, Serialize, Deserialize)
 )]
@@ -306,12 +311,27 @@ mod tests {
         }
     }
 
-    // Edge case tests - verify sanitization behavior
+    // Edge case tests - verify exact credential preservation
     #[test]
     fn username_with_spaces_accepted() {
-        // Username with spaces in content is valid (trim only removes leading/trailing)
-        assert!(Username::try_new("  user  ".to_string()).is_ok());
-        assert!(Username::try_new("user name".to_string()).is_ok());
+        // Spaces are part of the credential; they are preserved exactly.
+        let username = Username::try_new("  user  ".to_string()).unwrap();
+        assert_eq!(username.as_str(), "  user  ");
+        let username = Username::try_new("user name".to_string()).unwrap();
+        assert_eq!(username.as_str(), "user name");
+    }
+
+    #[test]
+    fn credentials_preserve_trailing_and_unicode_spaces() {
+        let username = Username::try_new("alice  ".to_string()).unwrap();
+        assert_eq!(username.as_str(), "alice  ");
+        let username = Username::try_new("ali\u{00A0}ce".to_string()).unwrap();
+        assert_eq!(username.as_str(), "ali\u{00A0}ce");
+
+        let password = Password::try_new(" secret ".to_string()).unwrap();
+        assert_eq!(password.as_ref(), " secret ");
+        let password = Password::try_new("secret\u{00A0}".to_string()).unwrap();
+        assert_eq!(password.as_ref(), "secret\u{00A0}");
     }
 
     #[test]

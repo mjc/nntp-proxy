@@ -909,7 +909,9 @@ impl ClientSession {
 
         let status_code = attempt.status_code();
 
-        if let Ok(missing) = AuthoritativeArticleMissing::from_status_code(backend, status_code) {
+        if crate::command::CommandHandler::article_lookup_request(request).is_some()
+            && let Ok(missing) = AuthoritativeArticleMissing::from_status_code(backend, status_code)
+        {
             trace!(
                 client = %self.client_addr,
                 backend = backend_id.as_index(),

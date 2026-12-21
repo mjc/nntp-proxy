@@ -29,8 +29,9 @@ proptest! {
         cmd in r"(ARTICLE|BODY|HEAD|STAT|GROUP|QUIT|LIST|DATE|HELP|NEXT|LAST)",
         arg in r"[a-z0-9@.<>-]*"
     ) {
-        let upper = format!("{cmd} {arg}");
-        let lower = format!("{} {}", cmd.to_lowercase(), arg);
+        let separator = if arg.is_empty() { "" } else { " " };
+        let upper = format!("{cmd}{separator}{arg}");
+        let lower = format!("{}{separator}{arg}", cmd.to_lowercase());
 
         let upper_result = RequestContext::parse(upper.as_bytes());
         let lower_result = RequestContext::parse(lower.as_bytes());
@@ -793,7 +794,10 @@ proptest! {
             xfeature_line.push_str(&sep3);
             xfeature_line.push_str(&mix_case("TERMINATOR", case_mask.rotate_left(11)));
         }
-        xfeature_line.push_str(&trail);
+        if !trail.is_empty() {
+            let invalid = format!("{xfeature_line}{trail}{line_end}");
+            prop_assert!(RequestContext::parse(invalid.as_bytes()).is_none());
+        }
         xfeature_line.push_str(line_end);
 
         let xfeature_req = RequestContext::parse(xfeature_line.as_bytes())
@@ -817,7 +821,7 @@ proptest! {
 
         // Unrelated XFEATURE commands remain unknown stateful extensions.
         let xfeature_other = format!(
-            "{}{sep1}{}{trail}{line_end}",
+            "{}{sep1}{}{line_end}",
             mix_case("XFEATURE", case_mask),
             mix_case("TEST", case_mask.rotate_left(5)),
         );
@@ -831,10 +835,15 @@ proptest! {
             ("HDR", hdr_arg, RequestKind::Hdr),
         ] {
             let line = if arg.is_empty() {
-                format!("{}{trail}{line_end}", mix_case(verb, case_mask))
+                mix_case(verb, case_mask)
             } else {
-                format!("{}{sep1}{arg}{trail}{line_end}", mix_case(verb, case_mask))
+                format!("{}{sep1}{arg}", mix_case(verb, case_mask))
             };
+            if !trail.is_empty() {
+                let invalid = format!("{line}{trail}{line_end}");
+                prop_assert!(RequestContext::parse(invalid.as_bytes()).is_none());
+            }
+            let line = format!("{line}{line_end}");
             let req = RequestContext::parse(line.as_bytes()).unwrap();
             prop_assert_eq!(req.kind(), expected_kind);
             prop_assert_eq!(req.route_class(), RequestRouteClass::Stateful);

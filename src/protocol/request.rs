@@ -13,6 +13,9 @@ use crate::types::{BackendId, MessageId};
 pub const MAX_COMMAND_LINE_OCTETS: usize = 512;
 
 /// Maximum accepted length of command arguments per RFC 3977 §3.1.
+///
+/// Separator whitespace between the keyword and the first argument is not
+/// part of an argument.
 pub const MAX_COMMAND_ARG_OCTETS: usize = 497;
 
 /// Inline byte capacity for parsed command arguments.
@@ -369,28 +372,49 @@ impl<'a> RequestLine<'a> {
         } else {
             &[]
         };
-        if args.len() > MAX_COMMAND_ARG_OCTETS {
+        let kind = classify_request_kind(verb, args);
+        // A known keyword and a validated message-ID already exclude control
+        // bytes. Only scan fields whose grammar has not established this yet.
+        if kind == RequestKind::Unknown && verb.iter().copied().any(is_forbidden_argument_octet) {
             return Self::empty();
         }
-
+        let start = argument_start(args);
+        let arguments = &args[start..];
+        if arguments.len() > MAX_COMMAND_ARG_OCTETS {
+            return Self::empty();
+        }
+        let message_id = find_message_id(kind, args, start);
+        if message_id.is_none_or(|(id_start, _)| id_start != start) {
+            let credentials = kind == RequestKind::AuthInfo
+                && (first_token_eq_ignore_ascii_case_const(arguments, b"USER")
+                    || first_token_eq_ignore_ascii_case_const(arguments, b"PASS"));
+            if credentials {
+                // RFC 4643 B-CHAR allows trailing spaces and arbitrary octets
+                // except NUL, CR, and LF.
+                if memchr::memchr3(b'\r', b'\n', 0, arguments).is_some() {
+                    return Self::empty();
+                }
+            } else if bytes.last().is_some_and(|&byte| is_nntp_ws(byte))
+                || arguments.iter().copied().any(is_forbidden_argument_octet)
+            {
+                return Self::empty();
+            }
+        }
         Self {
-            kind: classify_request_kind(verb, args),
+            kind,
             verb,
             args,
-            message_id: find_message_id(args),
+            message_id,
         }
     }
 
-    /// Parse a single wire line already split at its first `\n`.
-    ///
-    /// Because the line reader guarantees no earlier `\n` exists, this validates
-    /// the trailing `\r\n` and scans only for embedded `\r` and `\0` once.
+    /// Parse a line from the command reader, requiring its final CRLF.
     #[must_use]
     pub(crate) fn parse_wire(line: &'a [u8]) -> Self {
         let [bytes @ .., b'\r', b'\n'] = line else {
             return Self::empty();
         };
-        if line.len() > MAX_COMMAND_LINE_OCTETS || memchr::memchr2(b'\r', b'\0', bytes).is_some() {
+        if line.len() > MAX_COMMAND_LINE_OCTETS {
             return Self::empty();
         }
         Self::parse_body(bytes)
@@ -399,14 +423,7 @@ impl<'a> RequestLine<'a> {
     #[must_use]
     pub(crate) fn parse(line: &'a [u8]) -> Self {
         let bytes = trim_line_end(line);
-        let wire_len = if bytes.len() + 2 == line.len() {
-            line.len()
-        } else {
-            line.len().saturating_add(2)
-        };
-        if wire_len > MAX_COMMAND_LINE_OCTETS
-            || memchr::memchr3(b'\r', b'\n', b'\0', bytes).is_some()
-        {
+        if bytes.len() > MAX_COMMAND_LINE_OCTETS - 2 {
             return Self::empty();
         }
         Self::parse_body(bytes)
@@ -544,7 +561,10 @@ impl RequestContext {
     /// Parse one complete client command line.
     ///
     /// Returns `None` for an empty line, one with embedded CR/LF/NUL or invalid
-    /// trailing line endings, arguments exceeding `MAX_COMMAND_ARG_OCTETS`, or
+    /// trailing line endings, arguments exceeding `MAX_COMMAND_ARG_OCTETS`
+    /// (separator whitespace after the keyword excluded), arguments that
+    /// violate the command grammar (trailing whitespace, C0 controls other than
+    /// TAB, or DEL, except for free-form `AUTHINFO USER`/`PASS` credentials), or
     /// a wire line exceeding `MAX_COMMAND_LINE_OCTETS` including CRLF. Command
     /// verbs are classified case-insensitively; unrecognized verbs become
     /// [`RequestKind::Unknown`].
@@ -605,7 +625,7 @@ impl RequestContext {
         let verb = SmallVec::from_slice(verb);
         let args = SmallVec::from_slice(args);
         let kind = classify_request_kind(&verb, &args);
-        let message_id = find_message_id(&args);
+        let message_id = find_message_id(kind, &args, argument_start(&args));
 
         Self::from_parts(kind, verb, args, message_id)
     }
@@ -620,7 +640,7 @@ impl RequestContext {
             joined_args.extend_from_slice(part);
         }
         let kind = classify_request_kind(&verb, &joined_args);
-        let message_id = find_message_id(&joined_args);
+        let message_id = find_message_id(kind, &joined_args, argument_start(&joined_args));
 
         Self::from_parts(kind, verb, joined_args, message_id)
     }
@@ -1239,13 +1259,35 @@ const fn ascii_upper(byte: u8) -> u8 {
     }
 }
 
-fn find_message_id(args: &[u8]) -> Option<(usize, usize)> {
-    let start = args.iter().position(|byte| !is_nntp_ws(*byte))?;
-    let mut end = args.len();
-    while end > start && is_nntp_ws(args[end - 1]) {
-        end -= 1;
-    }
-    MessageId::is_valid_bytes(&args[start..end]).then_some((start, end))
+const fn is_forbidden_argument_octet(byte: u8) -> bool {
+    matches!(byte, 0x00..=0x08 | 0x0a..=0x1f | 0x7f)
+}
+
+fn argument_start(args: &[u8]) -> usize {
+    args.iter()
+        .position(|&byte| !is_nntp_ws(byte))
+        .unwrap_or(args.len())
+}
+
+/// Only expose a message-ID in a position defined by the command grammar.
+fn find_message_id(kind: RequestKind, args: &[u8], start: usize) -> Option<(usize, usize)> {
+    let start = match kind {
+        RequestKind::Article
+        | RequestKind::Body
+        | RequestKind::Head
+        | RequestKind::Stat
+        | RequestKind::Over
+        | RequestKind::Xover
+        | RequestKind::Ihave
+        | RequestKind::Check
+        | RequestKind::TakeThis => start,
+        RequestKind::Hdr | RequestKind::Xhdr => {
+            let sep = start + memchr::memchr2(b' ', b'\t', &args[start..])?;
+            sep + args[sep..].iter().position(|&byte| !is_nntp_ws(byte))?
+        }
+        _ => return None,
+    };
+    MessageId::is_valid_bytes(&args[start..]).then_some((start, args.len()))
 }
 
 const fn status_implies_response_body(code: u16) -> bool {
@@ -1597,13 +1639,199 @@ mod tests {
     #[test]
     fn borrowed_request_line_requires_exact_message_id_argument() {
         let extra_token = RequestLine::parse(b"ARTICLE 123 <a@b>\r\n");
-        let spaced = RequestLine::parse(b"ARTICLE   <a@b>  \r\n");
+        let spaced = RequestLine::parse(b"ARTICLE   <a@b>\r\n");
+        let trailing = RequestLine::parse(b"ARTICLE <a@b>  \r\n");
 
         assert_eq!(extra_token.message_id(), None);
         assert_eq!(extra_token.route_class(), RequestRouteClass::Stateful);
 
+        assert_eq!(spaced.args(), b"  <a@b>");
         assert_eq!(spaced.message_id(), Some("<a@b>"));
         assert_eq!(spaced.route_class(), RequestRouteClass::ArticleByMessageId);
+
+        assert_eq!(trailing.verb(), b"");
+        assert_eq!(trailing.message_id(), None);
+    }
+
+    #[test]
+    fn message_id_is_extracted_only_for_commands_that_define_one() {
+        for line in [
+            b"DATE <a@b>\r\n".as_slice(),
+            b"LIST <a@b>\r\n".as_slice(),
+            b"HELP <a@b>\r\n".as_slice(),
+            b"GROUP <a@b>\r\n".as_slice(),
+            b"LISTGROUP <a@b>\r\n".as_slice(),
+            b"MODE <a@b>\r\n".as_slice(),
+            b"NEWGROUPS <a@b>\r\n".as_slice(),
+            b"NEWNEWS <a@b>\r\n".as_slice(),
+            b"CAPABILITIES <a@b>\r\n".as_slice(),
+            b"AUTHINFO USER <a@b>\r\n".as_slice(),
+            b"POST <a@b>\r\n".as_slice(),
+            b"XFOO <a@b>\r\n".as_slice(),
+        ] {
+            let parsed = RequestLine::parse(line);
+            assert_eq!(
+                parsed.message_id(),
+                None,
+                "unrelated command must not expose a message id: {line:?}"
+            );
+            assert!(!parsed.is_pipelineable(), "{line:?}");
+        }
+
+        for line in [
+            b"ARTICLE <a@b>\r\n".as_slice(),
+            b"BODY <a@b>\r\n".as_slice(),
+            b"HEAD <a@b>\r\n".as_slice(),
+            b"STAT <a@b>\r\n".as_slice(),
+            b"OVER <a@b>\r\n".as_slice(),
+            b"XOVER <a@b>\r\n".as_slice(),
+            b"HDR Subject <a@b>\r\n".as_slice(),
+            b"XHDR Subject <a@b>\r\n".as_slice(),
+            b"IHAVE <a@b>\r\n".as_slice(),
+            b"CHECK <a@b>\r\n".as_slice(),
+            b"TAKETHIS <a@b>\r\n".as_slice(),
+        ] {
+            let parsed = RequestLine::parse(line);
+            assert_eq!(
+                parsed.message_id(),
+                Some("<a@b>"),
+                "command defining a message id must expose it: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_id_extraction_rejects_ranges_and_extra_tokens() {
+        for line in [
+            b"ARTICLE 123\r\n".as_slice(),
+            b"ARTICLE 123 <a@b>\r\n".as_slice(),
+            b"OVER 1-10\r\n".as_slice(),
+            b"HDR Subject 1-10\r\n".as_slice(),
+            b"HDR <a@b> 1-10\r\n".as_slice(),
+            b"HDR Subject <a@b> extra\r\n".as_slice(),
+            b"STAT\r\n".as_slice(),
+        ] {
+            assert_eq!(RequestLine::parse(line).message_id(), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn constructed_contexts_gate_message_ids_by_command_kind() {
+        assert_eq!(
+            RequestContext::from_verb_args(b"DATE", b"<a@b>").message_id(),
+            None
+        );
+        assert_eq!(
+            RequestContext::from_verb_args(b"ARTICLE", b"<a@b>").message_id(),
+            Some("<a@b>")
+        );
+        assert_eq!(
+            RequestContext::from_verb_args(b"HDR", b"Subject <a@b>").message_id(),
+            Some("<a@b>")
+        );
+        assert_eq!(
+            RequestContext::from_verb_arg_slices(
+                b"AUTHINFO",
+                &[b"USER ".as_slice(), b"<a@b>".as_slice()],
+            )
+            .message_id(),
+            None
+        );
+
+        let date = request_context(b"DATE <a@b>\r\n");
+        assert_eq!(date.kind(), RequestKind::Date);
+        assert_eq!(date.message_id(), None);
+        assert!(!date.has_message_id());
+    }
+
+    #[test]
+    fn over_and_hdr_message_ids_stay_stateful_and_out_of_the_article_cache() {
+        for line in [
+            b"OVER <a@b>\r\n".as_slice(),
+            b"HDR Subject <a@b>\r\n".as_slice(),
+        ] {
+            let ctx = request_context(line);
+            assert_eq!(ctx.message_id(), Some("<a@b>"));
+            assert_eq!(ctx.route_class(), RequestRouteClass::Stateful);
+            assert!(!ctx.is_pipelineable());
+            assert!(
+                crate::command::CommandHandler::article_lookup_request(&ctx).is_none(),
+                "{line:?} must not enter the ARTICLE cache"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_separator_whitespace_does_not_count_toward_the_argument_limit() {
+        let mut at_limit = b"HDR   ".to_vec();
+        at_limit.extend(std::iter::repeat_n(b'x', MAX_COMMAND_ARG_OCTETS));
+        at_limit.extend_from_slice(b"\r\n");
+        let parsed = RequestLine::parse(&at_limit);
+        assert_eq!(parsed.verb(), b"HDR");
+        assert_eq!(parsed.args().len(), MAX_COMMAND_ARG_OCTETS + 2);
+
+        let mut over_limit = b"HDR   ".to_vec();
+        over_limit.extend(std::iter::repeat_n(b'x', MAX_COMMAND_ARG_OCTETS + 1));
+        over_limit.extend_from_slice(b"\r\n");
+        assert_eq!(RequestLine::parse(&over_limit).verb(), b"");
+    }
+
+    #[test]
+    fn ordinary_commands_reject_trailing_whitespace() {
+        for line in [
+            b"QUIT \r\n".as_slice(),
+            b"QUIT\t\r\n".as_slice(),
+            b"CAPABILITIES   \r\n".as_slice(),
+            b"CAPABILITIES VERSION  \r\n".as_slice(),
+            b"ARTICLE <a@b>   \r\n".as_slice(),
+            b"DATE \r\n".as_slice(),
+            b"LIST  ACTIVE \r\n".as_slice(),
+        ] {
+            assert!(
+                RequestContext::parse(line).is_none(),
+                "trailing whitespace must be rejected: {line:?}"
+            );
+        }
+
+        assert!(RequestContext::parse(b"LIST  ACTIVE\r\n").is_some());
+    }
+
+    #[test]
+    fn authinfo_user_and_pass_keep_credential_octets_and_trailing_space() {
+        for line in [
+            b"AUTHINFO USER test  \r\n".as_slice(),
+            b"AUTHINFO PASS secret\t\r\n".as_slice(),
+            b"AUTHINFO\tUSER  \r\n".as_slice(),
+            b"AUTHINFO USER \x01\x0b\x7f \r\n".as_slice(),
+            b"AUTHINFO PASS \xff\r\n".as_slice(),
+        ] {
+            let ctx = RequestContext::parse(line)
+                .unwrap_or_else(|| panic!("valid AUTHINFO credential rejected: {line:?}"));
+            assert_eq!(ctx.kind(), RequestKind::AuthInfo);
+        }
+
+        assert!(RequestContext::parse(b"AUTHINFO USER a\x00b\r\n").is_none());
+        assert!(RequestContext::parse(b"AUTHINFO SASL MECH \x01\r\n").is_none());
+    }
+
+    #[test]
+    fn ordinary_commands_reject_c0_controls_and_del_but_keep_tab_and_eight_bit() {
+        for byte in [0x01, 0x08, 0x0b, 0x0c, 0x1f, 0x7f] {
+            let mut line = b"DATE ".to_vec();
+            line.push(byte);
+            line.extend_from_slice(b"\r\n");
+            assert!(
+                RequestContext::parse(&line).is_none(),
+                "accepted forbidden octet {byte:#04x}"
+            );
+        }
+
+        let tabbed = RequestContext::parse(b"HDR\tSubject\t1-10\r\n")
+            .expect("TAB separates ordinary arguments");
+        assert_eq!(tabbed.kind(), RequestKind::Hdr);
+
+        let eight_bit = RequestContext::parse(b"XFOO \xff\r\n").expect("8-bit argument preserved");
+        assert_eq!(eight_bit.args(), b"\xff");
     }
 
     #[test]

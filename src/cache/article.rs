@@ -128,12 +128,10 @@ impl CachedResponseWire<'_> {
         self.status_line.as_slice()
     }
 
-    fn article_separator(headers: &[u8], body: &[u8]) -> &'static [u8] {
-        if headers.is_empty() && body.is_empty() {
-            &[]
-        } else {
-            crate::protocol::CRLF
-        }
+    /// RFC 3977 §6.2.1.2: an ARTICLE response is headers, an empty line, and
+    /// the body. The separator is mandatory even when both sections are empty.
+    fn article_separator() -> &'static [u8] {
+        crate::protocol::CRLF
     }
 
     #[must_use]
@@ -154,7 +152,7 @@ impl CachedResponseWire<'_> {
                 let mut slices = [
                     IoSlice::new(self.status_line()),
                     IoSlice::new(headers),
-                    IoSlice::new(Self::article_separator(headers, body)),
+                    IoSlice::new(Self::article_separator()),
                     IoSlice::new(body),
                     Self::response_completion(),
                 ];
@@ -185,7 +183,7 @@ impl CachedResponseWire<'_> {
             CachedResponseWirePayload::None => 0,
             CachedResponseWirePayload::Article { headers, body } => {
                 headers.len()
-                    + Self::article_separator(headers, body).len()
+                    + Self::article_separator().len()
                     + body.len()
                     + Self::response_completion_len()
             }
@@ -591,19 +589,15 @@ impl CachedArticle {
 
     /// Check if this entry can be served as an article.
     ///
-    /// A `220` ARTICLE with headers or a body qualifies. A `222` BODY does not:
-    /// it cannot answer ARTICLE or HEAD, and it must not suppress availability
+    /// A `220` ARTICLE qualifies even when both sections are empty: RFC 3977
+    /// §6.2.1.2 defines it as headers, an empty line, and a body, and either
+    /// part can be empty. A `221` HEAD or `222` BODY never qualifies on its
+    /// own: it cannot answer ARTICLE, and it must not suppress availability
     /// probes or block a later article.
     #[inline]
     #[must_use]
     pub fn is_complete_article(&self) -> bool {
-        if self.status_code().as_u16() != 220 {
-            return false;
-        }
-        let CachedPayload::Article { headers, body, .. } = &self.payload else {
-            return false;
-        };
-        !headers.is_empty() || !body.is_empty()
+        self.status_code().as_u16() == 220 && matches!(self.payload, CachedPayload::Article { .. })
     }
 
     /// Initialize availability tracker from this cached entry
@@ -796,20 +790,18 @@ pub(crate) fn keep_same_completeness(
 fn payload_for_status_owned(code: u16, mut payload: Vec<u8>) -> CachedPayload {
     match code {
         220 => {
-            if let Some((headers, body)) =
+            let Some((headers, body)) =
                 crate::session::multiline_framing::captured_article_payload_sections(&payload)
-            {
-                let body = payload.split_off(body.start);
-                payload.truncate(headers.end);
-                CachedPayload::Article {
-                    headers: Arc::from(payload.into_boxed_slice()),
-                    body: Arc::from(body.into_boxed_slice()),
-                }
-            } else {
-                CachedPayload::Article {
-                    headers: Arc::from([]),
-                    body: Arc::from(payload.into_boxed_slice()),
-                }
+            else {
+                // No header/body separator: this is not an article whose
+                // headers can be safely reinterpreted as a body.
+                return CachedPayload::AvailabilityOnly;
+            };
+            let body = payload.split_off(body.start);
+            payload.truncate(headers.end);
+            CachedPayload::Article {
+                headers: Arc::from(payload.into_boxed_slice()),
+                body: Arc::from(body.into_boxed_slice()),
             }
         }
         221 => CachedPayload::Head {
@@ -838,18 +830,16 @@ fn captured_payload_body_for_status(code: u16, payload: &[u8]) -> Option<&[u8]> 
 fn payload_for_status(code: u16, payload: &[u8]) -> CachedPayload {
     match code {
         220 => {
-            if let Some((headers, body)) =
+            let Some((headers, body)) =
                 crate::session::multiline_framing::captured_article_payload_sections(payload)
-            {
-                CachedPayload::Article {
-                    headers: payload[headers].into(),
-                    body: payload[body].into(),
-                }
-            } else {
-                CachedPayload::Article {
-                    headers: Arc::from([]),
-                    body: payload.into(),
-                }
+            else {
+                // No header/body separator: this is not an article whose
+                // headers can be safely reinterpreted as a body.
+                return CachedPayload::AvailabilityOnly;
+            };
+            CachedPayload::Article {
+                headers: payload[headers].into(),
+                body: payload[body].into(),
             }
         }
         221 => CachedPayload::Head {
@@ -1976,14 +1966,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_empty_multiline_payload_preserves_wire_boundary() {
-        let cases = [
-            (RequestKind::Article, 220),
-            (RequestKind::Head, 221),
-            (RequestKind::Body, 222),
-        ];
-
-        for (request_kind, status) in cases {
+    async fn cached_empty_head_and_body_payloads_preserve_wire_boundary() {
+        for (request_kind, status) in [(RequestKind::Head, 221), (RequestKind::Body, 222)] {
             let expected =
                 crate::session::multiline_framing::empty_multiline_response_fixture(status);
             let entry = cached_article_from_ingest_bytes(&expected);
@@ -1993,6 +1977,84 @@ mod tests {
                 "{request_kind:?}"
             );
         }
+    }
+
+    /// A `220` without a header/body separator must not become an article
+    /// whose headers are served as the body. Zero content and header-looking
+    /// content are both malformed.
+    #[test]
+    fn separator_less_article_ingest_is_availability_only() {
+        let responses = [
+            crate::session::multiline_framing::empty_multiline_response_fixture(220),
+            b"220 0 <test@example.com>\r\nSubject: H\r\n.\r\n".to_vec(),
+            b"220 0 <test@example.com>\r\nnot-a-header\r\n.\r\n".to_vec(),
+        ];
+
+        for response in responses {
+            let entry = cached_article_from_ingest_bytes(&response);
+
+            assert!(
+                matches!(entry.payload, CachedPayload::AvailabilityOnly),
+                "response={:?}",
+                String::from_utf8_lossy(&response)
+            );
+            assert!(!entry.is_complete_article());
+            assert_serves(
+                &entry,
+                &[
+                    (RequestKind::Article, false),
+                    (RequestKind::Head, false),
+                    (RequestKind::Body, false),
+                    (RequestKind::Stat, false),
+                ],
+            );
+        }
+    }
+
+    /// RFC 3977 §6.2.1.2: ARTICLE is headers, an empty line, and the body.
+    /// An empty body still has the separator, and a header-only article can
+    /// answer HEAD and an empty BODY.
+    #[test]
+    fn header_only_article_keeps_separator_and_serves_empty_body() {
+        let entry = cached_article_from_ingest_bytes(
+            b"220 0 <test@example.com>\r\nSubject: H\r\n\r\n.\r\n",
+        );
+
+        assert!(entry.is_complete_article());
+        assert_eq!(
+            rendered(&entry, RequestKind::Article, "<test@example.com>"),
+            b"220 0 <test@example.com>\r\nSubject: H\r\n\r\n.\r\n"
+        );
+        assert_eq!(
+            rendered(&entry, RequestKind::Head, "<test@example.com>"),
+            b"221 0 <test@example.com>\r\nSubject: H\r\n.\r\n"
+        );
+        assert_eq!(
+            rendered(&entry, RequestKind::Body, "<test@example.com>"),
+            b"222 0 <test@example.com>\r\n.\r\n"
+        );
+    }
+
+    /// Empty headers and an empty body still need the separator on the wire,
+    /// otherwise the replayed ARTICLE is not parseable.
+    #[test]
+    fn empty_article_sections_render_the_mandatory_separator() {
+        let wire = b"220 0 <test@example.com>\r\n\r\n.\r\n";
+        let entry = cached_article_from_ingest_bytes(wire);
+
+        assert!(entry.is_complete_article());
+        let rendered_article = rendered(&entry, RequestKind::Article, "<test@example.com>");
+        assert_eq!(rendered_article, wire);
+        crate::protocol::Article::parse(&rendered_article, false)
+            .expect("replayed empty article is parseable");
+        assert_eq!(
+            rendered(&entry, RequestKind::Head, "<test@example.com>"),
+            b"221 0 <test@example.com>\r\n.\r\n"
+        );
+        assert_eq!(
+            rendered(&entry, RequestKind::Body, "<test@example.com>"),
+            b"222 0 <test@example.com>\r\n.\r\n"
+        );
     }
 
     #[test]
@@ -2426,6 +2488,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn merging_head_with_repeated_blank_lines_emits_single_separator() {
+        let mut head = cached_article_from_ingest_bytes(
+            b"221 0 <hb@example.com>\r\nSubject: H\r\n\r\n\r\n.\r\n",
+        );
+        let body = cached_article_from_ingest_bytes(b"222 0 <hb@example.com>\r\nBody\r\n.\r\n");
+
+        assert!(head.merge_compatible_sections(&body));
+        assert_eq!(
+            rendered(&head, RequestKind::Article, "<hb@example.com>"),
+            b"220 0 <hb@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n"
+        );
+    }
+
+    #[test]
+    fn merging_blank_only_head_emits_single_separator() {
+        let mut head = cached_article_from_ingest_bytes(b"221 0 <hb@example.com>\r\n\r\n\r\n.\r\n");
+        let body = cached_article_from_ingest_bytes(b"222 0 <hb@example.com>\r\nBody\r\n.\r\n");
+
+        assert!(head.merge_compatible_sections(&body));
+        assert_eq!(
+            rendered(&head, RequestKind::Article, "<hb@example.com>"),
+            b"220 0 <hb@example.com>\r\n\r\nBody\r\n.\r\n"
+        );
+    }
+
+    #[test]
+    fn merging_empty_sections_keeps_the_article_separator() {
+        let empty_head = crate::session::multiline_framing::empty_multiline_response_fixture(221);
+        let empty_body = crate::session::multiline_framing::empty_multiline_response_fixture(222);
+
+        let cases: &[(&[u8], &[u8], &[u8])] = &[
+            (
+                b"221 0 <e@example.com>\r\nSubject: H\r\n.\r\n",
+                &empty_body,
+                b"220 0 <e@example.com>\r\nSubject: H\r\n\r\n.\r\n",
+            ),
+            (
+                &empty_head,
+                b"222 0 <e@example.com>\r\nBody\r\n.\r\n",
+                b"220 0 <e@example.com>\r\n\r\nBody\r\n.\r\n",
+            ),
+            (
+                &empty_head,
+                &empty_body,
+                b"220 0 <e@example.com>\r\n\r\n.\r\n",
+            ),
+        ];
+
+        for (head_bytes, body_bytes, expected_article) in cases {
+            let mut head = cached_article_from_ingest_bytes(head_bytes);
+            let body = cached_article_from_ingest_bytes(body_bytes);
+
+            assert!(
+                head.merge_compatible_sections(&body),
+                "head={:?} body={:?}",
+                String::from_utf8_lossy(head_bytes),
+                String::from_utf8_lossy(body_bytes)
+            );
+            assert!(head.is_complete_article());
+            assert_eq!(
+                rendered(&head, RequestKind::Article, "<e@example.com>"),
+                *expected_article
+            );
+        }
+    }
+
     /// The same message ID merges even when the backend article numbers differ.
     ///
     /// Neither number is served, because each number belongs to one backend.
@@ -2674,6 +2803,36 @@ mod tests {
             }
             other => panic!("expected article payload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn framed_separator_less_article_is_availability_only() {
+        let wire = b"220 7 <test@example.com>\r\nSubject: Test\r\n";
+        let pool = crate::pool::BufferPool::new(
+            crate::types::BufferSize::try_new(1024).expect("valid buffer size"),
+            1,
+        )
+        .with_capture_pool(wire.len(), 1);
+        let mut response = crate::pool::ChunkedResponse::default();
+        let mut buffer = pool.acquire_capture();
+        buffer.copy_from_slice(wire);
+        response.push_buffer_range(buffer, 0..wire.len());
+        let status_line_end =
+            crate::protocol::StatusLineEnd::new(b"220 7 <test@example.com>\r\n".len());
+        let input = crate::cache::CacheIngestResponse::from_framed_article(
+            crate::protocol::ArticleState::new(crate::protocol::FramedArticleState::new(
+                response,
+                crate::protocol::RequestKind::Article,
+                StatusCode::new(220),
+                status_line_end,
+                crate::protocol::ContentEnd::new(wire.len()),
+            )),
+        );
+
+        let entry = CachedArticle::from_unframed_ingest_for_test(input, ttl::CacheTier::new(0));
+
+        assert!(matches!(entry.payload, CachedPayload::AvailabilityOnly));
+        assert!(!entry.is_complete_article());
     }
 
     #[test]

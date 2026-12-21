@@ -303,6 +303,10 @@ async fn test_stateful_capabilities_stays_ordered_before_later_backend_reply() -
     let caps_reader = read_line_with_timeout(&mut reader).await?;
     assert_eq!(caps_reader, "READER\r\n");
 
+    assert_eq!(
+        read_line_with_timeout(&mut reader).await?,
+        "LIST ACTIVE NEWSGROUPS\r\n"
+    );
     let caps_terminator = read_line_with_timeout(&mut reader).await?;
     assert_eq!(
         caps_terminator, ".\r\n",
@@ -356,6 +360,10 @@ async fn test_stateful_capabilities_stays_ordered_between_backend_replies() -> R
     let caps_reader = read_line_with_timeout(&mut reader).await?;
     assert_eq!(caps_reader, "READER\r\n");
 
+    assert_eq!(
+        read_line_with_timeout(&mut reader).await?,
+        "LIST ACTIVE NEWSGROUPS\r\n"
+    );
     let caps_terminator = read_line_with_timeout(&mut reader).await?;
     assert_eq!(
         caps_terminator, ".\r\n",

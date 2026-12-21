@@ -1497,32 +1497,55 @@ impl TcpManager {
     /// Read one single-line setup reply using the same backend reply framing
     /// facade as normal commands.
     ///
-    /// Connection setup commands are not on the hot article path, but they must
-    /// still tolerate split TCP reads and must not open another place that
-    /// reasons about response line boundaries. Raw reply bytes are omitted from
-    /// error strings so echoed credentials cannot leak through setup errors.
+    /// The facade enforces the RFC 3977 §3.2 status-line shape: at most 512
+    /// octets including CRLF, with no NUL or bare CR/LF bytes. Connection setup
+    /// commands are not on the hot article path, but they must still tolerate
+    /// split TCP reads and must not open another place that reasons about
+    /// response line boundaries. Raw reply bytes are omitted from error strings
+    /// so echoed credentials cannot leak through setup errors.
     async fn read_backend_setup_reply(
+        &self,
         stream: &mut ConnectionStream,
         request: &RequestContext,
         buffer: &mut [u8],
     ) -> Result<String, ConnectionError> {
-        match crate::session::backend::read_single_line_reply(stream, request, buffer).await {
-            Ok(reply) => Ok(reply),
-            Err(
-                crate::session::backend::SingleLineReplyReadError::Full { .. }
-                | crate::session::backend::SingleLineReplyReadError::Invalid { .. },
-            ) => Err(ConnectionError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid or truncated backend setup reply",
-            ))),
-            Err(crate::session::backend::SingleLineReplyReadError::Io(err)) => Err(err.into()),
-            Err(crate::session::backend::SingleLineReplyReadError::Closed) => {
-                Err(ConnectionError::IoError(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "backend closed while reading setup reply",
-                )))
-            }
+        let reply =
+            match crate::session::backend::read_single_line_reply(stream, request, buffer).await {
+                Ok(reply) => reply,
+                Err(
+                    crate::session::backend::SingleLineReplyReadError::Full { .. }
+                    | crate::session::backend::SingleLineReplyReadError::Invalid { .. },
+                ) => {
+                    return Err(ConnectionError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid or truncated backend setup reply",
+                    )));
+                }
+                Err(crate::session::backend::SingleLineReplyReadError::Io(err)) => {
+                    return Err(err.into());
+                }
+                Err(crate::session::backend::SingleLineReplyReadError::Closed) => {
+                    return Err(ConnectionError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "backend closed while reading setup reply",
+                    )));
+                }
+            };
+
+        // RFC 3977 §3.2.1: the server closes the connection after a 400. A
+        // backend that is going away must never be handed to the pool, even
+        // when a negotiation step such as COMPRESS could otherwise continue
+        // uncompressed.
+        if crate::protocol::StatusCode::parse(reply.as_bytes())
+            .is_some_and(|status| status.as_u16() == crate::protocol::codes::SERVICE_UNAVAILABLE)
+        {
+            return Err(ConnectionError::InvalidGreeting {
+                backend: self.name.clone(),
+                greeting: "status 400".to_string(),
+            });
         }
+
+        Ok(reply)
     }
 
     /// Read and validate the NNTP server greeting.
@@ -1532,7 +1555,9 @@ impl TcpManager {
         buffer: &mut [u8],
     ) -> Result<(), ConnectionError> {
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
-        let greeting = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let greeting = self
+            .read_backend_setup_reply(stream, &request, buffer)
+            .await?;
         let status = crate::protocol::StatusCode::parse(greeting.as_bytes());
 
         if !status.as_ref().is_some_and(|code| code.is_greeting()) {
@@ -1549,8 +1574,9 @@ impl TcpManager {
     ///
     /// RFC 3977 §5.3: MODE READER switches the server into reader mode.
     /// RFC 4643 §2.2: MODE READER must be sent before AUTHINFO.
-    /// Valid responses are 200 (posting allowed) or 201 (posting not permitted).
-    /// Any other response indicates the service is unavailable for reading.
+    /// 200/201 switch reader mode. A backend may also reject the command as
+    /// unsupported (500) or require authentication first (480); both continue
+    /// setup because authentication follows and MODE READER is never repeated.
     async fn negotiate_mode_reader(
         &self,
         stream: &mut ConnectionStream,
@@ -1560,7 +1586,9 @@ impl TcpManager {
         stream.flush().await?;
 
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
-        let response = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let response = self
+            .read_backend_setup_reply(stream, &request, buffer)
+            .await?;
         let status = crate::protocol::StatusCode::parse(response.as_bytes());
 
         // RFC 3977 §5.3: 200 = reader mode + posting allowed, 201 = reader mode + posting not permitted
@@ -1575,6 +1603,16 @@ impl TcpManager {
                 status = status.as_ref().map(crate::protocol::StatusCode::as_u16),
                 "MODE READER accepted"
             );
+            return Ok(());
+        }
+
+        // MODE READER is optional on reader-only servers. If challenged,
+        // continue to AUTHINFO without issuing MODE again after authentication.
+        if status.is_some_and(|code| {
+            code.as_u16() == crate::protocol::codes::COMMAND_NOT_RECOGNIZED
+                || (self.username.is_some()
+                    && code.as_u16() == crate::protocol::codes::AUTH_REQUIRED)
+        }) {
             return Ok(());
         }
 
@@ -1672,7 +1710,9 @@ impl TcpManager {
         stream.flush().await?;
 
         let request = RequestContext::from_verb_args(b"COMPRESS", b"DEFLATE");
-        let response = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let response = self
+            .read_backend_setup_reply(stream, &request, buffer)
+            .await?;
         let status = crate::protocol::StatusCode::parse(response.as_bytes());
 
         // 206 = Compression active
@@ -1733,10 +1773,14 @@ impl TcpManager {
 
         authinfo_user(username).write_wire_to(stream).await?;
         let user_request = authinfo_user(username);
-        let response = Self::read_backend_setup_reply(stream, &user_request, buffer).await?;
+        let response = self
+            .read_backend_setup_reply(stream, &user_request, buffer)
+            .await?;
 
         let user_status = crate::protocol::StatusCode::parse(response.as_bytes());
-        if user_status.is_some_and(|code| code.requires_auth_credentials()) {
+        // Only 381 is a password challenge. A 480 reply means the command
+        // needed authentication and must never trigger AUTHINFO PASS.
+        if user_status.is_some_and(|code| code.is_auth_password_required()) {
             // Password required
             let Some(password) = self.password.as_ref() else {
                 tracing::error!(
@@ -1753,7 +1797,9 @@ impl TcpManager {
 
             authinfo_pass(password).write_wire_to(stream).await?;
             let pass_request = authinfo_pass(password);
-            let response = Self::read_backend_setup_reply(stream, &pass_request, buffer).await?;
+            let response = self
+                .read_backend_setup_reply(stream, &pass_request, buffer)
+                .await?;
 
             let pass_status = crate::protocol::StatusCode::parse(response.as_bytes());
             if !pass_status.is_some_and(|code| code.is_auth_accepted()) {
@@ -2402,6 +2448,269 @@ mod tests {
             .negotiate_mode_reader(&mut stream, &mut buffer)
             .await
             .expect("split MODE READER setup reply should be accepted");
+    }
+
+    async fn read_setup_reply_from_peer(
+        reply: &str,
+        buffer_len: usize,
+    ) -> Result<String, ConnectionError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = reply.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            // Wait for the client side to drop before ending the task.
+            let mut closed = [0u8; 1];
+            let _ = socket.read(&mut closed).await;
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "setup-shape".to_string(),
+            TcpManagerOptions::default(),
+        )
+        .unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut stream = ConnectionStream::plain(tcp);
+        let mut buffer = vec![0u8; buffer_len];
+        let request = RequestContext::from_verb_args(b"MODE", b"READER");
+        let result = manager
+            .read_backend_setup_reply(&mut stream, &request, &mut buffer)
+            .await;
+        drop(stream);
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn read_backend_setup_reply_enforces_status_line_shape() {
+        let exact = format!("200 {}\r\n", "x".repeat(506));
+        assert_eq!(
+            read_setup_reply_from_peer(&exact, 1024).await.unwrap(),
+            exact
+        );
+
+        let overlong = format!("200 {}\r\n", "x".repeat(507));
+        assert!(matches!(
+            read_setup_reply_from_peer(&overlong, 1024).await,
+            Err(ConnectionError::IoError(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+
+        for malformed in ["200 Ready\0\r\n", "200 Ready\rX\r\n", "200 Ready\nX\r\n"] {
+            assert!(
+                matches!(
+                    read_setup_reply_from_peer(malformed, 1024).await,
+                    Err(ConnectionError::IoError(error)) if error.kind() == io::ErrorKind::InvalidData
+                ),
+                "malformed setup reply must be rejected: {malformed:?}"
+            );
+        }
+    }
+
+    async fn run_setup_command_sequence(
+        mode_reader_reply: &str,
+        with_auth: bool,
+    ) -> (Result<(), ConnectionError>, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode_reader_reply = mode_reader_reply.to_string();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(socket);
+            reader.get_mut().write_all(b"200 Ready\r\n").await.unwrap();
+            let mut commands = Vec::new();
+            loop {
+                let mut line = String::new();
+                let read = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                    .await
+                    .unwrap();
+                if read == 0 {
+                    break;
+                }
+                let reply = if line == "MODE READER\r\n" {
+                    mode_reader_reply.clone()
+                } else if line == "AUTHINFO USER user\r\n" {
+                    "381 Password required\r\n".to_string()
+                } else if line == "AUTHINFO PASS pass\r\n" {
+                    "281 Authentication accepted\r\n".to_string()
+                } else {
+                    "200 OK\r\n".to_string()
+                };
+                commands.push(line);
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+            commands
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "mode-sequence".to_string(),
+            TcpManagerOptions {
+                username: with_auth.then(|| "user".to_string()),
+                password: with_auth.then(|| "pass".to_string()),
+                compress: Some(false),
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let result = deadpool::managed::Manager::create(&manager).await;
+        let outcome = match result {
+            Ok(connection) => {
+                // Closing the ready connection lets the server loop finish.
+                drop(connection);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        let commands = server.await.unwrap();
+        (outcome, commands)
+    }
+
+    #[tokio::test]
+    async fn mode_reader_500_continues_setup_without_retrying_mode() {
+        let (result, commands) =
+            run_setup_command_sequence("500 MODE READER unsupported\r\n", true).await;
+
+        result.expect("500 MODE READER must not fail setup");
+        assert_eq!(
+            commands,
+            [
+                "MODE READER\r\n",
+                "AUTHINFO USER user\r\n",
+                "AUTHINFO PASS pass\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mode_reader_480_with_auth_continues_setup_without_retrying_mode() {
+        let (result, commands) =
+            run_setup_command_sequence("480 Authentication required\r\n", true).await;
+
+        result.expect("480 MODE READER with configured auth must not fail setup");
+        assert_eq!(
+            commands,
+            [
+                "MODE READER\r\n",
+                "AUTHINFO USER user\r\n",
+                "AUTHINFO PASS pass\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mode_reader_480_without_auth_fails_setup() {
+        let (result, commands) =
+            run_setup_command_sequence("480 Authentication required\r\n", false).await;
+
+        assert!(matches!(
+            result,
+            Err(ConnectionError::InvalidGreeting { .. })
+        ));
+        assert_eq!(commands, ["MODE READER\r\n"]);
+    }
+
+    #[tokio::test]
+    async fn mode_reader_400_fails_setup() {
+        let (result, _) = run_setup_command_sequence("400 Service unavailable\r\n", true).await;
+
+        assert!(matches!(
+            result,
+            Err(ConnectionError::InvalidGreeting { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn compress_400_never_yields_a_poolable_backend() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"200 Ready\r\n").await.unwrap();
+            let mut command = [0u8; crate::protocol::COMPRESS_DEFLATE.len()];
+            socket.read_exact(&mut command).await.unwrap();
+            assert_eq!(&command, crate::protocol::COMPRESS_DEFLATE);
+            socket
+                .write_all(b"400 Service unavailable\r\n")
+                .await
+                .unwrap();
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "compress-400".to_string(),
+            TcpManagerOptions {
+                send_mode_reader: false,
+                compress: None,
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let result = deadpool::managed::Manager::create(&manager).await;
+        let err = result.expect_err("400 during COMPRESS must fail setup instead of pooling");
+        assert!(matches!(err, ConnectionError::InvalidGreeting { .. }));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authinfo_user_480_never_sends_password() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                .await
+                .unwrap();
+            assert_eq!(line, "AUTHINFO USER user\r\n");
+            reader
+                .get_mut()
+                .write_all(b"480 Authentication required\r\n")
+                .await
+                .unwrap();
+            let mut extra = [0u8; 64];
+            let read = reader.read(&mut extra).await.unwrap();
+            assert_eq!(
+                read,
+                0,
+                "480 must not trigger AUTHINFO PASS: {:?}",
+                &extra[..read]
+            );
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "user-480".to_string(),
+            TcpManagerOptions {
+                username: Some("user".to_string()),
+                password: Some("pass".to_string()),
+                compress: Some(false),
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut stream = ConnectionStream::plain(tcp);
+        let mut buffer = [0u8; 512];
+        let err = manager
+            .negotiate_auth(&mut stream, &mut buffer)
+            .await
+            .expect_err("480 after AUTHINFO USER must fail, not ask for a password");
+        assert!(matches!(
+            err,
+            ConnectionError::UnexpectedAuthResponse { .. }
+        ));
+        drop(stream);
+        server.await.unwrap();
     }
 
     #[tokio::test]

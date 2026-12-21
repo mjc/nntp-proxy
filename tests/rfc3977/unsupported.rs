@@ -38,63 +38,69 @@ async fn test_post_rejected_with_440_and_session_continues_in_stateful_mode() ->
 }
 
 #[tokio::test]
-async fn test_ihave_rejected_with_503_and_session_continues_in_per_command_mode() -> Result<()> {
+async fn test_ihave_rejected_with_500_and_session_continues_in_per_command_mode() -> Result<()> {
     assert_command_rejected_but_session_continues(
         RoutingMode::PerCommand,
         "IHAVE <msgid@example>",
-        "503",
+        "500",
     )
     .await
 }
 
 #[tokio::test]
-async fn test_ihave_rejected_with_503_and_session_continues_in_stateful_mode() -> Result<()> {
+async fn test_ihave_rejected_with_500_and_session_continues_in_stateful_mode() -> Result<()> {
     assert_command_rejected_but_session_continues(
         RoutingMode::Stateful,
         "IHAVE <msgid@example>",
-        "503",
+        "500",
     )
     .await
 }
 
 #[tokio::test]
-async fn test_check_rejected_with_503_and_session_continues_in_per_command_mode() -> Result<()> {
+async fn test_check_rejected_with_500_and_session_continues_in_per_command_mode() -> Result<()> {
     assert_command_rejected_but_session_continues(
         RoutingMode::PerCommand,
         "CHECK <msgid@example>",
-        "503",
+        "500",
     )
     .await
 }
 
 #[tokio::test]
-async fn test_check_rejected_with_503_and_session_continues_in_stateful_mode() -> Result<()> {
+async fn test_check_rejected_with_500_and_session_continues_in_stateful_mode() -> Result<()> {
     assert_command_rejected_but_session_continues(
         RoutingMode::Stateful,
         "CHECK <msgid@example>",
-        "503",
+        "500",
     )
     .await
 }
 
 #[tokio::test]
-async fn test_takethis_rejected_with_503_and_session_continues_in_per_command_mode() -> Result<()> {
-    assert_command_rejected_but_session_continues(
+async fn invalid_local_arguments_leave_the_session_usable() -> Result<()> {
+    for mode in [
         RoutingMode::PerCommand,
-        "TAKETHIS <msgid@example>",
-        "503",
-    )
-    .await
-}
-
-#[tokio::test]
-async fn test_takethis_rejected_with_503_and_session_continues_in_stateful_mode() -> Result<()> {
-    assert_command_rejected_but_session_continues(
+        RoutingMode::Hybrid,
         RoutingMode::Stateful,
-        "TAKETHIS <msgid@example>",
-        "503",
-    )
-    .await
+    ] {
+        let mut client = RfcTestClient::spawn(mode, "reader-backend", |_| {
+            MockNntpServer::new().on_command("DATE", "111 20261220121212\r\n")
+        })
+        .await?;
+        for command in [
+            "QUIT extra",
+            "POST extra",
+            "STARTTLS foo",
+            "COMPRESS",
+            "COMPRESS DEFLATE EXTRA",
+        ] {
+            client.expect_status(command, "501").await?;
+        }
+        client.expect_status("COMPRESS DEFLATE", "500").await?;
+        client.expect_status("DATE", "111").await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

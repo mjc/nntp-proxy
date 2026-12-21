@@ -754,17 +754,13 @@ impl DiskCachedArticle {
 
     /// Check if this entry can be served as an article.
     ///
-    /// A `220` ARTICLE with headers or a body qualifies. A `222` BODY does not.
+    /// A `220` ARTICLE qualifies even when both sections are empty: RFC 3977
+    /// §6.2.1.2 still requires the header/body separator. A `222` BODY or a
+    /// `221` HEAD does not qualify on its own.
     #[inline]
     #[must_use]
     pub(crate) fn is_complete_article(&self) -> bool {
-        if self.status_code.as_u16() != 220 {
-            return false;
-        }
-        let CachedPayload::Article { headers, body } = &self.payload else {
-            return false;
-        };
-        !headers.is_empty() || !body.is_empty()
+        self.status_code.as_u16() == 220 && matches!(self.payload, CachedPayload::Article { .. })
     }
 
     /// Get provider-slot availability as an `ArticleAvailability` value.
@@ -1258,16 +1254,17 @@ mod tests {
 
     #[test]
     fn legacy_empty_sections_preserve_their_wire_boundary() {
+        let article = b"220 0 <test@example.com>\r\n\r\n.\r\n";
+        let head = crate::session::multiline_framing::empty_multiline_response_fixture(221);
+        let body = crate::session::multiline_framing::empty_multiline_response_fixture(222);
         let cases = [
-            (RequestKind::Article, 220),
-            (RequestKind::Head, 221),
-            (RequestKind::Body, 222),
+            (RequestKind::Article, article.as_slice()),
+            (RequestKind::Head, head.as_slice()),
+            (RequestKind::Body, body.as_slice()),
         ];
 
-        for (request_kind, status) in cases {
-            let expected =
-                crate::session::multiline_framing::empty_multiline_response_fixture(status);
-            let entry = disk_cached_article_from_ingest_bytes(&expected)
+        for (request_kind, expected) in cases {
+            let entry = disk_cached_article_from_ingest_bytes(expected)
                 .expect("valid empty multiline response");
             let mut encoded = Vec::new();
             entry.encode(&mut encoded).unwrap();
@@ -1756,6 +1753,71 @@ mod tests {
             render_response(&body_first, RequestKind::Article, "<hb@example.com>").as_deref(),
             Some(expected_article.as_slice())
         );
+    }
+
+    #[test]
+    fn merging_blank_only_head_strips_every_blank_line() {
+        let head_bytes = b"221 0 <hb@example.com>\r\n\r\n\r\n.\r\n";
+        let body_bytes = b"222 0 <hb@example.com>\r\nBody\r\n.\r\n";
+
+        let mut head = disk_cached_article_from_ingest_bytes(head_bytes).unwrap();
+        let body = disk_cached_article_from_ingest_bytes(body_bytes).unwrap();
+        assert!(head.merge_compatible_sections(&body));
+        assert_eq!(
+            render_response(&head, RequestKind::Article, "<hb@example.com>").as_deref(),
+            Some(b"220 0 <hb@example.com>\r\n\r\nBody\r\n.\r\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn merging_head_with_repeated_trailing_blank_lines_emits_single_separator() {
+        let head_bytes = b"221 0 <hb@example.com>\r\nSubject: H\r\n\r\n\r\n.\r\n";
+        let body_bytes = b"222 0 <hb@example.com>\r\nBody\r\n.\r\n";
+
+        let mut head = disk_cached_article_from_ingest_bytes(head_bytes).unwrap();
+        let body = disk_cached_article_from_ingest_bytes(body_bytes).unwrap();
+        assert!(head.merge_compatible_sections(&body));
+        assert_eq!(
+            render_response(&head, RequestKind::Article, "<hb@example.com>").as_deref(),
+            Some(b"220 0 <hb@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn merging_empty_head_and_body_keeps_the_article_separator() {
+        let head_bytes = crate::session::multiline_framing::empty_multiline_response_fixture(221);
+        let body_bytes = crate::session::multiline_framing::empty_multiline_response_fixture(222);
+
+        let mut head = disk_cached_article_from_ingest_bytes(&head_bytes).unwrap();
+        let body = disk_cached_article_from_ingest_bytes(&body_bytes).unwrap();
+        assert!(head.merge_compatible_sections(&body));
+        assert!(head.is_complete_article());
+        assert_eq!(
+            render_response(&head, RequestKind::Article, "<test@example.com>").as_deref(),
+            Some(b"220 0 <test@example.com>\r\n\r\n.\r\n".as_slice())
+        );
+    }
+
+    #[test]
+    fn separator_less_article_is_availability_only() {
+        let entry = disk_cached_article_from_ingest_bytes(
+            b"220 0 <test@example.com>\r\nSubject: H\r\n.\r\n",
+        )
+        .unwrap();
+
+        assert!(matches!(entry.payload, CachedPayload::AvailabilityOnly));
+        assert!(!entry.is_complete_article());
+        for request_kind in [
+            RequestKind::Article,
+            RequestKind::Head,
+            RequestKind::Body,
+            RequestKind::Stat,
+        ] {
+            assert!(
+                render_response(&entry, request_kind, "<test@example.com>").is_none(),
+                "{request_kind:?}"
+            );
+        }
     }
 
     #[test]

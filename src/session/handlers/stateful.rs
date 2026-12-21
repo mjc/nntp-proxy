@@ -391,7 +391,7 @@ fn classify_authenticated_stateful_action(
     request: &RequestContext,
     auth_access: AuthenticationAccess,
 ) -> AuthenticatedStatefulAction<'_> {
-    if request.kind() == RequestKind::Quit {
+    if request.kind() == RequestKind::Quit && request.args().is_empty() {
         return AuthenticatedStatefulAction::Quit;
     }
     match CommandHandler::classify_request(
@@ -408,7 +408,7 @@ fn classify_authenticated_stateful_action(
         CommandPlan::Reject(response)
             if matches!(
                 request.kind(),
-                RequestKind::Post | RequestKind::Ihave | RequestKind::Capabilities
+                RequestKind::Mode | RequestKind::Quit | RequestKind::Capabilities
             ) || request.route_class() == RequestRouteClass::Reject =>
         {
             AuthenticatedStatefulAction::Local(LocalStatefulAction::Reject(response))
@@ -606,7 +606,9 @@ impl ClientSession {
                             )
                             .await
                         }
-                        AuthenticatedStatefulAction::Local(action) => {
+                        AuthenticatedStatefulAction::Local(
+                            action @ LocalStatefulAction::Reject(response),
+                        ) => {
                             self.record_user_bytes_transferred(
                                 request.request_wire_len().as_u64(),
                                 0,
@@ -618,6 +620,10 @@ impl ClientSession {
                                     state,
                                 )
                                 .await?;
+                            if super::closes_after_local_reply(request.kind(), response.status()) {
+                                *quit_state = QuitState::Requested;
+                                return Ok(NextStatefulCommand::Quit);
+                            }
                             Ok(NextStatefulCommand::Handled)
                         }
                         AuthenticatedStatefulAction::Quit => {
@@ -636,7 +642,7 @@ impl ClientSession {
                             Ok(NextStatefulCommand::Quit)
                         }
                     }
-                } else if request.kind() == RequestKind::Quit {
+                } else if request.kind() == RequestKind::Quit && request.args().is_empty() {
                     self.record_user_bytes_transferred(request.request_wire_len().as_u64(), 0);
                     let _ = self
                         .deliver_local_stateful_reply(
@@ -669,6 +675,10 @@ impl ClientSession {
                 } else {
                     self.handle_unauthenticated_stateful_request(&request, client_write, state)
                         .await?;
+                    if request.kind() == RequestKind::TakeThis {
+                        *quit_state = QuitState::Requested;
+                        return Ok(NextStatefulCommand::Quit);
+                    }
                     Ok(NextStatefulCommand::Handled)
                 }
             }
@@ -987,7 +997,7 @@ impl ClientSession {
             }
         };
 
-        // Split streams
+        crate::protocol::send_proxy_greeting(&mut client_stream, self.client_addr).await?;
         let (client_read, client_write) = client_stream.split();
         let client_reader = BufReader::with_capacity(READER_CAPACITY, client_read);
         let state = crate::session::state::SessionLoopState::new(self.auth_handler.is_enabled());
@@ -1115,7 +1125,10 @@ impl ClientSession {
                 // Complete output after select! returns so client readiness cannot
                 // cancel a partially completed write.
                 self.write_stateful_backend_bytes(ctx, &buffer, len).await?;
-                Ok(None)
+                Ok(ctx
+                    .state
+                    .backend_requires_close()
+                    .then_some(StatefulSessionExit::BackendDisconnected))
             }
             Ok(None) => Ok(Some(StatefulSessionExit::BackendDisconnected)),
             Err(e) => {
@@ -1261,6 +1274,9 @@ impl ClientSession {
                             Ok(got) => {
                                 self.write_stateful_backend_bytes(ctx, &scan_buf, got)
                                     .await?;
+                                if ctx.state.backend_requires_close() {
+                                    return Ok(Some(StatefulSessionExit::BackendDisconnected));
+                                }
                             }
                             Err(read_err) => {
                                 warn!(client = %self.client_addr, error = %read_err, "Backend read error");
@@ -1330,6 +1346,9 @@ impl ClientSession {
                     }
                 }
             }
+            if ctx.state.backend_requires_close() {
+                break;
+            }
         }
 
         if wrote_userspace {
@@ -1339,8 +1358,12 @@ impl ClientSession {
                 .map_err(|error| StatefulLoopError::client(error.into()))?;
             self.record_user_bytes_transferred(0, local_reply_bytes);
         }
-        self.buffer_pool.release_splice_pipe(pipe);
         self.commit_pending_auth_publications(&mut ctx.state, flushed_local_replies);
+        if ctx.state.backend_requires_close() {
+            // Drop any bytes still in the pipe along with the retired backend.
+            return Ok(Some(StatefulSessionExit::BackendDisconnected));
+        }
+        self.buffer_pool.release_splice_pipe(pipe);
         Ok(None)
     }
 
@@ -3381,7 +3404,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_backend_bytes_prevent_parking_spin_and_allow_client_quit() {
+    async fn unsolicited_backend_bytes_prevent_parking_and_retire_the_session() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let backend = tokio::spawn(async move {
@@ -3412,7 +3435,7 @@ mod tests {
 
         let session = test_session();
         let metrics = session.metrics.clone();
-        let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
+        let (client_end, proxy_client_end) = tokio::io::duplex(4096);
         let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
         let proxy = tokio::spawn(async move {
             session
@@ -3426,36 +3449,16 @@ mod tests {
                 .await
         });
 
-        client_end.write_all(b"QUIT\r\n").await.unwrap();
         let result = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
             .await
             .expect("stateful loop with pending bytes must not spin when unparkable")
             .expect("stateful proxy task panicked")
             .expect("stateful proxy failed");
-        let pending_len = b"400 extra\r\n".len() as u64;
         assert_eq!(result.client_to_backend.as_u64(), 0);
-        assert!(
-            result.backend_to_client.as_u64() == 0
-                || result.backend_to_client.as_u64() == pending_len,
-            "unexpected backend_to_client={}",
-            result.backend_to_client.as_u64()
-        );
+        assert_eq!(result.backend_to_client.as_u64(), 0);
         let snapshot = metrics.snapshot(None);
         assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), 0);
-        assert_eq!(
-            snapshot.backend_stats[0].bytes_received.as_u64(),
-            result.backend_to_client.as_u64()
-        );
-        let anon = snapshot
-            .user_stats
-            .iter()
-            .find(|u| u.username == crate::constants::user::ANONYMOUS)
-            .expect("anonymous user stats present");
-        assert_eq!(anon.bytes_sent.as_u64(), b"QUIT\r\n".len() as u64);
-        assert_eq!(
-            anon.bytes_received.as_u64(),
-            result.backend_to_client.as_u64() + crate::protocol::CONNECTION_CLOSING.len() as u64
-        );
+        assert_eq!(snapshot.backend_stats[0].bytes_received.as_u64(), 0);
         drop(client_end);
         backend.await.unwrap();
     }

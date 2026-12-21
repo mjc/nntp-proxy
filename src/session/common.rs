@@ -114,8 +114,13 @@ pub(crate) fn decide_auth_command_with_status(
         AuthAction::RequestPassword(username) => {
             ClientAuthEvent::User(crate::types::Username::try_new(username.to_owned())?)
         }
+        // A non-UTF-8 username can never match a configured UTF-8 account.
+        AuthAction::RequestPasswordBytes(_) => return Ok(invalid_credentials_decision()),
         AuthAction::ValidateAndRespond { password } => ClientAuthEvent::Password {
             bytes: password.as_bytes().to_vec(),
+        },
+        AuthAction::ValidateAndRespondBytes { password } => ClientAuthEvent::Password {
+            bytes: password.to_vec(),
         },
         AuthAction::UnknownSubcommand => ClientAuthEvent::Unknown,
     };
@@ -188,6 +193,22 @@ fn local_response_metadata(status: u16, response: &[u8]) -> RequestResponseMetad
     RequestResponseMetadata::new(StatusCode::new(status), response.len().into())
 }
 
+/// A syntactically valid credential that cannot match any configured account.
+///
+/// The response is 481 and no state is committed, so the session keeps running
+/// instead of dropping the connection.
+fn invalid_credentials_decision() -> LocalAuthDecision {
+    LocalAuthDecision {
+        response: crate::protocol::AUTH_FAILED,
+        response_metadata: local_response_metadata(
+            codes::AUTH_REJECTED,
+            crate::protocol::AUTH_FAILED,
+        ),
+        next_state: None,
+        authenticated: false,
+    }
+}
+
 fn auth_response(result: AuthReducerResult) -> (&'static [u8], RequestResponseMetadata) {
     let (status, response) = match result {
         AuthReducerResult::PasswordRequired => {
@@ -219,7 +240,7 @@ pub async fn handle_quit_command<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if request.kind() == RequestKind::Quit {
+    if request.kind() == RequestKind::Quit && request.args().is_empty() {
         use crate::protocol::CONNECTION_CLOSING;
 
         client_write
@@ -368,6 +389,105 @@ mod tests {
     }
 
     #[test]
+    fn decide_auth_command_preserves_credential_bytes_without_disconnect() {
+        let handler =
+            AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap();
+        let auth_state = crate::session::AuthState::new();
+        let anon = ClientAuthState::anonymous();
+
+        // A Unicode-space username is kept as-is and gets a 381, not an error
+        // that would drop the connection.
+        let nbsp = decide_auth_command(
+            &handler,
+            AuthAction::RequestPassword("\u{00A0}"),
+            &anon,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(nbsp.response, crate::protocol::AUTH_REQUIRED);
+        assert_eq!(
+            nbsp.next_state,
+            Some(ClientAuthState::AwaitingPassword(
+                crate::types::Username::try_new("\u{00A0}".to_owned()).unwrap()
+            ))
+        );
+
+        // Trailing spaces are significant: "alice  " is not an alias for "alice".
+        let trailing = decide_auth_command(
+            &handler,
+            AuthAction::RequestPassword("alice  "),
+            &anon,
+            &auth_state,
+        )
+        .unwrap();
+        let failed = decide_auth_command(
+            &handler,
+            AuthAction::ValidateAndRespond { password: "secret" },
+            trailing.next_state.as_ref().unwrap(),
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(failed.response, crate::protocol::AUTH_FAILED);
+        assert_eq!(failed.next_state, Some(ClientAuthState::Anonymous));
+
+        // Non-UTF-8 USER fails as credentials (481) without disconnecting.
+        let non_utf8_user = decide_auth_command(
+            &handler,
+            AuthAction::RequestPasswordBytes(b"\xff"),
+            &anon,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(non_utf8_user.response, crate::protocol::AUTH_FAILED);
+        assert_eq!(
+            non_utf8_user.response_metadata.status(),
+            StatusCode::new(codes::AUTH_REJECTED)
+        );
+        assert_eq!(non_utf8_user.next_state, None);
+        assert!(!non_utf8_user.authenticated);
+
+        // Non-UTF-8 PASS is validated as bytes and clears the pending username.
+        let awaiting = ClientAuthState::AwaitingPassword(
+            crate::types::Username::try_new("alice".to_owned()).unwrap(),
+        );
+        let non_utf8_pass = decide_auth_command(
+            &handler,
+            AuthAction::ValidateAndRespondBytes { password: b"\xff" },
+            &awaiting,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(non_utf8_pass.response, crate::protocol::AUTH_FAILED);
+        assert_eq!(non_utf8_pass.next_state, Some(ClientAuthState::Anonymous));
+    }
+
+    #[test]
+    fn decide_auth_command_matches_exact_credential_bytes() {
+        let handler =
+            AuthHandler::new(Some("alice ".to_string()), Some("secret ".to_string())).unwrap();
+        let auth_state = crate::session::AuthState::new();
+
+        let user = decide_auth_command(
+            &handler,
+            AuthAction::RequestPassword("alice "),
+            &ClientAuthState::anonymous(),
+            &auth_state,
+        )
+        .unwrap();
+        let accepted = decide_auth_command(
+            &handler,
+            AuthAction::ValidateAndRespond {
+                password: "secret ",
+            },
+            user.next_state.as_ref().unwrap(),
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(accepted.response, crate::protocol::AUTH_ACCEPTED);
+        assert!(accepted.authenticated);
+    }
+
+    #[test]
     fn test_auth_result_equality() {
         let response = crate::protocol::RequestResponseMetadata::new(
             crate::protocol::StatusCode::new(281),
@@ -427,6 +547,49 @@ mod tests {
 
         assert_eq!(status, QuitStatus::Continue);
         assert!(written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_quit_command_requires_empty_arguments() {
+        let request = RequestContext::parse(b"QUIT extra\r\n").expect("valid request line");
+        let mut written = Vec::new();
+
+        let status = handle_quit_command(&request, &mut written).await.unwrap();
+
+        assert_eq!(status, QuitStatus::Continue);
+        assert!(written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_stateful_auth_check_delivers_mode_reader_before_auth() {
+        let auth_handler = std::sync::Arc::new(AuthHandler::new(None, None).unwrap());
+        let auth_state = crate::session::AuthState::new();
+        let routing_mode = crate::config::RoutingMode::Stateful;
+        let ctx = AuthCheckContext {
+            client_id: crate::types::ClientId::new(),
+            auth_handler: &auth_handler,
+            auth_state: &auth_state,
+            routing_mode: &routing_mode,
+            connection_stats: None,
+        };
+        let request = RequestContext::parse(b"MODE READER\r\n").expect("valid request line");
+        let mut state = ClientAuthState::anonymous();
+        let mut written = Vec::new();
+
+        let result = handle_stateful_auth_check(
+            &request,
+            &mut written,
+            &mut state,
+            &ctx,
+            "127.0.0.1:119",
+            |_| crate::session::AuthenticationTransition::AlreadyAuthenticated,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(written.as_slice(), b"201 Posting prohibited\r\n");
+        assert!(matches!(result, AuthHandlerResult::Rejected { .. }));
+        assert_eq!(state, ClientAuthState::Anonymous);
     }
 
     // =========================================================================
@@ -697,22 +860,14 @@ where
         *ctx.routing_mode,
     );
     match plan {
-        CommandPlan::Reject(rejection)
-            if matches!(
-                request.kind(),
-                crate::protocol::RequestKind::StartTls | crate::protocol::RequestKind::Capabilities
-            ) =>
-        {
+        CommandPlan::Reject(rejection) => {
             let wire = rejection.as_bytes();
             client_write.write_all(wire).await?;
             Ok(AuthHandlerResult::Rejected {
                 bytes_written: wire.len() as u64,
             })
         }
-        CommandPlan::Forward
-        | CommandPlan::RequireAuth
-        | CommandPlan::SwitchToStateful(_)
-        | CommandPlan::Reject(_) => {
+        CommandPlan::Forward | CommandPlan::RequireAuth | CommandPlan::SwitchToStateful(_) => {
             // Reject all non-auth commands before authentication
             use crate::protocol::AUTH_REQUIRED_FOR_COMMAND;
             client_write.write_all(AUTH_REQUIRED_FOR_COMMAND).await?;

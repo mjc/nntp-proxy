@@ -68,28 +68,28 @@ pub(crate) fn framing_pipeline_fixture(case: usize, body_len: usize) -> (Vec<u8>
 }
 
 pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_BASE_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_OVER_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nOVER\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS OVERVIEW.FMT\r\nOVER\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_HDR_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nHDR\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS HEADERS\r\nHDR\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nOVER\r\nHDR\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS\r\nOVER\r\nHDR\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITH_AUTHINFO_BASE_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS\r\nAUTHINFO USER\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITH_AUTHINFO_OVER_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER\r\nOVER\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS OVERVIEW.FMT\r\nAUTHINFO USER\r\nOVER\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITH_AUTHINFO_HDR_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER\r\nHDR\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS HEADERS\r\nAUTHINFO USER\r\nHDR\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITH_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER\r\nOVER\r\nHDR\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS\r\nAUTHINFO USER\r\nOVER\r\nHDR\r\n.\r\n";
 
 pub(crate) const PER_COMMAND_CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE: &[u8] =
     b"101 Capability list:\r\nVERSION 2\r\n.\r\n";
@@ -109,7 +109,7 @@ pub(crate) enum BackendCapabilitiesProbeOutcome {
     Transient,
 }
 
-/// Parse exact `OVER` / `HDR` capability lines (case-insensitive) from a complete
+/// Parse `OVER` / `HDR` capability labels (case-insensitive) from a complete
 /// `101` NNTP `CAPABILITIES` response.
 #[must_use]
 pub(crate) fn parse_backend_capabilities_extensions(response: &[u8]) -> Option<(bool, bool)> {
@@ -128,9 +128,10 @@ pub(crate) fn parse_backend_capabilities_extensions(response: &[u8]) -> Option<(
             saw_terminator = true;
             break;
         }
-        if line.eq_ignore_ascii_case(b"OVER") {
+        let label = line.split(u8::is_ascii_whitespace).next()?;
+        if label.eq_ignore_ascii_case(b"OVER") {
             over = true;
-        } else if line.eq_ignore_ascii_case(b"HDR") {
+        } else if label.eq_ignore_ascii_case(b"HDR") {
             hdr = true;
         }
     }
@@ -149,6 +150,7 @@ fn classify_capabilities_status_line(
         anyhow::bail!("unexpected trailing bytes after non-101 CAPABILITIES reply");
     }
     match status.as_u16() {
+        400 => anyhow::bail!("backend discontinued service during CAPABILITIES"),
         500 | 501 | 503 => Ok(BackendCapabilitiesProbeOutcome::Definitive {
             over: false,
             hdr: false,
@@ -211,12 +213,16 @@ where
             acc.as_slice()
         };
 
-        let Some(status_line_end) = status_line_len(buf) else {
-            if acc.is_empty() {
-                acc.reserve(chunk.len().max(1024));
-                acc.extend_from_slice(chunk);
+        let status_line_end = match scan_status_line(buf) {
+            StatusLineScan::Invalid => anyhow::bail!("invalid CAPABILITIES status line"),
+            StatusLineScan::Complete(end) => end,
+            StatusLineScan::Incomplete => {
+                if acc.is_empty() {
+                    acc.reserve(chunk.len().max(1024));
+                    acc.extend_from_slice(chunk);
+                }
+                continue;
             }
-            continue;
         };
         let status = crate::protocol::StatusCode::parse(buf)
             .ok_or_else(|| anyhow::anyhow!("invalid status code in backend CAPABILITIES reply"))?;
@@ -1447,6 +1453,10 @@ impl BackendResponseOrder {
         self.inner.has_malformed_reply()
     }
 
+    pub(crate) const fn must_close(&self) -> bool {
+        !matches!(self.inner.framing_health, StreamFramingHealth::Clean)
+    }
+
     /// Take accumulated classification counts for completed backend replies.
     #[inline]
     pub(crate) fn take_reply_tally(&mut self) -> ResponseTally {
@@ -1464,11 +1474,15 @@ impl BackendResponseOrder {
     ) -> OrderedClientWrites<'a> {
         let mut writes: OrderedClientWrites<'a> = SmallVec::new();
 
+        if self.must_close() {
+            return writes;
+        }
         for reply in self.take_ready_deferred_replies() {
             writes.push(OrderedClientWrite::Local(reply));
         }
-
-        for reply in self.inner.accept_backend_bytes(backend_read) {
+        let replies = self.inner.accept_backend_bytes(backend_read);
+        let count = replies.len();
+        for (index, reply) in replies.into_iter().enumerate() {
             match reply {
                 BackendReplyBytes::CompletedTrackedReply(bytes) => {
                     writes.push(OrderedClientWrite::Backend {
@@ -1477,6 +1491,10 @@ impl BackendResponseOrder {
                     });
                     if matches!(self.ordered.front(), Some(OrderedResponse::Backend)) {
                         self.ordered.pop_front();
+                    }
+                    if index + 1 == count && self.must_close() {
+                        self.ordered.clear();
+                        break;
                     }
                     for reply in self.take_ready_deferred_replies() {
                         writes.push(OrderedClientWrite::Local(reply));
@@ -1491,15 +1509,16 @@ impl BackendResponseOrder {
             }
         }
 
-        debug_assert_eq!(
-            writes
-                .iter()
-                .filter_map(|write| match write {
-                    OrderedClientWrite::Backend { bytes, .. } => Some(bytes.len()),
-                    OrderedClientWrite::Local(_) => None,
-                })
-                .sum::<usize>(),
-            backend_read.len()
+        debug_assert!(
+            self.must_close()
+                || writes
+                    .iter()
+                    .filter_map(|write| match write {
+                        OrderedClientWrite::Backend { bytes, .. } => Some(bytes.len()),
+                        OrderedClientWrite::Local(_) => None,
+                    })
+                    .sum::<usize>()
+                    == backend_read.len()
         );
 
         writes
@@ -1622,6 +1641,7 @@ impl TestResponseReader {
 enum StreamFramingHealth {
     #[default]
     Clean,
+    Discontinued,
     Malformed,
 }
 
@@ -1817,7 +1837,7 @@ impl ResponseFrame {
     ) -> Result<Self, ResponseReadError> {
         let status_line_end = match scan_status_line(chunk) {
             StatusLineScan::Complete(end) => end,
-            StatusLineScan::BareLf => {
+            StatusLineScan::Invalid => {
                 return Err(ResponseReadError::Invalid(smallvec::smallvec![
                     ResponseWarning::InvalidResponse
                 ]));
@@ -3504,10 +3524,9 @@ impl BackendReplyTracker {
         let mut output = smallvec::SmallVec::new();
         let mut offset = BackendChunkEnd::new(0);
 
-        while offset.get() < chunk.len() {
+        while offset.get() < chunk.len() && self.framing_health == StreamFramingHealth::Clean {
             let Some(front) = self.pending.front_mut() else {
                 self.framing_health = StreamFramingHealth::Malformed;
-                output.push(BackendReplyBytes::ForwardUntracked(&chunk[offset.get()..]));
                 break;
             };
             let front_kind = front.kind;
@@ -3523,6 +3542,9 @@ impl BackendReplyTracker {
                     total_bytes,
                 } => {
                     self.tally.record_reply(front_kind, status, total_bytes);
+                    if status.as_u16() == crate::protocol::codes::SERVICE_UNAVAILABLE {
+                        self.framing_health = StreamFramingHealth::Discontinued;
+                    }
                 }
                 ReplyFramingValidity::Malformed => {
                     self.framing_health = StreamFramingHealth::Malformed;
@@ -3574,9 +3596,9 @@ impl PendingRequestFrame {
                 self.status_line
                     .extend_from_slice(&chunk[offset.get()..end.get()]);
                 self.reply_bytes = self.status_line.len() as u64;
-                let has_crlf = matches!(self.status_line.as_slice(), [.., b'\r', b'\n']);
+                let valid = valid_status_line(&self.status_line);
                 let Some(status) = crate::protocol::StatusCode::parse(self.status_line.as_slice())
-                    .filter(|_| has_crlf)
+                    .filter(|_| valid)
                 else {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
@@ -3679,22 +3701,30 @@ fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usiz
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusLineScan {
     Complete(usize),
-    BareLf,
+    Invalid,
     Incomplete,
 }
 
+fn valid_status_line(line: &[u8]) -> bool {
+    matches!(line, [content @ .., b'\r', b'\n']
+        if line.len() <= crate::constants::buffer::COMMAND
+            && memchr::memchr2(b'\r', 0, content).is_none())
+}
+
 fn scan_status_line(bytes: &[u8]) -> StatusLineScan {
-    match memchr::memchr(b'\n', bytes) {
-        Some(pos) if pos > 0 && bytes[pos - 1] == b'\r' => StatusLineScan::Complete(pos + 1),
-        Some(_) => StatusLineScan::BareLf,
+    let limit = bytes.len().min(crate::constants::buffer::COMMAND);
+    match memchr::memchr(b'\n', &bytes[..limit]) {
+        Some(pos) if valid_status_line(&bytes[..=pos]) => StatusLineScan::Complete(pos + 1),
+        Some(_) => StatusLineScan::Invalid,
+        None if limit == crate::constants::buffer::COMMAND => StatusLineScan::Invalid,
         None => StatusLineScan::Incomplete,
     }
 }
 
-fn status_line_len(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn status_line_len(bytes: &[u8]) -> Option<usize> {
     match scan_status_line(bytes) {
         StatusLineScan::Complete(end) => Some(end),
-        StatusLineScan::BareLf | StatusLineScan::Incomplete => None,
+        StatusLineScan::Invalid | StatusLineScan::Incomplete => None,
     }
 }
 
@@ -3760,6 +3790,9 @@ fn complete_multiline_payload_body(payload: &[u8]) -> Option<&[u8]> {
 /// Split already bounded ARTICLE content, including a headerless article's
 /// single blank line. The cache receives semantic sections without searching
 /// response bytes or mistaking a separator inside the body for the first one.
+///
+/// `None` means the payload has no header/body separator at all. Such a
+/// response is malformed and must not be reinterpreted as a body.
 pub(crate) fn captured_article_payload_sections(
     payload: &[u8],
 ) -> Option<(Range<usize>, Range<usize>)> {
@@ -3778,13 +3811,20 @@ pub(crate) fn captured_multiline_payload_body(payload: &[u8]) -> Option<&[u8]> {
     complete_multiline_payload_body(payload)
 }
 
-/// Strip one trailing blank line from captured `221 HEAD` headers so merging
-/// with `222 BODY` emits exactly one header/body separator CRLF.
+/// Strip captured `221 HEAD` trailing blank lines so merging with `222 BODY`
+/// emits exactly one header/body separator CRLF.
+///
+/// RFC 3977 §6.2.2.2 says a HEAD response contains only headers and must not
+/// include the empty separator line. Backends still send it, sometimes more
+/// than once, and a malformed HEAD can consist of blank lines alone. Anything
+/// from the first blank line on is not a header.
 #[must_use]
 pub(crate) fn trim_captured_head_trailing_blank_line(headers: &[u8]) -> &[u8] {
-    headers
-        .strip_suffix(b"\r\n\r\n")
-        .map_or(headers, |trimmed| &headers[..trimmed.len() + 2])
+    if headers.starts_with(b"\r\n") {
+        return &[];
+    }
+    memchr::memmem::find(headers, b"\r\n\r\n")
+        .map_or(headers, |separator| &headers[..separator + 2])
 }
 
 /// Find the position of the NNTP multiline terminator in data
@@ -7437,13 +7477,13 @@ mod tests {
         }
 
         fn replies() -> impl Strategy<Value = Vec<Reply>> {
-            prop::collection::vec((0usize..22, body_lines()), 0..7).prop_map(|generated| {
+            prop::collection::vec((0usize..20, body_lines()), 0..7).prop_map(|generated| {
                 let mut records = vec![
                     reply(0, vec![]),
                     reply(1, vec![]),
                     reply(2, vec![]),
                     reply(5, vec![b".".to_vec(), b".leading".to_vec()]),
-                    reply(21, vec![]),
+                    reply(19, vec![]),
                 ];
                 records.extend(
                     generated
@@ -7506,6 +7546,36 @@ mod tests {
         }
 
         #[test]
+        fn terminal_status_stops_before_local_and_later_backend_replies() {
+            let mut overlong = b"222 ".to_vec();
+            overlong.resize(511, b'x');
+            overlong.extend_from_slice(b"\r\n");
+            for terminal in [
+                overlong.as_slice(),
+                b"400 bye\r\n",
+                b"222 x\ry\r\n",
+                b"222 x\0y\r\n",
+            ] {
+                let wire = [terminal, b"111 later\r\n"].concat();
+                for split in 0..=wire.len() {
+                    let mut order = BackendResponseOrder::default();
+                    order.push_request(crate::protocol::RequestKind::Body);
+                    order.push_deferred_reply(b"205 bye\r\n");
+                    order.push_request(crate::protocol::RequestKind::Date);
+                    let mut got = Vec::new();
+                    for chunk in [&wire[..split], &wire[split..]] {
+                        for piece in order.client_writes_for_backend_read(chunk) {
+                            got.extend_from_slice(piece.as_bytes());
+                        }
+                    }
+                    assert!(order.must_close());
+                    assert_eq!(got, terminal);
+                    assert!(order.take_ready_deferred_replies().is_empty());
+                }
+            }
+        }
+
+        #[test]
         fn overlong_status_discards_without_growing_or_completing_early() {
             let cap = crate::constants::buffer::COMMAND;
             let mut tracker = BackendReplyTracker::default();
@@ -7561,6 +7631,10 @@ mod tests {
                                 actual.extend_from_slice(bytes.as_bytes());
                             }
                             delivered += chunk.len();
+                            if length > cap {
+                                prop_assert_eq!(&actual, &stream[..delivered.min(length)]);
+                                continue;
+                            }
                             prop_assert_eq!(&actual, &expected_client_prefix(&records, &vec![LOCAL.to_vec(); 2], delivered),
                                 "status length={}, delivered={}", length, delivered);
                         }
@@ -8244,7 +8318,7 @@ mod tests {
                         let variants = match kind { RequestKind::Article => vec![RequestKind::Article, RequestKind::Head, RequestKind::Body], _ => vec![kind] };
                         for variant in variants {
                             let (code, payload) = match variant {
-                                RequestKind::Article => (220, if headers.is_empty() && body.is_empty() { Vec::new() } else { [headers.clone(), b"\r\n".to_vec(), body.clone()].concat() }),
+                                RequestKind::Article => (220, [headers.clone(), b"\r\n".to_vec(), body.clone()].concat()),
                                 RequestKind::Head => (221, headers.clone()),
                                 RequestKind::Body => (222, body.clone()),
                                 _ => unreachable!(),
@@ -8438,6 +8512,7 @@ mod tests {
 
                 let mut kinds = Vec::with_capacity(steps.len());
                 let mut stream = Vec::new();
+                let mut malformed_end = None;
                 for (kind_idx, reply_kind, raw_body) in &steps {
                     let kind = match kind_idx % 8 {
                         0 => RequestKind::Article,
@@ -8475,7 +8550,13 @@ mod tests {
                             } else if matches!(kind, RequestKind::ListGroup) {
                                 stream.extend_from_slice(b"211 2 1 2 alt.test\r\n1\r\n2\r\n.\r\n");
                             } else if multiline {
-                                stream.extend_from_slice(b"220 0 <pipe@test>\r\n");
+                                stream.extend_from_slice(match kind {
+                                    RequestKind::Article => b"220 0 <pipe@test>\r\n",
+                                    RequestKind::Head => b"221 0 <pipe@test>\r\n",
+                                    RequestKind::Body => b"222 0 <pipe@test>\r\n",
+                                    RequestKind::Over => b"224 Overview follows\r\n",
+                                    _ => unreachable!(),
+                                });
                                 if !sanitized.is_empty() {
                                     if sanitized.first() == Some(&b'.') {
                                         stream.push(b'.');
@@ -8500,6 +8581,9 @@ mod tests {
                             ));
                             stream.extend_from_slice(b"\r\n");
                         }
+                    }
+                    if reply_kind % 5 >= 3 {
+                        malformed_end.get_or_insert(stream.len());
                     }
                 }
 
@@ -8554,7 +8638,8 @@ mod tests {
                 random_cuts.push(stream.len());
 
                 let flattened: Vec<u8> = whole.0.iter().flatten().copied().collect();
-                prop_assert_eq!(flattened, stream.clone());
+                prop_assert_eq!(whole.2, malformed_end.is_some());
+                prop_assert_eq!(flattened.as_slice(), &stream[..malformed_end.unwrap_or(stream.len())]);
                 prop_assert_eq!(&run_partition(&one_byte), &whole);
                 prop_assert_eq!(&run_partition(&random_cuts), &whole);
             }
@@ -10373,7 +10458,7 @@ mod tests {
         order.push_request(date.kind());
         order.push_deferred_reply(b"205 Goodbye\r\n");
 
-        let backend_read = b"220 0 <a@test>\r\nbody\r\n.\r\n111 20260520120000\r\n200 Trailing\r\n";
+        let backend_read = b"220 0 <a@test>\r\nbody\r\n.\r\n111 20260520120000\r\n";
         let writes = order.client_writes_for_backend_read(backend_read);
 
         assert_eq!(
@@ -10390,10 +10475,6 @@ mod tests {
                     completed: true,
                 },
                 OrderedClientWrite::Local(b"205 Goodbye\r\n"),
-                OrderedClientWrite::Backend {
-                    bytes: b"200 Trailing\r\n",
-                    completed: false,
-                },
             ]
         );
 
@@ -10826,7 +10907,7 @@ mod tests {
             parse_backend_capabilities_extensions(
                 b"101 Capability list:\r\nVERSION 2\r\nXOVER\r\nOVERVIEW\r\nOVER MSGID\r\nHDR2\r\nMYHDR\r\n.\r\n"
             ),
-            Some((false, false))
+            Some((true, false))
         );
         assert_eq!(
             parse_backend_capabilities_extensions(b"101 Capability list:\r\n.\r\n"),
@@ -10917,7 +10998,6 @@ mod tests {
         // Unexpected/transient single-line replies must not be cached permanently.
         for reply in [
             b"200 OK\r\n".as_slice(),
-            b"400 Service temporarily unavailable\r\n".as_slice(),
             b"502 Permission denied\r\n".as_slice(),
         ] {
             let mut stream = ChunkedCapsReader::new(vec![reply]);
@@ -10928,6 +11008,13 @@ mod tests {
                 BackendCapabilitiesProbeOutcome::Transient
             );
         }
+
+        let mut closed = ChunkedCapsReader::new(vec![b"400 Bye\r\n"]);
+        assert!(
+            read_backend_capabilities_reply(&mut closed, &pool)
+                .await
+                .is_err()
+        );
 
         // Trailing packed bytes must be rejected.
         let mut packed =
@@ -11014,6 +11101,22 @@ mod tests {
     }
 
     #[test]
+    fn status_limits_apply_before_selecting_a_forwarding_path() {
+        let request = crate::protocol::RequestContext::parse(b"BODY <a@test>\r\n").unwrap();
+        let mut line = b"222 ".to_vec();
+        line.resize(510, b'x');
+        line.extend_from_slice(b"\r\n");
+        assert!(ResponseFrame::parse_bytes(&request, &line).is_ok());
+        line.insert(5, b'x');
+        for invalid in [&line[..], &line[..512], b"222 x\ry\r\n", b"222 x\0y\r\n"] {
+            assert!(matches!(
+                ResponseFrame::parse_bytes(&request, invalid),
+                Err(ResponseReadError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
     fn first_body_is_independent_of_next_reply_and_read_split() {
         let first = b"222 0 <a@test>\r\n..\r\nbody A\r\n.\r\n";
         for next in [
@@ -11045,17 +11148,61 @@ mod tests {
     }
 
     #[test]
-    fn trim_captured_head_trailing_blank_line_strips_single_separator() {
+    fn captured_article_payload_sections_keeps_header_only_separator() {
+        let payload = b"Subject: hi\r\n\r\n";
+        let (headers, body) = captured_article_payload_sections(payload).unwrap();
+        assert_eq!(&payload[headers], b"Subject: hi\r\n");
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn captured_article_payload_sections_splits_at_first_separator() {
+        let payload = b"Subject: hi\r\n\r\n\r\nbody\r\n";
+        let (headers, body) = captured_article_payload_sections(payload).unwrap();
+        assert_eq!(&payload[headers], b"Subject: hi\r\n");
+        assert_eq!(&payload[body], b"\r\nbody\r\n");
+    }
+
+    #[test]
+    fn captured_article_payload_sections_keeps_headerless_blank_line() {
+        let payload = b"\r\nbody\r\n";
+        let (headers, body) = captured_article_payload_sections(payload).unwrap();
+        assert!(headers.is_empty());
+        assert_eq!(&payload[body], b"body\r\n");
+    }
+
+    #[test]
+    fn captured_article_payload_sections_rejects_separator_less_content() {
+        assert!(captured_article_payload_sections(b"").is_none());
+        assert!(captured_article_payload_sections(b"Subject: hi\r\n").is_none());
+        assert!(captured_article_payload_sections(b"not-a-header\r\n").is_none());
+    }
+
+    #[test]
+    fn trim_captured_head_trailing_blank_lines_strips_every_separator() {
         assert_eq!(
             trim_captured_head_trailing_blank_line(b"Subject: hi\r\n\r\n"),
+            b"Subject: hi\r\n"
+        );
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"Subject: hi\r\n\r\n\r\n"),
             b"Subject: hi\r\n"
         );
         assert_eq!(
             trim_captured_head_trailing_blank_line(b"Subject: hi\r\n"),
             b"Subject: hi\r\n"
         );
-        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n"), b"\r\n");
-        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n\r\n"), b"\r\n");
+        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n"), b"");
+        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n\r\n"), b"");
+        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n\r\n\r\n"), b"");
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"\r\nnot-a-header\r\n"),
+            b""
+        );
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"Subject: hi\r\n\r\nignored\r\n"),
+            b"Subject: hi\r\n"
+        );
         assert_eq!(trim_captured_head_trailing_blank_line(b""), b"");
     }
 
@@ -11341,7 +11488,11 @@ mod tests {
         assert!(bare_lf.has_malformed_reply());
 
         let mut unsolicited = BackendResponseOrder::default();
-        let _ = unsolicited.client_writes_for_backend_read(b"400 unexpected\r\n");
+        assert!(
+            unsolicited
+                .client_writes_for_backend_read(b"400 unexpected\r\n")
+                .is_empty()
+        );
         assert!(unsolicited.has_malformed_reply());
     }
 
@@ -13632,7 +13783,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("tile-boundary splice must succeed"));
 
                 let SplicedForwardOutcome::Forwarded {
-                    conn,
+                    mut conn,
                     cursor,
                     bytes_written,
                     ..
@@ -13641,8 +13792,17 @@ mod tests {
                     panic!("expected Forwarded outcome");
                 };
                 assert_eq!(bytes_written, first_len as u64);
-                assert!(!cursor.is_empty());
-                cursor.release_or_drop(&pool);
+                // TCP may leave any fraction of the next response in the socket.
+                cursor.drain_into_pending(conn.stream_mut(), &pool).unwrap();
+                let mut tail = vec![0; expected.len() - first_len];
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    conn.stream_mut().read_exact(&mut tail),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(tail, expected[first_len..]);
                 drop(conn);
 
                 reader_task.await.unwrap();

@@ -333,6 +333,10 @@ impl SessionLoopState {
         self.backend_replies.has_malformed_reply()
     }
 
+    pub(in crate::session) const fn backend_requires_close(&self) -> bool {
+        self.backend_replies.must_close()
+    }
+
     /// Reading mode for the stateful loop.
     #[must_use]
     pub fn read_mode(&self) -> StatefulReadMode {

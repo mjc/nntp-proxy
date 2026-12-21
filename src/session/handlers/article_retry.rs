@@ -72,8 +72,13 @@ impl ClientSession {
     ) -> Result<(), SessionError> {
         self.log_route_request(request);
 
-        let preloaded_cache = match request.message_id() {
-            Some(message_id) => self.cache.get_request_message_id(message_id).await,
+        let preloaded_cache = match crate::command::CommandHandler::article_lookup_request(request)
+        {
+            Some(lookup) => {
+                self.cache
+                    .get_request_message_id(lookup.message_id().as_str())
+                    .await
+            }
             None => None,
         };
         let preloaded_availability = preloaded_cache
@@ -172,8 +177,10 @@ impl ClientSession {
         if let Some(detached) = detached_missing {
             missing_bits |= detached.load(Ordering::Acquire);
         }
-        if let Some(message_id) = request.message_id()
-            && let Some(fresh) = self.cache.availability_for_request_message_id(message_id)
+        if let Some(lookup) = crate::command::CommandHandler::article_lookup_request(request)
+            && let Some(fresh) = self
+                .cache
+                .availability_for_request_message_id(lookup.message_id().as_str())
         {
             missing_bits |= fresh.missing_bits();
         }

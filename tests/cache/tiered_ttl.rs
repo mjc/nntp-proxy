@@ -49,7 +49,7 @@ fn is_expired_ms(inserted_at_millis: u64, base_ttl_millis: u64, tier: CacheTier)
 }
 
 fn article_bytes(message_id: &str, body: &str) -> Vec<u8> {
-    format!("220 0 {message_id}\r\n{body}\r\n.\r\n").into_bytes()
+    format!("220 0 {message_id}\r\n\r\n{body}\r\n.\r\n").into_bytes()
 }
 
 async fn upsert_tier(cache: &ArticleCache, message_id: MessageId<'_>, tier: u8, body: &str) {

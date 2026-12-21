@@ -120,7 +120,21 @@ impl StatusCode {
         matches!(self.into_inner(), 200 | 201)
     }
 
+    /// AUTHINFO USER response asking for the password (RFC 4643 §2.3).
+    ///
+    /// Only `381` continues the exchange with `AUTHINFO PASS`. `480` means a
+    /// command required authentication; it is not a password challenge, and a
+    /// client must never answer it with `AUTHINFO PASS`.
+    #[inline]
+    #[must_use]
+    pub fn is_auth_password_required(&self) -> bool {
+        self.into_inner() == crate::protocol::codes::PASSWORD_REQUIRED
+    }
+
     /// AUTHINFO response indicating a password or authentication is required.
+    ///
+    /// Prefer [`Self::is_auth_password_required`] when deciding whether to send
+    /// `AUTHINFO PASS`: only `381` is a password challenge.
     #[inline]
     #[must_use]
     pub fn requires_auth_credentials(&self) -> bool {
@@ -291,6 +305,10 @@ mod tests {
         assert!(StatusCode::new(201).is_greeting());
         assert!(!StatusCode::new(205).is_greeting());
 
+        assert!(StatusCode::new(381).is_auth_password_required());
+        assert!(!StatusCode::new(480).is_auth_password_required());
+        assert!(!StatusCode::new(281).is_auth_password_required());
+
         assert!(StatusCode::new(381).requires_auth_credentials());
         assert!(StatusCode::new(480).requires_auth_credentials());
         assert!(!StatusCode::new(281).requires_auth_credentials());
@@ -310,6 +328,19 @@ mod tests {
         assert!(StatusCode::new(500).is_lookup_refusal());
         assert!(StatusCode::new(502).is_lookup_refusal());
         assert!(StatusCode::new(503).is_lookup_refusal());
+    }
+
+    #[test]
+    fn test_session_fatal_retires_service_unavailable_and_auth_failures() {
+        assert!(StatusCode::new(400).is_session_fatal());
+        assert!(StatusCode::new(480).is_session_fatal());
+        assert!(StatusCode::new(481).is_session_fatal());
+        assert!(StatusCode::new(482).is_session_fatal());
+        assert!(StatusCode::new(483).is_session_fatal());
+        assert!(StatusCode::new(502).is_session_fatal());
+        assert!(!StatusCode::new(200).is_session_fatal());
+        assert!(!StatusCode::new(381).is_session_fatal());
+        assert!(!StatusCode::new(430).is_session_fatal());
     }
 
     #[test]

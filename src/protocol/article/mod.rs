@@ -139,7 +139,9 @@ impl ArticleLayout {
         if !matches!(status_code, 220..=223) {
             return Err(ParseError::InvalidStatusCode(status_code));
         }
-        let first_line_end = find_line_end(buf, 0)?;
+        let first_line_end = crate::session::multiline_framing::status_line_len(buf)
+            .ok_or(ParseError::BufferTooShort)?
+            - crate::protocol::CRLF.len();
         let (message_id, article_number) = parse_first_line_layout(&buf[..first_line_end])?;
         Self::from_first_line(
             buf,
@@ -411,33 +413,23 @@ impl<'a> Article<'a> {
     /// # Behavior
     /// - Returns `false` if:
     ///   - The article has no body, or
-    ///   - The body is not yEnc-encoded (does not start with `=ybegin`)
+    ///   - The body is not a structurally valid yEnc body (malformed leading
+    ///     metadata, repeated `=ypart`, a dangling escape, invalid raw bytes,
+    ///     or a missing `=yend`).
     /// - Returns `true` and writes the decoded bytes into `output` otherwise.
     ///
     /// On success, `output` is cleared before writing the decoded bytes.
+    /// On failure, `output` is left empty.
     #[must_use]
     pub fn decode_into(&self, output: &mut Vec<u8>) -> bool {
-        // Ensure we have a yEnc-encoded body
-        let body = match self.body {
-            Some(b) if b.starts_with(b"=ybegin") => b,
-            _ => return false,
-        };
-
         output.clear();
-
-        // Skip metadata, strip trailing CRs, stop at =yend,
-        // and decode each line into the output buffer.
-        for byte in body
-            .split(|&b| b == b'\n')
-            .skip(1) // Skip =ybegin line
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-            .skip_while(|line| line.starts_with(b"=ypart "))
-            .take_while(|line| !line.starts_with(b"=yend "))
-            .flat_map(yenc::decode_yenc_line)
-        {
-            output.push(byte);
+        let Some(body) = self.body else {
+            return false;
+        };
+        if yenc::decode_body(body, |chunk| output.extend_from_slice(chunk)).is_err() {
+            output.clear();
+            return false;
         }
-
         true
     }
 }
@@ -453,8 +445,6 @@ fn parse_status_code(buf: &[u8]) -> Result<u16, ParseError> {
 /// Parse first line to extract the message-ID range and optional article number.
 fn parse_first_line_layout(line: &[u8]) -> Result<(ArticleFrameRange, Option<u64>), ParseError> {
     // Format: "220 <number> <message-id> ..." or "220 0 <message-id> ..."
-
-    // Find first space (after status code)
     let first_space = memchr::memchr(b' ', line)
         .ok_or_else(|| ParseError::InvalidMessageId("No space after status code".to_string()))?;
 
@@ -488,20 +478,20 @@ fn parse_first_line_layout(line: &[u8]) -> Result<(ArticleFrameRange, Option<u64
         .map_err(|_| ParseError::InvalidMessageId("Invalid UTF-8 in message-id".to_string()))?;
     MessageId::from_borrowed(msg_id_str)?;
 
+    // Only free-form response text after a separator may follow the ID.
+    match line.get(msg_id_end..) {
+        Some([]) | Some([b' ', ..]) => {}
+        _ => {
+            return Err(ParseError::InvalidMessageId(
+                "Unexpected bytes after message-ID".to_string(),
+            ));
+        }
+    }
+
     Ok((
         ArticleFrameRange::new(msg_id_start..msg_id_end)?,
         article_number,
     ))
-}
-
-/// Find end of line (\r in \r\n)
-fn find_line_end(buf: &[u8], start: usize) -> Result<usize, ParseError> {
-    for i in start..buf.len() {
-        if buf[i] == b'\r' && i + 1 < buf.len() && buf[i + 1] == b'\n' {
-            return Ok(i);
-        }
-    }
-    Err(ParseError::BufferTooShort)
 }
 
 /// Find blank line separator (\r\n\r\n)
@@ -808,6 +798,45 @@ not-a-complete-yenc-body\r\n";
                 Article::parse(wire, false),
                 Err(ParseError::InvalidMessageId(_))
             ));
+        }
+    }
+
+    #[test]
+    fn article_first_line_rejects_junk_after_message_id() {
+        for wire in [
+            b"220 0 <a@b>junk\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
+            b"220 0 <a@b>>\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
+            b"223 0 <a@b>\ttext\r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(
+                    Article::parse(wire, false),
+                    Err(ParseError::InvalidMessageId(_))
+                ),
+                "accepted {wire:?}"
+            );
+        }
+
+        // Free-form response text after a separating space remains valid.
+        assert!(
+            Article::parse(
+                b"220 0 <a@b> article follows\r\nSubject: x\r\n\r\nbody\r\n",
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn article_first_line_rejects_bare_cr_or_lf() {
+        for wire in [
+            b"220 0 <a@b\r>msg\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
+            b"220 0 <a@b\n>msg\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(Article::parse(wire, false), Err(ParseError::BufferTooShort)),
+                "accepted {wire:?}"
+            );
         }
     }
 }

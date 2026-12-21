@@ -81,6 +81,13 @@ impl<'a> Headers<'a> {
                         "Header cannot start with folding whitespace".to_string(),
                     ));
                 }
+                // A continuation line must carry content after its folding
+                // whitespace; a line of only WSP is not a folded value.
+                if line.iter().all(|&byte| byte == b' ' || byte == b'\t') {
+                    return Err(ParseError::InvalidHeader(
+                        "Folded continuation line contains only whitespace".to_string(),
+                    ));
+                }
                 folded = true;
                 pos = line_end + 2;
                 continue;
@@ -394,5 +401,26 @@ mod tests {
             Headers::parse(b"Subject: Test\r"),
             Err(ParseError::InvalidHeader(_))
         ));
+    }
+
+    #[test]
+    fn headers_reject_whitespace_only_folded_continuations() {
+        for raw in [
+            b"Subject: Test\r\n \r\n".as_slice(),
+            b"Subject: Test\r\n\t\r\n".as_slice(),
+            b"Subject: Test\r\n  \t \r\n".as_slice(),
+        ] {
+            assert!(
+                matches!(Headers::parse(raw), Err(ParseError::InvalidHeader(_))),
+                "accepted {raw:?}"
+            );
+        }
+
+        // Folding whitespace followed by content remains a valid fold.
+        let folded = Headers::parse(b"Subject: Test\r\n continued\r\n").unwrap();
+        assert_eq!(
+            folded.unfolded_bytes().as_ref(),
+            b"Subject: Test continued\r\n"
+        );
     }
 }

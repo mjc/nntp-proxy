@@ -43,7 +43,7 @@ enum CommandResult {
 enum SingleCommandResult {
     /// Continue processing commands
     Continue,
-    /// Client sent QUIT command (bytes already added to `backend_to_client_bytes`)
+    /// A terminal response has been delivered and accounted for.
     Quit,
 }
 
@@ -63,6 +63,8 @@ enum ExecutableCommandPlan {
 
 enum OwnedAuthAction {
     RequestPassword(String),
+    RequestPasswordBytes(Vec<u8>),
+    ValidateAndRespondBytes(Vec<u8>),
     ValidateAndRespond { password: String },
     UnknownSubcommand,
 }
@@ -77,6 +79,12 @@ impl From<CommandPlan<'_>> for ExecutableCommandPlan {
                 Self::InterceptAuth(OwnedAuthAction::ValidateAndRespond {
                     password: password.to_owned(),
                 })
+            }
+            CommandPlan::InterceptAuth(AuthAction::RequestPasswordBytes(username)) => {
+                Self::InterceptAuth(OwnedAuthAction::RequestPasswordBytes(username.to_vec()))
+            }
+            CommandPlan::InterceptAuth(AuthAction::ValidateAndRespondBytes { password }) => {
+                Self::InterceptAuth(OwnedAuthAction::ValidateAndRespondBytes(password.to_vec()))
             }
             CommandPlan::InterceptAuth(AuthAction::UnknownSubcommand) => {
                 Self::InterceptAuth(OwnedAuthAction::UnknownSubcommand)
@@ -95,6 +103,10 @@ impl OwnedAuthAction {
         match self {
             Self::RequestPassword(username) => AuthAction::RequestPassword(username),
             Self::ValidateAndRespond { password } => AuthAction::ValidateAndRespond { password },
+            Self::RequestPasswordBytes(username) => AuthAction::RequestPasswordBytes(username),
+            Self::ValidateAndRespondBytes(password) => {
+                AuthAction::ValidateAndRespondBytes { password }
+            }
             Self::UnknownSubcommand => AuthAction::UnknownSubcommand,
         }
     }
@@ -806,7 +818,7 @@ impl ClientSession {
         } = params;
 
         // Handle QUIT locally
-        if request.kind() == RequestKind::Quit {
+        if request.kind() == RequestKind::Quit && request.args().is_empty() {
             release_backend_lease(backend_connection);
         }
         let quit_status = {
@@ -857,7 +869,16 @@ impl ClientSession {
                     transfer_mode,
                 })
                 .await
-                .map(|CommandResult::Continue| SingleCommandResult::Continue),
+                .map(|CommandResult::Continue| {
+                    if request
+                        .response_status()
+                        .is_some_and(|status| status.as_u16() == codes::SERVICE_UNAVAILABLE)
+                    {
+                        SingleCommandResult::Quit
+                    } else {
+                        SingleCommandResult::Continue
+                    }
+                }),
             ExecutableCommandPlan::RequireAuth => {
                 release_backend_lease(backend_connection);
                 self.handle_require_auth(request, client_writer, backend_to_client_bytes)
@@ -876,7 +897,13 @@ impl ClientSession {
                     backend_to_client_bytes,
                 )
                 .await
-                .map(|CommandResult::Continue| SingleCommandResult::Continue)
+                .map(|CommandResult::Continue| {
+                    if super::closes_after_local_reply(request.kind(), response.status()) {
+                        SingleCommandResult::Quit
+                    } else {
+                        SingleCommandResult::Continue
+                    }
+                })
             }
             ExecutableCommandPlan::InterceptCapabilities => {
                 release_backend_lease(backend_connection);

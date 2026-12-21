@@ -61,16 +61,39 @@ async fn test_newnews_returns_multiline_in_hybrid_without_stateful_switch() -> R
 }
 
 #[tokio::test]
-async fn test_mode_reader_is_rejected_in_per_command_and_session_continues() -> Result<()> {
+async fn mode_reader_closes_when_reader_service_is_unavailable() -> Result<()> {
     let mut client = RfcTestClient::spawn(
         RoutingMode::PerCommand,
         "discovery-backend",
         discovery_backend,
     )
     .await?;
+    client.expect_status("MODE READER", "502").await?;
+    expect_eof(&mut client).await
+}
 
-    client.expect_status("MODE READER", "503").await?;
-    client.expect_status("DATE", "111").await?;
+async fn expect_eof(client: &mut RfcTestClient) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.stream_mut().read(&mut [0; 1]),
+    )
+    .await??;
+    assert_eq!(received, 0);
+    Ok(())
+}
 
+#[tokio::test]
+async fn reader_mode_is_local_before_authentication_and_terminal_afterwards() -> Result<()> {
+    for mode in [RoutingMode::Hybrid, RoutingMode::Stateful] {
+        let mut client =
+            RfcTestClient::spawn_with_auth(mode, "reader", "alice", "secret", discovery_backend)
+                .await?;
+        client.expect_status("MODE READER", "201").await?;
+        client.expect_status("AUTHINFO USER alice", "381").await?;
+        client.expect_status("AUTHINFO PASS secret", "281").await?;
+        client.expect_status("MODE READER", "502").await?;
+        expect_eof(&mut client).await?;
+    }
     Ok(())
 }
