@@ -666,6 +666,30 @@ impl DeadpoolConnectionProvider {
         self.get_pooled_connection_with_wait_deadline(None).await
     }
 
+    async fn wait_for_slot_change(
+        &self,
+        deadline: tokio::time::Instant,
+        notified: impl Future<Output = ()>,
+    ) -> Result<(), crate::connection_error::ConnectionError> {
+        use crate::connection_error::ConnectionError;
+
+        let result = tokio::time::timeout_at(deadline, notified).await;
+        if self.pool.is_closed() {
+            return Err(ConnectionError::PoolClosed {
+                backend: self.name.to_string(),
+            });
+        }
+        // Tokio can poll the notification first when both it and the timer
+        // are ready. An expired waiter must leave the slot for a live request.
+        if result.is_err() || tokio::time::Instant::now() >= deadline {
+            return Err(ConnectionError::PoolExhausted {
+                backend: self.name.to_string(),
+                max_size: self.max_size(),
+            });
+        }
+        Ok(())
+    }
+
     pub(in crate::pool) async fn get_pooled_connection_with_wait_deadline(
         &self,
         outer_wait_deadline: Option<tokio::time::Instant>,
@@ -748,17 +772,7 @@ impl DeadpoolConnectionProvider {
                                 backend: self.name.to_string(),
                             });
                         }
-                        if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                            if self.pool.is_closed() {
-                                return Err(ConnectionError::PoolClosed {
-                                    backend: self.name.to_string(),
-                                });
-                            }
-                            return Err(ConnectionError::PoolExhausted {
-                                backend: self.name.to_string(),
-                                max_size: self.max_size(),
-                            });
-                        }
+                        self.wait_for_slot_change(deadline, notified).await?;
                     }
                 }
             };
@@ -838,17 +852,7 @@ impl DeadpoolConnectionProvider {
                                     backend: self.name.to_string(),
                                 });
                             }
-                            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                                if self.pool.is_closed() {
-                                    return Err(ConnectionError::PoolClosed {
-                                        backend: self.name.to_string(),
-                                    });
-                                }
-                                return Err(ConnectionError::PoolExhausted {
-                                    backend: self.name.to_string(),
-                                    max_size: self.max_size(),
-                                });
-                            }
+                            self.wait_for_slot_change(deadline, notified).await?;
                         }
                         continue;
                     }
@@ -899,6 +903,9 @@ impl DeadpoolConnectionProvider {
                                 }
 
                                 let now = tokio::time::Instant::now();
+                                if now >= deadline {
+                                    return Err(conn_err);
+                                }
                                 let snap = capacity_gate.snapshot();
                                 let (live, in_setup, _, _, _) = slot_tracker.snapshot();
                                 if self.pool.status().available > 0
@@ -915,10 +922,6 @@ impl DeadpoolConnectionProvider {
                                 {
                                     return Err(conn_err);
                                 }
-                                if now >= deadline {
-                                    return Err(conn_err);
-                                }
-
                                 let sleep_until = if snap.canary_in_flight {
                                     deadline
                                 } else {
@@ -2441,6 +2444,35 @@ mod tests {
         borrowed.release();
         stateful.finish(crate::pool::StatefulExitDisposition::RetireClient);
         tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn bounded_slot_wait_rejects_a_release_polled_after_the_deadline() {
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 1, None);
+        let held = provider.checkout_connection_guard().await.unwrap();
+        tokio::time::pause();
+        let wait = crate::constants::timeout::PROBE_POOL_WAIT;
+        let checkout = provider
+            .get_pooled_connection_with_wait_deadline(Some(tokio::time::Instant::now() + wait));
+        tokio::pin!(checkout);
+        assert!(futures::poll!(&mut checkout).is_pending());
+        assert!(provider.has_checkout_waiters());
+
+        // Both the timer and the notification are ready on the next poll.
+        tokio::time::advance(wait + std::time::Duration::from_millis(1)).await;
+        held.release();
+        tokio::time::resume();
+        assert!(matches!(
+            checkout.await,
+            Err(crate::connection_error::ConnectionError::PoolExhausted { .. })
+        ));
+        assert!(!provider.has_checkout_waiters());
+        provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .release();
     }
 
     #[tokio::test]

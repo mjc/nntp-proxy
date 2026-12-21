@@ -63,13 +63,24 @@ impl FrameEnd {
 #[allow(dead_code)]
 mod response_contracts {
     #[cfg(response_contract = "article_layout_rebind")]
-    fn article_layout_rebind() {
+    fn article_layout_rebind(
+        original: super::article::ArticleLayout,
+        message_id: super::article::ArticleFrameRange,
+    ) {
         let layout = crate::protocol::article::ArticleLayout {
-            message_id: 0..1,
-            article_number: None,
-            content: panic!("layout construction must stay private"),
+            message_id,
+            ..original
         };
         std::hint::black_box(layout);
+    }
+
+    #[cfg(response_contract = "article_layout_message_id_rebind")]
+    fn article_layout_message_id_rebind(
+        mut original: super::article::ArticleLayout,
+        message_id: super::article::ArticleFrameRange,
+    ) {
+        original.message_id = message_id;
+        std::hint::black_box(original);
     }
 }
 
