@@ -115,7 +115,20 @@ pub(crate) fn decide_auth_command_with_status(
             ClientAuthEvent::User(crate::types::Username::try_new(username.to_owned())?)
         }
         // A non-UTF-8 username can never match a configured UTF-8 account.
-        AuthAction::RequestPasswordBytes(_) => return Ok(invalid_credentials_decision()),
+        AuthAction::RequestPasswordBytes(_) => {
+            let result = if auth_username.is_none() {
+                AuthReducerResult::Rejected
+            } else {
+                AuthReducerResult::OutOfSequence
+            };
+            let (response, response_metadata) = auth_response(result);
+            return Ok(LocalAuthDecision {
+                response,
+                response_metadata,
+                next_state: None,
+                authenticated: false,
+            });
+        }
         AuthAction::ValidateAndRespond { password } => ClientAuthEvent::Password {
             bytes: password.as_bytes().to_vec(),
         },
@@ -191,22 +204,6 @@ where
 
 fn local_response_metadata(status: u16, response: &[u8]) -> RequestResponseMetadata {
     RequestResponseMetadata::new(StatusCode::new(status), response.len().into())
-}
-
-/// A syntactically valid credential that cannot match any configured account.
-///
-/// The response is 481 and no state is committed, so the session keeps running
-/// instead of dropping the connection.
-fn invalid_credentials_decision() -> LocalAuthDecision {
-    LocalAuthDecision {
-        response: crate::protocol::AUTH_FAILED,
-        response_metadata: local_response_metadata(
-            codes::AUTH_REJECTED,
-            crate::protocol::AUTH_FAILED,
-        ),
-        next_state: None,
-        authenticated: false,
-    }
 }
 
 fn auth_response(result: AuthReducerResult) -> (&'static [u8], RequestResponseMetadata) {
@@ -450,6 +447,16 @@ mod tests {
         let awaiting = ClientAuthState::AwaitingPassword(
             crate::types::Username::try_new("alice".to_owned()).unwrap(),
         );
+        let repeated = decide_auth_command(
+            &handler,
+            AuthAction::RequestPasswordBytes(b"\xff"),
+            &awaiting,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(repeated.response, crate::protocol::AUTH_OUT_OF_SEQUENCE);
+        assert_eq!(repeated.next_state, None);
+
         let non_utf8_pass = decide_auth_command(
             &handler,
             AuthAction::ValidateAndRespondBytes { password: b"\xff" },
