@@ -4984,7 +4984,7 @@ pub(super) mod scanner_experiment {
 #[cfg(feature = "framing-bench")]
 #[must_use]
 pub fn benchmark_multiline_response(body_len: usize) -> Vec<u8> {
-    let mut response = b"220 42 <benchmark@example.com>\r\n".to_vec();
+    let mut response = b"222 42 <benchmark@example.com>\r\n".to_vec();
     response.extend(std::iter::repeat_n(b'x', body_len));
     response.extend_from_slice(TERMINATOR);
     response
@@ -10010,6 +10010,36 @@ mod tests {
         assert_eq!(third_buffer.allocation_ptr(), original_allocation);
         assert_eq!(third_buffer.as_ref(), third_response);
         assert!(!conn.has_pending_bytes());
+    }
+
+    #[tokio::test]
+    async fn forwarding_a_dot_stuffed_body_preserves_a_malformed_second_reply() {
+        let first = b"222 0 <a@test>\r\n..\r\nbody A\r\n.\r\n";
+        let second = b"222\t0 <b@test>\r\nbody B\r\n.\r\n";
+        let packed = [first.as_slice(), second].concat();
+        let request = crate::protocol::RequestContext::parse(b"BODY <a@test>\r\n").unwrap();
+        let pool = make_pool();
+        for split in b"222 0 <a@test>\r\n".len()..=packed.len() {
+            let mut buffer = pool.acquire();
+            buffer.copy_from_slice(&packed[..split]);
+            let mut conn = mock_backend_conn(vec![packed[split..].to_vec()]).await;
+            let mut writer = Vec::new();
+            let sent = write_response(
+                &request,
+                buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, first.len() as u64, "split={split}");
+            assert_eq!(writer, first, "split={split}");
+            let mut remaining = vec![0; second.len()];
+            conn.read_exact(&mut remaining).await.unwrap();
+            assert_eq!(remaining.as_slice(), second, "split={split}");
+        }
     }
 
     #[tokio::test]

@@ -97,3 +97,26 @@ async fn reader_mode_is_local_before_authentication_and_terminal_afterwards() ->
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn stateless_commands_do_not_inherit_a_cached_article_miss() -> Result<()> {
+    for mode in [RoutingMode::PerCommand, RoutingMode::Hybrid] {
+        let mut client = RfcTestClient::spawn(mode, "reader-backend", |_| {
+            MockNntpServer::new()
+                .on_command("ARTICLE", "430 No such article\r\n")
+                .on_command("DATE", "501 DATE takes no arguments\r\n")
+                .on_command("LIST", "501 Invalid list keyword\r\n")
+                .on_command("HELP", "501 HELP takes no arguments\r\n")
+        })
+        .await?;
+        client
+            .expect_status("ARTICLE <missing@test>", "430")
+            .await?;
+        for verb in ["DATE", "LIST", "HELP"] {
+            client
+                .expect_status(&format!("{verb} <missing@test>"), "501")
+                .await?;
+        }
+    }
+    Ok(())
+}

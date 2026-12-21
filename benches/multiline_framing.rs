@@ -131,6 +131,10 @@ mod packed_read_sizes {
     )]
     fn packed_16m(bencher: Bencher, chunk_size: usize) {
         let (stream, kinds) = &*PACKED_16M;
+        assert_eq!(
+            benchmark_drain_stream_chunks(kinds, stream, chunk_size),
+            kinds.len()
+        );
         bencher
             .counter(BytesCount::new(stream.len()))
             .bench(|| black_box(benchmark_drain_stream_chunks(kinds, stream, chunk_size)));
@@ -143,6 +147,10 @@ mod packed_read_sizes {
     )]
     fn mixed_16m(bencher: Bencher, chunk_size: usize) {
         let (stream, kinds) = &*MIXED_16M;
+        assert_eq!(
+            benchmark_drain_stream_chunks(kinds, stream, chunk_size),
+            kinds.len()
+        );
         bencher
             .counter(BytesCount::new(stream.len()))
             .bench(|| black_box(benchmark_drain_stream_chunks(kinds, stream, chunk_size)));
