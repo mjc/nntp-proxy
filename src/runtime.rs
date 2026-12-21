@@ -22,6 +22,24 @@ use std::time::Duration;
 
 pub(super) const TOKIO_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+pub(crate) fn install_hotlap_tokio(builder: &mut tokio::runtime::Builder) {
+    static RECORDER: std::sync::OnceLock<Option<hotlap_tokio::TaskStitchRecorder>> =
+        std::sync::OnceLock::new();
+
+    if let Some(recorder) =
+        RECORDER.get_or_init(|| match hotlap_tokio::TaskStitchRecorder::from_env() {
+            Ok(recorder) => recorder,
+            Err(error) => {
+                tracing::warn!(error = %error, "Failed to initialize hotlap-tokio recorder");
+                None
+            }
+        })
+    {
+        recorder.install(builder);
+    }
+}
+
 /// Runtime configuration
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -113,6 +131,8 @@ impl RuntimeConfig {
             tracing::info!("Starting NNTP proxy with single-threaded runtime");
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();
+            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+            install_hotlap_tokio(&mut builder);
             if let Some(blocking_affinity) = single_thread_blocking_affinity {
                 // Blocking-pool threads spawned after pinning in `block_on` inherit the
                 // single-CPU mask on Linux clone(); restore a mask that excludes the
@@ -135,6 +155,8 @@ impl RuntimeConfig {
                 .worker_threads(self.worker_threads)
                 .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
                 .enable_all();
+            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+            install_hotlap_tokio(&mut builder);
 
             if self.cpu_pinning.is_enabled() {
                 configure_worker_cpu_pinning(&mut builder, self.worker_threads);
@@ -153,9 +175,11 @@ impl RuntimeConfig {
             if self.cpu_pinning.is_enabled() {
                 tracing::info!("CPU pinning not available on this platform");
             }
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            builder.enable_all();
+            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+            install_hotlap_tokio(&mut builder);
+            builder.build()?
         } else {
             let num_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
             tracing::info!(
@@ -169,6 +193,8 @@ impl RuntimeConfig {
                 .worker_threads(self.worker_threads)
                 .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
                 .enable_all();
+            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+            install_hotlap_tokio(&mut builder);
 
             if self.cpu_pinning.is_enabled() {
                 configure_worker_cpu_pinning(&mut builder, self.worker_threads);
