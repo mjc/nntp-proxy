@@ -36,7 +36,61 @@ impl fmt::Display for SessionError {
     }
 }
 
+/// Marker wrapper for non-disconnect client-side errors carried inside
+/// `SessionError::Backend` so they never charge backend error metrics or
+/// suppress healthy backends.
+#[derive(Debug)]
+struct ClientSideError(anyhow::Error);
+
+impl fmt::Display for ClientSideError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ClientSideError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 impl SessionError {
+    /// Convert a client-side error while keeping non-disconnect failures from
+    /// charging backend error metrics or suppressing healthy backends.
+    pub(crate) fn from_client_error(error: anyhow::Error) -> Self {
+        let error = match error.downcast::<Self>() {
+            Ok(session_error) => return session_error,
+            Err(error) => error,
+        };
+        let error =
+            match error.downcast::<crate::session::response_transfer::ResponseTransferError>() {
+                Ok(transfer_error) => return Self::from(transfer_error),
+                Err(error) => error,
+            };
+        match error.downcast::<std::io::Error>() {
+            Ok(io_err) => Self::from_client_io(io_err),
+            Err(other) => Self::Backend(anyhow::Error::new(ClientSideError(other))),
+        }
+    }
+
+    /// Convert a client-side I/O error into `ClientDisconnect` or a
+    /// client-attributed `SessionError::Backend`.
+    pub(crate) fn from_client_io(error: std::io::Error) -> Self {
+        if crate::connection_error::is_disconnect_kind(error.kind()) {
+            Self::ClientDisconnect(error)
+        } else {
+            Self::Backend(anyhow::Error::new(
+                crate::session::response_transfer::ResponseTransferError::ClientWrite(error),
+            ))
+        }
+    }
+
+    /// Convert a backend-side error without misclassifying backend
+    /// `BrokenPipe`/`ConnectionReset` as `ClientDisconnect`.
+    pub(crate) const fn from_backend_error(error: anyhow::Error) -> Self {
+        Self::Backend(error)
+    }
+
     /// A client write failed after the proxy may already have sent response bytes.
     ///
     /// The attempt must stop so the next backend, a backend-error reply, or
@@ -60,8 +114,35 @@ impl SessionError {
                 crate::session::response_transfer::ResponseTransferError::ClientDisconnect(_)
                 | crate::session::response_transfer::ResponseTransferError::DeliveredPrefix(_)
                 | crate::session::response_transfer::ResponseTransferError::BackendEof { .. }
+                | crate::session::response_transfer::ResponseTransferError::LocalPipe(_)
                 | crate::session::response_transfer::ResponseTransferError::Io(_) => false,
             }
+        })
+    }
+
+    /// Whether this error originated from the client side (disconnect, client
+    /// write failure, or client auth/protocol error).
+    pub(crate) fn is_client_error(&self) -> bool {
+        match self {
+            Self::ClientDisconnect(_) => true,
+            Self::Backend(error) => {
+                self.is_failed_client_write()
+                    || error.chain().any(|cause| cause.is::<ClientSideError>())
+            }
+        }
+    }
+
+    /// Whether this error originated from a local splice-pipe syscall failure.
+    pub(crate) fn is_local_pipe_error(&self) -> bool {
+        let Self::Backend(error) = self else {
+            return false;
+        };
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::session::response_transfer::ResponseTransferError>()
+                .is_some_and(
+                    crate::session::response_transfer::ResponseTransferError::is_local_pipe_error,
+                )
         })
     }
 
@@ -81,9 +162,8 @@ impl SessionError {
                 return false;
             };
             match transfer {
-                crate::session::response_transfer::ResponseTransferError::DeliveredPrefix(_) => {
-                    true
-                }
+                crate::session::response_transfer::ResponseTransferError::DeliveredPrefix(_)
+                | crate::session::response_transfer::ResponseTransferError::LocalPipe(_) => true,
                 crate::session::response_transfer::ResponseTransferError::ClientDisconnect(_)
                 | crate::session::response_transfer::ResponseTransferError::ClientWrite(_)
                 | crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(
@@ -119,12 +199,16 @@ pub(crate) fn same_backend_retry_for_anyhow(
         if let Some(session_err) = cause.downcast_ref::<SessionError>() {
             return session_err.same_backend_retry();
         }
+        if cause.is::<ClientSideError>() {
+            return SameBackendRetry::Skip;
+        }
         if let Some(transfer_err) = cause.downcast_ref::<ResponseTransferError>() {
             return match transfer_err {
                 ResponseTransferError::ClientDisconnect(_)
                 | ResponseTransferError::ClientWrite(_)
                 | ResponseTransferError::ClientWriteUnpreserved(_)
-                | ResponseTransferError::DeliveredPrefix(_) => SameBackendRetry::Skip,
+                | ResponseTransferError::DeliveredPrefix(_)
+                | ResponseTransferError::LocalPipe(_) => SameBackendRetry::Skip,
                 ResponseTransferError::BackendEof { .. } => SameBackendRetry::RetryOnce,
                 ResponseTransferError::Io(inner) => same_backend_retry_for_anyhow(inner),
             };
@@ -143,14 +227,14 @@ impl std::error::Error for SessionError {
     }
 }
 
-/// Convert `anyhow::Error` into `SessionError`, classifying client disconnects.
+/// Convert `anyhow::Error` into `SessionError`, classifying bare client disconnects.
 ///
-/// Tries to downcast to `io::Error` (most common) and then to `ConnectionError`.
-/// Disconnect kinds (`BrokenPipe`, `ConnectionReset`) become `ClientDisconnect`.
-/// Everything else becomes `Backend`.
+/// Bare `io::Error` disconnect kinds (`BrokenPipe`, `ConnectionReset`) become
+/// `ClientDisconnect`. `ConnectionError` represents backend transport failures
+/// and always stays `Backend`.
 impl From<anyhow::Error> for SessionError {
     fn from(e: anyhow::Error) -> Self {
-        use crate::connection_error::{ConnectionError, is_disconnect_kind};
+        use crate::connection_error::is_disconnect_kind;
 
         let e = match e.downcast::<Self>() {
             Ok(session_error) => return session_error,
@@ -161,16 +245,7 @@ impl From<anyhow::Error> for SessionError {
         match e.downcast::<std::io::Error>() {
             Ok(io_err) if is_disconnect_kind(io_err.kind()) => Self::ClientDisconnect(io_err),
             Ok(io_err) => Self::Backend(io_err.into()),
-            Err(e) => {
-                // Try ConnectionError::IoError
-                match e.downcast::<ConnectionError>() {
-                    Ok(ConnectionError::IoError(io_err)) if is_disconnect_kind(io_err.kind()) => {
-                        Self::ClientDisconnect(io_err)
-                    }
-                    Ok(conn_err) => Self::Backend(conn_err.into()),
-                    Err(e) => Self::Backend(e),
-                }
-            }
+            Err(e) => Self::Backend(e),
         }
     }
 }
@@ -409,5 +484,65 @@ mod tests {
                 "expected RetryOnce for wrapped error: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn connection_error_disconnect_stays_backend_error() {
+        use crate::connection_error::ConnectionError;
+
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset] {
+            let err = anyhow::Error::new(ConnectionError::IoError(std::io::Error::from(kind)));
+            let session_err = SessionError::from(err);
+            assert!(
+                matches!(session_err, SessionError::Backend(_)),
+                "backend ConnectionError::{kind:?} must remain SessionError::Backend"
+            );
+            assert!(!session_err.is_client_error());
+        }
+    }
+
+    #[test]
+    fn client_and_backend_explicit_constructors_preserve_attribution() {
+        let client_disconnect =
+            SessionError::from_client_io(std::io::Error::from(ErrorKind::BrokenPipe));
+        assert!(matches!(
+            client_disconnect,
+            SessionError::ClientDisconnect(_)
+        ));
+        assert!(client_disconnect.is_client_error());
+
+        let client_timeout =
+            SessionError::from_client_io(std::io::Error::from(ErrorKind::TimedOut));
+        assert!(matches!(client_timeout, SessionError::Backend(_)));
+        assert!(client_timeout.is_client_error());
+        assert!(client_timeout.is_failed_client_write());
+        assert!(client_timeout.blocks_another_response());
+
+        let client_auth = SessionError::from_client_error(anyhow::anyhow!("auth rejected"));
+        assert!(matches!(client_auth, SessionError::Backend(_)));
+        assert!(client_auth.is_client_error());
+        assert_eq!(
+            client_auth.same_backend_retry(),
+            crate::connection_error::SameBackendRetry::Skip
+        );
+
+        let backend_reset = SessionError::from_backend_error(
+            std::io::Error::from(ErrorKind::ConnectionReset).into(),
+        );
+        assert!(matches!(backend_reset, SessionError::Backend(_)));
+        assert!(!backend_reset.is_client_error());
+
+        let local_pipe = SessionError::from(
+            crate::session::response_transfer::ResponseTransferError::LocalPipe(anyhow::anyhow!(
+                "splice pipe failed"
+            ))
+            .after_client_delivery(),
+        );
+        assert!(local_pipe.is_local_pipe_error());
+        assert!(local_pipe.blocks_another_response());
+        assert_eq!(
+            local_pipe.same_backend_retry(),
+            crate::connection_error::SameBackendRetry::Skip
+        );
     }
 }

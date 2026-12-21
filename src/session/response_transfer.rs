@@ -166,6 +166,13 @@ pub(crate) enum ResponseTransferError {
         bytes_received: u64,
     },
 
+    /// Local splice-pipe syscall error while advancing or discarding buffered
+    /// data after client delivery began.
+    ///
+    /// Retires the dirty socket without charging backend error metrics or
+    /// applying replacement cooldown.
+    LocalPipe(anyhow::Error),
+
     /// Other I/O / protocol error.
     Io(anyhow::Error),
 }
@@ -179,7 +186,25 @@ impl ResponseTransferError {
             Self::ClientDisconnect(_) | Self::ClientWrite(_) | Self::ClientWriteUnpreserved(_) => {
                 true
             }
-            Self::DeliveredPrefix(_) | Self::BackendEof { .. } | Self::Io(_) => false,
+            Self::DeliveredPrefix(_)
+            | Self::BackendEof { .. }
+            | Self::LocalPipe(_)
+            | Self::Io(_) => false,
+        }
+    }
+
+    /// Whether this transfer failed due to a local splice-pipe syscall error.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_local_pipe_error(&self) -> bool {
+        match self {
+            Self::LocalPipe(_) => true,
+            Self::DeliveredPrefix(inner) => inner.is_local_pipe_error(),
+            Self::ClientDisconnect(_)
+            | Self::ClientWrite(_)
+            | Self::ClientWriteUnpreserved(_)
+            | Self::BackendEof { .. }
+            | Self::Io(_) => false,
         }
     }
 }
@@ -231,7 +256,9 @@ impl ResponseTransferError {
             | Self::ClientWrite(_)
             | Self::ClientWriteUnpreserved(_)
             | Self::DeliveredPrefix(_) => self,
-            Self::BackendEof { .. } | Self::Io(_) => Self::DeliveredPrefix(Box::new(self)),
+            Self::BackendEof { .. } | Self::LocalPipe(_) | Self::Io(_) => {
+                Self::DeliveredPrefix(Box::new(self))
+            }
         }
     }
 
@@ -259,6 +286,7 @@ impl ResponseTransferError {
                 Self::ClientWriteUnpreserved(_)
                 | Self::DeliveredPrefix(_)
                 | Self::BackendEof { .. }
+                | Self::LocalPipe(_)
                 | Self::Io(_) => BackendConnectionOutcome::Failed,
             },
         }
@@ -283,6 +311,7 @@ impl std::fmt::Display for ResponseTransferError {
                 "backend {backend_id:?} closed connection before complete multiline response \
                  ({bytes_received} bytes received)"
             ),
+            Self::LocalPipe(e) => write!(f, "local splice pipe error: {e}"),
             Self::Io(e) => write!(f, "{e}"),
         }
     }
@@ -296,7 +325,7 @@ impl std::error::Error for ResponseTransferError {
             }
             Self::DeliveredPrefix(error) => error.source(),
             Self::BackendEof { .. } => None,
-            Self::Io(e) => e.source(),
+            Self::LocalPipe(e) | Self::Io(e) => e.source(),
         }
     }
 }

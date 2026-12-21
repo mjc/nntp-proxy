@@ -116,8 +116,15 @@ impl StatefulLoopError {
         self.disposition
     }
 
-    pub(in crate::session) fn into_source(self) -> anyhow::Error {
-        self.source
+    pub(in crate::session) fn into_session_error(self) -> crate::session::SessionError {
+        match self.disposition {
+            StatefulExitDisposition::RetireClient => {
+                crate::session::SessionError::from_client_error(self.source)
+            }
+            StatefulExitDisposition::RetireBackend => {
+                crate::session::SessionError::from_backend_error(self.source)
+            }
+        }
     }
 }
 
@@ -1054,14 +1061,31 @@ impl ClientSession {
                 client_stream
                     .write_all(BACKEND_UNAVAILABLE)
                     .await
-                    .map_err(|ie| crate::session::SessionError::from(anyhow::Error::from(ie)))?;
+                    .map_err(crate::session::SessionError::from_client_io)?;
                 return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
                     "Failed to get pooled connection for '{server_name}': {e}"
                 )));
             }
         };
 
-        crate::protocol::send_proxy_greeting(&mut client_stream, self.client_addr).await?;
+        self.handle_stateful_session_with_guard(client_stream, backend_id, conn_guard)
+            .await
+    }
+
+    /// Handle stateful session using an already checked-out backend connection.
+    ///
+    /// # Errors
+    /// Returns an error if sending the proxy greeting or proxying bytes in
+    /// either direction fails.
+    pub async fn handle_stateful_session_with_guard(
+        &self,
+        mut client_stream: TcpStream,
+        backend_id: crate::types::BackendId,
+        conn_guard: crate::pool::ConnectionGuard,
+    ) -> Result<TransferMetrics, crate::session::SessionError> {
+        crate::protocol::send_proxy_greeting(&mut client_stream, self.client_addr)
+            .await
+            .map_err(crate::session::SessionError::from_client_error)?;
         let (client_read, client_write) = client_stream.split();
         let client_reader = BufReader::with_capacity(READER_CAPACITY, client_read);
         let state = crate::session::state::SessionLoopState::new(self.auth_handler.is_enabled());
@@ -1074,7 +1098,7 @@ impl ClientSession {
             backend_id,
         )
         .await
-        .map_err(|error| crate::session::SessionError::from(error.into_source()))
+        .map_err(StatefulLoopError::into_session_error)
     }
 
     async fn wait_for_client_disconnect_during_reclaim<R>(
@@ -1247,7 +1271,7 @@ impl ClientSession {
             return Err((written, StatefulLoopError::client(error.into())));
         }
         if let Err(error) = pipe.discard_from_p1(slice.len()) {
-            return Err((slice.len(), StatefulLoopError::backend(error.into())));
+            return Err((slice.len(), StatefulLoopError::client(error.into())));
         }
         Ok(())
     }
