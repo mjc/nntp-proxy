@@ -1204,12 +1204,17 @@ enum IngressStep {
 async fn accept_listener_step<L: TcpAcceptSource>(
     listener: &L,
     accept_monitor: &mut crate::network::AcceptErrorMonitor,
-) -> IngressStep {
+) -> Result<IngressStep> {
     match listener.accept().await {
-        Ok((stream, addr)) => IngressStep::Connection((stream, addr, None)),
+        Ok((stream, addr)) => Ok(IngressStep::Connection((stream, addr, None))),
         Err(err) => match accept_monitor.on_error("client listener", &err) {
-            Some(delay) => IngressStep::AcceptBackoff(delay),
-            None => IngressStep::TransientError,
+            crate::network::AcceptErrorAction::RetryImmediately => Ok(IngressStep::TransientError),
+            crate::network::AcceptErrorAction::Backoff(delay) => {
+                Ok(IngressStep::AcceptBackoff(delay))
+            }
+            crate::network::AcceptErrorAction::Fatal => {
+                Err(anyhow::Error::new(err).context("Fatal client listener accept error"))
+            }
         },
     }
 }
@@ -1220,12 +1225,12 @@ impl ConnectionIngress {
             Self::Listener {
                 listener,
                 accept_monitor,
-            } => Ok(accept_listener_step(listener, accept_monitor).await),
+            } => accept_listener_step(listener, accept_monitor).await,
             #[cfg(test)]
             Self::ScriptedListener {
                 listener,
                 accept_monitor,
-            } => Ok(accept_listener_step(&**listener, accept_monitor).await),
+            } => accept_listener_step(&**listener, accept_monitor).await,
             Self::Dispatched(rx) => {
                 while let Some(dispatched) = rx.recv().await {
                     match tokio::net::TcpStream::from_std(dispatched.stream) {
@@ -2406,6 +2411,7 @@ pub(crate) mod tests {
         Transient(std::io::ErrorKind),
         ResourceEmfile,
         ResourceEnfile,
+        FatalInvalidInput,
         TriggerShutdownThenTransient { burst_after: usize },
     }
 
@@ -2442,6 +2448,9 @@ pub(crate) mod tests {
                             "scripted ENFILE resource exhaustion",
                         )
                     }
+                }
+                Self::FatalInvalidInput => {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "scripted fatal error")
                 }
                 Self::TriggerShutdownThenTransient { .. } => {
                     std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "shutdown burst")
@@ -2689,6 +2698,40 @@ pub(crate) mod tests {
                 }
             });
         }
+    }
+
+    #[tokio::test]
+    async fn ingress_accept_loop_exits_on_fatal_accept_error() {
+        use std::sync::Arc;
+
+        let proxy = Arc::new(
+            crate::NntpProxy::new_sync(
+                crate::create_default_config(),
+                crate::RoutingMode::PerCommand,
+            )
+            .unwrap(),
+        );
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let listener = Arc::new(
+            ScriptedTcpListener::new([ScriptedAcceptOutcome::FatalInvalidInput], None).await,
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            run_ingress_loop_with_shutdown(
+                proxy,
+                ConnectionIngress::ScriptedListener {
+                    listener: Arc::clone(&listener),
+                    accept_monitor: crate::network::AcceptErrorMonitor::default(),
+                },
+                AcceptShutdown::Watch(shutdown_rx),
+                crate::RoutingMode::PerCommand,
+                AcceptPoolShutdown::PoolsOnly,
+            ),
+        )
+        .await
+        .expect("fatal accept error must terminate accept loop promptly");
+        assert!(result.is_err());
+        assert_eq!(listener.poll_timestamps().len(), 1);
     }
 
     #[test]

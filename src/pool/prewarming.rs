@@ -20,35 +20,34 @@ async fn prewarm_single_pool(
         server_name, max_connections
     );
 
-    // Create all connections concurrently
-    let tasks: Vec<_> = (0..max_connections)
-        .map(|i| {
-            // Clone Arc references for each async task to satisfy Send + 'static bounds
-            // Arc makes this cheap - only the pointer is cloned, not the underlying data
-            let provider = provider.clone();
-            let server_name = server_name.clone();
+    // Create all connections concurrently; JoinSet aborts pending dials on cancellation.
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..max_connections {
+        // Clone Arc references for each async task to satisfy Send + 'static bounds
+        // Arc makes this cheap - only the pointer is cloned, not the underlying data
+        let provider = provider.clone();
+        let server_name = server_name.clone();
 
-            tokio::spawn(async move {
-                provider
-                    .get_pooled_connection()
-                    .await
-                    .inspect(|_conn| {
-                        debug!(
-                            "Created connection {}/{} for '{}'",
-                            i + 1,
-                            max_connections,
-                            server_name
-                        );
-                    })
-                    .ok()
-            })
-        })
-        .collect();
+        tasks.spawn(async move {
+            provider
+                .get_pooled_connection()
+                .await
+                .inspect(|_conn| {
+                    debug!(
+                        "Created connection {}/{} for '{}'",
+                        i + 1,
+                        max_connections,
+                        server_name
+                    );
+                })
+                .ok()
+        });
+    }
 
     // Wait for all connections and count successes
     let mut connections = Vec::with_capacity(max_connections);
-    for task in tasks {
-        if let Ok(Some(conn)) = task.await {
+    while let Some(task_result) = tasks.join_next().await {
+        if let Ok(Some(conn)) = task_result {
             connections.push(conn);
         }
     }
@@ -78,37 +77,28 @@ pub async fn prewarm_pools(
 ) -> Result<()> {
     info!("Prewarming all connection pools...");
 
-    // Prewarm all pools concurrently
-    let tasks: Vec<_> = servers
-        .iter()
-        .enumerate()
-        .map(|(i, server)| {
-            let provider = providers[i].clone();
-            let server_name = server.name.to_string();
-            let max_connections = server.max_connections.get();
+    // Prewarm all pools concurrently; JoinSet aborts pending pool tasks on cancellation.
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut total_expected = 0;
+    for (i, server) in servers.iter().enumerate() {
+        let provider = providers[i].clone();
+        let server_name = server.name.to_string();
+        let max_connections = server.max_connections.get();
+        total_expected += max_connections;
 
-            tokio::spawn(prewarm_single_pool(provider, server_name, max_connections))
-        })
-        .collect();
+        tasks.spawn(async move {
+            let result = prewarm_single_pool(provider, server_name.clone(), max_connections).await;
+            (server_name, result)
+        });
+    }
 
     // Wait for all pools and collect results
     let mut total_created = 0;
-    let mut total_expected = 0;
-
-    for (task, server) in tasks.into_iter().zip(servers.iter()) {
-        total_expected += server.max_connections.get();
-        match task.await {
-            Ok(Ok(created)) => total_created += created,
-            Ok(Err(e)) => warn!(
-                "Failed to prewarm pool for '{}': {}",
-                server.name.as_str(),
-                e
-            ),
-            Err(e) => warn!(
-                "Prewarming task panicked for '{}': {}",
-                server.name.as_str(),
-                e
-            ),
+    while let Some(join_result) = tasks.join_next().await {
+        match join_result {
+            Ok((_, Ok(created))) => total_created += created,
+            Ok((name, Err(e))) => warn!("Failed to prewarm pool for '{}': {}", name, e),
+            Err(e) => warn!("Prewarming task panicked: {}", e),
         }
     }
 
@@ -362,5 +352,47 @@ mod tests {
         // Should still return Ok even with partial failures
         let result = prewarm_pools(&providers, &servers).await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_prewarm_single_pool_cancellation_aborts_dial_tasks() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let mut buf = [0u8; 64];
+            let n = socket.read(&mut buf).await.unwrap();
+            let _ = eof_tx.send(n);
+        });
+
+        let provider = crate::pool::DeadpoolConnectionProvider::new(
+            "127.0.0.1".to_string(),
+            port,
+            "StalledServer".to_string(),
+            1,
+            None,
+            None,
+        );
+
+        {
+            let prewarm = prewarm_single_pool(provider, "StalledServer".to_string(), 1);
+            tokio::pin!(prewarm);
+            tokio::select! {
+                _ = &mut prewarm => panic!("stalled server must not complete prewarm"),
+                res = accepted_rx => res.expect("server should accept dial before cancellation"),
+            }
+        }
+
+        let bytes = tokio::time::timeout(std::time::Duration::from_millis(500), eof_rx)
+            .await
+            .expect("cancelling prewarm must abort dial task and close socket")
+            .unwrap();
+        assert_eq!(bytes, 0);
+        server.abort();
     }
 }

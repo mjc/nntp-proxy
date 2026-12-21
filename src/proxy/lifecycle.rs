@@ -108,7 +108,9 @@ impl NntpProxy {
 
         let mut stale_backends = Vec::new();
         for (server, provider) in self.servers.iter().zip(&self.connection_providers) {
-            if !server.backend_idle_timeout.is_zero() && idle_duration > server.backend_idle_timeout
+            if !server.backend_idle_timeout.is_zero()
+                && idle_duration > server.backend_idle_timeout
+                && provider.status_counts().available > 0
             {
                 provider.clear_idle_connections();
                 stale_backends.push((
@@ -1152,7 +1154,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1));
 
         let cleared = proxy.check_and_clear_stale_pools();
-        assert!(cleared, "Should clear pools when idle timeout exceeded");
+        assert!(
+            !cleared,
+            "Should skip clearing and return false when pool has no idle connections"
+        );
     }
 
     #[test]
@@ -1160,7 +1165,7 @@ mod tests {
         use crate::config::{Config, Server};
         use crate::types::{MaxConnections, Port};
 
-        // Only one backend with a short timeout — should clear
+        // Only one backend with a short timeout and no idle connections — nothing to clear
         let config = Config {
             servers: vec![
                 Server::builder("server1.example.com", Port::try_new(119).unwrap())
@@ -1175,7 +1180,7 @@ mod tests {
         let proxy = NntpProxy::new_sync(config, RoutingMode::Stateful).unwrap();
         proxy.last_activity_nanos.store(1, Ordering::Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(1));
-        assert!(proxy.check_and_clear_stale_pools());
+        assert!(!proxy.check_and_clear_stale_pools());
     }
 
     #[test]
@@ -1206,15 +1211,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_check_and_clear_mixed_timeouts_returns_true_when_any_cleared() {
+    #[tokio::test]
+    async fn test_check_and_clear_mixed_timeouts_returns_true_when_any_cleared() {
         use crate::config::{Config, Server};
         use crate::types::{MaxConnections, Port};
 
-        // Two backends: one exceeded, one not — returns true (something was cleared)
+        let backend_addr = spawn_mock_backend().await;
+
+        // Two backends: one exceeded with an idle connection, one not — returns true
         let config = Config {
             servers: vec![
-                Server::builder("server1.example.com", Port::try_new(119).unwrap())
+                Server::builder("127.0.0.1", Port::try_new(backend_addr.port()).unwrap())
                     .name("Short Timeout")
                     .max_connections(MaxConnections::try_new(2).unwrap())
                     .backend_idle_timeout(Duration::from_nanos(1))
@@ -1230,13 +1237,18 @@ mod tests {
             ..Default::default()
         };
         let proxy = NntpProxy::new_sync(config, RoutingMode::Stateful).unwrap();
+        let conn = proxy.connection_providers[0]
+            .checkout_connection_guard()
+            .await
+            .unwrap();
+        conn.release();
         proxy.last_activity_nanos.store(1, Ordering::Relaxed);
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
 
         let cleared = proxy.check_and_clear_stale_pools();
         assert!(
             cleared,
-            "Should return true when at least one backend exceeded its timeout"
+            "Should return true when at least one backend exceeded its timeout and had idle connections"
         );
     }
 

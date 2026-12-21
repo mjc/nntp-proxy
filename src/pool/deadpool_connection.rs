@@ -598,6 +598,12 @@ impl AddressBalancer {
         })
     }
 
+    fn cool_addr(&self, addr: SocketAddr, now: tokio::time::Instant) {
+        let mut inner = self.lock_inner();
+        let entry = inner.entries.entry(addr).or_default();
+        entry.cooldown_until = Some(now + self.cooldown);
+    }
+
     #[cfg(test)]
     pub(crate) fn addr_load(&self, addr: SocketAddr) -> AddrLoad {
         self.lock_inner()
@@ -671,11 +677,31 @@ impl AddrSetupGuard {
     pub(crate) fn fail(mut self) {
         self.finish_failed_at(tokio::time::Instant::now());
     }
+
+    fn finish_cancelled(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let now = tokio::time::Instant::now();
+        let mut inner = self.balancer.lock_inner();
+        if let Some(entry) = inner.entries.get_mut(&self.addr) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+        let still_active = inner.active_dns.contains(&self.addr);
+        if !still_active
+            && inner.entries.get(&self.addr).is_some_and(|e| {
+                e.live == 0 && e.in_flight == 0 && e.cooldown_until.is_none_or(|until| until <= now)
+            })
+        {
+            inner.entries.remove(&self.addr);
+        }
+    }
 }
 
 impl Drop for AddrSetupGuard {
     fn drop(&mut self) {
-        self.finish_failed_at(tokio::time::Instant::now());
+        self.finish_cancelled();
     }
 }
 
@@ -685,23 +711,29 @@ pub(crate) struct InSetupGuard {
 }
 
 impl InSetupGuard {
-    fn into_live(mut self, addr: Option<AddrLiveGuard>) -> LiveConnectionGuard {
-        self.armed = false;
+    fn try_into_live(mut self, addr: Option<AddrSetupGuard>) -> Option<LiveConnectionGuard> {
         {
             let mut state = self.tracker.lock_state();
+            if state.live + state.in_setup
+                > state.effective_max_size().saturating_add(state.retiring)
+            {
+                return None;
+            }
+            self.armed = false;
             state.live += 1;
             state.in_setup = state.in_setup.saturating_sub(1);
         }
+        let addr_live = addr.map(AddrSetupGuard::into_live);
         let now_nanos = ReadyBackendConnection::offset_nanos_at(
             tokio::time::Instant::now(),
             self.tracker.epoch,
         );
-        LiveConnectionGuard(Arc::new(LiveConnectionRelease {
-            _addr: addr,
+        Some(LiveConnectionGuard(Arc::new(LiveConnectionRelease {
+            _addr: addr_live,
             tracker: Arc::clone(&self.tracker),
             last_exchange_nanos: AtomicU64::new(now_nanos),
             retired: AtomicBool::new(false),
-        }))
+        })))
     }
 }
 
@@ -1348,16 +1380,23 @@ impl TcpManager {
 
     #[cfg(test)]
     async fn create_connected_tcp_stream(&self) -> Result<TcpStream, ConnectionError> {
-        let (stream, addr_guard) = self.create_connected_tcp_stream_tracked().await?;
+        let mut active_addr = None;
+        let (stream, addr_guard) = self
+            .create_connected_tcp_stream_tracked(&mut active_addr)
+            .await?;
         drop(addr_guard.into_live());
         Ok(stream)
     }
 
     async fn create_connected_tcp_stream_tracked(
         &self,
+        active_addr: &mut Option<SocketAddr>,
     ) -> Result<(TcpStream, AddrSetupGuard), ConnectionError> {
         let addrs = self.lookup_socket_addrs().await?;
-        if let Ok(connected) = self.try_resolved_socket_addrs_tracked(&addrs).await {
+        if let Ok(connected) = self
+            .try_resolved_socket_addrs_inner(&addrs, Some(active_addr))
+            .await
+        {
             return Ok(connected);
         }
 
@@ -1371,7 +1410,7 @@ impl TcpManager {
         resolver.clear_lookup_cache(self.host.as_str(), RecordType::A);
         resolver.clear_lookup_cache(self.host.as_str(), RecordType::AAAA);
         let addrs = self.lookup_socket_addrs().await?;
-        self.try_resolved_socket_addrs_tracked(&addrs)
+        self.try_resolved_socket_addrs_inner(&addrs, Some(active_addr))
             .await
             .map_err(|last_error| {
                 last_error.unwrap_or_else(|| ConnectionError::DnsNoAddresses {
@@ -1390,9 +1429,18 @@ impl TcpManager {
         Ok(stream)
     }
 
+    #[cfg(test)]
     async fn try_resolved_socket_addrs_tracked(
         &self,
         addrs: &[SocketAddr],
+    ) -> Result<(TcpStream, AddrSetupGuard), Option<ConnectionError>> {
+        self.try_resolved_socket_addrs_inner(addrs, None).await
+    }
+
+    async fn try_resolved_socket_addrs_inner(
+        &self,
+        addrs: &[SocketAddr],
+        mut active_addr: Option<&mut Option<SocketAddr>>,
     ) -> Result<(TcpStream, AddrSetupGuard), Option<ConnectionError>> {
         if addrs.is_empty() {
             return Err(None);
@@ -1417,12 +1465,18 @@ impl TcpManager {
                 break;
             };
             let socket_addr = addr_guard.addr();
+            if let Some(target) = active_addr.as_deref_mut() {
+                *target = Some(socket_addr);
+            }
             tried.push(socket_addr);
 
             match self.connect_socket_addr(socket_addr).await {
                 Ok(tcp_stream) => return Ok((tcp_stream, addr_guard)),
                 Err(error) => {
                     addr_guard.fail();
+                    if let Some(target) = active_addr.as_deref_mut() {
+                        *target = None;
+                    }
                     if Self::is_ipv6_network_unreachable(socket_addr, &error) {
                         let resolver = match dns_resolver() {
                             Ok(r) => r,
@@ -1449,29 +1503,39 @@ impl TcpManager {
 
     async fn create_optimized_stream(
         &self,
+        active_addr: &mut Option<SocketAddr>,
     ) -> Result<(ConnectionStream, AddrSetupGuard), ConnectionError> {
-        let (tcp_stream, addr_guard) = self.create_connected_tcp_stream_tracked().await?;
+        let (tcp_stream, addr_guard) = self
+            .create_connected_tcp_stream_tracked(active_addr)
+            .await?;
 
-        // Perform TLS handshake if enabled; `?` drops `addr_guard` while armed
-        // so TLS failures also decrement `in_flight` and cool the address.
+        // Explicitly cool on TLS errors; dropping `addr_guard` on cancellation only
+        // decrements `in_flight` so healthy addresses are not penalized.
         if self.tls_policy.is_enabled() {
             let Some(tls_manager) = self.tls_manager.as_ref() else {
+                addr_guard.fail();
                 return Err(ConnectionError::TlsHandshake {
                     backend: self.name.clone(),
                     source: "TLS enabled but TLS manager not initialized".into(),
                 });
             };
 
-            let tls_stream = tls_manager
+            let tls_stream = match tls_manager
                 .handshake(tcp_stream, &self.host, &self.name)
                 .await
-                .map_err(|e| match e.downcast::<ConnectionError>() {
-                    Ok(conn_err) => conn_err,
-                    Err(other) => ConnectionError::TlsHandshake {
-                        backend: self.name.clone(),
-                        source: other.into(),
-                    },
-                })?;
+            {
+                Ok(tls_stream) => tls_stream,
+                Err(e) => {
+                    addr_guard.fail();
+                    return Err(match e.downcast::<ConnectionError>() {
+                        Ok(conn_err) => conn_err,
+                        Err(other) => ConnectionError::TlsHandshake {
+                            backend: self.name.clone(),
+                            source: other.into(),
+                        },
+                    });
+                }
+            };
             Ok((ConnectionStream::tls(tls_stream), addr_guard))
         } else {
             Ok((ConnectionStream::plain(tcp_stream), addr_guard))
@@ -1880,38 +1944,68 @@ impl managed::Manager for TcpManager {
             });
         };
         let canary_guard = self.capacity_gate.begin_setup(&self.name)?;
-        let setup_result = tokio::time::timeout(crate::constants::timeout::CONNECTION, async {
-            let (mut stream, addr_guard) = self.create_optimized_stream().await?;
+        let mut active_addr: Option<SocketAddr> = None;
+        let setup_fut = async {
+            let (mut stream, addr_guard) = self.create_optimized_stream(&mut active_addr).await?;
             let mut buffer = [0u8; 4096];
 
-            self.consume_greeting(&mut stream, &mut buffer).await?;
+            if let Err(err) = self.consume_greeting(&mut stream, &mut buffer).await {
+                addr_guard.fail();
+                return Err(err);
+            }
 
             // RFC 4643 §2.2: clients MUST NOT send MODE READER after AUTHINFO.
-            if self.send_mode_reader {
-                self.negotiate_mode_reader(&mut stream, &mut buffer).await?;
+            if self.send_mode_reader
+                && let Err(err) = self.negotiate_mode_reader(&mut stream, &mut buffer).await
+            {
+                addr_guard.fail();
+                return Err(err);
             }
 
-            self.negotiate_auth(&mut stream, &mut buffer).await?;
-
-            if self.negotiate_compression(&mut stream, &mut buffer).await? {
-                let level = self.compression.level;
-                stream = stream.into_compressed(level)?;
+            if let Err(err) = self.negotiate_auth(&mut stream, &mut buffer).await {
+                addr_guard.fail();
+                return Err(err);
             }
 
-            let addr_live = addr_guard.into_live();
-            Ok(ReadyBackendConnection::new(
-                stream,
-                setup_guard.into_live(Some(addr_live)),
-            ))
-        })
-        .await
-        .map_err(|_| {
-            ConnectionError::IoError(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("Backend '{}' connection setup timed out", self.name),
-            ))
-        })
-        .and_then(|res| res);
+            match self.negotiate_compression(&mut stream, &mut buffer).await {
+                Ok(true) => {
+                    let level = self.compression.level;
+                    stream = match stream.into_compressed(level) {
+                        Ok(compressed) => compressed,
+                        Err(err) => {
+                            addr_guard.fail();
+                            return Err(ConnectionError::IoError(err));
+                        }
+                    };
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    addr_guard.fail();
+                    return Err(err);
+                }
+            }
+
+            let Some(live_guard) = setup_guard.try_into_live(Some(addr_guard)) else {
+                return Err(ConnectionError::PoolExhausted {
+                    backend: self.name.clone(),
+                    max_size: self.slot_tracker.effective_max_size(),
+                });
+            };
+            Ok(ReadyBackendConnection::new(stream, live_guard))
+        };
+        let setup_result = tokio::select! {
+            biased;
+            res = setup_fut => res,
+            () = tokio::time::sleep(crate::constants::timeout::CONNECTION) => {
+                if let Some(addr) = active_addr {
+                    self.address_balancer.cool_addr(addr, tokio::time::Instant::now());
+                }
+                Err(ConnectionError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Backend '{}' connection setup timed out", self.name),
+                )))
+            }
+        };
 
         match &setup_result {
             Ok(_) => {
@@ -3054,7 +3148,6 @@ mod tests {
                                 drop(guard);
                                 let entry = model.entry(addr).or_default();
                                 entry.in_flight -= 1;
-                                entry.cooldown_until = Some(now + cooldown);
                             }
                         }
                         AddrBalanceOp::DropConn(idx) => {
@@ -3206,7 +3299,7 @@ mod tests {
             .unwrap();
         let auth_err = manager.negotiate_auth(&mut stream1, &mut buf).await;
         assert!(auth_err.is_err());
-        drop(guard1);
+        guard1.fail();
 
         let load_a = manager.address_balancer.addr_load(addr_a);
         assert_eq!(load_a.in_flight, 0);
@@ -3237,7 +3330,7 @@ mod tests {
         assert_eq!(manager.address_balancer.addr_load(addr_b).in_flight, 0);
 
         // Phase 3: Advance past Phase 1 cooldown, cancel real Manager::create() after AUTHINFO USER,
-        // and confirm cancellation creates a fresh future cooldown with zero leaked in_flight.
+        // and confirm cancellation releases in_flight without cooling the address.
         tokio::time::pause();
         tokio::time::advance(DEFAULT_ADDR_COOLDOWN + Duration::from_secs(1)).await;
         // Let the loopback server observe AUTHINFO before the setup timer can expire.
@@ -3261,12 +3354,11 @@ mod tests {
         }
         assert_eq!(manager.address_balancer.addr_load(addr_a).in_flight, 0);
         assert!(
-            manager
+            !manager
                 .address_balancer
                 .addr_load(addr_a)
-                .cooldown_until
-                .is_some_and(|until| until > phase3_start),
-            "cancelling Manager::create after AUTHINFO USER must set a fresh future cooldown"
+                .is_cooling_at(phase3_start),
+            "cancelling Manager::create after AUTHINFO USER must not cool the address"
         );
 
         drop(live_b);
@@ -3954,5 +4046,31 @@ mod tests {
                 server.abort();
             });
         }
+    }
+
+    #[tokio::test]
+    async fn setup_guard_try_into_live_rejects_after_shrink_without_cooling_addr() {
+        let tracker = Arc::new(PoolSlotTracker::new(2));
+        let setup_a = tracker.try_reserve_setup().unwrap();
+        let setup_b = tracker.try_reserve_setup().unwrap();
+        let _live_a = setup_a.try_into_live(None).unwrap();
+
+        let addr: SocketAddr = "127.0.0.1:119".parse().unwrap();
+        let balancer = Arc::new(AddressBalancer::new(DEFAULT_ADDR_COOLDOWN));
+        let now = tokio::time::Instant::now();
+        let addr_guard = balancer
+            .select_and_begin_setup_excluding(&[addr], &[], now)
+            .unwrap();
+
+        // Target shrinks while setup_b is still in flight.
+        assert_eq!(tracker.set_target_max_size(1), 1);
+        assert!(setup_b.try_into_live(Some(addr_guard)).is_none());
+
+        let (live, in_setup, _, _, effective) = tracker.snapshot();
+        assert_eq!((live, in_setup, effective), (1, 0, 1));
+        let load = balancer.addr_load(addr);
+        assert_eq!(load.in_flight, 0);
+        assert_eq!(load.live, 0);
+        assert!(load.cooldown_until.is_none());
     }
 }

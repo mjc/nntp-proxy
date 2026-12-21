@@ -8,7 +8,7 @@ use socket2::SockRef;
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 /// Delay before retrying `accept()` after a resource-exhaustion or unexpected listener error.
 pub(crate) const ACCEPT_RETRY_BACKOFF: Duration = Duration::from_millis(100);
@@ -33,10 +33,27 @@ pub(crate) enum AcceptErrorKind {
     ResourceExhausted,
     /// Unclassified OS error; back off briefly so the accept loop stays alive without spinning.
     OtherRecoverable,
+    /// Permanent listener error; stop the accept loop instead of retrying forever.
+    Fatal,
+}
+
+/// Action for an accept loop to take after a listener `accept()` error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptErrorAction {
+    /// Transient error; retry immediately.
+    RetryImmediately,
+    /// Recoverable error; back off before retrying.
+    Backoff(Duration),
+    /// Permanent error; terminate the accept loop.
+    Fatal,
 }
 
 #[must_use]
 pub(crate) fn classify_accept_error(err: &std::io::Error) -> AcceptErrorKind {
+    if is_fatal_accept_error(err) {
+        return AcceptErrorKind::Fatal;
+    }
+
     if is_resource_exhaustion_accept_error(err) {
         return AcceptErrorKind::ResourceExhausted;
     }
@@ -50,6 +67,25 @@ pub(crate) fn classify_accept_error(err: &std::io::Error) -> AcceptErrorKind {
         | ErrorKind::TimedOut => AcceptErrorKind::Transient,
         _ => AcceptErrorKind::OtherRecoverable,
     }
+}
+
+fn is_fatal_accept_error(err: &std::io::Error) -> bool {
+    if matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) {
+        return true;
+    }
+
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        use rustix::io::Errno;
+        let errno = Errno::from_raw_os_error(code);
+        return errno == Errno::BADF
+            || errno == Errno::INVAL
+            || errno == Errno::NOTSOCK
+            || errno == Errno::OPNOTSUPP
+            || errno == Errno::NOTSUP;
+    }
+
+    false
 }
 
 fn is_resource_exhaustion_accept_error(err: &std::io::Error) -> bool {
@@ -78,7 +114,7 @@ pub(crate) struct AcceptErrorMonitor {
 }
 
 impl AcceptErrorMonitor {
-    pub(crate) fn on_error(&mut self, listener: &str, err: &std::io::Error) -> Option<Duration> {
+    pub(crate) fn on_error(&mut self, listener: &str, err: &std::io::Error) -> AcceptErrorAction {
         self.on_error_at(listener, err, Instant::now())
     }
 
@@ -87,15 +123,23 @@ impl AcceptErrorMonitor {
         listener: &str,
         err: &std::io::Error,
         now: Instant,
-    ) -> Option<Duration> {
+    ) -> AcceptErrorAction {
         match classify_accept_error(err) {
             AcceptErrorKind::Transient => {
                 debug!(listener, error = %err, "Ignoring transient accept error");
-                None
+                AcceptErrorAction::RetryImmediately
             }
             AcceptErrorKind::ResourceExhausted | AcceptErrorKind::OtherRecoverable => {
                 self.warn_rate_limited(listener, err, now);
-                Some(ACCEPT_RETRY_BACKOFF)
+                AcceptErrorAction::Backoff(ACCEPT_RETRY_BACKOFF)
+            }
+            AcceptErrorKind::Fatal => {
+                error!(
+                    listener,
+                    error = %err,
+                    "Listener accept failed permanently; stopping accept loop"
+                );
+                AcceptErrorAction::Fatal
             }
         }
     }
@@ -310,7 +354,7 @@ mod tests {
         let mut monitor = AcceptErrorMonitor::default();
         assert_eq!(
             monitor.on_error("test", &std::io::Error::from(ErrorKind::ConnectionAborted)),
-            None
+            AcceptErrorAction::RetryImmediately
         );
 
         #[cfg(unix)]
@@ -320,14 +364,27 @@ mod tests {
 
         assert_eq!(
             monitor.on_error("test", &exhaust),
-            Some(ACCEPT_RETRY_BACKOFF)
+            AcceptErrorAction::Backoff(ACCEPT_RETRY_BACKOFF)
         );
         assert_eq!(monitor.suppressed_warnings, 0);
         assert_eq!(
             monitor.on_error("test", &exhaust),
-            Some(ACCEPT_RETRY_BACKOFF)
+            AcceptErrorAction::Backoff(ACCEPT_RETRY_BACKOFF)
         );
         assert_eq!(monitor.suppressed_warnings, 1);
+
+        #[cfg(unix)]
+        for errno in [
+            rustix::io::Errno::BADF,
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::NOTSOCK,
+            rustix::io::Errno::OPNOTSUPP,
+            rustix::io::Errno::NOTSUP,
+        ] {
+            let err = std::io::Error::from_raw_os_error(errno.raw_os_error());
+            assert_eq!(classify_accept_error(&err), AcceptErrorKind::Fatal);
+            assert_eq!(monitor.on_error("test", &err), AcceptErrorAction::Fatal);
+        }
     }
 
     proptest::proptest! {
@@ -376,18 +433,21 @@ mod tests {
                 };
 
                 proptest::prop_assert_eq!(classify_accept_error(&err), expected_kind);
-                let backoff = monitor.on_error_at("prop", &err, base_time);
+                let action = monitor.on_error_at("prop", &err, base_time);
                 match expected_kind {
                     AcceptErrorKind::Transient => {
-                        proptest::prop_assert_eq!(backoff, None);
+                        proptest::prop_assert_eq!(action, AcceptErrorAction::RetryImmediately);
                     }
                     AcceptErrorKind::ResourceExhausted | AcceptErrorKind::OtherRecoverable => {
-                        proptest::prop_assert_eq!(backoff, Some(ACCEPT_RETRY_BACKOFF));
+                        proptest::prop_assert_eq!(action, AcceptErrorAction::Backoff(ACCEPT_RETRY_BACKOFF));
                         if saw_non_transient {
                             expected_suppressed += 1;
                         } else {
                             saw_non_transient = true;
                         }
+                    }
+                    AcceptErrorKind::Fatal => {
+                        proptest::prop_assert_eq!(action, AcceptErrorAction::Fatal);
                     }
                 }
                 proptest::prop_assert_eq!(monitor.suppressed_warnings, expected_suppressed);
@@ -398,7 +458,7 @@ mod tests {
             let boundary_err = std::io::Error::from(ErrorKind::OutOfMemory);
             proptest::prop_assert_eq!(
                 monitor.on_error_at("prop", &boundary_err, base_time + ACCEPT_WARN_INTERVAL),
-                Some(ACCEPT_RETRY_BACKOFF)
+                AcceptErrorAction::Backoff(ACCEPT_RETRY_BACKOFF)
             );
             proptest::prop_assert_eq!(monitor.suppressed_warnings, 0);
         }

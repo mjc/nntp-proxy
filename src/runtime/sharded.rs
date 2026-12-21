@@ -754,11 +754,22 @@ async fn run_sharded_accept_loop_with<L: crate::runtime::TcpAcceptSource>(
                             break;
                         }
                     }
-                    Err(err) => {
-                        if let Some(delay) = accept_monitor.on_error("sharded client listener", &err) {
+                    Err(err) => match accept_monitor.on_error("sharded client listener", &err) {
+                        crate::network::AcceptErrorAction::RetryImmediately => {}
+                        crate::network::AcceptErrorAction::Backoff(delay) => {
                             accept_backoff = Some(Box::pin(tokio::time::sleep(delay)));
                         }
-                    }
+                        crate::network::AcceptErrorAction::Fatal => {
+                            if first_error.is_none() {
+                                first_error = Some(
+                                    anyhow::Error::new(err)
+                                        .context("Fatal sharded client listener accept error"),
+                                );
+                            }
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                    },
                 }
             }
         }

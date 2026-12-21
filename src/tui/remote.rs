@@ -222,12 +222,12 @@ fn handle_dashboard_accept_result(
     state_tx: &watch::Sender<Arc<DashboardState>>,
     log_buffer: &LogBuffer,
     accept_monitor: &mut crate::network::AcceptErrorMonitor,
-) -> Option<Duration> {
+) -> crate::network::AcceptErrorAction {
     match accept_result {
         Ok((stream, _)) => {
             let rx = state_tx.subscribe();
             spawn_dashboard_client_task(stream, rx, log_buffer.clone());
-            None
+            crate::network::AcceptErrorAction::RetryImmediately
         }
         Err(err) => accept_monitor.on_error("dashboard websocket listener", &err),
     }
@@ -286,13 +286,21 @@ async fn run_dashboard_publisher_with_acceptor<L: crate::runtime::TcpAcceptSourc
                 accept_backoff = None;
             }
             accept_result = crate::runtime::TcpAcceptSource::accept(&listener), if accept_backoff.is_none() => {
-                if let Some(delay) = handle_dashboard_accept_result(
+                match handle_dashboard_accept_result(
                     accept_result,
                     &state_tx,
                     &log_buffer,
                     &mut accept_monitor,
                 ) {
-                    accept_backoff = Some(Box::pin(tokio::time::sleep(delay)));
+                    crate::network::AcceptErrorAction::RetryImmediately => {}
+                    crate::network::AcceptErrorAction::Backoff(delay) => {
+                        accept_backoff = Some(Box::pin(tokio::time::sleep(delay)));
+                    }
+                    crate::network::AcceptErrorAction::Fatal => {
+                        return Err(anyhow::anyhow!(
+                            "Dashboard websocket listener accept failed permanently"
+                        ));
+                    }
                 }
             }
         }
@@ -778,6 +786,30 @@ mod tests {
         assert!(err.contains("ensure that socket is free"));
     }
 
+    #[tokio::test]
+    async fn dashboard_publisher_exits_on_fatal_accept_error() {
+        let (_shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        let listener = Arc::new(
+            crate::runtime::tests::ScriptedTcpListener::new(
+                [crate::runtime::tests::ScriptedAcceptOutcome::FatalInvalidInput],
+                None,
+            )
+            .await,
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            run_dashboard_publisher_with_acceptor(
+                build_test_app(),
+                Arc::clone(&listener),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("fatal accept error must terminate dashboard publisher promptly");
+        assert!(result.is_err());
+        assert_eq!(listener.poll_timestamps().len(), 1);
+    }
+
     #[test]
     fn dashboard_accept_errors_are_nonfatal() {
         let app = build_test_app();
@@ -791,7 +823,7 @@ mod tests {
                 app.log_buffer().as_ref(),
                 &mut monitor,
             ),
-            None
+            crate::network::AcceptErrorAction::RetryImmediately
         );
         assert_eq!(
             handle_dashboard_accept_result(
@@ -800,7 +832,16 @@ mod tests {
                 app.log_buffer().as_ref(),
                 &mut monitor,
             ),
-            Some(crate::network::ACCEPT_RETRY_BACKOFF)
+            crate::network::AcceptErrorAction::Backoff(crate::network::ACCEPT_RETRY_BACKOFF)
+        );
+        assert_eq!(
+            handle_dashboard_accept_result(
+                Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+                &state_tx,
+                app.log_buffer().as_ref(),
+                &mut monitor,
+            ),
+            crate::network::AcceptErrorAction::Fatal
         );
     }
 
