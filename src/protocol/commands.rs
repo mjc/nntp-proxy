@@ -15,6 +15,9 @@ pub const COMPRESS_DEFLATE: &[u8] = b"COMPRESS DEFLATE\r\n";
 /// Construct AUTHINFO USER request (RFC 4643 Section 2.3)
 ///
 /// Returns a typed request context with verb `AUTHINFO` and args `USER <username>`.
+///
+/// Callers sending on the wire must supply a non-empty `username` without CR/LF
+/// and keep the complete command line within 512 octets per RFC 4643.
 #[inline]
 #[must_use]
 pub fn authinfo_user(username: &str) -> RequestContext {
@@ -24,6 +27,9 @@ pub fn authinfo_user(username: &str) -> RequestContext {
 /// Construct AUTHINFO PASS request (RFC 4643 Section 2.4)
 ///
 /// Returns a typed request context with verb `AUTHINFO` and args `PASS <password>`.
+///
+/// Callers sending on the wire must supply a non-empty `password` without CR/LF
+/// and keep the complete command line within 512 octets per RFC 4643.
 #[inline]
 #[must_use]
 pub fn authinfo_pass(password: &str) -> RequestContext {

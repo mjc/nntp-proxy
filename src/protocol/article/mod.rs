@@ -139,7 +139,9 @@ impl ArticleLayout {
         if !matches!(status_code, 220..=223) {
             return Err(ParseError::InvalidStatusCode(status_code));
         }
-        let first_line_end = find_line_end(buf, 0)?;
+        let first_line_end = crate::session::multiline_framing::status_line_len(buf)
+            .ok_or(ParseError::BufferTooShort)?
+            - crate::protocol::CRLF.len();
         let (message_id, article_number) = parse_first_line_layout(&buf[..first_line_end])?;
         Self::from_first_line(
             buf,
@@ -204,8 +206,19 @@ impl ArticleLayout {
 
         let content = match status.as_u16() {
             220 => {
-                let separator_pos = find_blank_line(framed, content_start)?;
-                let headers_range = ArticleFrameRange::new(content_start..separator_pos)?;
+                let (headers_range, body_start) =
+                    if matches!(framed.get(content_start..), Some([b'\r', b'\n', ..])) {
+                        (
+                            ArticleFrameRange::new(content_start..content_start)?,
+                            content_start + crate::protocol::CRLF.len(),
+                        )
+                    } else {
+                        let separator_pos = find_blank_line(framed, content_start)?;
+                        (
+                            ArticleFrameRange::new(content_start..separator_pos)?,
+                            separator_pos + 4,
+                        )
+                    };
                 if validation_source == ValidationSource::FramedResponse
                     && framed[headers_range.range()].contains(&b'\0')
                 {
@@ -214,7 +227,7 @@ impl ArticleLayout {
                     ));
                 }
                 let header_transformation = Headers::validate(&framed[headers_range.range()])?;
-                let body_range = ArticleFrameRange::new(separator_pos + 4..content_end)?;
+                let body_range = ArticleFrameRange::new(body_start..content_end)?;
                 if validation_source == ValidationSource::FramedResponse
                     && framed[body_range.range()].contains(&b'\0')
                 {
@@ -227,7 +240,9 @@ impl ArticleLayout {
                 }
             }
             221 => {
-                if find_blank_line(framed, content_start).is_ok() {
+                if matches!(framed.get(content_start..), Some([b'\r', b'\n', ..]))
+                    || find_blank_line(framed, content_start).is_ok()
+                {
                     return Err(ParseError::UnexpectedBody);
                 }
                 let headers_range = ArticleFrameRange::new(content_start..content_end)?;
@@ -398,33 +413,23 @@ impl<'a> Article<'a> {
     /// # Behavior
     /// - Returns `false` if:
     ///   - The article has no body, or
-    ///   - The body is not yEnc-encoded (does not start with `=ybegin`)
+    ///   - The body is not a structurally valid yEnc body (malformed leading
+    ///     metadata, repeated `=ypart`, a dangling escape, invalid raw bytes,
+    ///     or a missing `=yend`).
     /// - Returns `true` and writes the decoded bytes into `output` otherwise.
     ///
     /// On success, `output` is cleared before writing the decoded bytes.
+    /// On failure, `output` is left empty.
     #[must_use]
     pub fn decode_into(&self, output: &mut Vec<u8>) -> bool {
-        // Ensure we have a yEnc-encoded body
-        let body = match self.body {
-            Some(b) if b.starts_with(b"=ybegin") => b,
-            _ => return false,
-        };
-
         output.clear();
-
-        // Skip metadata, strip trailing CRs, stop at =yend,
-        // and decode each line into the output buffer.
-        for byte in body
-            .split(|&b| b == b'\n')
-            .skip(1) // Skip =ybegin line
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-            .skip_while(|line| line.starts_with(b"=ypart "))
-            .take_while(|line| !line.starts_with(b"=yend "))
-            .flat_map(yenc::decode_yenc_line)
-        {
-            output.push(byte);
+        let Some(body) = self.body else {
+            return false;
+        };
+        if yenc::decode_body(body, |chunk| output.extend_from_slice(chunk)).is_err() {
+            output.clear();
+            return false;
         }
-
         true
     }
 }
@@ -440,8 +445,6 @@ fn parse_status_code(buf: &[u8]) -> Result<u16, ParseError> {
 /// Parse first line to extract the message-ID range and optional article number.
 fn parse_first_line_layout(line: &[u8]) -> Result<(ArticleFrameRange, Option<u64>), ParseError> {
     // Format: "220 <number> <message-id> ..." or "220 0 <message-id> ..."
-
-    // Find first space (after status code)
     let first_space = memchr::memchr(b' ', line)
         .ok_or_else(|| ParseError::InvalidMessageId("No space after status code".to_string()))?;
 
@@ -456,10 +459,13 @@ fn parse_first_line_layout(line: &[u8]) -> Result<(ArticleFrameRange, Option<u64
         .ok()
         .and_then(|s| s.parse::<u64>().ok());
 
-    // Find message-id (starts with '<')
-    let msg_id_start = memchr::memchr(b'<', &line[second_space..])
-        .map(|pos| second_space + pos)
-        .ok_or_else(|| ParseError::InvalidMessageId("No '<' found".to_string()))?;
+    // Message-ID must start immediately after the article number separator.
+    let msg_id_start = second_space + 1;
+    if line.get(msg_id_start) != Some(&b'<') {
+        return Err(ParseError::InvalidMessageId(
+            "Expected '<' immediately after article number".to_string(),
+        ));
+    }
 
     // Find end of message-id (ends with '>')
     let msg_id_end = memchr::memchr(b'>', &line[msg_id_start..])
@@ -472,20 +478,20 @@ fn parse_first_line_layout(line: &[u8]) -> Result<(ArticleFrameRange, Option<u64
         .map_err(|_| ParseError::InvalidMessageId("Invalid UTF-8 in message-id".to_string()))?;
     MessageId::from_borrowed(msg_id_str)?;
 
+    // Only free-form response text after a separator may follow the ID.
+    match line.get(msg_id_end..) {
+        Some([]) | Some([b' ', ..]) => {}
+        _ => {
+            return Err(ParseError::InvalidMessageId(
+                "Unexpected bytes after message-ID".to_string(),
+            ));
+        }
+    }
+
     Ok((
         ArticleFrameRange::new(msg_id_start..msg_id_end)?,
         article_number,
     ))
-}
-
-/// Find end of line (\r in \r\n)
-fn find_line_end(buf: &[u8], start: usize) -> Result<usize, ParseError> {
-    for i in start..buf.len() {
-        if buf[i] == b'\r' && i + 1 < buf.len() && buf[i + 1] == b'\n' {
-            return Ok(i);
-        }
-    }
-    Err(ParseError::BufferTooShort)
 }
 
 /// Find blank line separator (\r\n\r\n)
@@ -744,5 +750,93 @@ not-a-complete-yenc-body\r\n";
 
         let bare_lf = b"222 0 <bare@example.com>\r\nbody\nnext\r\n";
         assert!(Article::parse(bare_lf, false).is_ok());
+    }
+
+    #[test]
+    fn article_220_accepts_empty_headers() {
+        for (wire, expected_body) in [
+            (
+                b"220 0 <empty-hdr@example.com>\r\n\r\nbody\r\n".as_slice(),
+                b"body\r\n".as_slice(),
+            ),
+            (
+                b"220 0 <empty-hdr@example.com>\r\n\r\npara1\r\n\r\npara2\r\n".as_slice(),
+                b"para1\r\n\r\npara2\r\n".as_slice(),
+            ),
+            (
+                b"220 0 <empty-hdr@example.com>\r\n\r\n".as_slice(),
+                b"".as_slice(),
+            ),
+        ] {
+            let article = Article::parse(wire, false).unwrap();
+            let headers = article.headers.unwrap();
+            assert_eq!(headers.as_bytes(), b"");
+            assert_eq!(headers.get("Subject"), None);
+            assert_eq!(headers.iter().next(), None);
+            assert_eq!(headers.unfolded_bytes().as_ref(), b"");
+            assert_eq!(article.body, Some(expected_body));
+        }
+    }
+
+    #[test]
+    fn head_221_rejects_leading_blank_line() {
+        for wire in [
+            b"221 0 <lead@example.com>\r\n\r\n".as_slice(),
+            b"221 0 <lead@example.com>\r\n\r\nbody\r\n".as_slice(),
+        ] {
+            assert_eq!(Article::parse(wire, false), Err(ParseError::UnexpectedBody));
+        }
+    }
+
+    proptest::proptest! {
+        // Guards RFC 3977 §3.6/§3.2/§3.1 status-line bugs:
+        // - junk or inner `>` after `<message-id>` was silently truncated
+        // - bare `\r` or `\n` inside the status line was skipped over
+        // - garbage before `<message-id>` must fail with InvalidMessageId
+        #[test]
+        fn prop_article_first_line_enforces_message_id_delimiter_and_crlf(
+            id in "[a-zA-Z0-9.+_-]{1,12}@[a-zA-Z0-9.-]{1,12}",
+            suffix_kind in 0u8..5,
+            bare_ctrl in 0u8..3,
+            before_junk in proptest::prelude::any::<bool>(),
+        ) {
+            let mut line = b"220 0 ".to_vec();
+            if before_junk {
+                line.extend_from_slice(b"junk ");
+            }
+            line.extend_from_slice(b"<");
+            line.extend_from_slice(id.as_bytes());
+            if bare_ctrl == 1 {
+                line.push(b'\r');
+            } else if bare_ctrl == 2 {
+                line.push(b'\n');
+            }
+            line.push(b'>');
+            match suffix_kind {
+                0 => {}
+                1 => line.extend_from_slice(b" article follows"),
+                2 => line.extend_from_slice(b"junk"),
+                3 => line.extend_from_slice(b">"),
+                _ => line.extend_from_slice(b"\ttext"),
+            }
+            line.extend_from_slice(b"\r\nSubject: x\r\n\r\nbody\r\n");
+
+            let result = Article::parse(&line, false);
+            if bare_ctrl != 0 {
+                proptest::prop_assert!(
+                    matches!(result, Err(ParseError::BufferTooShort)),
+                    "bare CR/LF accepted: {line:?} -> {result:?}"
+                );
+            } else if before_junk || suffix_kind >= 2 {
+                proptest::prop_assert!(
+                    matches!(result, Err(ParseError::InvalidMessageId(_))),
+                    "malformed message-id line accepted: {line:?} -> {result:?}"
+                );
+            } else {
+                let article = result.expect("valid article status line");
+                let expected = format!("<{id}>");
+                proptest::prop_assert_eq!(article.message_id.as_str(), expected.as_str());
+            }
+        }
     }
 }

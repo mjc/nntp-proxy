@@ -1056,6 +1056,13 @@ enum CompressionSupport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompressionProbeOutcome {
+    Supported,
+    PermanentlyUnsupported,
+    TemporarilyUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompressionMode {
     Disabled,
     Auto,
@@ -1106,9 +1113,10 @@ pub struct TcpManagerOptions {
     pub compress: Option<bool>,
     /// Compression level (0-9). None = fast (level 1).
     pub compress_level: Option<u32>,
-    /// Send MODE READER to the backend after authentication.
+    /// Send MODE READER to the backend before authentication.
     ///
     /// RFC 3977 §5.3: MODE READER switches a transit server to reading mode.
+    /// RFC 4643 §2.2: clients MUST NOT send MODE READER after AUTHINFO.
     /// Defaults to `true` — required for reader-capable backends.
     pub send_mode_reader: bool,
     /// Cooldown duration between canary dials after a `482` capacity refusal.
@@ -1162,7 +1170,7 @@ pub struct TcpManager {
     pub(crate) send_buffer_size: usize,
     compression: CompressionPolicy,
     compression_support: Arc<OnceCell<CompressionSupport>>,
-    /// Whether to send MODE READER after authentication (RFC 3977 §5.3)
+    /// Whether to send MODE READER before authentication (RFC 3977 §5.3, RFC 4643 §2.2)
     pub(crate) send_mode_reader: bool,
     pub(crate) slot_tracker: Arc<PoolSlotTracker>,
     pub(crate) address_balancer: Arc<AddressBalancer>,
@@ -1489,32 +1497,55 @@ impl TcpManager {
     /// Read one single-line setup reply using the same backend reply framing
     /// facade as normal commands.
     ///
-    /// Connection setup commands are not on the hot article path, but they must
-    /// still tolerate split TCP reads and must not open another place that
-    /// reasons about response line boundaries. Raw reply bytes are omitted from
-    /// error strings so echoed credentials cannot leak through setup errors.
+    /// The facade enforces the RFC 3977 §3.2 status-line shape: at most 512
+    /// octets including CRLF, with no NUL or bare CR/LF bytes. Connection setup
+    /// commands are not on the hot article path, but they must still tolerate
+    /// split TCP reads and must not open another place that reasons about
+    /// response line boundaries. Raw reply bytes are omitted from error strings
+    /// so echoed credentials cannot leak through setup errors.
     async fn read_backend_setup_reply(
+        &self,
         stream: &mut ConnectionStream,
         request: &RequestContext,
         buffer: &mut [u8],
     ) -> Result<String, ConnectionError> {
-        match crate::session::backend::read_single_line_reply(stream, request, buffer).await {
-            Ok(reply) => Ok(reply),
-            Err(
-                crate::session::backend::SingleLineReplyReadError::Full { .. }
-                | crate::session::backend::SingleLineReplyReadError::Invalid { .. },
-            ) => Err(ConnectionError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid or truncated backend setup reply",
-            ))),
-            Err(crate::session::backend::SingleLineReplyReadError::Io(err)) => Err(err.into()),
-            Err(crate::session::backend::SingleLineReplyReadError::Closed) => {
-                Err(ConnectionError::IoError(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "backend closed while reading setup reply",
-                )))
-            }
+        let reply =
+            match crate::session::backend::read_single_line_reply(stream, request, buffer).await {
+                Ok(reply) => reply,
+                Err(
+                    crate::session::backend::SingleLineReplyReadError::Full { .. }
+                    | crate::session::backend::SingleLineReplyReadError::Invalid { .. },
+                ) => {
+                    return Err(ConnectionError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid or truncated backend setup reply",
+                    )));
+                }
+                Err(crate::session::backend::SingleLineReplyReadError::Io(err)) => {
+                    return Err(err.into());
+                }
+                Err(crate::session::backend::SingleLineReplyReadError::Closed) => {
+                    return Err(ConnectionError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "backend closed while reading setup reply",
+                    )));
+                }
+            };
+
+        // RFC 3977 §3.2.1: the server closes the connection after a 400. A
+        // backend that is going away must never be handed to the pool, even
+        // when a negotiation step such as COMPRESS could otherwise continue
+        // uncompressed.
+        if crate::protocol::StatusCode::parse(reply.as_bytes())
+            .is_some_and(|status| status.as_u16() == crate::protocol::codes::SERVICE_UNAVAILABLE)
+        {
+            return Err(ConnectionError::InvalidGreeting {
+                backend: self.name.clone(),
+                greeting: "status 400".to_string(),
+            });
         }
+
+        Ok(reply)
     }
 
     /// Read and validate the NNTP server greeting.
@@ -1524,7 +1555,9 @@ impl TcpManager {
         buffer: &mut [u8],
     ) -> Result<(), ConnectionError> {
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
-        let greeting = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let greeting = self
+            .read_backend_setup_reply(stream, &request, buffer)
+            .await?;
         let status = crate::protocol::StatusCode::parse(greeting.as_bytes());
 
         if !status.as_ref().is_some_and(|code| code.is_greeting()) {
@@ -1537,11 +1570,13 @@ impl TcpManager {
         Ok(())
     }
 
-    /// Send MODE READER to the backend after authentication.
+    /// Send MODE READER to the backend before authentication.
     ///
     /// RFC 3977 §5.3: MODE READER switches the server into reader mode.
-    /// Valid responses are 200 (posting allowed) or 201 (posting not permitted).
-    /// Any other response indicates the service is unavailable for reading.
+    /// RFC 4643 §2.2: MODE READER must be sent before AUTHINFO.
+    /// 200/201 switch reader mode. A backend may also reject the command as
+    /// unsupported (500) or require authentication first (480); both continue
+    /// setup because authentication follows and MODE READER is never repeated.
     async fn negotiate_mode_reader(
         &self,
         stream: &mut ConnectionStream,
@@ -1551,7 +1586,9 @@ impl TcpManager {
         stream.flush().await?;
 
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
-        let response = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let response = self
+            .read_backend_setup_reply(stream, &request, buffer)
+            .await?;
         let status = crate::protocol::StatusCode::parse(response.as_bytes());
 
         // RFC 3977 §5.3: 200 = reader mode + posting allowed, 201 = reader mode + posting not permitted
@@ -1566,6 +1603,16 @@ impl TcpManager {
                 status = status.as_ref().map(crate::protocol::StatusCode::as_u16),
                 "MODE READER accepted"
             );
+            return Ok(());
+        }
+
+        // MODE READER is optional on reader-only servers. If challenged,
+        // continue to AUTHINFO without issuing MODE again after authentication.
+        if status.is_some_and(|code| {
+            code.as_u16() == crate::protocol::codes::COMMAND_NOT_RECOGNIZED
+                || (self.username.is_some()
+                    && code.as_u16() == crate::protocol::codes::AUTH_REQUIRED)
+        }) {
             return Ok(());
         }
 
@@ -1584,6 +1631,11 @@ impl TcpManager {
         stream: &mut ConnectionStream,
         buffer: &mut [u8],
     ) -> Result<bool, ConnectionError> {
+        enum InitAbort {
+            Error(ConnectionError),
+            RetryLater,
+        }
+
         if matches!(self.compression.mode, CompressionMode::Disabled) {
             return Ok(false);
         }
@@ -1592,28 +1644,42 @@ impl TcpManager {
             return self
                 .probe_compression_with_timeout(stream, buffer)
                 .await
-                .map(|support| matches!(support, CompressionSupport::Supported));
+                .map(|outcome| outcome == CompressionProbeOutcome::Supported);
         }
 
         let mut negotiated = None;
-        let support = *self
+        let support = match self
             .compression_support
             .get_or_try_init(|| async {
-                let support = self.probe_compression_with_timeout(stream, buffer).await?;
-                negotiated = Some(support);
-                Ok::<_, ConnectionError>(support)
+                let outcome = self
+                    .probe_compression_with_timeout(stream, buffer)
+                    .await
+                    .map_err(InitAbort::Error)?;
+                negotiated = Some(outcome);
+                match outcome {
+                    CompressionProbeOutcome::Supported => Ok(CompressionSupport::Supported),
+                    CompressionProbeOutcome::PermanentlyUnsupported => {
+                        Ok(CompressionSupport::Unsupported)
+                    }
+                    CompressionProbeOutcome::TemporarilyUnavailable => Err(InitAbort::RetryLater),
+                }
             })
-            .await?;
+            .await
+        {
+            Ok(support) => *support,
+            Err(InitAbort::RetryLater) => return Ok(false),
+            Err(InitAbort::Error(err)) => return Err(err),
+        };
 
-        if let Some(support) = negotiated {
-            return Ok(support == CompressionSupport::Supported);
+        if let Some(outcome) = negotiated {
+            return Ok(outcome == CompressionProbeOutcome::Supported);
         }
         match support {
             CompressionSupport::Unsupported => Ok(false),
             CompressionSupport::Supported => self
                 .probe_compression_with_timeout(stream, buffer)
                 .await
-                .map(|support| support == CompressionSupport::Supported),
+                .map(|outcome| outcome == CompressionProbeOutcome::Supported),
         }
     }
 
@@ -1621,7 +1687,7 @@ impl TcpManager {
         &self,
         stream: &mut ConnectionStream,
         buffer: &mut [u8],
-    ) -> Result<CompressionSupport, ConnectionError> {
+    ) -> Result<CompressionProbeOutcome, ConnectionError> {
         tokio::time::timeout(
             crate::constants::timeout::CONNECTION,
             self.probe_compression(stream, buffer),
@@ -1639,12 +1705,14 @@ impl TcpManager {
         &self,
         stream: &mut ConnectionStream,
         buffer: &mut [u8],
-    ) -> Result<CompressionSupport, ConnectionError> {
+    ) -> Result<CompressionProbeOutcome, ConnectionError> {
         stream.write_all(crate::protocol::COMPRESS_DEFLATE).await?;
         stream.flush().await?;
 
         let request = RequestContext::from_verb_args(b"COMPRESS", b"DEFLATE");
-        let response = Self::read_backend_setup_reply(stream, &request, buffer).await?;
+        let response = self
+            .read_backend_setup_reply(stream, &request, buffer)
+            .await?;
         let status = crate::protocol::StatusCode::parse(response.as_bytes());
 
         // 206 = Compression active
@@ -1656,7 +1724,7 @@ impl TcpManager {
                 status = 206_u16,
                 "COMPRESS DEFLATE negotiated successfully"
             );
-            return Ok(CompressionSupport::Supported);
+            return Ok(CompressionProbeOutcome::Supported);
         }
 
         if matches!(self.compression.mode, CompressionMode::Required) {
@@ -1666,15 +1734,31 @@ impl TcpManager {
             });
         }
 
-        // Auto mode: compression not supported, continue without it
+        // Only cache permanent rejection codes (500-503); temporary 4xx (such as
+        // 403) or unrecognized replies keep this connection uncompressed without
+        // poisoning OnceCell so future connections can retry.
+        if status
+            .as_ref()
+            .is_some_and(|code| matches!(code.as_u16(), 500..=503))
+        {
+            tracing::debug!(
+                backend = %self.name,
+                host = %self.host,
+                port = self.port,
+                status = status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                "COMPRESS DEFLATE not supported, continuing without compression"
+            );
+            return Ok(CompressionProbeOutcome::PermanentlyUnsupported);
+        }
+
         tracing::debug!(
             backend = %self.name,
             host = %self.host,
             port = self.port,
             status = status.as_ref().map(crate::protocol::StatusCode::as_u16),
-            "COMPRESS DEFLATE not supported, continuing without compression"
+            "COMPRESS DEFLATE temporarily unavailable, continuing without compression"
         );
-        Ok(CompressionSupport::Unsupported)
+        Ok(CompressionProbeOutcome::TemporarilyUnavailable)
     }
 
     /// Perform AUTHINFO USER/PASS handshake if credentials are configured.
@@ -1689,10 +1773,14 @@ impl TcpManager {
 
         authinfo_user(username).write_wire_to(stream).await?;
         let user_request = authinfo_user(username);
-        let response = Self::read_backend_setup_reply(stream, &user_request, buffer).await?;
+        let response = self
+            .read_backend_setup_reply(stream, &user_request, buffer)
+            .await?;
 
         let user_status = crate::protocol::StatusCode::parse(response.as_bytes());
-        if user_status.is_some_and(|code| code.requires_auth_credentials()) {
+        // Only 381 is a password challenge. A 480 reply means the command
+        // needed authentication and must never trigger AUTHINFO PASS.
+        if user_status.is_some_and(|code| code.is_auth_password_required()) {
             // Password required
             let Some(password) = self.password.as_ref() else {
                 tracing::error!(
@@ -1709,7 +1797,9 @@ impl TcpManager {
 
             authinfo_pass(password).write_wire_to(stream).await?;
             let pass_request = authinfo_pass(password);
-            let response = Self::read_backend_setup_reply(stream, &pass_request, buffer).await?;
+            let response = self
+                .read_backend_setup_reply(stream, &pass_request, buffer)
+                .await?;
 
             let pass_status = crate::protocol::StatusCode::parse(response.as_bytes());
             if !pass_status.is_some_and(|code| code.is_auth_accepted()) {
@@ -1795,11 +1885,13 @@ impl managed::Manager for TcpManager {
             let mut buffer = [0u8; 4096];
 
             self.consume_greeting(&mut stream, &mut buffer).await?;
-            self.negotiate_auth(&mut stream, &mut buffer).await?;
 
+            // RFC 4643 §2.2: clients MUST NOT send MODE READER after AUTHINFO.
             if self.send_mode_reader {
                 self.negotiate_mode_reader(&mut stream, &mut buffer).await?;
             }
+
+            self.negotiate_auth(&mut stream, &mut buffer).await?;
 
             if self.negotiate_compression(&mut stream, &mut buffer).await? {
                 let level = self.compression.level;
@@ -2358,6 +2450,269 @@ mod tests {
             .expect("split MODE READER setup reply should be accepted");
     }
 
+    async fn read_setup_reply_from_peer(
+        reply: &str,
+        buffer_len: usize,
+    ) -> Result<String, ConnectionError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = reply.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            // Wait for the client side to drop before ending the task.
+            let mut closed = [0u8; 1];
+            let _ = socket.read(&mut closed).await;
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "setup-shape".to_string(),
+            TcpManagerOptions::default(),
+        )
+        .unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut stream = ConnectionStream::plain(tcp);
+        let mut buffer = vec![0u8; buffer_len];
+        let request = RequestContext::from_verb_args(b"MODE", b"READER");
+        let result = manager
+            .read_backend_setup_reply(&mut stream, &request, &mut buffer)
+            .await;
+        drop(stream);
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn read_backend_setup_reply_enforces_status_line_shape() {
+        let exact = format!("200 {}\r\n", "x".repeat(506));
+        assert_eq!(
+            read_setup_reply_from_peer(&exact, 1024).await.unwrap(),
+            exact
+        );
+
+        let overlong = format!("200 {}\r\n", "x".repeat(507));
+        assert!(matches!(
+            read_setup_reply_from_peer(&overlong, 1024).await,
+            Err(ConnectionError::IoError(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+
+        for malformed in ["200 Ready\0\r\n", "200 Ready\rX\r\n", "200 Ready\nX\r\n"] {
+            assert!(
+                matches!(
+                    read_setup_reply_from_peer(malformed, 1024).await,
+                    Err(ConnectionError::IoError(error)) if error.kind() == io::ErrorKind::InvalidData
+                ),
+                "malformed setup reply must be rejected: {malformed:?}"
+            );
+        }
+    }
+
+    async fn run_setup_command_sequence(
+        mode_reader_reply: &str,
+        with_auth: bool,
+    ) -> (Result<(), ConnectionError>, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode_reader_reply = mode_reader_reply.to_string();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(socket);
+            reader.get_mut().write_all(b"200 Ready\r\n").await.unwrap();
+            let mut commands = Vec::new();
+            loop {
+                let mut line = String::new();
+                let read = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                    .await
+                    .unwrap();
+                if read == 0 {
+                    break;
+                }
+                let reply = if line == "MODE READER\r\n" {
+                    mode_reader_reply.clone()
+                } else if line == "AUTHINFO USER user\r\n" {
+                    "381 Password required\r\n".to_string()
+                } else if line == "AUTHINFO PASS pass\r\n" {
+                    "281 Authentication accepted\r\n".to_string()
+                } else {
+                    "200 OK\r\n".to_string()
+                };
+                commands.push(line);
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+            commands
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "mode-sequence".to_string(),
+            TcpManagerOptions {
+                username: with_auth.then(|| "user".to_string()),
+                password: with_auth.then(|| "pass".to_string()),
+                compress: Some(false),
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let result = deadpool::managed::Manager::create(&manager).await;
+        let outcome = match result {
+            Ok(connection) => {
+                // Closing the ready connection lets the server loop finish.
+                drop(connection);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        let commands = server.await.unwrap();
+        (outcome, commands)
+    }
+
+    #[tokio::test]
+    async fn mode_reader_500_continues_setup_without_retrying_mode() {
+        let (result, commands) =
+            run_setup_command_sequence("500 MODE READER unsupported\r\n", true).await;
+
+        result.expect("500 MODE READER must not fail setup");
+        assert_eq!(
+            commands,
+            [
+                "MODE READER\r\n",
+                "AUTHINFO USER user\r\n",
+                "AUTHINFO PASS pass\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mode_reader_480_with_auth_continues_setup_without_retrying_mode() {
+        let (result, commands) =
+            run_setup_command_sequence("480 Authentication required\r\n", true).await;
+
+        result.expect("480 MODE READER with configured auth must not fail setup");
+        assert_eq!(
+            commands,
+            [
+                "MODE READER\r\n",
+                "AUTHINFO USER user\r\n",
+                "AUTHINFO PASS pass\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mode_reader_480_without_auth_fails_setup() {
+        let (result, commands) =
+            run_setup_command_sequence("480 Authentication required\r\n", false).await;
+
+        assert!(matches!(
+            result,
+            Err(ConnectionError::InvalidGreeting { .. })
+        ));
+        assert_eq!(commands, ["MODE READER\r\n"]);
+    }
+
+    #[tokio::test]
+    async fn mode_reader_400_fails_setup() {
+        let (result, _) = run_setup_command_sequence("400 Service unavailable\r\n", true).await;
+
+        assert!(matches!(
+            result,
+            Err(ConnectionError::InvalidGreeting { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn compress_400_never_yields_a_poolable_backend() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"200 Ready\r\n").await.unwrap();
+            let mut command = [0u8; crate::protocol::COMPRESS_DEFLATE.len()];
+            socket.read_exact(&mut command).await.unwrap();
+            assert_eq!(&command, crate::protocol::COMPRESS_DEFLATE);
+            socket
+                .write_all(b"400 Service unavailable\r\n")
+                .await
+                .unwrap();
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "compress-400".to_string(),
+            TcpManagerOptions {
+                send_mode_reader: false,
+                compress: None,
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let result = deadpool::managed::Manager::create(&manager).await;
+        let err = result.expect_err("400 during COMPRESS must fail setup instead of pooling");
+        assert!(matches!(err, ConnectionError::InvalidGreeting { .. }));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authinfo_user_480_never_sends_password() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                .await
+                .unwrap();
+            assert_eq!(line, "AUTHINFO USER user\r\n");
+            reader
+                .get_mut()
+                .write_all(b"480 Authentication required\r\n")
+                .await
+                .unwrap();
+            let mut extra = [0u8; 64];
+            let read = reader.read(&mut extra).await.unwrap();
+            assert_eq!(
+                read,
+                0,
+                "480 must not trigger AUTHINFO PASS: {:?}",
+                &extra[..read]
+            );
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "user-480".to_string(),
+            TcpManagerOptions {
+                username: Some("user".to_string()),
+                password: Some("pass".to_string()),
+                compress: Some(false),
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut stream = ConnectionStream::plain(tcp);
+        let mut buffer = [0u8; 512];
+        let err = manager
+            .negotiate_auth(&mut stream, &mut buffer)
+            .await
+            .expect_err("480 after AUTHINFO USER must fail, not ask for a password");
+        assert!(matches!(
+            err,
+            ConnectionError::UnexpectedAuthResponse { .. }
+        ));
+        drop(stream);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn compression_negotiation_reads_split_unsupported_reply() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2460,6 +2815,67 @@ mod tests {
             compress_commands.load(Ordering::SeqCst),
             1,
             "auto mode should remember unsupported COMPRESS DEFLATE"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_compression_does_not_cache_temporary_403_rejection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let compress_commands = Arc::new(AtomicUsize::new(0));
+        let server_commands = compress_commands.clone();
+
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut command = [0u8; 18];
+                stream.read_exact(&mut command).await.unwrap();
+                assert_eq!(&command, crate::protocol::COMPRESS_DEFLATE);
+                server_commands.fetch_add(1, Ordering::SeqCst);
+                let reply = if attempt == 0 {
+                    b"403 Temporary failure\r\n".as_slice()
+                } else {
+                    b"206 Compression active\r\n".as_slice()
+                };
+                stream.write_all(reply).await.unwrap();
+            }
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "RetryTemporaryCompression".to_string(),
+            TcpManagerOptions {
+                compress: None,
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let tcp1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream1 = ConnectionStream::plain(tcp1);
+        let mut buffer = [0u8; 64];
+        let enabled1 = manager
+            .negotiate_compression(&mut stream1, &mut buffer)
+            .await
+            .expect("403 should fall back uncompressed in auto mode");
+        assert!(!enabled1);
+        assert!(
+            manager.compression_support.get().is_none(),
+            "temporary 403 must not permanently cache Unsupported"
+        );
+
+        let tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream2 = ConnectionStream::plain(tcp2);
+        let enabled2 = manager
+            .negotiate_compression(&mut stream2, &mut buffer)
+            .await
+            .expect("subsequent connection should retry and accept 206");
+        assert!(enabled2);
+        assert_eq!(compress_commands.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            manager.compression_support.get().copied(),
+            Some(CompressionSupport::Supported)
         );
     }
 
@@ -2731,12 +3147,15 @@ mod tests {
             let _ = s1.read(&mut buf).await;
             s1.write_all(b"481 auth rejected\r\n").await.unwrap();
 
-            // Connection 2: sends greeting, waits for AUTHINFO USER, signals caller, then stalls.
+            // Connection 2: sends greeting, accepts MODE READER, waits for AUTHINFO USER, signals caller, then stalls.
             if let Ok((mut s2, _)) = listener_a.accept().await {
                 let _ = s2.write_all(b"200 ready\r\n").await;
                 let mut req = [0u8; 64];
                 if s2.read(&mut req).await.is_ok_and(|n| n > 0) {
-                    let _ = auth_seen_tx.send(());
+                    let _ = s2.write_all(b"200 mode reader\r\n").await;
+                    if s2.read(&mut req).await.is_ok_and(|n| n > 0) {
+                        let _ = auth_seen_tx.send(());
+                    }
                 }
                 std::future::pending::<()>().await;
             }
@@ -3182,20 +3601,6 @@ mod tests {
                 let (s, _) = listener.accept().await.unwrap();
                 let mut reader = tokio::io::BufReader::new(s);
                 reader.get_mut().write_all(b"200 Ready\r\n").await.unwrap();
-                let user_cmd = read_crlf_line(&mut reader).await;
-                assert_eq!(user_cmd, format!("AUTHINFO USER {user_owned}\r\n"));
-                reader
-                    .get_mut()
-                    .write_all(b"381 Password required\r\n")
-                    .await
-                    .unwrap();
-                let pass_cmd = read_crlf_line(&mut reader).await;
-                assert_eq!(pass_cmd, format!("AUTHINFO PASS {pass_owned}\r\n"));
-                reader
-                    .get_mut()
-                    .write_all(b"281 Authentication accepted\r\n")
-                    .await
-                    .unwrap();
                 let mode_cmd = read_crlf_line(&mut reader).await;
                 assert_eq!(mode_cmd, "MODE READER\r\n");
                 reader
@@ -3203,14 +3608,36 @@ mod tests {
                     .write_all(mode_reader_reply.as_bytes())
                     .await
                     .unwrap();
-                if let Some(compress_reply) = compress_reply {
-                    let compress_cmd = read_crlf_line(&mut reader).await;
-                    assert_eq!(compress_cmd, "COMPRESS DEFLATE\r\n");
+                if mode_reader_reply.len() >= 3
+                    && matches!(
+                        crate::protocol::StatusCode::parse(mode_reader_reply.as_bytes())
+                            .map(|c| c.as_u16()),
+                        Some(200 | 201)
+                    )
+                {
+                    let user_cmd = read_crlf_line(&mut reader).await;
+                    assert_eq!(user_cmd, format!("AUTHINFO USER {user_owned}\r\n"));
                     reader
                         .get_mut()
-                        .write_all(compress_reply.as_bytes())
+                        .write_all(b"381 Password required\r\n")
                         .await
                         .unwrap();
+                    let pass_cmd = read_crlf_line(&mut reader).await;
+                    assert_eq!(pass_cmd, format!("AUTHINFO PASS {pass_owned}\r\n"));
+                    reader
+                        .get_mut()
+                        .write_all(b"281 Authentication accepted\r\n")
+                        .await
+                        .unwrap();
+                    if let Some(compress_reply) = compress_reply {
+                        let compress_cmd = read_crlf_line(&mut reader).await;
+                        assert_eq!(compress_cmd, "COMPRESS DEFLATE\r\n");
+                        reader
+                            .get_mut()
+                            .write_all(compress_reply.as_bytes())
+                            .await
+                            .unwrap();
+                    }
                 }
             });
 

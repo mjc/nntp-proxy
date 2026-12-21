@@ -12,6 +12,12 @@ use crate::types::{BackendId, MessageId};
 /// Maximum accepted length of an NNTP command line, including its terminator.
 pub const MAX_COMMAND_LINE_OCTETS: usize = 512;
 
+/// Maximum accepted length of command arguments per RFC 3977 §3.1.
+///
+/// Separator whitespace between the keyword and the first argument is not
+/// part of an argument.
+pub const MAX_COMMAND_ARG_OCTETS: usize = 497;
+
 /// Inline byte capacity for parsed command arguments.
 ///
 /// Typical NNTP message-IDs fit well within 128 bytes; unusually long
@@ -278,23 +284,6 @@ pub enum RequestCachePayloadKind {
     Stat,
 }
 
-/// Article number recorded in cache metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestCacheArticleNumber(u64);
-
-impl RequestCacheArticleNumber {
-    #[must_use]
-    pub(crate) const fn new(value: u64) -> Self {
-        Self(value)
-    }
-}
-
-impl From<u64> for RequestCacheArticleNumber {
-    fn from(value: u64) -> Self {
-        Self::new(value)
-    }
-}
-
 #[derive(Debug)]
 enum RequestCompletion {
     Local {
@@ -365,9 +354,17 @@ impl std::fmt::Debug for RequestLine<'_> {
 }
 
 impl<'a> RequestLine<'a> {
+    const fn empty() -> Self {
+        Self {
+            kind: RequestKind::Unknown,
+            verb: &[],
+            args: &[],
+            message_id: None,
+        }
+    }
+
     #[must_use]
-    pub(crate) fn parse(line: &'a [u8]) -> Self {
-        let bytes = trim_line_end(line);
+    fn parse_body(bytes: &'a [u8]) -> Self {
         let split = memchr::memchr2(b' ', b'\t', bytes).unwrap_or(bytes.len());
         let verb = &bytes[..split];
         let args = if split < bytes.len() {
@@ -375,13 +372,52 @@ impl<'a> RequestLine<'a> {
         } else {
             &[]
         };
-
+        let kind = classify_request_kind(verb, args);
+        // A known keyword and a validated message-ID already exclude control
+        // bytes. Only scan fields whose grammar has not established this yet.
+        if kind == RequestKind::Unknown && verb.iter().copied().any(is_forbidden_argument_octet) {
+            return Self::empty();
+        }
+        let start = argument_start(args);
+        let arguments = &args[start..];
+        if arguments.len() > MAX_COMMAND_ARG_OCTETS {
+            return Self::empty();
+        }
+        let message_id = find_message_id(kind, args, start);
+        if message_id.is_none_or(|(id_start, _)| id_start != start)
+            && (bytes.last().is_some_and(|&byte| is_nntp_ws(byte))
+                || has_forbidden_octet(arguments))
+            && !valid_credential_arguments(kind, arguments)
+        {
+            return Self::empty();
+        }
         Self {
-            kind: classify_request_kind(verb, args),
+            kind,
             verb,
             args,
-            message_id: find_message_id(args),
+            message_id,
         }
+    }
+
+    /// Parse a line from the command reader, requiring its final CRLF.
+    #[must_use]
+    pub(crate) fn parse_wire(line: &'a [u8]) -> Self {
+        let [bytes @ .., b'\r', b'\n'] = line else {
+            return Self::empty();
+        };
+        if line.len() > MAX_COMMAND_LINE_OCTETS {
+            return Self::empty();
+        }
+        Self::parse_body(bytes)
+    }
+
+    #[must_use]
+    pub(crate) fn parse(line: &'a [u8]) -> Self {
+        let bytes = trim_line_end(line);
+        if bytes.len() > MAX_COMMAND_LINE_OCTETS - 2 {
+            return Self::empty();
+        }
+        Self::parse_body(bytes)
     }
 
     #[must_use]
@@ -463,7 +499,6 @@ pub struct RequestCacheEntryMetadata {
     tier: RequestCacheTier,
     timestamp: RequestCacheTimestampMillis,
     payload_kind: RequestCachePayloadKind,
-    article_number: Option<RequestCacheArticleNumber>,
 }
 
 impl RequestCacheEntryMetadata {
@@ -474,7 +509,6 @@ impl RequestCacheEntryMetadata {
         tier: RequestCacheTier,
         timestamp: RequestCacheTimestampMillis,
         payload_kind: RequestCachePayloadKind,
-        article_number: Option<RequestCacheArticleNumber>,
     ) -> Self {
         Self {
             status,
@@ -482,7 +516,6 @@ impl RequestCacheEntryMetadata {
             tier,
             timestamp,
             payload_kind,
-            article_number,
         }
     }
 
@@ -513,27 +546,29 @@ impl RequestCacheEntryMetadata {
     pub(crate) const fn payload_kind(self) -> RequestCachePayloadKind {
         self.payload_kind
     }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn article_number(self) -> Option<RequestCacheArticleNumber> {
-        self.article_number
-    }
 }
 
 impl RequestContext {
     /// Parse one complete client command line.
     ///
-    /// Returns `None` for an empty line or one exceeding
-    /// `MAX_COMMAND_LINE_OCTETS`. Command verbs are classified
-    /// case-insensitively; unrecognized verbs become [`RequestKind::Unknown`].
+    /// Returns `None` for an empty line, one with embedded CR/LF/NUL or invalid
+    /// trailing line endings, arguments exceeding `MAX_COMMAND_ARG_OCTETS`
+    /// (separator whitespace after the keyword excluded), arguments that
+    /// violate the command grammar (trailing whitespace, C0 controls other than
+    /// TAB, or DEL, except for free-form `AUTHINFO USER`/`PASS` credentials), or
+    /// a wire line exceeding `MAX_COMMAND_LINE_OCTETS` including CRLF. Command
+    /// verbs are classified case-insensitively; unrecognized verbs become
+    /// [`RequestKind::Unknown`].
     #[must_use]
     pub fn parse(line: &[u8]) -> Option<Self> {
-        if line.len() > MAX_COMMAND_LINE_OCTETS {
-            return None;
-        }
-
         let line = RequestLine::parse(line);
+        (!line.verb().is_empty()).then(|| Self::from_request_line(line))
+    }
+
+    /// Parse one wire command line already split at its first `\n`.
+    #[must_use]
+    pub(crate) fn parse_wire(line: &[u8]) -> Option<Self> {
+        let line = RequestLine::parse_wire(line);
         (!line.verb().is_empty()).then(|| Self::from_request_line(line))
     }
 
@@ -553,10 +588,6 @@ impl RequestContext {
     /// Returns `false` when `line` is empty or exceeds `MAX_COMMAND_LINE_OCTETS`.
     #[cfg(test)]
     pub(crate) fn reset_from_line(&mut self, line: &[u8]) -> bool {
-        if line.len() > MAX_COMMAND_LINE_OCTETS {
-            return false;
-        }
-
         let parsed = RequestLine::parse(line);
         if parsed.verb().is_empty() {
             return false;
@@ -585,7 +616,7 @@ impl RequestContext {
         let verb = SmallVec::from_slice(verb);
         let args = SmallVec::from_slice(args);
         let kind = classify_request_kind(&verb, &args);
-        let message_id = find_message_id(&args);
+        let message_id = find_message_id(kind, &args, argument_start(&args));
 
         Self::from_parts(kind, verb, args, message_id)
     }
@@ -600,7 +631,7 @@ impl RequestContext {
             joined_args.extend_from_slice(part);
         }
         let kind = classify_request_kind(&verb, &joined_args);
-        let message_id = find_message_id(&joined_args);
+        let message_id = find_message_id(kind, &joined_args, argument_start(&joined_args));
 
         Self::from_parts(kind, verb, joined_args, message_id)
     }
@@ -698,16 +729,6 @@ impl RequestContext {
     pub(crate) const fn cache_payload_kind(&self) -> Option<RequestCachePayloadKind> {
         match self.cache_entry {
             Some(entry) => Some(entry.payload_kind()),
-            None => None,
-        }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn cache_article_number(&self) -> Option<RequestCacheArticleNumber> {
-        match self.cache_entry {
-            Some(entry) => entry.article_number(),
             None => None,
         }
     }
@@ -1055,11 +1076,15 @@ pub(crate) fn request_kind_has_response_body(kind: RequestKind, status: StatusCo
     ) || matches!(kind, RequestKind::Unknown) && status_implies_response_body(code)
 }
 
-fn trim_line_end(mut line: &[u8]) -> &[u8] {
-    while matches!(line.last(), Some(b'\r' | b'\n')) {
-        line = &line[..line.len() - 1];
+fn trim_line_end(line: &[u8]) -> &[u8] {
+    match line {
+        [body @ .., b'\r', b'\n'] => body,
+        _ => line,
     }
-    line
+}
+
+const fn is_nntp_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
 }
 
 const fn route_class(kind: RequestKind, has_message_id: bool) -> RequestRouteClass {
@@ -1086,6 +1111,7 @@ const fn route_class(kind: RequestKind, has_message_id: bool) -> RequestRouteCla
         | RequestKind::ListGroup
         | RequestKind::Last
         | RequestKind::Next
+        | RequestKind::Mode
         | RequestKind::Over
         | RequestKind::Xover
         | RequestKind::Hdr
@@ -1094,7 +1120,6 @@ const fn route_class(kind: RequestKind, has_message_id: bool) -> RequestRouteCla
         RequestKind::List
         | RequestKind::Date
         | RequestKind::Help
-        | RequestKind::Mode
         | RequestKind::NewGroups
         | RequestKind::NewNews => RequestRouteClass::Stateless,
     }
@@ -1113,11 +1138,11 @@ const fn classify_request_kind(verb: &[u8], args: &[u8]) -> RequestKind {
 
 const fn first_token_eq_ignore_ascii_case_const(bytes: &[u8], token: &[u8]) -> bool {
     let mut start = 0;
-    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+    while start < bytes.len() && is_nntp_ws(bytes[start]) {
         start += 1;
     }
     let mut end = start;
-    while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+    while end < bytes.len() && !is_nntp_ws(bytes[end]) {
         end += 1;
     }
     if end - start != token.len() {
@@ -1225,13 +1250,62 @@ const fn ascii_upper(byte: u8) -> u8 {
     }
 }
 
-fn find_message_id(args: &[u8]) -> Option<(usize, usize)> {
-    let start = args.iter().position(|byte| !byte.is_ascii_whitespace())?;
-    let mut end = args.len();
-    while end > start && args[end - 1].is_ascii_whitespace() {
-        end -= 1;
+const fn is_forbidden_argument_octet(byte: u8) -> bool {
+    // Non-short-circuit comparisons let LLVM vectorize the block scanner.
+    ((byte < b' ') & (byte != b'\t')) | (byte == 0x7f)
+}
+
+// Fixed-width comparisons allow the compiler to check ordinary arguments
+// in parallel. Overlap the last block to avoid a second scalar pass.
+#[inline]
+fn has_forbidden_octet(bytes: &[u8]) -> bool {
+    #[inline]
+    fn invalid(block: &[u8; 8]) -> bool {
+        block
+            .iter()
+            .fold(false, |bad, &b| bad | is_forbidden_argument_octet(b))
     }
-    MessageId::is_valid_bytes(&args[start..end]).then_some((start, end))
+    let Some(last) = bytes.last_chunk::<8>() else {
+        return bytes.iter().copied().any(is_forbidden_argument_octet);
+    };
+    let (blocks, _) = bytes[..bytes.len() - 1].as_chunks::<8>();
+    blocks.iter().any(invalid) || invalid(last)
+}
+
+/// RFC 4643 B-CHAR permits trailing spaces and all bytes except NUL, CR and LF.
+/// Check this exception only when the ordinary token grammar failed.
+fn valid_credential_arguments(kind: RequestKind, args: &[u8]) -> bool {
+    kind == RequestKind::AuthInfo
+        && (first_token_eq_ignore_ascii_case_const(args, b"USER")
+            || first_token_eq_ignore_ascii_case_const(args, b"PASS"))
+        && memchr::memchr3(b'\r', b'\n', 0, args).is_none()
+}
+
+fn argument_start(args: &[u8]) -> usize {
+    args.iter()
+        .position(|&byte| !is_nntp_ws(byte))
+        .unwrap_or(args.len())
+}
+
+/// Only expose a message-ID in a position defined by the command grammar.
+fn find_message_id(kind: RequestKind, args: &[u8], start: usize) -> Option<(usize, usize)> {
+    let start = match kind {
+        RequestKind::Article
+        | RequestKind::Body
+        | RequestKind::Head
+        | RequestKind::Stat
+        | RequestKind::Over
+        | RequestKind::Xover
+        | RequestKind::Ihave
+        | RequestKind::Check
+        | RequestKind::TakeThis => start,
+        RequestKind::Hdr | RequestKind::Xhdr if args.last() == Some(&b'>') => {
+            let sep = start + memchr::memchr2(b' ', b'\t', &args[start..])?;
+            sep + args[sep..].iter().position(|&byte| !is_nntp_ws(byte))?
+        }
+        _ => return None,
+    };
+    MessageId::is_valid_bytes(&args[start..]).then_some((start, args.len()))
 }
 
 const fn status_implies_response_body(code: u16) -> bool {
@@ -1240,6 +1314,7 @@ const fn status_implies_response_body(code: u16) -> bool {
         codes::HELP_TEXT
             | codes::CAPABILITY_LIST
             | codes::INFORMATION_FOLLOWS
+            | 218 // XINDEX (RFC 2980 §2.7)
             | codes::ARTICLE_FOLLOWS
             | codes::HEAD_FOLLOWS
             | codes::BODY_FOLLOWS
@@ -1418,6 +1493,118 @@ mod tests {
             prop_assert_eq!(writer.bytes, expected.as_bytes());
             prop_assert_eq!(writer.flushes, 1);
         }
+
+        // Guards RFC 3977 §3.1/§9.8 framing regressions:
+        // - extra separator SP/TAB used to count toward the 497-byte arg limit
+        // - trailing SP/TAB was silently accepted on ordinary commands
+        // - C0 controls and DEL were accepted on ordinary commands
+        // - message_id() was extracted on non-ID commands (letting DATE/LIST/HELP hit 430 cache)
+        #[test]
+        fn prop_command_grammar_and_framing_oracle(
+            verb in prop_oneof![
+                Just("ARTICLE"), Just("BODY"), Just("HEAD"), Just("STAT"),
+                Just("OVER"), Just("XOVER"), Just("HDR"), Just("XHDR"),
+                Just("IHAVE"), Just("CHECK"), Just("TAKETHIS"),
+                Just("DATE"), Just("LIST"), Just("HELP"), Just("GROUP"),
+                Just("LISTGROUP"), Just("MODE"), Just("NEWGROUPS"), Just("NEWNEWS"),
+                Just("CAPABILITIES"), Just("QUIT"), Just("POST"), Just("XFOO"),
+            ],
+            lowercase in any::<bool>(),
+            sep in prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 1..=8),
+            arg in prop_oneof![
+                Just(Vec::new()),
+                Just(b"<a@b>".to_vec()),
+                Just(b"Subject <a@b>".to_vec()),
+                prop::collection::vec(prop_oneof![
+                    Just(b'x'), Just(b' '), Just(b'\t'),
+                    Just(0x00), Just(0x01), Just(0x08), Just(0x0b),
+                    Just(0x0c), Just(0x1f), Just(0x7f), Just(0xff),
+                ], 1..=40),
+            ],
+            trailing in prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 0..=3),
+            pad_to_limit in prop::sample::select(vec![0usize, MAX_COMMAND_ARG_OCTETS, MAX_COMMAND_ARG_OCTETS + 1]),
+        ) {
+            let verb_bytes: Vec<u8> = if lowercase {
+                verb.to_ascii_lowercase().into_bytes()
+            } else {
+                verb.as_bytes().to_vec()
+            };
+            let body_arg = if pad_to_limit > 0 {
+                vec![b'x'; pad_to_limit]
+            } else {
+                arg
+            };
+            let mut body = verb_bytes;
+            if !body_arg.is_empty() || !trailing.is_empty() {
+                body.extend_from_slice(&sep);
+                body.extend_from_slice(&body_arg);
+                body.extend_from_slice(&trailing);
+            }
+            let mut wire = body.clone();
+            wire.extend_from_slice(b"\r\n");
+
+            let parsed_wire = RequestLine::parse_wire(&wire);
+            let parsed = RequestLine::parse(&wire);
+            prop_assert_eq!(parsed_wire, parsed);
+
+            let full_args = if !body_arg.is_empty() || !trailing.is_empty() {
+                [body_arg.as_slice(), trailing.as_slice()].concat()
+            } else {
+                Vec::new()
+            };
+            let expected_valid = wire.len() <= MAX_COMMAND_LINE_OCTETS
+                && full_args.len() <= MAX_COMMAND_ARG_OCTETS
+                && trailing.is_empty()
+                && !full_args.iter().any(|&b| matches!(b, 0x00..=0x08 | 0x0a..=0x1f | 0x7f));
+            prop_assert_eq!(!parsed_wire.verb().is_empty(), expected_valid, "wire={:?}", wire);
+
+            if expected_valid {
+                let defines_msg_id = matches!(
+                    verb,
+                    "ARTICLE" | "BODY" | "HEAD" | "STAT"
+                        | "OVER" | "XOVER" | "HDR" | "XHDR"
+                        | "IHAVE" | "CHECK" | "TAKETHIS"
+                );
+                if !defines_msg_id {
+                    prop_assert_eq!(parsed_wire.message_id(), None, "wire={:?}", wire);
+                    prop_assert!(!parsed_wire.is_pipelineable());
+                } else if matches!(verb, "HDR" | "XHDR") {
+                    let expected = (body_arg == b"Subject <a@b>").then_some("<a@b>");
+                    prop_assert_eq!(parsed_wire.message_id(), expected, "wire={:?}", wire);
+                } else if body_arg == b"<a@b>" {
+                    prop_assert_eq!(parsed_wire.message_id(), Some("<a@b>"), "wire={:?}", wire);
+                }
+            }
+        }
+
+        // Guards RFC 4643 §4 B-CHAR credential rules: trailing SP/TAB, Unicode
+        // spaces, C0 controls (except NUL/CR/LF), and raw 0x80..=0xff must survive
+        // parsing on AUTHINFO USER/PASS, while NUL/CR/LF and non-USER/PASS C0 fail.
+        #[test]
+        fn prop_authinfo_preserves_credential_octets_and_rejects_nul_crlf(
+            sub in prop_oneof![Just("USER"), Just("PASS"), Just("SASL")],
+            sep1 in prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 1..=3),
+            sep2 in prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 1..=3),
+            cred in prop::collection::vec(prop_oneof![
+                Just(b'a'), Just(b' '), Just(b'\t'),
+                Just(0x00), Just(0x01), Just(0x0b), Just(0x0c),
+                Just(0x0d), Just(0x0a), Just(0x7f), Just(0xc2), Just(0xa0), Just(0xff),
+            ], 1..=24),
+        ) {
+            let mut wire = b"AUTHINFO".to_vec();
+            wire.extend_from_slice(&sep1);
+            wire.extend_from_slice(sub.as_bytes());
+            wire.extend_from_slice(&sep2);
+            wire.extend_from_slice(&cred);
+            wire.extend_from_slice(b"\r\n");
+
+            let parsed = RequestContext::parse(&wire);
+            let has_nul_crlf = cred.iter().any(|&b| matches!(b, 0x00 | b'\r' | b'\n'));
+            let has_ctrl_or_trail = cred.last().is_some_and(|&b| is_nntp_ws(b))
+                || cred.iter().any(|&b| matches!(b, 0x01..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f));
+            let expected = !has_nul_crlf && (sub != "SASL" || !has_ctrl_or_trail);
+            prop_assert_eq!(parsed.is_some(), expected, "wire={:?}", wire);
+        }
     }
 
     #[derive(Default)]
@@ -1491,7 +1678,6 @@ mod tests {
         assert_eq!(ctx.cache_entry_tier(), None);
         assert_eq!(ctx.cache_entry_timestamp(), None);
         assert_eq!(ctx.cache_payload_kind(), None);
-        assert_eq!(ctx.cache_article_number(), None);
         assert_eq!(ctx.backend_id(), None);
         assert_eq!(ctx.response_status(), None);
         assert_eq!(ctx.response_wire_len(), None);
@@ -1583,13 +1769,144 @@ mod tests {
     #[test]
     fn borrowed_request_line_requires_exact_message_id_argument() {
         let extra_token = RequestLine::parse(b"ARTICLE 123 <a@b>\r\n");
-        let spaced = RequestLine::parse(b"ARTICLE   <a@b>  \r\n");
+        let spaced = RequestLine::parse(b"ARTICLE   <a@b>\r\n");
+        let trailing = RequestLine::parse(b"ARTICLE <a@b>  \r\n");
 
         assert_eq!(extra_token.message_id(), None);
         assert_eq!(extra_token.route_class(), RequestRouteClass::Stateful);
 
+        assert_eq!(spaced.args(), b"  <a@b>");
         assert_eq!(spaced.message_id(), Some("<a@b>"));
         assert_eq!(spaced.route_class(), RequestRouteClass::ArticleByMessageId);
+
+        assert_eq!(trailing.verb(), b"");
+        assert_eq!(trailing.message_id(), None);
+    }
+
+    #[test]
+    fn message_id_is_extracted_only_for_commands_that_define_one() {
+        for line in [
+            b"DATE <a@b>\r\n".as_slice(),
+            b"LIST <a@b>\r\n".as_slice(),
+            b"HELP <a@b>\r\n".as_slice(),
+            b"GROUP <a@b>\r\n".as_slice(),
+            b"LISTGROUP <a@b>\r\n".as_slice(),
+            b"MODE <a@b>\r\n".as_slice(),
+            b"NEWGROUPS <a@b>\r\n".as_slice(),
+            b"NEWNEWS <a@b>\r\n".as_slice(),
+            b"CAPABILITIES <a@b>\r\n".as_slice(),
+            b"AUTHINFO USER <a@b>\r\n".as_slice(),
+            b"POST <a@b>\r\n".as_slice(),
+            b"XFOO <a@b>\r\n".as_slice(),
+        ] {
+            let parsed = RequestLine::parse(line);
+            assert_eq!(
+                parsed.message_id(),
+                None,
+                "unrelated command must not expose a message id: {line:?}"
+            );
+            assert!(!parsed.is_pipelineable(), "{line:?}");
+        }
+
+        for line in [
+            b"ARTICLE <a@b>\r\n".as_slice(),
+            b"BODY <a@b>\r\n".as_slice(),
+            b"HEAD <a@b>\r\n".as_slice(),
+            b"STAT <a@b>\r\n".as_slice(),
+            b"OVER <a@b>\r\n".as_slice(),
+            b"XOVER <a@b>\r\n".as_slice(),
+            b"HDR Subject <a@b>\r\n".as_slice(),
+            b"XHDR Subject <a@b>\r\n".as_slice(),
+            b"IHAVE <a@b>\r\n".as_slice(),
+            b"CHECK <a@b>\r\n".as_slice(),
+            b"TAKETHIS <a@b>\r\n".as_slice(),
+        ] {
+            let parsed = RequestLine::parse(line);
+            assert_eq!(
+                parsed.message_id(),
+                Some("<a@b>"),
+                "command defining a message id must expose it: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_id_extraction_rejects_ranges_and_extra_tokens() {
+        for line in [
+            b"ARTICLE 123\r\n".as_slice(),
+            b"ARTICLE 123 <a@b>\r\n".as_slice(),
+            b"OVER 1-10\r\n".as_slice(),
+            b"HDR Subject 1-10\r\n".as_slice(),
+            b"HDR <a@b> 1-10\r\n".as_slice(),
+            b"HDR Subject <a@b> extra\r\n".as_slice(),
+            b"STAT\r\n".as_slice(),
+        ] {
+            assert_eq!(RequestLine::parse(line).message_id(), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn constructed_contexts_gate_message_ids_by_command_kind() {
+        assert_eq!(
+            RequestContext::from_verb_args(b"DATE", b"<a@b>").message_id(),
+            None
+        );
+        assert_eq!(
+            RequestContext::from_verb_args(b"ARTICLE", b"<a@b>").message_id(),
+            Some("<a@b>")
+        );
+        assert_eq!(
+            RequestContext::from_verb_args(b"HDR", b"Subject <a@b>").message_id(),
+            Some("<a@b>")
+        );
+        assert_eq!(
+            RequestContext::from_verb_arg_slices(
+                b"AUTHINFO",
+                &[b"USER ".as_slice(), b"<a@b>".as_slice()],
+            )
+            .message_id(),
+            None
+        );
+
+        let date = request_context(b"DATE <a@b>\r\n");
+        assert_eq!(date.kind(), RequestKind::Date);
+        assert_eq!(date.message_id(), None);
+        assert!(!date.has_message_id());
+    }
+
+    #[test]
+    fn over_and_hdr_message_ids_stay_stateful_and_out_of_the_article_cache() {
+        for line in [
+            b"OVER <a@b>\r\n".as_slice(),
+            b"HDR Subject <a@b>\r\n".as_slice(),
+        ] {
+            let ctx = request_context(line);
+            assert_eq!(ctx.message_id(), Some("<a@b>"));
+            assert_eq!(ctx.route_class(), RequestRouteClass::Stateful);
+            assert!(!ctx.is_pipelineable());
+            assert!(
+                crate::command::CommandHandler::article_lookup_request(&ctx).is_none(),
+                "{line:?} must not enter the ARTICLE cache"
+            );
+        }
+    }
+
+    #[test]
+    fn argument_scanner_matches_the_grammar_at_every_block_offset() {
+        for len in 0..=33 {
+            let mut bytes = vec![b'a'; len];
+            assert!(!has_forbidden_octet(&bytes));
+            for index in 0..len {
+                for byte in 0..=u8::MAX {
+                    bytes[index] = byte;
+                    assert_eq!(
+                        has_forbidden_octet(&bytes),
+                        matches!(byte, 0x00..=0x08 | 0x0a..=0x1f | 0x7f)
+                    );
+                }
+                bytes[index] = b'a';
+            }
+        }
     }
 
     #[test]
@@ -1640,6 +1957,40 @@ mod tests {
 
         assert_eq!(line.len(), 520);
         assert!(RequestContext::parse(&line).is_none());
+
+        // Without CRLF, implicit CRLF pushes 511-byte line to 513 (> 512).
+        assert!(RequestContext::parse(&vec![b'A'; MAX_COMMAND_LINE_OCTETS - 1]).is_none());
+        assert!(RequestContext::parse(&vec![b'A'; MAX_COMMAND_LINE_OCTETS - 2]).is_some());
+
+        // Args cap is 497 octets per RFC 3977 §3.1.
+        let mut arg_ok = b"A ".to_vec();
+        arg_ok.extend(std::iter::repeat_n(b'x', MAX_COMMAND_ARG_OCTETS));
+        arg_ok.extend_from_slice(b"\r\n");
+        assert!(RequestContext::parse(&arg_ok).is_some());
+
+        let mut arg_too_long = b"A ".to_vec();
+        arg_too_long.extend(std::iter::repeat_n(b'x', MAX_COMMAND_ARG_OCTETS + 1));
+        arg_too_long.extend_from_slice(b"\r\n");
+        assert!(RequestContext::parse(&arg_too_long).is_none());
+    }
+
+    #[test]
+    fn request_context_parse_rejects_embedded_control_and_invalid_endings() {
+        for invalid in [
+            b"LIST\n".as_slice(),
+            b"LIST\r".as_slice(),
+            b"LIST\r\r\n".as_slice(),
+            b"LIST\r\n\r\n".as_slice(),
+            b"LIST\x00\r\n".as_slice(),
+            b"ARTICLE\r<a@b>\r\n".as_slice(),
+            b"ARTICLE\n<a@b>\r\n".as_slice(),
+            b"AUTHINFO USER a\x00b\r\n".as_slice(),
+        ] {
+            assert!(
+                RequestContext::parse(invalid).is_none(),
+                "expected invalid request to be rejected: {invalid:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1780,7 +2131,6 @@ mod tests {
         let tier = RequestCacheTier::new(2);
         let timestamp = RequestCacheTimestampMillis::new(123_456);
         let payload_kind = RequestCachePayloadKind::Missing;
-        let article_number = Some(RequestCacheArticleNumber::new(42));
 
         ctx.record_cache_entry_metadata(RequestCacheEntryMetadata::new(
             status,
@@ -1788,7 +2138,6 @@ mod tests {
             tier,
             timestamp,
             payload_kind,
-            article_number,
         ));
 
         assert_eq!(
@@ -1799,7 +2148,6 @@ mod tests {
                 tier,
                 timestamp,
                 payload_kind,
-                article_number
             ))
         );
         assert_eq!(ctx.cache_entry_status(), Some(status));
@@ -1807,7 +2155,6 @@ mod tests {
         assert_eq!(ctx.cache_entry_tier(), Some(tier));
         assert_eq!(ctx.cache_entry_timestamp(), Some(timestamp));
         assert_eq!(ctx.cache_payload_kind(), Some(payload_kind));
-        assert_eq!(ctx.cache_article_number(), article_number);
         assert_eq!(ctx.response_status(), None);
         assert_eq!(wire(&ctx), b"ARTICLE <a@b>\r\n");
     }
@@ -1822,7 +2169,6 @@ mod tests {
             RequestCacheTier::new(0),
             RequestCacheTimestampMillis::new(1),
             RequestCachePayloadKind::AvailabilityOnly,
-            None,
         ));
 
         assert!(!ctx.cache_records_backend_has_article(BackendId::from_index(0)));
@@ -1953,7 +2299,7 @@ mod tests {
             ("BODY 123\r\n", RequestRouteClass::Stateful),
             ("GROUP alt.test\r\n", RequestRouteClass::Stateful),
             ("LIST\r\n", RequestRouteClass::Stateless),
-            ("MODE READER\r\n", RequestRouteClass::Stateless),
+            ("MODE READER\r\n", RequestRouteClass::Stateful),
             ("QUIT\r\n", RequestRouteClass::Local),
             ("AUTHINFO PASS secret\r\n", RequestRouteClass::Local),
             ("POST\r\n", RequestRouteClass::Reject),
@@ -1982,6 +2328,7 @@ mod tests {
         assert!(!group.has_response_body(StatusCode::new(211)));
         assert!(listgroup.has_response_body(StatusCode::new(211)));
         assert!(!request_context(b"ARTICLE <x@y>\r\n").has_response_body(StatusCode::new(430)));
+        assert!(unknown.has_response_body(StatusCode::new(218)));
         assert!(unknown.has_response_body(StatusCode::new(282)));
         assert!(unknown.has_response_body(StatusCode::new(288)));
         assert!(!unknown.has_response_body(StatusCode::new(281)));
@@ -2094,7 +2441,6 @@ mod tests {
             RequestCacheTier::new(1),
             RequestCacheTimestampMillis::new(42),
             RequestCachePayloadKind::Article,
-            Some(RequestCacheArticleNumber::new(7)),
         ));
         ctx.record_backend_response(
             BackendId::from_index(0),

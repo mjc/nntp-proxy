@@ -4,14 +4,12 @@
 //! The availability tracking type itself lives in [`super::availability`].
 
 use crate::protocol::{
-    RequestCacheArticleNumber, RequestCacheAvailability, RequestCacheEntryMetadata,
-    RequestCachePayloadKind, RequestCacheTier, RequestCacheTimestampMillis, RequestKind,
-    StatusCode,
+    RequestCacheAvailability, RequestCacheEntryMetadata, RequestCachePayloadKind, RequestCacheTier,
+    RequestCacheTimestampMillis, RequestKind, StatusCode,
 };
 use crate::types::{BackendId, MessageId};
 use moka::Entry;
 use moka::future::Cache;
-use smallvec::SmallVec;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,27 +19,6 @@ use super::availability::ArticleAvailability;
 use super::availability_index::RecentMissingAvailability;
 use super::ttl;
 use super::{AvailabilityLayout, AvailabilityMask, AvailabilitySlot};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct CachedArticleNumber(u64);
-
-impl CachedArticleNumber {
-    #[must_use]
-    pub(crate) const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    #[must_use]
-    pub(crate) const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl From<u64> for CachedArticleNumber {
-    fn from(value: u64) -> Self {
-        Self::new(value)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct CachedPayloadLen(usize);
@@ -88,22 +65,10 @@ impl PartialOrd<usize> for CachedPayloadLen {
 pub(crate) enum CachedPayload {
     Missing,
     AvailabilityOnly,
-    Article {
-        article_number: Option<CachedArticleNumber>,
-        headers: Arc<[u8]>,
-        body: Arc<[u8]>,
-    },
-    Head {
-        article_number: Option<CachedArticleNumber>,
-        headers: Arc<[u8]>,
-    },
-    Body {
-        article_number: Option<CachedArticleNumber>,
-        body: Arc<[u8]>,
-    },
-    Stat {
-        article_number: Option<CachedArticleNumber>,
-    },
+    Article { headers: Arc<[u8]>, body: Arc<[u8]> },
+    Head { headers: Arc<[u8]> },
+    Body { body: Arc<[u8]> },
+    Stat,
 }
 
 impl Clone for CachedPayload {
@@ -111,32 +76,17 @@ impl Clone for CachedPayload {
         match self {
             Self::Missing => Self::Missing,
             Self::AvailabilityOnly => Self::AvailabilityOnly,
-            Self::Article {
-                article_number,
-                headers,
-                body,
-            } => Self::Article {
-                article_number: *article_number,
+            Self::Article { headers, body } => Self::Article {
                 headers: Arc::clone(headers),
                 body: Arc::clone(body),
             },
-            Self::Head {
-                article_number,
-                headers,
-            } => Self::Head {
-                article_number: *article_number,
+            Self::Head { headers } => Self::Head {
                 headers: Arc::clone(headers),
             },
-            Self::Body {
-                article_number,
-                body,
-            } => Self::Body {
-                article_number: *article_number,
+            Self::Body { body } => Self::Body {
                 body: Arc::clone(body),
             },
-            Self::Stat { article_number } => Self::Stat {
-                article_number: *article_number,
-            },
+            Self::Stat => Self::Stat,
         }
     }
 }
@@ -178,12 +128,10 @@ impl CachedResponseWire<'_> {
         self.status_line.as_slice()
     }
 
-    fn article_separator(headers: &[u8], body: &[u8]) -> &'static [u8] {
-        if headers.is_empty() && body.is_empty() {
-            &[]
-        } else {
-            crate::protocol::CRLF
-        }
+    /// RFC 3977 §6.2.1.2: an ARTICLE response is headers, an empty line, and
+    /// the body. The separator is mandatory even when both sections are empty.
+    fn article_separator() -> &'static [u8] {
+        crate::protocol::CRLF
     }
 
     #[must_use]
@@ -204,7 +152,7 @@ impl CachedResponseWire<'_> {
                 let mut slices = [
                     IoSlice::new(self.status_line()),
                     IoSlice::new(headers),
-                    IoSlice::new(Self::article_separator(headers, body)),
+                    IoSlice::new(Self::article_separator()),
                     IoSlice::new(body),
                     Self::response_completion(),
                 ];
@@ -235,7 +183,7 @@ impl CachedResponseWire<'_> {
             CachedResponseWirePayload::None => 0,
             CachedResponseWirePayload::Article { headers, body } => {
                 headers.len()
-                    + Self::article_separator(headers, body).len()
+                    + Self::article_separator().len()
                     + body.len()
                     + Self::response_completion_len()
             }
@@ -314,7 +262,7 @@ impl CachedPayload {
             Self::Article { .. } => ARTICLE | HEAD | BODY | STAT,
             Self::Head { .. } => HEAD | STAT,
             Self::Body { .. } => BODY | STAT,
-            Self::Stat { .. } => STAT,
+            Self::Stat => STAT,
             Self::Missing | Self::AvailabilityOnly => 0,
         }
     }
@@ -333,23 +281,12 @@ impl CachedPayload {
     #[must_use]
     pub(crate) fn len(&self) -> CachedPayloadLen {
         let len = match self {
-            Self::Missing | Self::AvailabilityOnly | Self::Stat { .. } => 0,
-            Self::Article { headers, body, .. } => headers.len() + body.len(),
-            Self::Head { headers, .. } => headers.len(),
-            Self::Body { body, .. } => body.len(),
+            Self::Missing | Self::AvailabilityOnly | Self::Stat => 0,
+            Self::Article { headers, body } => headers.len() + body.len(),
+            Self::Head { headers } => headers.len(),
+            Self::Body { body } => body.len(),
         };
         CachedPayloadLen::new(len)
-    }
-
-    #[must_use]
-    pub(crate) const fn article_number(&self) -> Option<CachedArticleNumber> {
-        match self {
-            Self::Article { article_number, .. }
-            | Self::Head { article_number, .. }
-            | Self::Body { article_number, .. }
-            | Self::Stat { article_number } => *article_number,
-            Self::Missing | Self::AvailabilityOnly => None,
-        }
     }
 
     const fn request_payload_kind(&self) -> RequestCachePayloadKind {
@@ -359,14 +296,7 @@ impl CachedPayload {
             Self::Article { .. } => RequestCachePayloadKind::Article,
             Self::Head { .. } => RequestCachePayloadKind::Head,
             Self::Body { .. } => RequestCachePayloadKind::Body,
-            Self::Stat { .. } => RequestCachePayloadKind::Stat,
-        }
-    }
-
-    const fn request_article_number(&self) -> Option<RequestCacheArticleNumber> {
-        match self.article_number() {
-            Some(number) => Some(RequestCacheArticleNumber::new(number.get())),
-            None => None,
+            Self::Stat => RequestCachePayloadKind::Stat,
         }
     }
 }
@@ -453,9 +383,7 @@ impl CachedArticle {
             backend_availability: ArticleAvailability::new(),
             negative_timestamps: Vec::new(),
             status_code: StatusCode::new(223),
-            payload: CachedPayload::Stat {
-                article_number: None,
-            },
+            payload: CachedPayload::Stat,
             tier,
             inserted_at: ttl::CacheTimestampMillis::now(),
         }
@@ -592,13 +520,6 @@ impl CachedArticle {
 
     #[inline]
     #[must_use]
-    #[cfg(test)]
-    pub(crate) const fn article_number(&self) -> Option<CachedArticleNumber> {
-        self.payload.article_number()
-    }
-
-    #[inline]
-    #[must_use]
     pub(crate) const fn request_cache_metadata(
         &self,
         availability: &ArticleAvailability,
@@ -612,7 +533,6 @@ impl CachedArticle {
             RequestCacheTier::new(self.tier.get()),
             RequestCacheTimestampMillis::new(self.inserted_at.get()),
             self.payload.request_payload_kind(),
-            self.payload.request_article_number(),
         )
     }
 
@@ -669,19 +589,15 @@ impl CachedArticle {
 
     /// Check if this entry can be served as an article.
     ///
-    /// A `220` ARTICLE with headers or a body qualifies. A `222` BODY does not:
-    /// it cannot answer ARTICLE or HEAD, and it must not suppress availability
+    /// A `220` ARTICLE qualifies even when both sections are empty: RFC 3977
+    /// §6.2.1.2 defines it as headers, an empty line, and a body, and either
+    /// part can be empty. A `221` HEAD or `222` BODY never qualifies on its
+    /// own: it cannot answer ARTICLE, and it must not suppress availability
     /// probes or block a later article.
     #[inline]
     #[must_use]
     pub fn is_complete_article(&self) -> bool {
-        if self.status_code().as_u16() != 220 {
-            return false;
-        }
-        let CachedPayload::Article { headers, body, .. } = &self.payload else {
-            return false;
-        };
-        !headers.is_empty() || !body.is_empty()
+        self.status_code().as_u16() == 220 && matches!(self.payload, CachedPayload::Article { .. })
     }
 
     /// Initialize availability tracker from this cached entry
@@ -700,34 +616,13 @@ impl CachedArticle {
     /// Combine complementary HEAD and BODY responses into one article entry.
     pub(crate) fn merge_compatible_sections(&mut self, other: &Self) -> bool {
         let payload = match (&self.payload, &other.payload) {
-            (
-                CachedPayload::Head {
-                    article_number: left_number,
-                    headers,
-                },
-                CachedPayload::Body {
-                    article_number: right_number,
-                    body,
-                },
-            ) => Some(CachedPayload::Article {
-                article_number: retained_article_number(*left_number, *right_number),
-                headers: headers.clone(),
-                body: body.clone(),
-            }),
-            (
-                CachedPayload::Body {
-                    article_number: left_number,
-                    body,
-                },
-                CachedPayload::Head {
-                    article_number: right_number,
-                    headers,
-                },
-            ) => Some(CachedPayload::Article {
-                article_number: retained_article_number(*left_number, *right_number),
-                headers: headers.clone(),
-                body: body.clone(),
-            }),
+            (CachedPayload::Head { headers }, CachedPayload::Body { body })
+            | (CachedPayload::Body { body }, CachedPayload::Head { headers }) => {
+                Some(CachedPayload::Article {
+                    headers: normalized_merged_headers(headers),
+                    body: Arc::clone(body),
+                })
+            }
             _ => None,
         };
 
@@ -751,19 +646,26 @@ impl CachedArticle {
     }
 }
 
+pub(crate) fn normalized_merged_headers(headers: &Arc<[u8]>) -> Arc<[u8]> {
+    let trimmed =
+        crate::session::multiline_framing::trim_captured_head_trailing_blank_line(headers);
+    if trimmed.len() == headers.len() {
+        Arc::clone(headers)
+    } else {
+        Arc::from(trimmed)
+    }
+}
+
 pub(crate) fn cached_response_for_payload<'a>(
     payload: &'a CachedPayload,
     request_kind: RequestKind,
     message_id: &str,
 ) -> Option<CachedResponseWire<'a>> {
-    let article_number = match payload {
-        CachedPayload::Article { article_number, .. }
-        | CachedPayload::Head { article_number, .. }
-        | CachedPayload::Body { article_number, .. }
-        | CachedPayload::Stat { article_number } => *article_number,
-        CachedPayload::Missing | CachedPayload::AvailabilityOnly => None,
-    };
-    let number = article_number.map_or(0, CachedArticleNumber::get);
+    // RFC 3977 §6.2.1.2–§6.2.4.2: message-ID lookups must report article number 0
+    // when no newsgroup is selected or the article is not in the selected group.
+    // Cache keys are message-ID-only without newsgroup or backend identity, so we
+    // never replay a retained backend-local article number.
+    let number = 0_u64;
 
     match (request_kind, payload) {
         (
@@ -771,13 +673,13 @@ pub(crate) fn cached_response_for_payload<'a>(
             CachedPayload::Article { .. }
             | CachedPayload::Head { .. }
             | CachedPayload::Body { .. }
-            | CachedPayload::Stat { .. },
+            | CachedPayload::Stat,
         ) => Some(CachedResponseWire {
             status: StatusCode::new(223),
             status_line: StackStatusLine::new(223, number, message_id)?,
             payload: CachedResponseWirePayload::None,
         }),
-        (RequestKind::Article, CachedPayload::Article { headers, body, .. }) => {
+        (RequestKind::Article, CachedPayload::Article { headers, body }) => {
             Some(CachedResponseWire {
                 status: StatusCode::new(220),
                 status_line: StackStatusLine::new(220, number, message_id)?,
@@ -786,20 +688,19 @@ pub(crate) fn cached_response_for_payload<'a>(
         }
         (
             RequestKind::Head,
-            CachedPayload::Article { headers, .. } | CachedPayload::Head { headers, .. },
+            CachedPayload::Article { headers, .. } | CachedPayload::Head { headers },
         ) => Some(CachedResponseWire {
             status: StatusCode::new(221),
             status_line: StackStatusLine::new(221, number, message_id)?,
             payload: CachedResponseWirePayload::Head { headers },
         }),
-        (
-            RequestKind::Body,
-            CachedPayload::Article { body, .. } | CachedPayload::Body { body, .. },
-        ) => Some(CachedResponseWire {
-            status: StatusCode::new(222),
-            status_line: StackStatusLine::new(222, number, message_id)?,
-            payload: CachedResponseWirePayload::Body { body },
-        }),
+        (RequestKind::Body, CachedPayload::Article { body, .. } | CachedPayload::Body { body }) => {
+            Some(CachedResponseWire {
+                status: StatusCode::new(222),
+                status_line: StackStatusLine::new(222, number, message_id)?,
+                payload: CachedResponseWirePayload::Body { body },
+            })
+        }
         _ => None,
     }
 }
@@ -812,14 +713,13 @@ pub(crate) fn parse_payload(status_code: StatusCode, buffer: &[u8]) -> CachedPay
     let Some(status_end) = memchr::memmem::find(buffer, b"\r\n").map(|pos| pos + 2) else {
         return CachedPayload::AvailabilityOnly;
     };
-    let article_number = parse_article_number(&buffer[..status_end]);
     let Some(payload) = captured_payload_body_for_status(code, &buffer[status_end..]) else {
         return match code {
-            223 => CachedPayload::Stat { article_number },
+            223 => CachedPayload::Stat,
             _ => CachedPayload::AvailabilityOnly,
         };
     };
-    payload_for_status(code, article_number, payload)
+    payload_for_status(code, payload)
 }
 
 /// Parse a framer-bounded chunked capture without flattening the response.
@@ -838,21 +738,18 @@ pub(crate) fn parse_framed_chunked_payload(
     }
 
     let status_end = status_line_end.get();
-    let mut status_line = SmallVec::<[u8; 128]>::new();
-    response.copy_prefix_into(status_end, &mut status_line);
-    if status_line.len() != status_end {
+    if response.len() < status_end {
         return CachedPayload::AvailabilityOnly;
     }
-    let article_number = parse_article_number(&status_line);
     if code == 223 {
-        return CachedPayload::Stat { article_number };
+        return CachedPayload::Stat;
     }
     if !matches!(code, 220..=222) {
         return CachedPayload::AvailabilityOnly;
     }
 
     let payload = copy_payload_bytes(response, status_end..payload_end.as_usize());
-    payload_for_status_owned(code, article_number, payload)
+    payload_for_status_owned(code, payload)
 }
 
 fn copy_payload_bytes(response: &crate::pool::ChunkedResponse, range: Range<usize>) -> Vec<u8> {
@@ -890,37 +787,27 @@ pub(crate) fn keep_same_completeness(
     existing_len > new_len || (existing_len == new_len && !new.strictly_more_useful_than(existing))
 }
 
-fn payload_for_status_owned(
-    code: u16,
-    article_number: Option<CachedArticleNumber>,
-    mut payload: Vec<u8>,
-) -> CachedPayload {
+fn payload_for_status_owned(code: u16, mut payload: Vec<u8>) -> CachedPayload {
     match code {
         220 => {
-            if let Some((headers, body)) =
+            let Some((headers, body)) =
                 crate::session::multiline_framing::captured_article_payload_sections(&payload)
-            {
-                let body = payload.split_off(body.start);
-                payload.truncate(headers.end);
-                CachedPayload::Article {
-                    article_number,
-                    headers: Arc::from(payload.into_boxed_slice()),
-                    body: Arc::from(body.into_boxed_slice()),
-                }
-            } else {
-                CachedPayload::Article {
-                    article_number,
-                    headers: Arc::from([]),
-                    body: Arc::from(payload.into_boxed_slice()),
-                }
+            else {
+                // No header/body separator: this is not an article whose
+                // headers can be safely reinterpreted as a body.
+                return CachedPayload::AvailabilityOnly;
+            };
+            let body = payload.split_off(body.start);
+            payload.truncate(headers.end);
+            CachedPayload::Article {
+                headers: Arc::from(payload.into_boxed_slice()),
+                body: Arc::from(body.into_boxed_slice()),
             }
         }
         221 => CachedPayload::Head {
-            article_number,
             headers: Arc::from(payload.into_boxed_slice()),
         },
         222 => CachedPayload::Body {
-            article_number,
             body: Arc::from(payload.into_boxed_slice()),
         },
         _ => CachedPayload::AvailabilityOnly,
@@ -940,62 +827,29 @@ fn captured_payload_body_for_status(code: u16, payload: &[u8]) -> Option<&[u8]> 
     crate::session::multiline_framing::captured_multiline_payload_body(payload)
 }
 
-fn payload_for_status(
-    code: u16,
-    article_number: Option<CachedArticleNumber>,
-    payload: &[u8],
-) -> CachedPayload {
+fn payload_for_status(code: u16, payload: &[u8]) -> CachedPayload {
     match code {
         220 => {
-            if let Some((headers, body)) =
+            let Some((headers, body)) =
                 crate::session::multiline_framing::captured_article_payload_sections(payload)
-            {
-                CachedPayload::Article {
-                    article_number,
-                    headers: payload[headers].into(),
-                    body: payload[body].into(),
-                }
-            } else {
-                CachedPayload::Article {
-                    article_number,
-                    headers: Arc::from([]),
-                    body: payload.into(),
-                }
+            else {
+                // No header/body separator: this is not an article whose
+                // headers can be safely reinterpreted as a body.
+                return CachedPayload::AvailabilityOnly;
+            };
+            CachedPayload::Article {
+                headers: payload[headers].into(),
+                body: payload[body].into(),
             }
         }
         221 => CachedPayload::Head {
-            article_number,
             headers: payload.into(),
         },
         222 => CachedPayload::Body {
-            article_number,
             body: payload.into(),
         },
-        223 => CachedPayload::Stat { article_number },
+        223 => CachedPayload::Stat,
         _ => CachedPayload::AvailabilityOnly,
-    }
-}
-
-fn parse_article_number(status_line: &[u8]) -> Option<CachedArticleNumber> {
-    let rest = status_line.get(4..)?;
-    let end = memchr::memchr(b' ', rest).unwrap_or(rest.len());
-    std::str::from_utf8(&rest[..end])
-        .ok()?
-        .parse::<u64>()
-        .ok()
-        .map(CachedArticleNumber::new)
-}
-
-/// Article numbers are backend-local. Keep one only when the sections agree
-/// or one side has no number. A disagreement still merges the bytes.
-fn retained_article_number(
-    left: Option<CachedArticleNumber>,
-    right: Option<CachedArticleNumber>,
-) -> Option<CachedArticleNumber> {
-    match (left, right) {
-        (Some(left_number), Some(right_number)) if left_number == right_number => Some(left_number),
-        (Some(number), None) | (None, Some(number)) => Some(number),
-        _ => None,
     }
 }
 
@@ -1756,7 +1610,7 @@ mod tests {
                         221 => cache.record_has_status_for_slot(message.clone(), StatusCode::new(status), slot, tier.into()).await,
                         223 => cache.record_stat_for_slot(message.clone(), slot, tier.into()).await,
                         _ => cache.upsert_cached_entry_for_slot(message.clone(), CachedArticle::from_parts(
-                            StatusCode::new(status), CachedPayload::Body { article_number: None, body: Arc::from(b"body".as_slice()) },
+                            StatusCode::new(status), CachedPayload::Body { body: Arc::from(b"body".as_slice()) },
                             ArticleAvailability::new(), tier.into(), ttl::now_millis(), Vec::new(),
                         ), slot).await,
                     }
@@ -1827,7 +1681,7 @@ mod tests {
                         0 => cache.record_has_status_for_slot(message.clone(), StatusCode::new(221), positive_slot, tier.into()).await,
                         1 => cache.record_stat_for_slot(message.clone(), positive_slot, tier.into()).await,
                         _ => cache.upsert_cached_entry_for_slot(message.clone(), CachedArticle::from_parts(
-                            StatusCode::new(222), CachedPayload::Body { article_number: None, body: Arc::from(b"body".as_slice()) },
+                            StatusCode::new(222), CachedPayload::Body { body: Arc::from(b"body".as_slice()) },
                             ArticleAvailability::new(), tier.into(), ttl::now_millis(), Vec::new(),
                         ), positive_slot).await,
                     }
@@ -1995,7 +1849,6 @@ mod tests {
                             CachedArticle::from_parts(
                                 StatusCode::new(222),
                                 CachedPayload::Body {
-                                    article_number: None,
                                     body: Arc::from(b"body".as_slice()),
                                 },
                                 ArticleAvailability::new(),
@@ -2113,14 +1966,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_empty_multiline_payload_preserves_wire_boundary() {
-        let cases = [
-            (RequestKind::Article, 220),
-            (RequestKind::Head, 221),
-            (RequestKind::Body, 222),
-        ];
-
-        for (request_kind, status) in cases {
+    async fn cached_empty_head_and_body_payloads_preserve_wire_boundary() {
+        for (request_kind, status) in [(RequestKind::Head, 221), (RequestKind::Body, 222)] {
             let expected =
                 crate::session::multiline_framing::empty_multiline_response_fixture(status);
             let entry = cached_article_from_ingest_bytes(&expected);
@@ -2130,6 +1977,84 @@ mod tests {
                 "{request_kind:?}"
             );
         }
+    }
+
+    /// A `220` without a header/body separator must not become an article
+    /// whose headers are served as the body. Zero content and header-looking
+    /// content are both malformed.
+    #[test]
+    fn separator_less_article_ingest_is_availability_only() {
+        let responses = [
+            crate::session::multiline_framing::empty_multiline_response_fixture(220),
+            b"220 0 <test@example.com>\r\nSubject: H\r\n.\r\n".to_vec(),
+            b"220 0 <test@example.com>\r\nnot-a-header\r\n.\r\n".to_vec(),
+        ];
+
+        for response in responses {
+            let entry = cached_article_from_ingest_bytes(&response);
+
+            assert!(
+                matches!(entry.payload, CachedPayload::AvailabilityOnly),
+                "response={:?}",
+                String::from_utf8_lossy(&response)
+            );
+            assert!(!entry.is_complete_article());
+            assert_serves(
+                &entry,
+                &[
+                    (RequestKind::Article, false),
+                    (RequestKind::Head, false),
+                    (RequestKind::Body, false),
+                    (RequestKind::Stat, false),
+                ],
+            );
+        }
+    }
+
+    /// RFC 3977 §6.2.1.2: ARTICLE is headers, an empty line, and the body.
+    /// An empty body still has the separator, and a header-only article can
+    /// answer HEAD and an empty BODY.
+    #[test]
+    fn header_only_article_keeps_separator_and_serves_empty_body() {
+        let entry = cached_article_from_ingest_bytes(
+            b"220 0 <test@example.com>\r\nSubject: H\r\n\r\n.\r\n",
+        );
+
+        assert!(entry.is_complete_article());
+        assert_eq!(
+            rendered(&entry, RequestKind::Article, "<test@example.com>"),
+            b"220 0 <test@example.com>\r\nSubject: H\r\n\r\n.\r\n"
+        );
+        assert_eq!(
+            rendered(&entry, RequestKind::Head, "<test@example.com>"),
+            b"221 0 <test@example.com>\r\nSubject: H\r\n.\r\n"
+        );
+        assert_eq!(
+            rendered(&entry, RequestKind::Body, "<test@example.com>"),
+            b"222 0 <test@example.com>\r\n.\r\n"
+        );
+    }
+
+    /// Empty headers and an empty body still need the separator on the wire,
+    /// otherwise the replayed ARTICLE is not parseable.
+    #[test]
+    fn empty_article_sections_render_the_mandatory_separator() {
+        let wire = b"220 0 <test@example.com>\r\n\r\n.\r\n";
+        let entry = cached_article_from_ingest_bytes(wire);
+
+        assert!(entry.is_complete_article());
+        let rendered_article = rendered(&entry, RequestKind::Article, "<test@example.com>");
+        assert_eq!(rendered_article, wire);
+        crate::protocol::Article::parse(&rendered_article, false)
+            .expect("replayed empty article is parseable");
+        assert_eq!(
+            rendered(&entry, RequestKind::Head, "<test@example.com>"),
+            b"221 0 <test@example.com>\r\n.\r\n"
+        );
+        assert_eq!(
+            rendered(&entry, RequestKind::Body, "<test@example.com>"),
+            b"222 0 <test@example.com>\r\n.\r\n"
+        );
     }
 
     #[test]
@@ -2264,11 +2189,8 @@ mod tests {
     #[test]
     fn empty_body_replaces_a_missing_marker_and_a_stat_entry() {
         let missing = CachedPayload::Missing;
-        let stat = CachedPayload::Stat {
-            article_number: None,
-        };
+        let stat = CachedPayload::Stat;
         let body = CachedPayload::Body {
-            article_number: None,
             body: std::sync::Arc::from([]),
         };
         assert!(
@@ -2413,7 +2335,6 @@ mod tests {
         let head = CachedArticle::from_parts(
             StatusCode::new(221),
             CachedPayload::Head {
-                article_number: Some(CachedArticleNumber::new(7)),
                 headers: Arc::from(b"Subject: Test\r\n".as_slice()),
             },
             availability,
@@ -2424,7 +2345,6 @@ mod tests {
         let body = CachedArticle::from_parts(
             StatusCode::new(222),
             CachedPayload::Body {
-                article_number: Some(CachedArticleNumber::new(7)),
                 body: Arc::from(b"Body\r\n".as_slice()),
             },
             availability,
@@ -2487,8 +2407,8 @@ mod tests {
         let cached = cache.get(&msg_id).await.expect("head remains cached");
         assert_eq!(
             rendered(&cached, RequestKind::Head, msg_id.as_str()),
-            head,
-            "status-only success must keep the cached HEAD response"
+            b"221 0 <head@example.com>\r\nSubject: Kept\r\nX-Trace: yes\r\n.\r\n",
+            "status-only success must keep the cached HEAD response with article number 0"
         );
         assert!(
             cached
@@ -2503,7 +2423,10 @@ mod tests {
     async fn compatible_sections_answer_both_request_kinds_in_either_order() {
         let head = b"221 7 <sections@example.com>\r\nSubject: Kept\r\n.\r\n";
         let body = b"222 7 <sections@example.com>\r\nkept-body\r\n.\r\n";
-        let article = b"220 7 <sections@example.com>\r\nSubject: Kept\r\n\r\nkept-body\r\n.\r\n";
+        let expected_head = b"221 0 <sections@example.com>\r\nSubject: Kept\r\n.\r\n";
+        let expected_body = b"222 0 <sections@example.com>\r\nkept-body\r\n.\r\n";
+        let expected_article =
+            b"220 0 <sections@example.com>\r\nSubject: Kept\r\n\r\nkept-body\r\n.\r\n";
 
         for head_first in [true, false] {
             let cache = ArticleCache::new(1_000_000, Duration::from_secs(300));
@@ -2521,19 +2444,118 @@ mod tests {
             let cached = cache.get(&msg_id).await.expect("merged sections");
             assert_eq!(
                 rendered(&cached, RequestKind::Head, msg_id.as_str()),
-                head,
+                expected_head,
                 "head first={head_first}"
             );
             assert_eq!(
                 rendered(&cached, RequestKind::Body, msg_id.as_str()),
-                body,
+                expected_body,
                 "head first={head_first}"
             );
             assert_eq!(
                 rendered(&cached, RequestKind::Article, msg_id.as_str()),
-                article,
+                expected_article,
                 "head first={head_first}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn merging_head_with_trailing_blank_line_emits_single_separator() {
+        let head = b"221 0 <hb@example.com>\r\nSubject: H\r\n\r\n.\r\n";
+        let body = b"222 0 <hb@example.com>\r\nBody\r\n.\r\n";
+        let expected_article = b"220 0 <hb@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n";
+
+        for head_first in [true, false] {
+            let cache = ArticleCache::new(1_000_000, Duration::from_secs(300));
+            let msg_id = MessageId::from_str_or_wrap("hb@example.com").unwrap();
+            let backend = BackendId::from_index(0);
+            let first: &[u8] = if head_first { head } else { body };
+            let second: &[u8] = if head_first { body } else { head };
+            cache
+                .upsert_unframed_ingest(msg_id.clone(), first.to_vec(), backend, 0.into())
+                .await;
+            cache
+                .upsert_unframed_ingest(msg_id.clone(), second.to_vec(), backend, 0.into())
+                .await;
+
+            let cached = cache.get(&msg_id).await.expect("merged sections");
+            assert_eq!(
+                rendered(&cached, RequestKind::Article, msg_id.as_str()),
+                expected_article,
+                "head first={head_first}"
+            );
+        }
+    }
+
+    proptest! {
+        // Guards cache framing & merge bugs:
+        // - empty 220 (or merged empty 221 + empty 222) dropped the mandatory \r\n separator
+        // - blank-only or repeated trailing blank lines in 221 HEAD leaked into merged 220 body
+        // - separator-less 220 cached headers as body instead of AvailabilityOnly
+        #[test]
+        fn prop_article_ingest_merge_and_render_roundtrips_cleanly(
+            headers in prop::collection::vec(
+                (prop_oneof![Just("Subject"), Just("From"), Just("X-Test")], "[a-zA-Z0-9 -]{1,16}"),
+                0..=3,
+            ),
+            trailing_blanks in 0usize..=3,
+            body_lines in prop::collection::vec(
+                prop_oneof![Just(String::new()), Just("..dot".to_string()), "[a-zA-Z0-9 ]{1,16}"],
+                0..=4,
+            ),
+            head_first in any::<bool>(),
+        ) {
+            let msg_id = "<rt@example.com>";
+            let hdr_bytes: Vec<u8> = headers
+                .iter()
+                .flat_map(|(k, v)| format!("{k}: {v}\r\n").into_bytes())
+                .collect();
+            let body_bytes: Vec<u8> = body_lines
+                .iter()
+                .flat_map(|l| format!("{l}\r\n").into_bytes())
+                .collect();
+
+            let expected_article = [b"220 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, b"\r\n", &body_bytes, b".\r\n"].concat();
+            let expected_head = [b"221 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, b".\r\n"].concat();
+            let expected_body = [b"222 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &body_bytes, b".\r\n"].concat();
+
+            // Direct 220 ingest + re-parse with Article::parse.
+            let direct = cached_article_from_ingest_bytes(&expected_article);
+            prop_assert!(direct.is_complete_article());
+            let out_article = rendered(&direct, RequestKind::Article, msg_id);
+            let out_head = rendered(&direct, RequestKind::Head, msg_id);
+            let out_body = rendered(&direct, RequestKind::Body, msg_id);
+            prop_assert_eq!(&out_article, &expected_article);
+            prop_assert_eq!(&out_head, &expected_head);
+            prop_assert_eq!(&out_body, &expected_body);
+            let parsed = crate::protocol::Article::parse(&out_article[..out_article.len() - 3], false)
+                .expect("rendered ARTICLE must re-parse cleanly");
+            prop_assert_eq!(parsed.body, Some(body_bytes.as_slice()));
+
+            // Merge 221 (with extra trailing blank lines) + 222 in either order.
+            let extra_blanks = b"\r\n".repeat(trailing_blanks);
+            let head_wire = [b"221 9 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, &extra_blanks, b".\r\n"].concat();
+            let body_wire = [b"222 4 ".as_slice(), msg_id.as_bytes(), b"\r\n", &body_bytes, b".\r\n"].concat();
+            let (mut first, second) = if head_first {
+                (cached_article_from_ingest_bytes(&head_wire), cached_article_from_ingest_bytes(&body_wire))
+            } else {
+                (cached_article_from_ingest_bytes(&body_wire), cached_article_from_ingest_bytes(&head_wire))
+            };
+            prop_assert!(first.merge_compatible_sections(&second));
+            prop_assert!(first.is_complete_article());
+            let merged_article = rendered(&first, RequestKind::Article, msg_id);
+            let merged_head = rendered(&first, RequestKind::Head, msg_id);
+            let merged_body = rendered(&first, RequestKind::Body, msg_id);
+            prop_assert_eq!(&merged_article, &expected_article);
+            prop_assert_eq!(&merged_head, &expected_head);
+            prop_assert_eq!(&merged_body, &expected_body);
+
+            // Separator-less 220 (no blank line) must become AvailabilityOnly.
+            let sep_less = [b"220 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, b".\r\n"].concat();
+            let malformed = cached_article_from_ingest_bytes(&sep_less);
+            prop_assert!(matches!(malformed.payload, CachedPayload::AvailabilityOnly));
+            prop_assert!(!malformed.is_complete_article());
         }
     }
 
@@ -2609,7 +2631,7 @@ mod tests {
         let cached = cache.get(&msg_id).await.expect("article remains cached");
         assert_eq!(
             rendered(&cached, RequestKind::Article, msg_id.as_str()),
-            article
+            b"220 0 <full@example.com>\r\nSubject: Full\r\n\r\nbody-text\r\n.\r\n"
         );
         assert!(!cached.should_try_slot(AvailabilitySlot::new(0).unwrap()));
         assert!(cached.should_try_slot(AvailabilitySlot::new(1).unwrap()));
@@ -2778,9 +2800,8 @@ mod tests {
 
         let entry = CachedArticle::from_unframed_ingest_for_test(input, ttl::CacheTier::new(0));
 
-        assert_eq!(entry.article_number(), Some(CachedArticleNumber::new(7)));
         match entry.payload {
-            CachedPayload::Article { headers, body, .. } => {
+            CachedPayload::Article { headers, body } => {
                 assert_eq!(headers.as_ref(), b"Subject: Test\r\n");
                 assert_eq!(body.as_ref(), b"Body\r\n");
             }
@@ -2789,7 +2810,37 @@ mod tests {
     }
 
     #[test]
-    fn chunked_cache_ingest_parses_article_number() {
+    fn framed_separator_less_article_is_availability_only() {
+        let wire = b"220 7 <test@example.com>\r\nSubject: Test\r\n";
+        let pool = crate::pool::BufferPool::new(
+            crate::types::BufferSize::try_new(1024).expect("valid buffer size"),
+            1,
+        )
+        .with_capture_pool(wire.len(), 1);
+        let mut response = crate::pool::ChunkedResponse::default();
+        let mut buffer = pool.acquire_capture();
+        buffer.copy_from_slice(wire);
+        response.push_buffer_range(buffer, 0..wire.len());
+        let status_line_end =
+            crate::protocol::StatusLineEnd::new(b"220 7 <test@example.com>\r\n".len());
+        let input = crate::cache::CacheIngestResponse::from_framed_article(
+            crate::protocol::ArticleState::new(crate::protocol::FramedArticleState::new(
+                response,
+                crate::protocol::RequestKind::Article,
+                StatusCode::new(220),
+                status_line_end,
+                crate::protocol::ContentEnd::new(wire.len()),
+            )),
+        );
+
+        let entry = CachedArticle::from_unframed_ingest_for_test(input, ttl::CacheTier::new(0));
+
+        assert!(matches!(entry.payload, CachedPayload::AvailabilityOnly));
+        assert!(!entry.is_complete_article());
+    }
+
+    #[test]
+    fn chunked_cache_ingest_renders_zero_article_number() {
         let pool = crate::pool::BufferPool::new(
             crate::types::BufferSize::try_new(1024).expect("valid buffer size"),
             1,
@@ -2804,8 +2855,12 @@ mod tests {
         let entry = CachedArticle::from_unframed_ingest_for_test(response, ttl::CacheTier::new(0));
 
         assert_eq!(
-            entry.article_number(),
-            Some(CachedArticleNumber::new(123_456_789))
+            rendered(
+                &entry,
+                RequestKind::Article,
+                "<very-long-message-id-that-spans-chunks@example.com>"
+            ),
+            b"220 0 <very-long-message-id-that-spans-chunks@example.com>\r\nSubject: Test\r\n\r\nBody\r\n.\r\n"
         );
     }
 

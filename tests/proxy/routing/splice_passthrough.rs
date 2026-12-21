@@ -439,7 +439,7 @@ async fn splice_e2e_stateful_interleaved_local_authinfo_and_quit() -> Result<()>
         .await?;
     assert_eq!(parse_status_from_response(&warmup), StatusCode::new(220));
 
-    // Pipeline a 768 KiB article with a deferred local AUTHINFO USER (381).
+    // Pipeline a 768 KiB article with a deferred local AUTHINFO USER (502, auth disabled).
     client
         .write_all(b"ARTICLE <stateful-auth-1@test>\r\nAUTHINFO USER alice\r\n")
         .await?;
@@ -460,7 +460,7 @@ async fn splice_e2e_stateful_interleaved_local_authinfo_and_quit() -> Result<()>
     );
     assert_eq!(
         parse_status_from_response(&first_pair[1]),
-        StatusCode::new(381)
+        StatusCode::new(502)
     );
 
     // Pipeline 768 KiB article -> deferred 281 -> 1 MiB article -> deferred 205 QUIT.
@@ -489,7 +489,7 @@ async fn splice_e2e_stateful_interleaved_local_authinfo_and_quit() -> Result<()>
         mixed[0].as_bytes(),
         build_yenc_article("<stateful-auth-2@test>", 768 * 1024, seed2).as_slice()
     );
-    assert_eq!(parse_status_from_response(&mixed[1]), StatusCode::new(281));
+    assert_eq!(parse_status_from_response(&mixed[1]), StatusCode::new(502));
     assert_eq!(parse_status_from_response(&mixed[2]), StatusCode::new(220));
     let seed3 = b"<stateful-quit-1m@test>"
         .iter()

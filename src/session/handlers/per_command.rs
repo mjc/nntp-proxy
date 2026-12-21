@@ -43,7 +43,7 @@ enum CommandResult {
 enum SingleCommandResult {
     /// Continue processing commands
     Continue,
-    /// Client sent QUIT command (bytes already added to `backend_to_client_bytes`)
+    /// A terminal response has been delivered and accounted for.
     Quit,
 }
 
@@ -63,6 +63,8 @@ enum ExecutableCommandPlan {
 
 enum OwnedAuthAction {
     RequestPassword(String),
+    RequestPasswordBytes(Vec<u8>),
+    ValidateAndRespondBytes(Vec<u8>),
     ValidateAndRespond { password: String },
     UnknownSubcommand,
 }
@@ -77,6 +79,12 @@ impl From<CommandPlan<'_>> for ExecutableCommandPlan {
                 Self::InterceptAuth(OwnedAuthAction::ValidateAndRespond {
                     password: password.to_owned(),
                 })
+            }
+            CommandPlan::InterceptAuth(AuthAction::RequestPasswordBytes(username)) => {
+                Self::InterceptAuth(OwnedAuthAction::RequestPasswordBytes(username.to_vec()))
+            }
+            CommandPlan::InterceptAuth(AuthAction::ValidateAndRespondBytes { password }) => {
+                Self::InterceptAuth(OwnedAuthAction::ValidateAndRespondBytes(password.to_vec()))
             }
             CommandPlan::InterceptAuth(AuthAction::UnknownSubcommand) => {
                 Self::InterceptAuth(OwnedAuthAction::UnknownSubcommand)
@@ -95,6 +103,10 @@ impl OwnedAuthAction {
         match self {
             Self::RequestPassword(username) => AuthAction::RequestPassword(username),
             Self::ValidateAndRespond { password } => AuthAction::ValidateAndRespond { password },
+            Self::RequestPasswordBytes(username) => AuthAction::RequestPasswordBytes(username),
+            Self::ValidateAndRespondBytes(password) => {
+                AuthAction::ValidateAndRespondBytes { password }
+            }
             Self::UnknownSubcommand => AuthAction::UnknownSubcommand,
         }
     }
@@ -654,10 +666,74 @@ impl ClientSession {
         Ok(CommandResult::Continue)
     }
 
+    async fn resolve_hybrid_extension_caps(
+        &self,
+        router: &Arc<BackendSelector>,
+    ) -> crate::session::backend::ExtensionCaps {
+        use crate::session::backend::ExtensionCaps;
+
+        if router.backend_count().get() == 0 {
+            return ExtensionCaps::NONE;
+        }
+        let backend_ids = router.backend_count().backend_ids();
+
+        let mut acc = ExtensionCaps {
+            over: true,
+            hdr: true,
+        };
+        for backend_id in backend_ids {
+            let Some(provider) = router.backend_provider(backend_id) else {
+                return ExtensionCaps::NONE;
+            };
+            let caps = if let Some(cached) = provider.cached_extension_caps() {
+                cached
+            } else if !provider.should_probe_extension_caps() {
+                return ExtensionCaps::NONE;
+            } else {
+                let Ok(idle_conn) = provider.checkout_connection_guard().await else {
+                    provider.record_extension_caps_transient_failure();
+                    return ExtensionCaps::NONE;
+                };
+                let mut conn = idle_conn.activate();
+                let result = {
+                    let (mut backend_read, mut backend_write) = tokio::io::split(conn.stream_mut());
+                    crate::session::backend::probe_backend_extension_caps_on_stream(
+                        &mut backend_read,
+                        &mut backend_write,
+                        &self.buffer_pool,
+                        Some(provider),
+                    )
+                    .await
+                };
+                match result {
+                    Ok(caps) => {
+                        conn.mark_response_complete();
+                        conn.complete_success();
+                        caps
+                    }
+                    Err(error) => {
+                        debug!(
+                            backend = backend_id.as_index(),
+                            error = %error,
+                            "Lazy CAPABILITIES probe failed; omitting optional extensions"
+                        );
+                        return ExtensionCaps::NONE;
+                    }
+                }
+            };
+            acc = acc.intersect(caps);
+            if acc == ExtensionCaps::NONE {
+                return ExtensionCaps::NONE;
+            }
+        }
+        acc
+    }
+
     async fn handle_capabilities_request(
         &self,
         request: &mut RequestContext,
         auth_access: AuthenticationAccess,
+        router: &Arc<BackendSelector>,
         client_writer: &mut crate::session::ClientWriter,
         backend_to_client_bytes: &mut BackendToClientBytes,
     ) -> std::result::Result<CommandResult, SessionError> {
@@ -665,9 +741,16 @@ impl ClientSession {
             "Client {} decision: InterceptCapabilities",
             self.client_addr
         );
-        let capabilities = crate::session::backend::capabilities_response(
-            self.mode_state.routing_mode(),
+        let routing_mode = self.mode_state.routing_mode();
+        let extensions = if matches!(routing_mode, crate::config::RoutingMode::Hybrid) {
+            self.resolve_hybrid_extension_caps(router).await
+        } else {
+            crate::session::backend::ExtensionCaps::NONE
+        };
+        let capabilities = crate::session::backend::capabilities_response_for_extensions(
+            routing_mode,
             !auth_access.can_access_backend(),
+            extensions,
         );
         let client_write = client_writer.get_mut();
         client_write.write_all(capabilities).await?;
@@ -734,7 +817,7 @@ impl ClientSession {
         } = params;
 
         // Handle QUIT locally
-        if request.kind() == RequestKind::Quit {
+        if request.kind() == RequestKind::Quit && request.args().is_empty() {
             release_backend_lease(backend_connection);
         }
         let quit_status = {
@@ -785,7 +868,16 @@ impl ClientSession {
                     transfer_mode,
                 })
                 .await
-                .map(|CommandResult::Continue| SingleCommandResult::Continue),
+                .map(|CommandResult::Continue| {
+                    if request
+                        .response_status()
+                        .is_some_and(|status| status.as_u16() == codes::SERVICE_UNAVAILABLE)
+                    {
+                        SingleCommandResult::Quit
+                    } else {
+                        SingleCommandResult::Continue
+                    }
+                }),
             ExecutableCommandPlan::RequireAuth => {
                 release_backend_lease(backend_connection);
                 self.handle_require_auth(request, client_writer, backend_to_client_bytes)
@@ -804,13 +896,20 @@ impl ClientSession {
                     backend_to_client_bytes,
                 )
                 .await
-                .map(|CommandResult::Continue| SingleCommandResult::Continue)
+                .map(|CommandResult::Continue| {
+                    if super::closes_after_local_reply(request.kind(), response.status()) {
+                        SingleCommandResult::Quit
+                    } else {
+                        SingleCommandResult::Continue
+                    }
+                })
             }
             ExecutableCommandPlan::InterceptCapabilities => {
                 release_backend_lease(backend_connection);
                 self.handle_capabilities_request(
                     request,
                     auth_access,
+                    router,
                     client_writer,
                     backend_to_client_bytes,
                 )
@@ -3306,7 +3405,7 @@ mod tests {
             crate::protocol::StatusCode::parse(l1.as_bytes())
                 .unwrap()
                 .as_u16(),
-            crate::protocol::codes::FEATURE_NOT_SUPPORTED
+            crate::protocol::codes::INTERNAL_FAULT
         );
         assert_eq!(
             crate::protocol::StatusCode::parse(l2.as_bytes())
@@ -3711,7 +3810,7 @@ mod tests {
         let mut reader = BufReader::new(cr);
         let expected = [
             (222, "ok0\r\n"),
-            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, ""),
+            (crate::protocol::codes::INTERNAL_FAULT, ""),
             (222, "ok2\r\n"),
             (222, "ok3\r\n"),
             (222, "ok4\r\n"),
@@ -3873,7 +3972,7 @@ mod tests {
         let expected = [
             (222, "b0-ok0\r\n"),
             (222, "b1-hit1\r\n"),
-            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, ""),
+            (crate::protocol::codes::INTERNAL_FAULT, ""),
             (222, "b0-ok3\r\n"),
             (222, "b0-ok4\r\n"),
         ];
@@ -4115,7 +4214,7 @@ mod tests {
         assert_eq!((c0, b0.as_str()), (222, "ok0\r\n"));
         assert_eq!(
             (c1, b1.as_str()),
-            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, "")
+            (crate::protocol::codes::INTERNAL_FAULT, "")
         );
     }
 
@@ -4759,7 +4858,7 @@ mod tests {
                         assert!(
                             matches!(
                                 code,
-                                222 | 430 | crate::protocol::codes::FEATURE_NOT_SUPPORTED
+                                222 | 430 | crate::protocol::codes::INTERNAL_FAULT
                             ),
                             "item {idx} leaked unexpected status {code} (items={items:?}, has_peer={has_peer})"
                         );
@@ -4784,7 +4883,7 @@ mod tests {
                                     } else {
                                         assert_eq!(
                                             code,
-                                            crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                                            crate::protocol::codes::INTERNAL_FAULT,
                                             "refusal without hitting peer must reply 503"
                                         );
                                     }
@@ -4807,7 +4906,7 @@ mod tests {
                                 assert_eq!(code, 222);
                                 assert_eq!(body, "b2-backup\r\n");
                             } else {
-                                assert_eq!(code, crate::protocol::codes::FEATURE_NOT_SUPPORTED);
+                                assert_eq!(code, crate::protocol::codes::INTERNAL_FAULT);
                             }
                         }
                     }

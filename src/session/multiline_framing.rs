@@ -67,17 +67,193 @@ pub(crate) fn framing_pipeline_fixture(case: usize, body_len: usize) -> (Vec<u8>
     (request.to_vec(), response)
 }
 
+pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_BASE_RESPONSE: &[u8] =
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS\r\n.\r\n";
+
+pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_OVER_RESPONSE: &[u8] =
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS OVERVIEW.FMT\r\nOVER\r\n.\r\n";
+
+pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_HDR_RESPONSE: &[u8] =
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS HEADERS\r\nHDR\r\n.\r\n";
+
 pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nOVER\r\nHDR\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS\r\nOVER\r\nHDR\r\n.\r\n";
+
+pub(crate) const CAPABILITIES_WITH_AUTHINFO_BASE_RESPONSE: &[u8] =
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS\r\nAUTHINFO USER\r\n.\r\n";
+
+pub(crate) const CAPABILITIES_WITH_AUTHINFO_OVER_RESPONSE: &[u8] =
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS OVERVIEW.FMT\r\nAUTHINFO USER\r\nOVER\r\n.\r\n";
+
+pub(crate) const CAPABILITIES_WITH_AUTHINFO_HDR_RESPONSE: &[u8] =
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS HEADERS\r\nAUTHINFO USER\r\nHDR\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITH_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER PASS\r\nOVER\r\nHDR\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS\r\nAUTHINFO USER\r\nOVER\r\nHDR\r\n.\r\n";
 
 pub(crate) const PER_COMMAND_CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\n.\r\n";
 
 pub(crate) const PER_COMMAND_CAPABILITIES_WITH_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER PASS\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nAUTHINFO USER\r\n.\r\n";
+
+const MAX_BACKEND_CAPABILITIES_REPLY_BYTES: usize = 64 * 1024;
+
+/// Outcome of probing an upstream backend with `CAPABILITIES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendCapabilitiesProbeOutcome {
+    /// Backend returned a definitive `101` capability list or permanent `500`/`501`/`503`.
+    Definitive { over: bool, hdr: bool },
+    /// Backend returned a complete non-definitive single-line reply (e.g. `200`, `4xx`, `502`).
+    /// Stream remains synchronized, but the outcome must not be permanently cached.
+    Transient,
+}
+
+/// Parse `OVER` / `HDR` capability labels (case-insensitive) from a complete
+/// `101` NNTP `CAPABILITIES` response.
+#[must_use]
+pub(crate) fn parse_backend_capabilities_extensions(response: &[u8]) -> Option<(bool, bool)> {
+    if crate::protocol::StatusCode::parse(response) != Some(crate::protocol::StatusCode::new(101)) {
+        return None;
+    }
+    let body_start = status_line_len(response)?;
+    let mut rest = &response[body_start..];
+    let mut over = false;
+    let mut hdr = false;
+    let mut saw_terminator = false;
+    while let Some(line_end) = status_line_len(rest) {
+        let line = &rest[..line_end - 2];
+        rest = &rest[line_end..];
+        if line == b"." {
+            saw_terminator = true;
+            break;
+        }
+        let label = line.split(u8::is_ascii_whitespace).next()?;
+        if label.eq_ignore_ascii_case(b"OVER") {
+            over = true;
+        } else if label.eq_ignore_ascii_case(b"HDR") {
+            hdr = true;
+        }
+    }
+    if !saw_terminator {
+        return None;
+    }
+    Some((over, hdr))
+}
+
+fn classify_capabilities_status_line(
+    status: crate::protocol::StatusCode,
+    status_line_end: usize,
+    total_len: usize,
+) -> anyhow::Result<BackendCapabilitiesProbeOutcome> {
+    if status_line_end != total_len {
+        anyhow::bail!("unexpected trailing bytes after non-101 CAPABILITIES reply");
+    }
+    match status.as_u16() {
+        code if status.is_session_fatal() => {
+            anyhow::bail!("backend returned session-fatal {code} during CAPABILITIES")
+        }
+        500 | 501 | 503 => Ok(BackendCapabilitiesProbeOutcome::Definitive {
+            over: false,
+            hdr: false,
+        }),
+        _ => Ok(BackendCapabilitiesProbeOutcome::Transient),
+    }
+}
+
+/// Read a complete response to an already-sent upstream `CAPABILITIES` command
+/// using the module's multiline framer and status parser.
+///
+/// Single-read replies borrow directly from the pooled read buffer with zero
+/// heap allocation; `acc` is allocated only if the reply spans multiple reads.
+pub(crate) async fn read_backend_capabilities_reply<BR>(
+    backend_read: &mut BR,
+    pool: &crate::pool::BufferPool,
+) -> anyhow::Result<BackendCapabilitiesProbeOutcome>
+where
+    BR: tokio::io::AsyncRead + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+    let mut read_buf = pool.acquire();
+    let mut acc: Vec<u8> = Vec::new();
+    let mut framer: Option<MultilineFramer> = None;
+
+    loop {
+        let n = await_with_deadline(deadline, read_buf.read_from(backend_read))
+            .await
+            .map_err(|_| anyhow::anyhow!("backend timed out replying to CAPABILITIES probe"))?
+            .context("failed reading backend CAPABILITIES reply")?;
+        if n == 0 {
+            anyhow::bail!("backend closed connection during CAPABILITIES probe");
+        }
+        if acc.len().saturating_add(n) > MAX_BACKEND_CAPABILITIES_REPLY_BYTES {
+            anyhow::bail!(
+                "backend CAPABILITIES reply exceeded {MAX_BACKEND_CAPABILITIES_REPLY_BYTES} bytes"
+            );
+        }
+        let chunk = &read_buf[..n];
+
+        if let Some(active_framer) = framer.as_mut() {
+            acc.extend_from_slice(chunk);
+            match active_framer.split_chunk(chunk, PackedPendingBytesPolicy::Reject) {
+                Ok(ChunkProgress::Complete(_)) => {
+                    let (over, hdr) = parse_backend_capabilities_extensions(&acc)
+                        .ok_or_else(|| anyhow::anyhow!("malformed 101 CAPABILITIES body"))?;
+                    return Ok(BackendCapabilitiesProbeOutcome::Definitive { over, hdr });
+                }
+                Ok(ChunkProgress::Incomplete) => continue,
+                Err(err) => {
+                    anyhow::bail!("invalid trailing bytes in CAPABILITIES reply: {err:?}");
+                }
+            }
+        }
+
+        let buf = if acc.is_empty() {
+            chunk
+        } else {
+            acc.extend_from_slice(chunk);
+            acc.as_slice()
+        };
+
+        let status_line_end = match scan_status_line(buf) {
+            StatusLineScan::Invalid => anyhow::bail!("invalid CAPABILITIES status line"),
+            StatusLineScan::Complete(end) => end,
+            StatusLineScan::Incomplete => {
+                if acc.is_empty() {
+                    acc.reserve(chunk.len().max(1024));
+                    acc.extend_from_slice(chunk);
+                }
+                continue;
+            }
+        };
+        let status = crate::protocol::StatusCode::parse(buf)
+            .ok_or_else(|| anyhow::anyhow!("invalid status code in backend CAPABILITIES reply"))?;
+
+        if status == crate::protocol::StatusCode::new(101) {
+            let mut active_framer = MultilineFramer::default();
+            match active_framer.split_chunk(buf, PackedPendingBytesPolicy::Reject) {
+                Ok(ChunkProgress::Complete(_)) => {
+                    let (over, hdr) = parse_backend_capabilities_extensions(buf)
+                        .ok_or_else(|| anyhow::anyhow!("malformed 101 CAPABILITIES body"))?;
+                    return Ok(BackendCapabilitiesProbeOutcome::Definitive { over, hdr });
+                }
+                Ok(ChunkProgress::Incomplete) => {
+                    if acc.is_empty() {
+                        acc.reserve(chunk.len().max(1024));
+                        acc.extend_from_slice(chunk);
+                    }
+                    framer = Some(active_framer);
+                    continue;
+                }
+                Err(err) => {
+                    anyhow::bail!("invalid trailing bytes in CAPABILITIES reply: {err:?}");
+                }
+            }
+        }
+
+        return classify_capabilities_status_line(status, status_line_end, buf.len());
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct BodyTransferTiming {
@@ -245,7 +421,7 @@ impl std::ops::AddAssign for ResponseWriteStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PackedPendingBytesPolicy {
     Reject,
-    AllowIfStatusPrefix,
+    Allow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,24 +862,29 @@ where
     };
 
     if max_count >= 2 && !conn.is_borrowed_stateful() {
-        if status_line_len(&buffer[..buffer.initialized()]).is_none()
-            && !did_socket_read
-            && buffer.initialized() < buffer.read_limit()
-        {
-            let n = read_with_status_deadline(
-                conn.stream_mut(),
-                &mut buffer,
-                &mut deadline,
-                StatusReadMode::Append,
-            )
-            .await?;
-            did_socket_read = true;
-            if n == 0 {
-                anyhow::bail!("Backend connection closed unexpectedly");
+        let mut initial_scan = None;
+        if !did_socket_read && buffer.initialized() < buffer.read_limit() {
+            let scan = scan_status_line(&buffer[..buffer.initialized()]);
+            if scan == StatusLineScan::Incomplete {
+                let n = read_with_status_deadline(
+                    conn.stream_mut(),
+                    &mut buffer,
+                    &mut deadline,
+                    StatusReadMode::Append,
+                )
+                .await?;
+                did_socket_read = true;
+                if n == 0 {
+                    anyhow::bail!("Backend connection closed unexpectedly");
+                }
+            } else {
+                initial_scan = Some(scan);
             }
         }
 
-        if let Some(status_line_end) = status_line_len(&buffer[..buffer.initialized()]) {
+        let status_scan =
+            initial_scan.unwrap_or_else(|| scan_status_line(&buffer[..buffer.initialized()]));
+        if let StatusLineScan::Complete(status_line_end) = status_scan {
             let parsed = parse_response_status(&buffer[..buffer.initialized()]);
             if let Some(status_code) = parsed.status_code
                 && status_code.is_success()
@@ -715,7 +896,7 @@ where
                 let initial_progress = framer
                     .split_chunk(
                         &buffer[status_line_end..filled],
-                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        PackedPendingBytesPolicy::Allow,
                     )
                     .expect("pending bytes policy cannot reject trailing bytes");
 
@@ -734,10 +915,7 @@ where
                                 }
                             };
                             framer
-                                .split_appended(
-                                    appended,
-                                    PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                                )
+                                .split_appended(appended, PackedPendingBytesPolicy::Allow)
                                 .expect("pending bytes policy cannot reject trailing bytes")
                         } else {
                             ResponseWindow::Incomplete(IncompleteResponseWindow {
@@ -806,7 +984,7 @@ where
                         next_framer.update(&tail[..next_status_line_end]);
                         match next_framer.split_chunk(
                             &tail[next_status_line_end..],
-                            PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                            PackedPendingBytesPolicy::Allow,
                         ) {
                             Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
                                 let wire_len = next_status_line_end + consumed.0;
@@ -1277,6 +1455,10 @@ impl BackendResponseOrder {
         self.inner.has_malformed_reply()
     }
 
+    pub(crate) const fn must_close(&self) -> bool {
+        !matches!(self.inner.framing_health, StreamFramingHealth::Clean)
+    }
+
     /// Take accumulated classification counts for completed backend replies.
     #[inline]
     pub(crate) fn take_reply_tally(&mut self) -> ResponseTally {
@@ -1294,11 +1476,15 @@ impl BackendResponseOrder {
     ) -> OrderedClientWrites<'a> {
         let mut writes: OrderedClientWrites<'a> = SmallVec::new();
 
+        if self.must_close() {
+            return writes;
+        }
         for reply in self.take_ready_deferred_replies() {
             writes.push(OrderedClientWrite::Local(reply));
         }
-
-        for reply in self.inner.accept_backend_bytes(backend_read) {
+        let replies = self.inner.accept_backend_bytes(backend_read);
+        let count = replies.len();
+        for (index, reply) in replies.into_iter().enumerate() {
             match reply {
                 BackendReplyBytes::CompletedTrackedReply(bytes) => {
                     writes.push(OrderedClientWrite::Backend {
@@ -1307,6 +1493,10 @@ impl BackendResponseOrder {
                     });
                     if matches!(self.ordered.front(), Some(OrderedResponse::Backend)) {
                         self.ordered.pop_front();
+                    }
+                    if index + 1 == count && self.must_close() {
+                        self.ordered.clear();
+                        break;
                     }
                     for reply in self.take_ready_deferred_replies() {
                         writes.push(OrderedClientWrite::Local(reply));
@@ -1321,15 +1511,16 @@ impl BackendResponseOrder {
             }
         }
 
-        debug_assert_eq!(
-            writes
-                .iter()
-                .filter_map(|write| match write {
-                    OrderedClientWrite::Backend { bytes, .. } => Some(bytes.len()),
-                    OrderedClientWrite::Local(_) => None,
-                })
-                .sum::<usize>(),
-            backend_read.len()
+        debug_assert!(
+            self.must_close()
+                || writes
+                    .iter()
+                    .filter_map(|write| match write {
+                        OrderedClientWrite::Backend { bytes, .. } => Some(bytes.len()),
+                        OrderedClientWrite::Local(_) => None,
+                    })
+                    .sum::<usize>()
+                    == backend_read.len()
         );
 
         writes
@@ -1452,6 +1643,7 @@ impl TestResponseReader {
 enum StreamFramingHealth {
     #[default]
     Clean,
+    Discontinued,
     Malformed,
 }
 
@@ -1645,8 +1837,14 @@ impl ResponseFrame {
         request: &crate::protocol::RequestContext,
         chunk: &[u8],
     ) -> Result<Self, ResponseReadError> {
-        let Some(status_line_end) = status_line_len(chunk) else {
-            return Err(ResponseReadError::Incomplete);
+        let status_line_end = match scan_status_line(chunk) {
+            StatusLineScan::Complete(end) => end,
+            StatusLineScan::Invalid => {
+                return Err(ResponseReadError::Invalid(smallvec::smallvec![
+                    ResponseWarning::InvalidResponse
+                ]));
+            }
+            StatusLineScan::Incomplete => return Err(ResponseReadError::Incomplete),
         };
         let parsed = parse_response_status(chunk);
         let Some(status) = parsed.status_code else {
@@ -2192,9 +2390,7 @@ impl ClassifiedResponse {
             }) => (*status, *status_line_end),
             Ok(ResponseFrame::PreframedMultiline { .. }) | Err(_) => return,
         };
-        if status_line_end.get() > crate::constants::buffer::COMMAND
-            || !has_valid_status_line_separator(&self.buffer[..status_line_end.get()])
-        {
+        if status_line_end.get() > crate::constants::buffer::COMMAND {
             self.frame = Err(ResponseReadError::Invalid(smallvec::smallvec![
                 ResponseWarning::InvalidResponse
             ]));
@@ -2779,7 +2975,7 @@ impl<'a> StreamingResponse<'a> {
                             response: framed.response,
                             next_response_input: framed.next_response_input,
                         }),
-                        packed_policy: PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        packed_policy: PackedPendingBytesPolicy::Allow,
                     },
                     false,
                 ),
@@ -2797,7 +2993,7 @@ impl<'a> StreamingResponse<'a> {
                         conn,
                         io_buffer,
                         status_line_end,
-                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        PackedPendingBytesPolicy::Allow,
                     )
                     .map_err(|error| {
                         crate::session::response_transfer::ResponseTransferError::Io(
@@ -2824,7 +3020,7 @@ impl<'a> StreamingResponse<'a> {
                         io_buffer,
                         framer,
                         frame: window,
-                        packed_policy: PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        packed_policy: PackedPendingBytesPolicy::Allow,
                     },
                     retained_append_attempted,
                 ),
@@ -3197,7 +3393,7 @@ impl MultilineFramer {
 
     #[cfg(test)]
     fn frame_multiline_chunk(&mut self, chunk: &[u8]) -> ResponseWindow {
-        self.frame_with_policy(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+        self.frame_with_policy(chunk, PackedPendingBytesPolicy::Allow)
             .expect("pending bytes policy cannot reject trailing bytes")
     }
 
@@ -3253,60 +3449,18 @@ impl MultilineFramer {
         chunk: &[u8],
         suffix_policy: PackedPendingBytesPolicy,
     ) -> Result<ChunkProgress, FramingError> {
-        if let Some(end) = self.find_spanning_terminator(chunk) {
-            if end == chunk.len()
-                || matches!(suffix_policy, PackedPendingBytesPolicy::AllowIfStatusPrefix)
-                    && plausible_status_prefix(&chunk[end..])
-            {
-                return Ok(ChunkProgress::Complete(CompleteChunk {
-                    consumed: ChunkConsumed(end),
-                }));
-            }
-            if matches!(suffix_policy, PackedPendingBytesPolicy::Reject) {
-                return Err(FramingError::UnexpectedTrailingResponseBytes);
-            }
-            // A demoted offset-1 spanning match (`\r\n.\r` + `\n`) leaves its trailing
-            // `\r` in `self.data`, so check whether an offset-4 spanning terminator
-            // (`\r` + `\n.\r\n`) shares that `\r\n`.
-            if end == 1 && chunk.len() >= 4 && chunk[..4] == *b"\n.\r\n" {
-                let overlap_end = 4;
-                if overlap_end == chunk.len() || plausible_status_prefix(&chunk[overlap_end..]) {
-                    return Ok(ChunkProgress::Complete(CompleteChunk {
-                        consumed: ChunkConsumed(overlap_end),
-                    }));
-                }
-            }
+        // RFC 3977 §3.1.1 makes the first dot-only line final. Even a
+        // malformed next status belongs to the next request, independent
+        // of how TCP or TLS divided the two replies.
+        let Some(end) = self.advance_to_next_terminator_end(chunk) else {
+            return Ok(ChunkProgress::Incomplete);
+        };
+        if end != chunk.len() && suffix_policy == PackedPendingBytesPolicy::Reject {
+            return Err(FramingError::UnexpectedTrailingResponseBytes);
         }
-        let mut scan_start = 0usize;
-        while let Some(rel_end) = first_terminator_end(&chunk[scan_start..]) {
-            let end = scan_start + rel_end;
-            if end == chunk.len() {
-                return Ok(ChunkProgress::Complete(CompleteChunk {
-                    consumed: ChunkConsumed(end),
-                }));
-            }
-
-            match suffix_policy {
-                PackedPendingBytesPolicy::Reject => {
-                    return Err(FramingError::UnexpectedTrailingResponseBytes);
-                }
-                PackedPendingBytesPolicy::AllowIfStatusPrefix
-                    if plausible_status_prefix(&chunk[end..]) =>
-                {
-                    return Ok(ChunkProgress::Complete(CompleteChunk {
-                        consumed: ChunkConsumed(end),
-                    }));
-                }
-                PackedPendingBytesPolicy::AllowIfStatusPrefix => {
-                    // Two `\r\n.\r\n` terminators can overlap at their 2-byte `\r\n`
-                    // border, so resume at `start + 3` (`end - 2`) after demotion.
-                    scan_start = end - 2;
-                }
-            }
-        }
-
-        self.update(chunk);
-        Ok(ChunkProgress::Incomplete)
+        Ok(ChunkProgress::Complete(CompleteChunk {
+            consumed: ChunkConsumed(end),
+        }))
     }
 
     /// Find spanning terminator offset in chunk
@@ -3372,10 +3526,9 @@ impl BackendReplyTracker {
         let mut output = smallvec::SmallVec::new();
         let mut offset = BackendChunkEnd::new(0);
 
-        while offset.get() < chunk.len() {
+        while offset.get() < chunk.len() && self.framing_health == StreamFramingHealth::Clean {
             let Some(front) = self.pending.front_mut() else {
                 self.framing_health = StreamFramingHealth::Malformed;
-                output.push(BackendReplyBytes::ForwardUntracked(&chunk[offset.get()..]));
                 break;
             };
             let front_kind = front.kind;
@@ -3391,6 +3544,9 @@ impl BackendReplyTracker {
                     total_bytes,
                 } => {
                     self.tally.record_reply(front_kind, status, total_bytes);
+                    if status.as_u16() == crate::protocol::codes::SERVICE_UNAVAILABLE {
+                        self.framing_health = StreamFramingHealth::Discontinued;
+                    }
                 }
                 ReplyFramingValidity::Malformed => {
                     self.framing_health = StreamFramingHealth::Malformed;
@@ -3442,10 +3598,9 @@ impl PendingRequestFrame {
                 self.status_line
                     .extend_from_slice(&chunk[offset.get()..end.get()]);
                 self.reply_bytes = self.status_line.len() as u64;
-                let has_valid_separator =
-                    has_valid_status_line_separator(self.status_line.as_slice());
+                let valid = valid_status_line(&self.status_line);
                 let Some(status) = crate::protocol::StatusCode::parse(self.status_line.as_slice())
-                    .filter(|_| has_valid_separator)
+                    .filter(|_| valid)
                 else {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
@@ -3521,22 +3676,12 @@ impl PendingRequestFrame {
     }
 }
 
-fn has_valid_status_line_separator(status_line: &[u8]) -> bool {
-    matches!(
-        status_line.get(3..),
-        Some([b' ' | b'\t', ..] | [b'\r', b'\n'] | [b'\n'])
-    )
-}
-
 fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usize>> {
     let after_code = status_line.get(3..)?;
-    match after_code.first() {
-        Some(b' ' | b'\t') => {}
-        _ => return None,
+    if after_code.first() != Some(&b' ') {
+        return None;
     }
-    let ws_len = after_code
-        .iter()
-        .position(|byte| *byte != b' ' && *byte != b'\t')?;
+    let ws_len = after_code.iter().position(|byte| *byte != b' ')?;
     let num_start = 3 + ws_len;
     let num_len = status_line[num_start..]
         .iter()
@@ -3546,9 +3691,8 @@ fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usiz
         return None;
     }
     let num_end = num_start + num_len;
-    match status_line.get(num_end) {
-        Some(b' ' | b'\t' | b'\r' | b'\n') => {}
-        _ => return None,
+    if status_line.get(num_end) != Some(&b' ') {
+        return None;
     }
     if &status_line[num_start..num_end] == b"0" {
         return None;
@@ -3556,21 +3700,34 @@ fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usiz
     Some(num_start..num_end)
 }
 
-fn plausible_status_prefix(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    if !matches!(bytes[0], b'1'..=b'5') {
-        return false;
-    }
-    match status_line_len(bytes) {
-        Some(end) => crate::protocol::StatusCode::parse(&bytes[..end]).is_some(),
-        None => bytes.iter().take(3).all(u8::is_ascii_digit),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusLineScan {
+    Complete(usize),
+    Invalid,
+    Incomplete,
+}
+
+fn valid_status_line(line: &[u8]) -> bool {
+    matches!(line, [content @ .., b'\r', b'\n']
+        if line.len() <= crate::constants::buffer::COMMAND
+            && memchr::memchr2(b'\r', 0, content).is_none())
+}
+
+fn scan_status_line(bytes: &[u8]) -> StatusLineScan {
+    let limit = bytes.len().min(crate::constants::buffer::COMMAND);
+    match memchr::memchr(b'\n', &bytes[..limit]) {
+        Some(pos) if valid_status_line(&bytes[..=pos]) => StatusLineScan::Complete(pos + 1),
+        Some(_) => StatusLineScan::Invalid,
+        None if limit == crate::constants::buffer::COMMAND => StatusLineScan::Invalid,
+        None => StatusLineScan::Incomplete,
     }
 }
 
-fn status_line_len(bytes: &[u8]) -> Option<usize> {
-    memchr::memchr(b'\n', bytes).map(|pos| pos + 1)
+pub(crate) fn status_line_len(bytes: &[u8]) -> Option<usize> {
+    match scan_status_line(bytes) {
+        StatusLineScan::Complete(end) => Some(end),
+        StatusLineScan::Invalid | StatusLineScan::Incomplete => None,
+    }
 }
 
 fn isolated_multiline_error(err: FramingError) -> anyhow::Error {
@@ -3635,6 +3792,9 @@ fn complete_multiline_payload_body(payload: &[u8]) -> Option<&[u8]> {
 /// Split already bounded ARTICLE content, including a headerless article's
 /// single blank line. The cache receives semantic sections without searching
 /// response bytes or mistaking a separator inside the body for the first one.
+///
+/// `None` means the payload has no header/body separator at all. Such a
+/// response is malformed and must not be reinterpreted as a body.
 pub(crate) fn captured_article_payload_sections(
     payload: &[u8],
 ) -> Option<(Range<usize>, Range<usize>)> {
@@ -3651,6 +3811,22 @@ pub(crate) fn captured_article_payload_sections(
 #[must_use]
 pub(crate) fn captured_multiline_payload_body(payload: &[u8]) -> Option<&[u8]> {
     complete_multiline_payload_body(payload)
+}
+
+/// Strip captured `221 HEAD` trailing blank lines so merging with `222 BODY`
+/// emits exactly one header/body separator CRLF.
+///
+/// RFC 3977 §6.2.2.2 says a HEAD response contains only headers and must not
+/// include the empty separator line. Backends still send it, sometimes more
+/// than once, and a malformed HEAD can consist of blank lines alone. Anything
+/// from the first blank line on is not a header.
+#[must_use]
+pub(crate) fn trim_captured_head_trailing_blank_line(headers: &[u8]) -> &[u8] {
+    if headers.starts_with(b"\r\n") {
+        return &[];
+    }
+    memchr::memmem::find(headers, b"\r\n\r\n")
+        .map_or(headers, |separator| &headers[..separator + 2])
 }
 
 /// Find the position of the NNTP multiline terminator in data
@@ -4810,7 +4986,7 @@ pub(super) mod scanner_experiment {
 #[cfg(feature = "framing-bench")]
 #[must_use]
 pub fn benchmark_multiline_response(body_len: usize) -> Vec<u8> {
-    let mut response = b"220 42 <benchmark@example.com>\r\n".to_vec();
+    let mut response = b"222 42 <benchmark@example.com>\r\n".to_vec();
     response.extend(std::iter::repeat_n(b'x', body_len));
     response.extend_from_slice(TERMINATOR);
     response
@@ -4825,7 +5001,7 @@ pub fn benchmark_incremental_multiline_frame(response: &[u8], chunk_size: usize)
 
     for chunk in response.chunks(chunk_size) {
         if let Ok(ChunkProgress::Complete(complete)) =
-            framer.split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+            framer.split_chunk(chunk, PackedPendingBytesPolicy::Allow)
         {
             return complete.consumed.0;
         }
@@ -4844,10 +5020,9 @@ pub fn benchmark_stateless_multiline_frame(response: &[u8], chunk_size: usize) -
     for chunk in response.chunks(chunk_size) {
         received += chunk.len();
         let mut framer = MultilineFramer::default();
-        if let Ok(ChunkProgress::Complete(complete)) = framer.split_chunk(
-            &response[..received],
-            PackedPendingBytesPolicy::AllowIfStatusPrefix,
-        ) {
+        if let Ok(ChunkProgress::Complete(complete)) =
+            framer.split_chunk(&response[..received], PackedPendingBytesPolicy::Allow)
+        {
             return complete.consumed.0;
         }
     }
@@ -4883,7 +5058,7 @@ pub fn benchmark_framed_cache_response(
         let mut complete = false;
         for chunk in response[status_line_end..].chunks(chunk_size) {
             match framer
-                .split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+                .split_chunk(chunk, PackedPendingBytesPolicy::Allow)
                 .expect("benchmark response must satisfy packed-byte policy")
             {
                 ChunkProgress::Incomplete => response_end += chunk.len(),
@@ -5583,11 +5758,6 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
     forward_spliced_with_policy(params, crate::stream::write_idle::WritePolicy::Dedicated).await
 }
 
-/// Minimum trailing bytes needed after a candidate `\r\n.\r\n` terminator for
-/// [`plausible_status_prefix`] to decide without seeing further bytes in `p2`.
-#[cfg(target_os = "linux")]
-const PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD: usize = 3;
-
 #[cfg(target_os = "linux")]
 fn scan_spliced_body_tiles(
     pipe: &mut crate::stream::SplicePipePair,
@@ -5596,31 +5766,16 @@ fn scan_spliced_body_tiles(
     let mut body_to_send = 0usize;
     let mut complete = false;
     while !complete {
-        if pipe.next_scan_chunk()?.is_empty() {
+        let chunk = pipe.next_scan_chunk()?;
+        if chunk.is_empty() {
             break;
         }
-        let chunk = pipe.current_scan_chunk();
         let chunk_len = chunk.len();
         match framer
-            .split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+            .split_chunk(chunk, PackedPendingBytesPolicy::Allow)
             .expect("pending bytes policy cannot reject trailing bytes")
         {
             ChunkProgress::Complete(CompleteChunk { consumed }) => {
-                let suffix_len = chunk_len - consumed.0;
-                if suffix_len < PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD && pipe.has_unscanned_p2_bytes() {
-                    // Retain the candidate terminator plus its short trailing suffix so
-                    // refilling from `p2` lets `split_chunk` validate or demote it
-                    // (including overlapping `\r\n.\r\n` cases) with full lookahead.
-                    let keep_from = consumed.0.saturating_sub(TERMINATOR.len());
-                    if keep_from > 0 {
-                        framer.update(&chunk[..keep_from]);
-                        body_to_send += keep_from;
-                        pipe.consume_scan_bytes(keep_from);
-                    }
-                    let unread = chunk_len - keep_from;
-                    pipe.fill_scan_buf_if_short(unread + PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD)?;
-                    continue;
-                }
                 body_to_send += consumed.0;
                 pipe.consume_scan_bytes(consumed.0);
                 complete = true;
@@ -5684,10 +5839,7 @@ fn take_incomplete_pending_prefix_for_splice(
     let mut framer = MultilineFramer::default();
     framer.update(&prefix[..status_line_end]);
     match framer
-        .split_chunk(
-            &prefix[status_line_end..],
-            PackedPendingBytesPolicy::AllowIfStatusPrefix,
-        )
+        .split_chunk(&prefix[status_line_end..], PackedPendingBytesPolicy::Allow)
         .expect("pending bytes policy cannot reject trailing bytes")
     {
         ChunkProgress::Incomplete => PendingSplicePrefix::Ready {
@@ -5937,10 +6089,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             Ok(initial_slice) => {
                 let parsed_header = status_line_len(initial_slice).and_then(|status_line_end| {
                     let status_code = parse_response_status(initial_slice).status_code?;
-                    if borrowed_stateful
-                        && (status_line_end > crate::constants::buffer::COMMAND
-                            || !has_valid_status_line_separator(&initial_slice[..status_line_end]))
-                    {
+                    if borrowed_stateful && status_line_end > crate::constants::buffer::COMMAND {
                         return None;
                     }
                     if !status_code.is_success() || !request.has_response_body(status_code) {
@@ -6302,7 +6451,7 @@ async fn drain_tls_multiline(
     use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
 
     while let Some(data) = tls.peek_plaintext() {
-        match framer.split_chunk(data, PackedPendingBytesPolicy::AllowIfStatusPrefix) {
+        match framer.split_chunk(data, PackedPendingBytesPolicy::Allow) {
             Ok(ChunkProgress::Complete(complete)) => {
                 let end = complete.consumed.0;
                 *bytes_received += end as u64;
@@ -6369,10 +6518,7 @@ async fn drain_tls_multiline(
                                 trailing_plaintext.push(rec.payload.to_vec());
                                 continue;
                             }
-                            match framer.split_chunk(
-                                rec.payload,
-                                PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                            ) {
+                            match framer.split_chunk(rec.payload, PackedPendingBytesPolicy::Allow) {
                                 Ok(ChunkProgress::Complete(complete)) => {
                                     let end = complete.consumed.0;
                                     *bytes_received += end as u64;
@@ -6612,7 +6758,7 @@ async fn process_tls_plaintext_slice<W: AsyncWrite + Unpin>(
     let scan_slice = &slice[status_line_prefix_len..];
     match progress
         .framer
-        .split_chunk(scan_slice, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+        .split_chunk(scan_slice, PackedPendingBytesPolicy::Allow)
     {
         Ok(ChunkProgress::Complete(complete)) => {
             let end = status_line_prefix_len + complete.consumed.0;
@@ -7333,13 +7479,13 @@ mod tests {
         }
 
         fn replies() -> impl Strategy<Value = Vec<Reply>> {
-            prop::collection::vec((0usize..22, body_lines()), 0..7).prop_map(|generated| {
+            prop::collection::vec((0usize..20, body_lines()), 0..7).prop_map(|generated| {
                 let mut records = vec![
                     reply(0, vec![]),
                     reply(1, vec![]),
                     reply(2, vec![]),
                     reply(5, vec![b".".to_vec(), b".leading".to_vec()]),
-                    reply(21, vec![]),
+                    reply(19, vec![]),
                 ];
                 records.extend(
                     generated
@@ -7401,6 +7547,64 @@ mod tests {
             assert!(!state.has_deferred_replies());
         }
 
+        proptest! {
+            // Guards RFC 3977 §3.2.1/§3.5 bugs in stateful pipelining:
+            // - backend 400 or malformed/overlong status lines let deferred local replies
+            //   (like 101 CAPABILITIES or 205 QUIT) flush after 400 or mid-response
+            // - trailing bytes after a terminal status were forwarded instead of closing
+            #[test]
+            fn prop_terminal_status_stops_before_local_and_later_backend_replies(
+                kind in 0u8..5,
+                extra in 0usize..64,
+                is_multiline_req in any::<bool>(),
+                tail in prop_oneof![
+                    Just(b"111 later\r\n".to_vec()),
+                    Just(b"body\r\n.\r\n200 after\r\n".to_vec()),
+                    prop::collection::vec(any::<u8>(), 0..32),
+                ],
+                split_positions in prop::collection::vec(0usize..128, 1..8),
+            ) {
+                let terminal: Vec<u8> = match kind {
+                    0 => {
+                        let mut line = b"222 ".to_vec();
+                        line.resize(crate::constants::buffer::COMMAND - 1 + extra, b'x');
+                        line.extend_from_slice(b"\r\n");
+                        line
+                    }
+                    1 => b"400 bye\r\n".to_vec(),
+                    2 => b"222 x\ry\r\n".to_vec(),
+                    3 => b"222 x\0y\r\n".to_vec(),
+                    _ => b"222 bare-lf\n".to_vec(),
+                };
+                let wire = [terminal.as_slice(), tail.as_slice()].concat();
+                let mut cuts: Vec<usize> = split_positions
+                    .into_iter()
+                    .map(|p| p % (wire.len() + 1))
+                    .collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                for cuts in [&[][..], cuts.as_slice()] {
+                    let mut order = BackendResponseOrder::default();
+                    order.push_request(if is_multiline_req {
+                        crate::protocol::RequestKind::Body
+                    } else {
+                        crate::protocol::RequestKind::Date
+                    });
+                    order.push_deferred_reply(b"205 bye\r\n");
+                    order.push_request(crate::protocol::RequestKind::Date);
+                    let mut got = Vec::new();
+                    for chunk in fragments(&wire, cuts) {
+                        for piece in order.client_writes_for_backend_read(chunk) {
+                            got.extend_from_slice(piece.as_bytes());
+                        }
+                    }
+                    prop_assert!(order.must_close(), "kind={kind} wire={wire:?}");
+                    prop_assert_eq!(&got, &terminal, "kind={} cuts={:?}", kind, cuts);
+                    prop_assert!(order.take_ready_deferred_replies().is_empty());
+                }
+            }
+        }
+
         #[test]
         fn overlong_status_discards_without_growing_or_completing_early() {
             let cap = crate::constants::buffer::COMMAND;
@@ -7457,6 +7661,10 @@ mod tests {
                                 actual.extend_from_slice(bytes.as_bytes());
                             }
                             delivered += chunk.len();
+                            if length > cap {
+                                prop_assert_eq!(&actual, &stream[..delivered.min(length)]);
+                                continue;
+                            }
                             prop_assert_eq!(&actual, &expected_client_prefix(&records, &vec![LOCAL.to_vec(); 2], delivered),
                                 "status length={}, delivered={}", length, delivered);
                         }
@@ -7595,31 +7803,19 @@ mod tests {
             #[test]
             fn adversarial_framer_suffix_policies_have_distinct_contracts(
                 lines in body_lines(),
-                suffix in prop::sample::select(vec![
-                    (b"".as_slice(), true), (b"2", true), (b"22", true), (b"222", true),
-                    (b"222 next\r\n", true), (b"222 next\r", true),
-                    (b"x", false), (b"\0", false), (b".", false), (b"\r", false),
-                    (b"0", false), (b"6", false), (b"2x", false), (b"22x", false),
-                    (b"999 invalid\r\n", false),
-                ]),
+                suffix in prop::collection::vec(any::<u8>(), 0..128),
             ) {
                 let response = reply(3, lines).wire;
                 for split in [0, response.len() - 1, response.len() - 2, response.len() - 3, response.len() - 4] {
-                    let tail = [&response[split..], suffix.0].concat();
-                    for policy in [PackedPendingBytesPolicy::Reject, PackedPendingBytesPolicy::AllowIfStatusPrefix] {
+                    let tail = [&response[split..], suffix.as_slice()].concat();
+                    for policy in [PackedPendingBytesPolicy::Reject, PackedPendingBytesPolicy::Allow] {
                         let mut framer = MultilineFramer::default();
                         prop_assert_eq!(framer.split_chunk(&response[..split], policy), Ok(ChunkProgress::Incomplete));
                         let expected = match policy {
-                            PackedPendingBytesPolicy::Reject if !suffix.0.is_empty() => Err(FramingError::UnexpectedTrailingResponseBytes),
-                            PackedPendingBytesPolicy::AllowIfStatusPrefix if !suffix.1 => Ok(ChunkProgress::Incomplete),
+                            PackedPendingBytesPolicy::Reject if !suffix.is_empty() => Err(FramingError::UnexpectedTrailingResponseBytes),
                             _ => Ok(ChunkProgress::Complete(CompleteChunk { consumed: ChunkConsumed(response.len() - split) })),
                         };
                         prop_assert_eq!(framer.split_chunk(&tail, policy), expected);
-                        if matches!(policy, PackedPendingBytesPolicy::AllowIfStatusPrefix) && !suffix.1 {
-                            let later = b"ignored payload\r\n.\r\n";
-                            prop_assert_eq!(framer.split_chunk(later, policy),
-                                Ok(ChunkProgress::Complete(CompleteChunk { consumed: ChunkConsumed(later.len()) })));
-                        }
                     }
                 }
             }
@@ -8152,7 +8348,7 @@ mod tests {
                         let variants = match kind { RequestKind::Article => vec![RequestKind::Article, RequestKind::Head, RequestKind::Body], _ => vec![kind] };
                         for variant in variants {
                             let (code, payload) = match variant {
-                                RequestKind::Article => (220, if headers.is_empty() && body.is_empty() { Vec::new() } else { [headers.clone(), b"\r\n".to_vec(), body.clone()].concat() }),
+                                RequestKind::Article => (220, [headers.clone(), b"\r\n".to_vec(), body.clone()].concat()),
                                 RequestKind::Head => (221, headers.clone()),
                                 RequestKind::Body => (222, body.clone()),
                                 _ => unreachable!(),
@@ -8346,6 +8542,7 @@ mod tests {
 
                 let mut kinds = Vec::with_capacity(steps.len());
                 let mut stream = Vec::new();
+                let mut malformed_end = None;
                 for (kind_idx, reply_kind, raw_body) in &steps {
                     let kind = match kind_idx % 8 {
                         0 => RequestKind::Article,
@@ -8383,7 +8580,13 @@ mod tests {
                             } else if matches!(kind, RequestKind::ListGroup) {
                                 stream.extend_from_slice(b"211 2 1 2 alt.test\r\n1\r\n2\r\n.\r\n");
                             } else if multiline {
-                                stream.extend_from_slice(b"220 0 <pipe@test>\r\n");
+                                stream.extend_from_slice(match kind {
+                                    RequestKind::Article => b"220 0 <pipe@test>\r\n",
+                                    RequestKind::Head => b"221 0 <pipe@test>\r\n",
+                                    RequestKind::Body => b"222 0 <pipe@test>\r\n",
+                                    RequestKind::Over => b"224 Overview follows\r\n",
+                                    _ => unreachable!(),
+                                });
                                 if !sanitized.is_empty() {
                                     if sanitized.first() == Some(&b'.') {
                                         stream.push(b'.');
@@ -8408,6 +8611,9 @@ mod tests {
                             ));
                             stream.extend_from_slice(b"\r\n");
                         }
+                    }
+                    if reply_kind % 5 >= 3 {
+                        malformed_end.get_or_insert(stream.len());
                     }
                 }
 
@@ -8462,7 +8668,8 @@ mod tests {
                 random_cuts.push(stream.len());
 
                 let flattened: Vec<u8> = whole.0.iter().flatten().copied().collect();
-                prop_assert_eq!(flattened, stream.clone());
+                prop_assert_eq!(whole.2, malformed_end.is_some());
+                prop_assert_eq!(flattened.as_slice(), &stream[..malformed_end.unwrap_or(stream.len())]);
                 prop_assert_eq!(&run_partition(&one_byte), &whole);
                 prop_assert_eq!(&run_partition(&random_cuts), &whole);
             }
@@ -8864,7 +9071,7 @@ mod tests {
                     while chunk_offset < chunk.len() {
                         let remaining = &chunk[chunk_offset..];
                         match framer
-                            .split_chunk(remaining, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+                            .split_chunk(remaining, PackedPendingBytesPolicy::Allow)
                             .expect("allowing packed status prefixes cannot reject generated input")
                         {
                             ChunkProgress::Incomplete => {
@@ -9389,7 +9596,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_response_errors_on_full_buffer_mid_response() {
+    async fn capture_preserves_first_response_before_a_full_buffer_of_bad_status_bytes() {
         let first_chunk = b"220 Article follows\r\nLong body content here";
         let expected_tail = b" more body\r\n.\r\n";
         let mut second_chunk = expected_tail.to_vec();
@@ -9399,13 +9606,16 @@ mod tests {
             crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 2);
         let mut conn = mock_backend_conn(vec![second_chunk]).await;
 
-        let err =
+        let captured =
             capture_response_for_test(&mut conn, first_chunk, b"ARTICLE <test@example>\r\n", &pool)
                 .await
-                .unwrap_err();
+                .unwrap();
 
-        assert!(matches!(err, ResponseTransferError::BackendEof { .. }));
-        assert!(!conn.has_pending_bytes());
+        assert_eq!(
+            captured.to_vec(),
+            [first_chunk.as_slice(), expected_tail].concat()
+        );
+        assert!(conn.has_pending_bytes());
     }
 
     #[tokio::test]
@@ -9830,6 +10040,36 @@ mod tests {
         assert_eq!(third_buffer.allocation_ptr(), original_allocation);
         assert_eq!(third_buffer.as_ref(), third_response);
         assert!(!conn.has_pending_bytes());
+    }
+
+    #[tokio::test]
+    async fn forwarding_a_dot_stuffed_body_preserves_a_malformed_second_reply() {
+        let first = b"222 0 <a@test>\r\n..\r\nbody A\r\n.\r\n";
+        let second = b"222\t0 <b@test>\r\nbody B\r\n.\r\n";
+        let packed = [first.as_slice(), second].concat();
+        let request = crate::protocol::RequestContext::parse(b"BODY <a@test>\r\n").unwrap();
+        let pool = make_pool();
+        for split in b"222 0 <a@test>\r\n".len()..=packed.len() {
+            let mut buffer = pool.acquire();
+            buffer.copy_from_slice(&packed[..split]);
+            let mut conn = mock_backend_conn(vec![packed[split..].to_vec()]).await;
+            let mut writer = Vec::new();
+            let sent = write_response(
+                &request,
+                buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, first.len() as u64, "split={split}");
+            assert_eq!(writer, first, "split={split}");
+            let mut remaining = vec![0; second.len()];
+            conn.read_exact(&mut remaining).await.unwrap();
+            assert_eq!(remaining.as_slice(), second, "split={split}");
+        }
     }
 
     #[tokio::test]
@@ -10278,7 +10518,7 @@ mod tests {
         order.push_request(date.kind());
         order.push_deferred_reply(b"205 Goodbye\r\n");
 
-        let backend_read = b"220 0 <a@test>\r\nbody\r\n.\r\n111 20260520120000\r\n200 Trailing\r\n";
+        let backend_read = b"220 0 <a@test>\r\nbody\r\n.\r\n111 20260520120000\r\n";
         let writes = order.client_writes_for_backend_read(backend_read);
 
         assert_eq!(
@@ -10295,10 +10535,6 @@ mod tests {
                     completed: true,
                 },
                 OrderedClientWrite::Local(b"205 Goodbye\r\n"),
-                OrderedClientWrite::Backend {
-                    bytes: b"200 Trailing\r\n",
-                    completed: false,
-                },
             ]
         );
 
@@ -10570,46 +10806,23 @@ mod tests {
     }
 
     #[test]
-    fn allow_if_status_prefix_recognizes_overlapping_terminators_after_demotion() {
-        // Single overlapping pair sharing `\r\n`: `\r\n.\r\n` demoted before `.\r\n223`,
-        // followed by overlapping `\r\n.\r\n` ending before `223 0\r\n`.
-        let mut framer = MultilineFramer::default();
-        let one_overlap = b"220 0\r\n.\r\n.\r\n223 0 <next>\r\n";
-        assert_eq!(
-            framer.split_chunk(one_overlap, PackedPendingBytesPolicy::AllowIfStatusPrefix),
-            Ok(ChunkProgress::Complete(CompleteChunk {
-                consumed: ChunkConsumed(b"220 0\r\n.\r\n.\r\n".len()),
-            }))
-        );
-
-        // Consecutive overlapping terminators sharing `\r\n` borders.
-        let mut framer = MultilineFramer::default();
-        let multi_overlap = b"220 0\r\n.\r\n.\r\n.\r\n223 0 <next>\r\n";
-        assert_eq!(
-            framer.split_chunk(multi_overlap, PackedPendingBytesPolicy::AllowIfStatusPrefix),
-            Ok(ChunkProgress::Complete(CompleteChunk {
-                consumed: ChunkConsumed(b"220 0\r\n.\r\n.\r\n.\r\n".len()),
-            }))
-        );
-
-        // Spanning overlap where offset 1 (\r\n.\r + \n) is demoted and offset 4 (\r + \n.\r\n) completes.
-        let mut framer = MultilineFramer::default();
-        assert_eq!(
-            framer.split_chunk(
-                b"220 0\r\n.\r",
-                PackedPendingBytesPolicy::AllowIfStatusPrefix
-            ),
-            Ok(ChunkProgress::Incomplete)
-        );
-        assert_eq!(
-            framer.split_chunk(
-                b"\n.\r\n223 0 <next>\r\n",
-                PackedPendingBytesPolicy::AllowIfStatusPrefix
-            ),
-            Ok(ChunkProgress::Complete(CompleteChunk {
-                consumed: ChunkConsumed(b"\n.\r\n".len()),
-            }))
-        );
+    fn packed_overlapping_terminators_preserve_the_first_boundary() {
+        let first = b"220 0\r\n.\r\n";
+        let wire = b"220 0\r\n.\r\n.\r\n.\r\n223 0 <next>\r\n";
+        for split in 0..first.len() {
+            let mut framer = MultilineFramer::default();
+            let policy = PackedPendingBytesPolicy::Allow;
+            assert_eq!(
+                framer.split_chunk(&wire[..split], policy),
+                Ok(ChunkProgress::Incomplete)
+            );
+            assert_eq!(
+                framer.split_chunk(&wire[split..], policy),
+                Ok(ChunkProgress::Complete(CompleteChunk {
+                    consumed: ChunkConsumed(first.len() - split),
+                }))
+            );
+        }
     }
 
     #[test]
@@ -10743,6 +10956,152 @@ mod tests {
     }
 
     #[test]
+    fn parse_backend_capabilities_extensions_matches_exact_tokens_case_insensitively() {
+        assert_eq!(
+            parse_backend_capabilities_extensions(
+                b"101 Capability list:\r\nVERSION 2\r\nover\r\nHdr\r\n.\r\n"
+            ),
+            Some((true, true))
+        );
+        assert_eq!(
+            parse_backend_capabilities_extensions(
+                b"101 Capability list:\r\nVERSION 2\r\nXOVER\r\nOVERVIEW\r\nOVER MSGID\r\nHDR2\r\nMYHDR\r\n.\r\n"
+            ),
+            Some((true, false))
+        );
+        assert_eq!(
+            parse_backend_capabilities_extensions(b"101 Capability list:\r\n.\r\n"),
+            Some((false, false))
+        );
+        assert_eq!(
+            parse_backend_capabilities_extensions(b"200 OK\r\nOVER\r\nHDR\r\n.\r\n"),
+            None
+        );
+        assert_eq!(
+            parse_backend_capabilities_extensions(b"101 Capability list:\r\nOVER\r\n"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn read_backend_capabilities_reply_classifies_split_permanent_and_transient_replies() {
+        struct ChunkedCapsReader<'a>(std::collections::VecDeque<&'a [u8]>);
+
+        impl<'a> ChunkedCapsReader<'a> {
+            fn new(chunks: Vec<&'a [u8]>) -> Self {
+                Self(chunks.into())
+            }
+        }
+
+        impl tokio::io::AsyncRead for ChunkedCapsReader<'_> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if let Some(chunk) = self.0.pop_front() {
+                    let len = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..len]);
+                    if len < chunk.len() {
+                        self.0.push_front(&chunk[len..]);
+                    }
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 8);
+
+        // Split 101 multiline reply including split terminator `\r\n.\r` + `\n`.
+        let mut split_101 =
+            ChunkedCapsReader::new(vec![b"101 Cap", b"ability list:\r\nOVER\r\n.\r", b"\n"]);
+        assert_eq!(
+            read_backend_capabilities_reply(&mut split_101, &pool)
+                .await
+                .unwrap(),
+            BackendCapabilitiesProbeOutcome::Definitive {
+                over: true,
+                hdr: false,
+            }
+        );
+
+        // Empty 101 capability list.
+        let mut empty_101 = ChunkedCapsReader::new(vec![b"101 Capability list:\r\n.\r\n"]);
+        assert_eq!(
+            read_backend_capabilities_reply(&mut empty_101, &pool)
+                .await
+                .unwrap(),
+            BackendCapabilitiesProbeOutcome::Definitive {
+                over: false,
+                hdr: false,
+            }
+        );
+
+        // Permanent rejections (500/501/503) are definitive unsupported.
+        for reply in [
+            b"500 Unknown command\r\n".as_slice(),
+            b"501 Syntax error\r\n".as_slice(),
+            b"503 Not supported\r\n".as_slice(),
+        ] {
+            let mut stream = ChunkedCapsReader::new(vec![reply]);
+            assert_eq!(
+                read_backend_capabilities_reply(&mut stream, &pool)
+                    .await
+                    .unwrap(),
+                BackendCapabilitiesProbeOutcome::Definitive {
+                    over: false,
+                    hdr: false,
+                }
+            );
+        }
+
+        // Unexpected/transient single-line replies must not be cached permanently.
+        for reply in [
+            b"200 OK\r\n".as_slice(),
+            b"403 Temporary failure\r\n".as_slice(),
+        ] {
+            let mut stream = ChunkedCapsReader::new(vec![reply]);
+            assert_eq!(
+                read_backend_capabilities_reply(&mut stream, &pool)
+                    .await
+                    .unwrap(),
+                BackendCapabilitiesProbeOutcome::Transient
+            );
+        }
+
+        // Session-fatal replies must error so callers retire the connection.
+        for reply in [
+            b"400 Bye\r\n".as_slice(),
+            b"480 Authentication required\r\n".as_slice(),
+            b"502 Permission denied\r\n".as_slice(),
+        ] {
+            let mut stream = ChunkedCapsReader::new(vec![reply]);
+            assert!(
+                read_backend_capabilities_reply(&mut stream, &pool)
+                    .await
+                    .is_err(),
+                "expected error for session-fatal reply {reply:?}"
+            );
+        }
+
+        // Trailing packed bytes must be rejected.
+        let mut packed =
+            ChunkedCapsReader::new(vec![b"101 Capability list:\r\n.\r\n200 extra\r\n"]);
+        assert!(
+            read_backend_capabilities_reply(&mut packed, &pool)
+                .await
+                .is_err()
+        );
+
+        let mut packed_non_101 = ChunkedCapsReader::new(vec![b"200 OK\r\n205 Bye\r\n"]);
+        assert!(
+            read_backend_capabilities_reply(&mut packed_non_101, &pool)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
     fn spanning_offset_handles_large_chunk() {
         let mut framer = MultilineFramer::default();
         framer.update(b"text\r\n");
@@ -10789,7 +11148,7 @@ mod tests {
         let mut framer = MultilineFramer::default();
         let chunk = b"220 article\r\nbody\r\n.\r\n223 0 <next>\r\n";
 
-        let split = framer.split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix);
+        let split = framer.split_chunk(chunk, PackedPendingBytesPolicy::Allow);
 
         assert_eq!(
             split,
@@ -10810,17 +11169,166 @@ mod tests {
     }
 
     #[test]
-    fn split_chunk_treats_invalid_suffix_terminator_as_payload() {
-        let mut framer = MultilineFramer::default();
-        let chunk = b"220 article\r\npayload\r\n.\r\nnot-a-status\r\n.\r\n";
+    fn status_limits_apply_before_selecting_a_forwarding_path() {
+        let request = crate::protocol::RequestContext::parse(b"BODY <a@test>\r\n").unwrap();
+        let mut line = b"222 ".to_vec();
+        line.resize(510, b'x');
+        line.extend_from_slice(b"\r\n");
+        assert!(ResponseFrame::parse_bytes(&request, &line).is_ok());
+        line.insert(5, b'x');
+        for invalid in [&line[..], &line[..512], b"222 x\ry\r\n", b"222 x\0y\r\n"] {
+            assert!(matches!(
+                ResponseFrame::parse_bytes(&request, invalid),
+                Err(ResponseReadError::Invalid(_))
+            ));
+        }
+    }
 
-        let split = framer.split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix);
+    proptest::proptest! {
+        // Guards against terminator demotion: under Allow, the first dot-only
+        // line terminates response 1 regardless of whether the next pipelined
+        // reply is valid, malformed, or split at arbitrary TCP boundaries.
+        #[test]
+        fn prop_first_body_is_independent_of_next_reply_and_read_split(
+            body_lines in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just(b"..".to_vec()),
+                    proptest::strategy::Just(b"..dot".to_vec()),
+                    proptest::strategy::Just(b"body A".to_vec()),
+                    proptest::strategy::Just(Vec::new()),
+                ],
+                0..=5,
+            ),
+            next in proptest::prop_oneof![
+                proptest::strategy::Just(b"222 0 <b@test>\r\nbody B\r\n.\r\n".to_vec()),
+                proptest::strategy::Just(b"222\t0 <b@test>\r\nbody B\r\n.\r\n".to_vec()),
+                proptest::strategy::Just(b"bad status\r\n222 0 <c@test>\r\nbody C\r\n.\r\n".to_vec()),
+                proptest::strategy::Just(b"400 unavailable\r\n".to_vec()),
+                proptest::collection::vec(proptest::prelude::any::<u8>(), 1..32),
+            ],
+            split_positions in proptest::collection::vec(0usize..128, 1..8),
+        ) {
+            let mut first = b"222 0 <a@test>\r\n".to_vec();
+            for line in body_lines {
+                first.extend_from_slice(&line);
+                first.extend_from_slice(b"\r\n");
+            }
+            first.extend_from_slice(b".\r\n");
+            let wire = [first.as_slice(), next.as_slice()].concat();
+            let mut cuts: Vec<usize> = split_positions
+                .into_iter()
+                .map(|p| p % (wire.len() + 1))
+                .collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            cuts.push(wire.len());
 
+            let mut framer = MultilineFramer::default();
+            let mut start = 0usize;
+            let mut total = 0usize;
+            for end in cuts {
+                if end <= start {
+                    continue;
+                }
+                match framer
+                    .split_chunk(&wire[start..end], PackedPendingBytesPolicy::Allow)
+                    .unwrap()
+                {
+                    ChunkProgress::Complete(done) => {
+                        total += done.consumed.0;
+                        break;
+                    }
+                    ChunkProgress::Incomplete => total += end - start,
+                }
+                start = end;
+            }
+            proptest::prop_assert_eq!(total, first.len(), "next={:?}", next);
+            proptest::prop_assert_eq!(&wire[total..], next.as_slice());
+        }
+    }
+
+    #[test]
+    fn captured_article_payload_sections_keeps_header_only_separator() {
+        let payload = b"Subject: hi\r\n\r\n";
+        let (headers, body) = captured_article_payload_sections(payload).unwrap();
+        assert_eq!(&payload[headers], b"Subject: hi\r\n");
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn captured_article_payload_sections_splits_at_first_separator() {
+        let payload = b"Subject: hi\r\n\r\n\r\nbody\r\n";
+        let (headers, body) = captured_article_payload_sections(payload).unwrap();
+        assert_eq!(&payload[headers], b"Subject: hi\r\n");
+        assert_eq!(&payload[body], b"\r\nbody\r\n");
+    }
+
+    #[test]
+    fn captured_article_payload_sections_keeps_headerless_blank_line() {
+        let payload = b"\r\nbody\r\n";
+        let (headers, body) = captured_article_payload_sections(payload).unwrap();
+        assert!(headers.is_empty());
+        assert_eq!(&payload[body], b"body\r\n");
+    }
+
+    #[test]
+    fn captured_article_payload_sections_rejects_separator_less_content() {
+        assert!(captured_article_payload_sections(b"").is_none());
+        assert!(captured_article_payload_sections(b"Subject: hi\r\n").is_none());
+        assert!(captured_article_payload_sections(b"not-a-header\r\n").is_none());
+    }
+
+    #[test]
+    fn trim_captured_head_trailing_blank_lines_strips_every_separator() {
         assert_eq!(
-            split,
-            Ok(ChunkProgress::Complete(CompleteChunk {
-                consumed: ChunkConsumed(chunk.len()),
-            }))
+            trim_captured_head_trailing_blank_line(b"Subject: hi\r\n\r\n"),
+            b"Subject: hi\r\n"
+        );
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"Subject: hi\r\n\r\n\r\n"),
+            b"Subject: hi\r\n"
+        );
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"Subject: hi\r\n"),
+            b"Subject: hi\r\n"
+        );
+        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n"), b"");
+        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n\r\n"), b"");
+        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n\r\n\r\n"), b"");
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"\r\nnot-a-header\r\n"),
+            b""
+        );
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"Subject: hi\r\n\r\nignored\r\n"),
+            b"Subject: hi\r\n"
+        );
+        assert_eq!(trim_captured_head_trailing_blank_line(b""), b"");
+    }
+
+    #[test]
+    fn borrowed_nonzero_article_number_span_requires_ascii_space_delimiters() {
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220 42 <a@b>\r\n"),
+            Some(4..6)
+        );
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220  42 <a@b>\r\n"),
+            Some(5..7)
+        );
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220\t42 <a@b>\r\n"),
+            None
+        );
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220 42\t<a@b>\r\n"),
+            None
+        );
+        assert_eq!(borrowed_nonzero_article_number_span(b"220 123\r\n"), None);
+        assert_eq!(borrowed_nonzero_article_number_span(b"220 123\n"), None);
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220 0 <a@b>\r\n"),
+            None
         );
     }
 
@@ -10847,18 +11355,12 @@ mod tests {
         for split in 0..=response.len() {
             let mut framer = MultilineFramer::default();
             let first = framer
-                .split_chunk(
-                    &response[..split],
-                    PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                )
+                .split_chunk(&response[..split], PackedPendingBytesPolicy::Allow)
                 .expect("first push should not reject a valid response");
             let actual = match first {
                 ChunkProgress::Complete(complete) => Some(complete.consumed.0),
                 ChunkProgress::Incomplete => framer
-                    .split_chunk(
-                        &response[split..],
-                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                    )
+                    .split_chunk(&response[split..], PackedPendingBytesPolicy::Allow)
                     .ok()
                     .and_then(|result| match result {
                         ChunkProgress::Complete(complete) => Some(split + complete.consumed.0),
@@ -10870,7 +11372,7 @@ mod tests {
 
             let mut stateless = MultilineFramer::default();
             let rescanned_end = stateless
-                .split_chunk(response, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+                .split_chunk(response, PackedPendingBytesPolicy::Allow)
                 .expect("rescan should accept a valid response");
             let ChunkProgress::Complete(rescanned) = rescanned_end else {
                 panic!("rescan did not complete for split={split}");
@@ -11075,8 +11577,22 @@ mod tests {
         let _ = bare_cr.client_writes_for_backend_read(b"111\rgarbage\r\n");
         assert!(bare_cr.has_malformed_reply());
 
+        let mut tab_separator = BackendResponseOrder::default();
+        tab_separator.push_request(crate::protocol::RequestKind::Date);
+        let _ = tab_separator.client_writes_for_backend_read(b"111\t20260520120000\r\n");
+        assert!(tab_separator.has_malformed_reply());
+
+        let mut bare_lf = BackendResponseOrder::default();
+        bare_lf.push_request(crate::protocol::RequestKind::Date);
+        let _ = bare_lf.client_writes_for_backend_read(b"111 20260520120000\n");
+        assert!(bare_lf.has_malformed_reply());
+
         let mut unsolicited = BackendResponseOrder::default();
-        let _ = unsolicited.client_writes_for_backend_read(b"400 unexpected\r\n");
+        assert!(
+            unsolicited
+                .client_writes_for_backend_read(b"400 unexpected\r\n")
+                .is_empty()
+        );
         assert!(unsolicited.has_malformed_reply());
     }
 
@@ -11085,13 +11601,25 @@ mod tests {
         let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 4);
         let request = crate::protocol::RequestContext::parse(b"DATE\r\n").expect("valid request");
 
-        let mut invalid = std::io::Cursor::new(b"111\rgarbage\r\n".as_slice());
-        let mut response =
-            ClassifiedResponse::read_for_test(&mut invalid, &request, pool.acquire())
-                .await
-                .expect("classified response");
-        response.finalize_borrowed_stateful(&request);
-        assert_eq!(response.status_code(), None);
+        for wire in [
+            b"111\rgarbage\r\n".as_slice(),
+            b"111\t20260520120000\r\n".as_slice(),
+            b"111 20260520120000\n".as_slice(),
+            b"111\n".as_slice(),
+        ] {
+            let mut invalid = std::io::Cursor::new(wire);
+            let mut response =
+                ClassifiedResponse::read_for_test(&mut invalid, &request, pool.acquire())
+                    .await
+                    .expect("classified response");
+            response.finalize_borrowed_stateful(&request);
+            assert_eq!(
+                response.status_code(),
+                None,
+                "wire={:?}",
+                String::from_utf8_lossy(wire)
+            );
+        }
 
         let mut valid = std::io::Cursor::new(b"111 20260520120000\r\n".as_slice());
         let mut response = ClassifiedResponse::read_for_test(&mut valid, &request, pool.acquire())
@@ -12127,7 +12655,7 @@ mod tests {
             port
         }
 
-        fn test_pool(size: usize) -> BufferPool {
+        pub(super) fn test_pool(size: usize) -> BufferPool {
             BufferPool::new(BufferSize::try_new(size).unwrap(), 8)
         }
 
@@ -12936,7 +13464,7 @@ mod tests {
                 request.send_to(conn.stream_mut()).await.unwrap();
 
                 let (client_proxy, mut client_peer) = loopback_pair().await;
-                let pool = test_pool(4096);
+                let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 8);
                 let Some(pipe) = pool.acquire_splice_pipe() else {
                     return;
                 };
@@ -13260,7 +13788,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn spliced_passthrough_demotes_unescaped_dot_at_scan_tile_boundary() {
+        async fn spliced_passthrough_preserves_malformed_next_reply_at_scan_tile_boundary() {
             const TILE_BYTES: usize = 64 * 1024;
             let status = b"222 body\r\n";
 
@@ -13278,7 +13806,9 @@ mod tests {
             split_prefix.resize(TILE_BYTES - b"\r\n.\r\n22".len(), b'y');
             split_prefix.extend_from_slice(b"\r\n.\r\n22x-not-status\r\n.\r\n");
 
-            for expected in [exact_boundary, split_prefix] {
+            for (expected, first_len) in
+                [(exact_boundary, TILE_BYTES), (split_prefix, TILE_BYTES - 2)]
+            {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let (written_tx, written_rx) = tokio::sync::oneshot::channel();
@@ -13332,7 +13862,7 @@ mod tests {
                 }
                 let cursor = SplicedBackendCursor::new(pipe);
 
-                let expected_copy = expected.clone();
+                let expected_copy = expected[..first_len].to_vec();
                 let reader_task = tokio::spawn(async move {
                     let mut got = vec![0u8; expected_copy.len()];
                     client_peer.read_exact(&mut got).await.unwrap();
@@ -13350,10 +13880,10 @@ mod tests {
                     status_deadline: StatusLineDeadline::default_backend_read(),
                 })
                 .await
-                .unwrap_or_else(|_| panic!("tile-boundary demotion splice must succeed"));
+                .unwrap_or_else(|_| panic!("tile-boundary splice must succeed"));
 
                 let SplicedForwardOutcome::Forwarded {
-                    conn,
+                    mut conn,
                     cursor,
                     bytes_written,
                     ..
@@ -13361,10 +13891,19 @@ mod tests {
                 else {
                     panic!("expected Forwarded outcome");
                 };
-                assert_eq!(bytes_written, expected.len() as u64);
-                assert!(cursor.is_empty());
-                cursor.release_or_drop(&pool);
-                conn.complete_success();
+                assert_eq!(bytes_written, first_len as u64);
+                // TCP may leave any fraction of the next response in the socket.
+                cursor.drain_into_pending(conn.stream_mut(), &pool).unwrap();
+                let mut tail = vec![0; expected.len() - first_len];
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    conn.stream_mut().read_exact(&mut tail),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(tail, expected[first_len..]);
+                drop(conn);
 
                 reader_task.await.unwrap();
                 drop(provider);
@@ -13505,6 +14044,91 @@ mod tests {
             reader_task.await.unwrap();
             drop(provider);
             server_task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn scan_spliced_body_tiles_preserves_split_next_reply() {
+            const TILE_BYTES: usize = 64 * 1024;
+            let status = b"222 body\r\n";
+
+            let make_tile = |suffix: &[u8]| -> Vec<u8> {
+                let mut tile = Vec::with_capacity(TILE_BYTES);
+                tile.extend_from_slice(status);
+                tile.resize(TILE_BYTES - suffix.len(), b'x');
+                tile.extend_from_slice(suffix);
+                assert_eq!(tile.len(), TILE_BYTES);
+                tile
+            };
+
+            let run_scan = |wire: Vec<u8>| async move {
+                let pool = test_pool(1024 * 1024);
+                let mut pipe = pool.acquire_splice_pipe()?;
+                if pipe.capacity() < wire.len() {
+                    return None;
+                }
+                let (mut writer, reader) = loopback_pair().await;
+                let wire_len = wire.len();
+                let write_task = tokio::spawn(async move {
+                    writer.write_all(&wire).await.unwrap();
+                    writer.flush().await.unwrap();
+                });
+                write_task.await.unwrap();
+                let loaded = pipe.splice_from_tcp(&reader, wire_len).await.unwrap();
+                assert_eq!(loaded, wire_len);
+                let mut framer = MultilineFramer::default();
+                let (body_to_send, complete) =
+                    scan_spliced_body_tiles(&mut pipe, &mut framer).unwrap();
+                let remaining = pipe.fill_scan_buf_if_short(32).unwrap().to_vec();
+                Some((body_to_send, complete, remaining))
+            };
+
+            for (prefix, rest) in [
+                (b"220".as_slice(), b"garbage\r\n.\r\n".as_slice()),
+                (b"220\r", b"X"),
+            ] {
+                let mut wire = make_tile(&[b"\r\n.\r\n".as_slice(), prefix].concat());
+                wire.extend_from_slice(rest);
+                if let Some((sent, complete, remaining)) = run_scan(wire).await {
+                    assert!(complete);
+                    assert_eq!(sent, TILE_BYTES - prefix.len());
+                    assert_eq!(remaining, [prefix, rest].concat());
+                }
+            }
+
+            // Split right after "220" followed by " 0 <a@b>\r\n" in p2 -> accepts and preserves next reply.
+            let mut case_220_sp = make_tile(b"\r\n.\r\n220");
+            case_220_sp.extend_from_slice(b" 0 <a@b>\r\n");
+            if let Some((sent, complete, remaining)) = run_scan(case_220_sp).await {
+                assert!(complete);
+                assert_eq!(sent, TILE_BYTES - b"220".len());
+                assert_eq!(remaining, b"220 0 <a@b>\r\n");
+            }
+
+            // Split with "205\r\n" at end of p2 (both full 5 bytes and <5 bytes left) -> accepts.
+            let mut case_205_full = make_tile(b"\r\n.\r\n");
+            case_205_full.extend_from_slice(b"205\r\n");
+            if let Some((sent, complete, remaining)) = run_scan(case_205_full).await {
+                assert!(complete);
+                assert_eq!(sent, TILE_BYTES);
+                assert_eq!(remaining, b"205\r\n");
+            }
+
+            let mut case_205_short = make_tile(b"\r\n.\r\n20");
+            case_205_short.extend_from_slice(b"5\r\n");
+            if let Some((sent, complete, remaining)) = run_scan(case_205_short).await {
+                assert!(complete);
+                assert_eq!(sent, TILE_BYTES - b"20".len());
+                assert_eq!(remaining, b"205\r\n");
+            }
+
+            // Positive control: response ends p2 with no trailing bytes -> accepts.
+            let control = b"222 body\r\nbody\r\n.\r\n".to_vec();
+            let control_len = control.len();
+            if let Some((sent, complete, remaining)) = run_scan(control).await {
+                assert!(complete);
+                assert_eq!(sent, control_len);
+                assert!(remaining.is_empty());
+            }
         }
 
         #[tokio::test]

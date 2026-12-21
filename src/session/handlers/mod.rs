@@ -183,6 +183,17 @@ mod pipeline;
 pub(crate) mod pipeline_worker;
 mod stateful;
 
+// A client can send an entire article immediately after TAKETHIS. Stop
+// reading commands before any of those article lines can be dispatched.
+fn closes_after_local_reply(
+    kind: crate::protocol::RequestKind,
+    status: crate::protocol::StatusCode,
+) -> bool {
+    use crate::protocol::{RequestKind, codes};
+    kind == RequestKind::TakeThis
+        || (kind == RequestKind::Mode && status.as_u16() == codes::ACCESS_DENIED)
+}
+
 #[cfg(test)]
 mod tests {
     use super::PassthroughTransferMode;

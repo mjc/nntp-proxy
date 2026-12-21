@@ -126,6 +126,12 @@ impl MockNntpServer {
                                 }
                                 let _ = stream.write_all(b"481 Authentication failed\r\n").await;
                                 continue;
+                            } else if cmd_upper.starts_with("MODE READER") {
+                                let reply = handlers
+                                    .get("MODE READER")
+                                    .map_or("200 Posting allowed\r\n", String::as_str);
+                                let _ = stream.write_all(reply.as_bytes()).await;
+                                continue;
                             } else if !authenticated {
                                 let _ = stream.write_all(b"480 Authentication required\r\n").await;
                                 continue;

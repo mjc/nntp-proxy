@@ -4,7 +4,7 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
-use tokio::time::{Duration, Instant, timeout, timeout_at};
+use tokio::time::{Duration, timeout};
 
 use nntp_proxy::config::{ClientAuth, HealthCheck, Proxy, Server};
 use nntp_proxy::{Config, NntpProxy, RoutingMode, load_config};
@@ -187,24 +187,13 @@ async fn test_proxy_handles_connection_failure() -> Result<()> {
     let proxy_addr = format!("127.0.0.1:{proxy_port}");
     wait_for_server(&proxy_addr, 20).await?;
 
-    // Test client connection - should receive greeting first, then error when backend connection fails
     let mut client = TcpStream::connect(&proxy_addr).await?;
-    let mut buffer = [0; 1024];
-
-    // Read greeting (sent by prepare_stateful_connection)
-    let n = timeout(Duration::from_secs(5), client.read(&mut buffer)).await??;
-    let greeting = String::from_utf8_lossy(&buffer[..n]);
-    assert!(
-        greeting.contains("201"),
-        "Expected greeting, got: {greeting:?}"
-    );
-
-    // Read error (sent by handle_stateful_session when backend connection fails)
-    let n = timeout(Duration::from_secs(5), client.read(&mut buffer)).await??;
-    let error_response = String::from_utf8_lossy(&buffer[..n]);
-    assert!(
-        error_response.contains("400 Backend server unavailable"),
-        "Expected backend unavailable error, got: {error_response:?}"
+    let mut received = [0; nntp_proxy::protocol::BACKEND_UNAVAILABLE.len()];
+    timeout(Duration::from_secs(5), client.read_exact(&mut received)).await??;
+    assert_eq!(&received, nntp_proxy::protocol::BACKEND_UNAVAILABLE);
+    assert_eq!(
+        timeout(Duration::from_secs(1), client.read(&mut [0; 1])).await??,
+        0
     );
 
     Ok(())
@@ -217,7 +206,7 @@ async fn test_response_flushing_with_rapid_commands() -> Result<()> {
     // Start mock server using builder with custom article responses
     let (mock_port, _mock) = MockNntpServer::new()
         .with_name("Mock NNTP Server")
-        .on_command("BODY", "220 0 <test@example.com>\r\nArticle body line 1\r\nArticle body line 2\r\nArticle body line 3\r\n.\r\n")
+        .on_command("BODY", "222 0 <test@example.com>\r\nArticle body line 1\r\nArticle body line 2\r\nArticle body line 3\r\n.\r\n")
         .on_command("ARTICLE", "220 0 <test@example.com>\r\nArticle body line 1\r\nArticle body line 2\r\nArticle body line 3\r\n.\r\n")
         .spawn_on_random_port()
         .await?;
@@ -247,40 +236,19 @@ async fn test_response_flushing_with_rapid_commands() -> Result<()> {
         "Expected greeting, got: {greeting}"
     );
 
-    // Send rapid BODY commands - this is where flush issues would show up
+    let mut reader = nntp_proxy::session::TestResponseReader::new();
     for i in 1..=10 {
         let cmd = format!("BODY <msg{i}@test.com>\r\n");
         client.write_all(cmd.as_bytes()).await?;
         client.flush().await?;
-
-        // TCP is free to segment the response, so correctness is "prompt full response",
-        // not "entire response in one read syscall".
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let status_line = timeout_at(deadline, read_line_from_stream(&mut client, "BODY status"))
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Timeout reading response #{i} - proxy likely not flushing responses!"
-                )
-            })??;
-        let mut body_lines = Vec::new();
-        loop {
-            let line = timeout_at(deadline, read_line_from_stream(&mut client, "BODY line"))
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "Timeout reading response #{i} body - proxy likely not flushing responses!"
-                    )
-                })??;
-            if line == ".\r\n" {
-                break;
-            }
-            body_lines.push(line);
-        }
-
+        let response = timeout(
+            Duration::from_millis(200),
+            reader.read_response(&mut client, nntp_proxy::protocol::RequestKind::Body),
+        )
+        .await??;
         assert!(
-            status_line.contains("220") && !body_lines.is_empty(),
-            "Response #{i} incomplete or malformed: {status_line}{body_lines:?}"
+            response.contains("Article body line 3"),
+            "response {i}: {response:?}"
         );
     }
 
@@ -330,8 +298,8 @@ async fn test_auth_and_reject_response_flushing() -> Result<()> {
 
     let auth_response = String::from_utf8_lossy(&buffer[..n]);
     assert!(
-        auth_response.contains("381"),
-        "Expected password request, got: {auth_response}"
+        auth_response.contains("502"),
+        "Expected auth not supported response when auth disabled, got: {auth_response}"
     );
 
     // Test command rejection (if any commands are rejected)

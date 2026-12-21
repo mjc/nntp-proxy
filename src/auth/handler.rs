@@ -6,6 +6,22 @@ use crate::types::{Password, Username, ValidationError};
 use std::collections::HashMap;
 use tokio::io::AsyncWriteExt;
 
+/// Validate a configured username without discarding significant spaces.
+fn validated_username(value: String) -> Result<Username, ValidationError> {
+    if value.trim().is_empty() {
+        return Err(ValidationError::EmptyUsername);
+    }
+    Ok(Username::try_new(value)?)
+}
+
+/// Validate a configured password without discarding significant spaces.
+fn validated_password(value: String) -> Result<Password, ValidationError> {
+    if value.trim().is_empty() {
+        return Err(ValidationError::EmptyPassword);
+    }
+    Ok(Password::try_new(value)?)
+}
+
 /// A password held as bytes with redacted formatting.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretPassword(Vec<u8>);
@@ -89,9 +105,11 @@ impl AuthHandler {
         let mut users = HashMap::new();
 
         if let (Some(u), Some(p)) = (username, password) {
-            // Both provided - validate they're non-empty
-            let username = Username::try_new(u)?; // Returns Err if empty
-            let password = Password::try_new(p)?; // Returns Err if empty
+            // Both provided - validate they're non-empty. Whitespace-only
+            // credentials are rejected here because the validated types
+            // intentionally preserve every credential byte.
+            let username = validated_username(u)?;
+            let password = validated_password(p)?;
             users.insert(username.clone(), Credentials::new(username, password));
         }
 
@@ -107,8 +125,8 @@ impl AuthHandler {
 
         for (u, p) in user_list {
             // Validate each credential pair
-            let username = Username::try_new(u)?;
-            let password = Password::try_new(p)?;
+            let username = validated_username(u)?;
+            let password = validated_password(p)?;
             users.insert(username.clone(), Credentials::new(username, password));
         }
 
@@ -146,6 +164,11 @@ impl AuthHandler {
     /// Handle an auth command - writes response to client and returns (`bytes_written`, `auth_success`)
     /// This is the ONE place where auth interception happens.
     ///
+    /// Callers must enforce session-level RFC 4643 §2.2 guards before calling this method:
+    /// reject with `502` when client auth is disabled or when `auth_state.is_authenticated()`
+    /// is already `true` (or use `crate::session::common::decide_auth_command`, which applies
+    /// both checks).
+    ///
     /// # Errors
     /// Returns any I/O error from writing the NNTP auth response to the client.
     pub async fn handle_auth_command<W>(
@@ -158,31 +181,18 @@ impl AuthHandler {
         W: AsyncWriteExt + Unpin,
     {
         match auth_action {
-            AuthAction::RequestPassword(_username) => {
+            AuthAction::RequestPassword(_) | AuthAction::RequestPasswordBytes(_) => {
                 // Always respond with password required
                 writer.write_all(AUTH_REQUIRED).await?;
                 Ok((AUTH_REQUIRED.len(), false))
             }
             AuthAction::ValidateAndRespond { password } => {
-                // RFC 4643 §2.3.2: AUTHINFO PASS without a prior AUTHINFO USER
-                // must return 482 (commands issued out of sequence).
-                if stored_username.is_none() {
-                    writer.write_all(AUTH_OUT_OF_SEQUENCE).await?;
-                    return Ok((AUTH_OUT_OF_SEQUENCE.len(), false));
-                }
-
-                // Validate credentials
-                let auth_success = stored_username.is_some_and(|username| {
-                    self.validate_credentials_bytes(username, password.as_bytes())
-                });
-
-                let response = if auth_success {
-                    AUTH_ACCEPTED
-                } else {
-                    AUTH_FAILED
-                };
-                writer.write_all(response).await?;
-                Ok((response.len(), auth_success))
+                self.validate_and_respond(password.as_bytes(), writer, stored_username)
+                    .await
+            }
+            AuthAction::ValidateAndRespondBytes { password } => {
+                self.validate_and_respond(password, writer, stored_username)
+                    .await
             }
             AuthAction::UnknownSubcommand => {
                 // RFC 4643 §2.3.1: unrecognized AUTHINFO subcommands must return 501.
@@ -193,6 +203,35 @@ impl AuthHandler {
                 Ok((AUTH_UNKNOWN_SUBCOMMAND.len(), false))
             }
         }
+    }
+
+    async fn validate_and_respond<W>(
+        &self,
+        password: &[u8],
+        writer: &mut W,
+        stored_username: Option<&str>,
+    ) -> std::io::Result<(usize, bool)>
+    where
+        W: AsyncWriteExt + Unpin,
+    {
+        // RFC 4643 §2.3.2: AUTHINFO PASS without a prior AUTHINFO USER
+        // must return 482 (commands issued out of sequence).
+        if stored_username.is_none() {
+            writer.write_all(AUTH_OUT_OF_SEQUENCE).await?;
+            return Ok((AUTH_OUT_OF_SEQUENCE.len(), false));
+        }
+
+        // Validate credentials
+        let auth_success = stored_username
+            .is_some_and(|username| self.validate_credentials_bytes(username, password));
+
+        let response = if auth_success {
+            AUTH_ACCEPTED
+        } else {
+            AUTH_FAILED
+        };
+        writer.write_all(response).await?;
+        Ok((response.len(), auth_success))
     }
 
     /// Get the AUTHINFO USER response
@@ -342,6 +381,22 @@ mod tests {
             assert!(!handler.validate_credentials("alice", "wrong"));
             assert!(!handler.validate_credentials("bob", "secret"));
             assert!(!handler.validate_credentials("bob", "wrong"));
+        }
+
+        #[test]
+        fn test_credentials_are_matched_without_trimming() {
+            let handler =
+                AuthHandler::new(Some(" alice ".to_string()), Some(" secret ".to_string()))
+                    .unwrap();
+            assert!(handler.validate_credentials(" alice ", " secret "));
+            assert!(!handler.validate_credentials("alice", " secret "));
+            assert!(!handler.validate_credentials(" alice ", "secret"));
+
+            let handler =
+                AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap();
+            assert!(!handler.validate_credentials("alice  ", "secret"));
+            assert!(!handler.validate_credentials("alice", "secret  "));
+            assert!(!handler.validate_credentials("ali\u{00A0}ce", "secret"));
         }
 
         #[test]

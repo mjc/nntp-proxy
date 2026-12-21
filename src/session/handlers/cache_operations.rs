@@ -399,9 +399,7 @@ mod tests {
     use crate::cache::UnifiedCache;
     use crate::metrics::MetricsCollector;
     use crate::pool::{BufferPool, DeadpoolConnectionProvider};
-    use crate::protocol::{
-        RequestCacheArticleNumber, RequestCachePayloadKind, RequestCacheTimestampMillis,
-    };
+    use crate::protocol::{RequestCachePayloadKind, RequestCacheTimestampMillis};
     use crate::types::{BufferSize, ClientAddress, ServerName};
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -526,10 +524,6 @@ mod tests {
         );
         assert!(!request.cache_records_backend_has_article(BackendId::from_index(0)));
         assert_eq!(
-            request.cache_article_number(),
-            Some(RequestCacheArticleNumber::new(0))
-        );
-        assert_eq!(
             request.response_wire_len(),
             Some(ResponseWireLen::new(expected.len()))
         );
@@ -628,7 +622,6 @@ mod tests {
             request.cache_payload_kind(),
             Some(RequestCachePayloadKind::Missing)
         );
-        assert_eq!(request.cache_article_number(), None);
         assert_eq!(
             request.cache_availability().map(|availability| (
                 availability.missing_bits(),

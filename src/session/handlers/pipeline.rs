@@ -125,7 +125,7 @@ impl RequestBatch {
             };
         }
 
-        let parsed = RequestLine::parse(line);
+        let parsed = RequestLine::parse_wire(line);
         if parsed.verb().is_empty() {
             return ReadLineOutcome::Invalid;
         }
@@ -286,11 +286,8 @@ impl ClientSession {
         loop {
             let available = reader.fill_buf().await?;
             if available.is_empty() {
-                return Ok(if len == 0 {
-                    ReadLineOutcome::Eof
-                } else {
-                    batch.push_raw_line(&line_buf[..len])
-                });
+                // RFC 3977 §3.1: discard incomplete unterminated commands at EOF.
+                return Ok(ReadLineOutcome::Eof);
             }
 
             let newline = memchr::memchr(b'\n', available);
@@ -565,6 +562,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_command_batch_ignores_unterminated_command_on_eof() {
+        let session = test_session();
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(b"STAT <a@b>").await.unwrap();
+        drop(client);
+
+        let mut reader = BufReader::new(server);
+        let mut command_buf = command_line_buf();
+        let mut batch = RequestBatch::new();
+
+        session
+            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .await
+            .unwrap();
+
+        assert!(batch.is_empty());
+        assert_eq!(batch.len(), 0);
+        assert!(batch.trailing_context().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_command_batch_rejects_bare_lf_embedded_cr_and_nul() {
+        let session = test_session();
+        let (mut client, server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"DATE\nDATE\rFOO\r\nDATE\0\r\nSTAT <a@b>\r\n")
+            .await
+            .unwrap();
+        drop(client);
+
+        let mut reader = BufReader::new(server);
+        let mut command_buf = command_line_buf();
+        let mut batch = RequestBatch::new();
+
+        for expected in ["bare LF", "embedded CR", "embedded NUL"] {
+            session
+                .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+                .await
+                .unwrap();
+            assert!(
+                batch.is_first_invalid(),
+                "expected invalid batch for {expected}"
+            );
+            assert_eq!(batch.len(), 0);
+        }
+
+        session
+            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.context(0).request().kind(), RequestKind::Stat);
+        assert_eq!(batch.context(0).request().args(), b"<a@b>");
+    }
+
+    #[tokio::test]
     async fn read_command_batch_preserves_trailing_group_after_four_body_commands() {
         let session = test_session();
         let (mut client, server) = tokio::io::duplex(4096);
@@ -824,9 +877,9 @@ mod tests {
     #[tokio::test]
     async fn reused_request_batch_slots_never_leak_stale_metadata_across_batches() {
         use crate::protocol::{
-            RequestCacheArticleNumber, RequestCacheAvailability, RequestCacheEntryMetadata,
-            RequestCachePayloadKind, RequestCacheStatus, RequestCacheTier,
-            RequestCacheTimestampMillis, RequestResponseMetadata, StatusCode,
+            RequestCacheAvailability, RequestCacheEntryMetadata, RequestCachePayloadKind,
+            RequestCacheStatus, RequestCacheTier, RequestCacheTimestampMillis,
+            RequestResponseMetadata, StatusCode,
         };
         use crate::types::BackendId;
 
@@ -865,7 +918,6 @@ mod tests {
                 RequestCacheTier::new(2),
                 RequestCacheTimestampMillis::new(999),
                 RequestCachePayloadKind::Article,
-                Some(RequestCacheArticleNumber::new(idx as u64 + 1)),
             ));
             req.record_backend_response(
                 BackendId::from_index(0),

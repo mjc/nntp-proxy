@@ -218,16 +218,26 @@ impl NntpProxy {
         );
     }
 
-    /// Prepare stateful connection - route, greet, optimize
+    /// Delay the greeting until checkout succeeds so a failed checkout sends only 400.
     pub(super) async fn prepare_stateful_connection(
         &self,
         client_stream: &mut TcpStream,
         client_addr: ClientAddress,
     ) -> Result<(crate::types::BackendId, crate::router::CommandGuard)> {
         let client_id = types::ClientId::new();
-        let backend_id = self
+        let backend_id = match self
             .router
-            .route(crate::router::RouteRequest::new(client_id))?;
+            .route(crate::router::RouteRequest::new(client_id))
+        {
+            Ok(id) => id,
+            Err(error) => {
+                use tokio::io::AsyncWriteExt;
+                client_stream
+                    .write_all(crate::protocol::BACKEND_UNAVAILABLE)
+                    .await?;
+                return Err(error);
+            }
+        };
         let reservation = crate::router::BackendSelector::guard_for_routed_backend(
             Arc::clone(&self.router),
             backend_id,
@@ -235,7 +245,6 @@ impl NntpProxy {
         let server_idx = backend_id.as_index();
 
         self.log_routing_selection(client_addr, backend_id, &self.servers[server_idx]);
-        crate::protocol::send_proxy_greeting(client_stream, client_addr).await?;
         self.log_pool_status(server_idx);
         self.apply_tcp_optimizations(client_stream);
 

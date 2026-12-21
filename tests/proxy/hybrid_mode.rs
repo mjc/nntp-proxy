@@ -751,28 +751,28 @@ async fn test_stateful_auth_disabled_never_forwards_authinfo_on_shared_pooled_so
         "211 100 1 100 alt.test\r\n"
     );
 
-    // Client A sends AUTHINFO while proxy auth is disabled; the proxy handles it locally
-    // and never forwards AUTHINFO to the backend socket.
+    // Client A sends AUTHINFO while proxy auth is disabled; the proxy rejects it locally
+    // with 502 and never forwards AUTHINFO to the backend socket.
     client_a.write_all(b"AUTHINFO USER alice\r\n").await?;
     assert_eq!(
         reader_a
             .read_response(&mut client_a, RequestKind::AuthInfo)
             .await?,
-        "381 Password required\r\n"
+        "502 Authentication not supported\r\n"
     );
     client_a.write_all(b"AUTHINFO PASS secret\r\n").await?;
     assert_eq!(
         reader_a
             .read_response(&mut client_a, RequestKind::AuthInfo)
             .await?,
-        "281 Authentication accepted\r\n"
+        "502 Authentication not supported\r\n"
     );
     client_a.write_all(b"AUTHINFO USER bob\r\n").await?;
     assert_eq!(
         reader_a
             .read_response(&mut client_a, RequestKind::AuthInfo)
             .await?,
-        "502 Already authenticated\r\n"
+        "502 Authentication not supported\r\n"
     );
     assert_eq!(proxy.auth_count.load(Ordering::SeqCst), 0);
     assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);

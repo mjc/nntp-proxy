@@ -20,7 +20,7 @@
 use crate::session::ClientSession;
 use crate::types::TransferMetrics;
 use anyhow::{Context, Result};
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tracing::info;
 
 /// Error context for hybrid mode operations
@@ -114,7 +114,7 @@ impl ClientSession {
     pub(super) async fn switch_to_stateful_mode<R, W>(
         &mut self,
         client_reader: BufReader<R>,
-        client_write: W,
+        mut client_write: W,
         initial_request: crate::command::StatefulHandoff,
         client_to_backend_bytes: u64,
         backend_to_client_bytes: u64,
@@ -123,10 +123,18 @@ impl ClientSession {
         R: tokio::io::AsyncRead + Unpin,
         W: super::stateful::StatefulClientWrite,
     {
-        let mut backend = self
-            .acquire_stateful_backend()
-            .await
-            .context("Failed to acquire backend for stateful mode")?;
+        let mut backend = match self.acquire_stateful_backend().await {
+            Ok(backend) => backend,
+            Err(error) => {
+                client_write
+                    .write_all(crate::protocol::BACKEND_UNAVAILABLE)
+                    .await?;
+                client_write.flush().await?;
+                return Err(crate::session::SessionError::Backend(
+                    error.context("Failed to acquire backend for stateful mode"),
+                ));
+            }
+        };
 
         // Start stateful session metrics tracking
         let _session_guard = StatefulSessionGuard::start(&self.metrics);
@@ -145,7 +153,11 @@ impl ClientSession {
             .context("Failed to send initial request to backend")
         {
             backend.connection.fail_backend();
-            return Err(crate::session::SessionError::from(error));
+            client_write
+                .write_all(crate::protocol::BACKEND_UNAVAILABLE)
+                .await?;
+            client_write.flush().await?;
+            return Err(crate::session::SessionError::Backend(error));
         }
 
         // Carry forward already-accounted pre-handoff totals without masking
@@ -1023,7 +1035,7 @@ mod tests {
                 let mut session = test_hybrid_session(Arc::clone(&router));
                 let metrics_collector = session.metrics.clone();
 
-                let (_client, proxy_client) = tokio::io::duplex(1024);
+                let (mut client, proxy_client) = tokio::io::duplex(1024);
                 let (proxy_read, proxy_write) = tokio::io::split(proxy_client);
                 let res = session
                     .switch_to_stateful_mode(
@@ -1045,6 +1057,10 @@ mod tests {
                     "failed hybrid handoff must not transition session mode to Stateful"
                 );
                 assert_eq!(session.mode_state.routing_mode(), RoutingMode::Hybrid);
+                let mut received = [0; crate::protocol::BACKEND_UNAVAILABLE.len()];
+                client.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, crate::protocol::BACKEND_UNAVAILABLE);
+                assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
 
                 let snap = metrics_collector.snapshot(None);
                 assert_eq!(

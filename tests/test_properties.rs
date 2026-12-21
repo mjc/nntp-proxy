@@ -29,8 +29,9 @@ proptest! {
         cmd in r"(ARTICLE|BODY|HEAD|STAT|GROUP|QUIT|LIST|DATE|HELP|NEXT|LAST)",
         arg in r"[a-z0-9@.<>-]*"
     ) {
-        let upper = format!("{cmd} {arg}");
-        let lower = format!("{} {}", cmd.to_lowercase(), arg);
+        let separator = if arg.is_empty() { "" } else { " " };
+        let upper = format!("{cmd}{separator}{arg}");
+        let lower = format!("{}{separator}{arg}", cmd.to_lowercase());
 
         let upper_result = RequestContext::parse(upper.as_bytes());
         let lower_result = RequestContext::parse(lower.as_bytes());
@@ -771,7 +772,7 @@ proptest! {
         sep2 in ws_sep_strategy(),
         sep3 in ws_sep_strategy(),
         trail in opt_ws_strategy(),
-        line_end in prop_oneof![Just("\r\n"), Just("\n"), Just("")],
+        line_end in prop_oneof![Just("\r\n"), Just("")],
         case_mask in any::<u64>(),
         mode in routing_mode_strategy(),
         use_terminator in any::<bool>(),
@@ -793,7 +794,10 @@ proptest! {
             xfeature_line.push_str(&sep3);
             xfeature_line.push_str(&mix_case("TERMINATOR", case_mask.rotate_left(11)));
         }
-        xfeature_line.push_str(&trail);
+        if !trail.is_empty() {
+            let invalid = format!("{xfeature_line}{trail}{line_end}");
+            prop_assert!(RequestContext::parse(invalid.as_bytes()).is_none());
+        }
         xfeature_line.push_str(line_end);
 
         let xfeature_req = RequestContext::parse(xfeature_line.as_bytes())
@@ -817,7 +821,7 @@ proptest! {
 
         // Unrelated XFEATURE commands remain unknown stateful extensions.
         let xfeature_other = format!(
-            "{}{sep1}{}{trail}{line_end}",
+            "{}{sep1}{}{line_end}",
             mix_case("XFEATURE", case_mask),
             mix_case("TEST", case_mask.rotate_left(5)),
         );
@@ -831,10 +835,15 @@ proptest! {
             ("HDR", hdr_arg, RequestKind::Hdr),
         ] {
             let line = if arg.is_empty() {
-                format!("{}{trail}{line_end}", mix_case(verb, case_mask))
+                mix_case(verb, case_mask)
             } else {
-                format!("{}{sep1}{arg}{trail}{line_end}", mix_case(verb, case_mask))
+                format!("{}{sep1}{arg}", mix_case(verb, case_mask))
             };
+            if !trail.is_empty() {
+                let invalid = format!("{line}{trail}{line_end}");
+                prop_assert!(RequestContext::parse(invalid.as_bytes()).is_none());
+            }
+            let line = format!("{line}{line_end}");
             let req = RequestContext::parse(line.as_bytes()).unwrap();
             prop_assert_eq!(req.kind(), expected_kind);
             prop_assert_eq!(req.route_class(), RequestRouteClass::Stateful);
@@ -863,7 +872,7 @@ proptest! {
     fn prop_authinfo_missing_username_maps_to_non_fatal_501_without_state_mutation(
         sep in ws_sep_strategy(),
         trail in opt_ws_strategy(),
-        line_end in prop_oneof![Just("\r\n"), Just("\n"), Just("")],
+        line_end in prop_oneof![Just("\r\n"), Just("")],
         case_mask in any::<u64>(),
         mode in routing_mode_strategy(),
         access in auth_access_strategy(),
@@ -935,9 +944,10 @@ proptest! {
         );
         let req = RequestContext::parse(line.as_bytes()).unwrap();
         let plan = CommandHandler::classify_request(&req, access, mode);
+        let expected_username = format!("{username}{trail}");
         prop_assert!(
-            matches!(plan, CommandPlan::InterceptAuth(AuthAction::RequestPassword(u)) if u == username),
-            "expected RequestPassword({username:?}), got {plan:?} for {line:?}"
+            matches!(plan, CommandPlan::InterceptAuth(AuthAction::RequestPassword(u)) if u == expected_username),
+            "expected RequestPassword({expected_username:?}), got {plan:?} for {line:?}"
         );
 
         let typed_user = Username::try_new(username.clone()).unwrap();
@@ -1088,13 +1098,14 @@ async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_mod
             .unwrap();
         assert_status(&err_480, 480, &format!("unauthenticated LIST in {mode:?}"));
 
-        // Capabilities before auth includes AUTHINFO USER PASS, excludes unsupported transport/posting.
+        // Capabilities before auth includes AUTHINFO USER, excludes unsupported transport/posting.
         cw.write_all(b"CAPABILITIES\r\n").await.unwrap();
         let caps_before = reader
             .read_response(&mut cr, RequestKind::Capabilities)
             .await
             .unwrap();
-        assert!(caps_before.contains("AUTHINFO USER PASS\r\n"));
+        assert!(caps_before.contains("AUTHINFO USER\r\n"));
+        assert!(!caps_before.contains("AUTHINFO USER PASS"));
         assert!(!caps_before.contains("COMPRESS"));
         assert!(!caps_before.contains("STARTTLS"));
         assert!(!caps_before.contains("POST"));
@@ -1153,9 +1164,12 @@ async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_mod
                 assert_status(&hdr_503, 503, "PerCommand HDR");
             }
             RoutingMode::Hybrid | RoutingMode::Stateful => {
+                // This mock backend replies `200 OK` to CAPABILITIES, so optional
+                // OVER/HDR extensions must not be advertised even though the
+                // backend itself accepts OVER/HDR commands.
                 assert!(caps_after.contains("READER\r\n"));
-                assert!(caps_after.contains("OVER\r\n"));
-                assert!(caps_after.contains("HDR\r\n"));
+                assert!(!caps_after.contains("OVER\r\n"));
+                assert!(!caps_after.contains("HDR\r\n"));
                 cw.write_all(b"GROUP alt.test\r\n").await.unwrap();
                 let group_211 = reader
                     .read_response(&mut cr, RequestKind::Group)

@@ -336,3 +336,65 @@ async fn test_connection_error_handling() -> Result<()> {
 
     Ok(())
 }
+
+async fn terminal_exchange(mode: RoutingMode, commands: &[u8], expected: &[u8]) -> Result<()> {
+    let (port, mock) = MockNntpServer::new()
+        .on_command("DATE", "400 Discontinued\r\n")
+        .on_command("GROUP", "211 1 1 1 alt.test\r\n")
+        .spawn_on_random_port()
+        .await?;
+    let config = crate::test_helpers::create_test_config(vec![(port, "terminal")]);
+    let proxy = NntpProxy::new(config, mode).await?;
+    let port =
+        crate::test_helpers::spawn_test_proxy_on_random_port(proxy, mode != RoutingMode::Stateful)
+            .await?;
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut greeting = [0; b"201 NNTP Proxy Ready\r\n".len()];
+    client.read_exact(&mut greeting).await?;
+    assert_eq!(&greeting, b"201 NNTP Proxy Ready\r\n");
+    client.write_all(commands).await?;
+    let mut received = vec![0; expected.len()];
+    timeout(Duration::from_secs(3), client.read_exact(&mut received)).await??;
+    assert_eq!(received, expected, "{mode:?}");
+    assert_eq!(
+        timeout(Duration::from_secs(1), client.read(&mut [0; 1])).await??,
+        0,
+        "{mode:?}"
+    );
+    mock.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn service_discontinued_stops_before_later_local_replies() -> Result<()> {
+    for mode in [
+        RoutingMode::PerCommand,
+        RoutingMode::Hybrid,
+        RoutingMode::Stateful,
+    ] {
+        terminal_exchange(mode, b"DATE\r\nQUIT\r\n", b"400 Discontinued\r\n").await?;
+    }
+    terminal_exchange(
+        RoutingMode::Hybrid,
+        b"GROUP alt.test\r\nDATE\r\nQUIT\r\n",
+        b"211 1 1 1 alt.test\r\n400 Discontinued\r\n",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rejected_takethis_never_dispatches_article_lines() -> Result<()> {
+    for mode in [
+        RoutingMode::PerCommand,
+        RoutingMode::Hybrid,
+        RoutingMode::Stateful,
+    ] {
+        terminal_exchange(
+            mode,
+            b"MODE STREAM\r\nTAKETHIS <a@test>\r\nDATE\r\nQUIT\r\n",
+            b"500 MODE STREAM not supported\r\n500 TAKETHIS not supported\r\n",
+        )
+        .await?;
+    }
+    Ok(())
+}

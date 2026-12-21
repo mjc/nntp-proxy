@@ -60,6 +60,9 @@ pub(crate) struct LocalAuthDecision {
     pub(crate) authenticated: bool,
 }
 
+/// Response returned for `AUTHINFO` when client authentication is disabled (RFC 4643 §2.2).
+const AUTH_NOT_SUPPORTED: &[u8] = b"502 Authentication not supported\r\n";
+
 /// Evaluate one `AUTHINFO` command against the session's auth state without performing I/O.
 pub(crate) fn decide_auth_command(
     auth_handler: &AuthHandler,
@@ -67,9 +70,34 @@ pub(crate) fn decide_auth_command(
     auth_username: &ClientAuthState,
     auth_state: &crate::session::AuthState,
 ) -> Result<LocalAuthDecision> {
+    decide_auth_command_with_status(
+        auth_handler,
+        auth_action,
+        auth_username,
+        auth_state.is_authenticated(),
+    )
+}
+
+/// Evaluate one `AUTHINFO` command given an already-resolved authentication flag.
+pub(crate) fn decide_auth_command_with_status(
+    auth_handler: &AuthHandler,
+    auth_action: AuthAction<'_>,
+    auth_username: &ClientAuthState,
+    is_authenticated: bool,
+) -> Result<LocalAuthDecision> {
+    // RFC 4643 §2.2: When authentication is unavailable (disabled), reject AUTHINFO with 502.
+    if !auth_handler.is_enabled() {
+        return Ok(LocalAuthDecision {
+            response: AUTH_NOT_SUPPORTED,
+            response_metadata: local_response_metadata(codes::ACCESS_DENIED, AUTH_NOT_SUPPORTED),
+            next_state: None,
+            authenticated: false,
+        });
+    }
+
     // RFC 4643 §2.2: Once a client has successfully authenticated, any subsequent
     // AUTHINFO command must be rejected with 502.
-    if auth_state.is_authenticated() {
+    if is_authenticated {
         use crate::protocol::AUTH_ALREADY_AUTHENTICATED;
         return Ok(LocalAuthDecision {
             response: AUTH_ALREADY_AUTHENTICATED,
@@ -86,8 +114,26 @@ pub(crate) fn decide_auth_command(
         AuthAction::RequestPassword(username) => {
             ClientAuthEvent::User(crate::types::Username::try_new(username.to_owned())?)
         }
+        // A non-UTF-8 username can never match a configured UTF-8 account.
+        AuthAction::RequestPasswordBytes(_) => {
+            let result = if auth_username.is_none() {
+                AuthReducerResult::Rejected
+            } else {
+                AuthReducerResult::OutOfSequence
+            };
+            let (response, response_metadata) = auth_response(result);
+            return Ok(LocalAuthDecision {
+                response,
+                response_metadata,
+                next_state: None,
+                authenticated: false,
+            });
+        }
         AuthAction::ValidateAndRespond { password } => ClientAuthEvent::Password {
             bytes: password.as_bytes().to_vec(),
+        },
+        AuthAction::ValidateAndRespondBytes { password } => ClientAuthEvent::Password {
+            bytes: password.to_vec(),
         },
         AuthAction::UnknownSubcommand => ClientAuthEvent::Unknown,
     };
@@ -191,7 +237,7 @@ pub async fn handle_quit_command<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if request.kind() == RequestKind::Quit {
+    if request.kind() == RequestKind::Quit && request.args().is_empty() {
         use crate::protocol::CONNECTION_CLOSING;
 
         client_write
@@ -267,6 +313,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decide_auth_command_rejects_authinfo_when_disabled() {
+        let handler = AuthHandler::new(None, None).unwrap();
+        let auth_state = crate::session::AuthState::new();
+        let current = ClientAuthState::anonymous();
+
+        for action in [
+            AuthAction::RequestPassword("alice"),
+            AuthAction::ValidateAndRespond { password: "secret" },
+            AuthAction::UnknownSubcommand,
+        ] {
+            let decision = decide_auth_command(&handler, action, &current, &auth_state).unwrap();
+            assert_eq!(decision.response, AUTH_NOT_SUPPORTED);
+            assert_eq!(
+                decision.response_metadata.status(),
+                StatusCode::new(codes::ACCESS_DENIED)
+            );
+            assert_eq!(decision.next_state, None);
+            assert!(!decision.authenticated);
+        }
+    }
+
+    #[test]
+    fn decide_auth_command_enforces_sequence_and_clears_username_on_reject() {
+        let handler =
+            AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap();
+        let auth_state = crate::session::AuthState::new();
+        let anon = ClientAuthState::anonymous();
+
+        let user_decision = decide_auth_command(
+            &handler,
+            AuthAction::RequestPassword("alice"),
+            &anon,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(user_decision.response, crate::protocol::AUTH_REQUIRED);
+        assert!(!user_decision.authenticated);
+        let awaiting = user_decision.next_state.unwrap();
+
+        let dup_user = decide_auth_command(
+            &handler,
+            AuthAction::RequestPassword("bob"),
+            &awaiting,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(dup_user.response, crate::protocol::AUTH_OUT_OF_SEQUENCE);
+        assert_eq!(dup_user.next_state, Some(awaiting.clone()));
+        assert!(!dup_user.authenticated);
+
+        let bad_pass = decide_auth_command(
+            &handler,
+            AuthAction::ValidateAndRespond { password: "wrong" },
+            &awaiting,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(bad_pass.response, crate::protocol::AUTH_FAILED);
+        assert_eq!(bad_pass.next_state, Some(ClientAuthState::Anonymous));
+        assert!(!bad_pass.authenticated);
+
+        let retry_pass = decide_auth_command(
+            &handler,
+            AuthAction::ValidateAndRespond { password: "secret" },
+            bad_pass.next_state.as_ref().unwrap(),
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(retry_pass.response, crate::protocol::AUTH_OUT_OF_SEQUENCE);
+        assert!(!retry_pass.authenticated);
+    }
+
+    #[test]
     fn test_auth_result_equality() {
         let response = crate::protocol::RequestResponseMetadata::new(
             crate::protocol::StatusCode::new(281),
@@ -326,6 +445,49 @@ mod tests {
 
         assert_eq!(status, QuitStatus::Continue);
         assert!(written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_quit_command_requires_empty_arguments() {
+        let request = RequestContext::parse(b"QUIT extra\r\n").expect("valid request line");
+        let mut written = Vec::new();
+
+        let status = handle_quit_command(&request, &mut written).await.unwrap();
+
+        assert_eq!(status, QuitStatus::Continue);
+        assert!(written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_stateful_auth_check_delivers_mode_reader_before_auth() {
+        let auth_handler = std::sync::Arc::new(AuthHandler::new(None, None).unwrap());
+        let auth_state = crate::session::AuthState::new();
+        let routing_mode = crate::config::RoutingMode::Stateful;
+        let ctx = AuthCheckContext {
+            client_id: crate::types::ClientId::new(),
+            auth_handler: &auth_handler,
+            auth_state: &auth_state,
+            routing_mode: &routing_mode,
+            connection_stats: None,
+        };
+        let request = RequestContext::parse(b"MODE READER\r\n").expect("valid request line");
+        let mut state = ClientAuthState::anonymous();
+        let mut written = Vec::new();
+
+        let result = handle_stateful_auth_check(
+            &request,
+            &mut written,
+            &mut state,
+            &ctx,
+            "127.0.0.1:119",
+            |_| crate::session::AuthenticationTransition::AlreadyAuthenticated,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(written.as_slice(), b"201 Posting prohibited\r\n");
+        assert!(matches!(result, AuthHandlerResult::Rejected { .. }));
+        assert_eq!(state, ClientAuthState::Anonymous);
     }
 
     // =========================================================================
@@ -525,6 +687,95 @@ mod tests {
             proptest::prop_assert!(!output.contains(&username));
             proptest::prop_assert!(output.contains("authenticated=true"));
         }
+
+        // Guards RFC 4643 state-machine & raw B-CHAR bugs:
+        // - NBSP-only usernames used to be trimmed to empty and drop TCP with 0 bytes
+        // - trailing spaces were trimmed so "alice  " aliased "alice"
+        // - non-UTF-8 USER/PASS failed with 501 or disconnected instead of 481/482
+        // - failed PASS left pending username set instead of resetting to Anonymous
+        #[test]
+        fn prop_decide_auth_command_matches_rfc4643_model(
+            auth_enabled in proptest::prelude::any::<bool>(),
+            configured_trailing in proptest::prelude::any::<bool>(),
+            ops in proptest::collection::vec(0u8..8, 1..20),
+        ) {
+            let (cfg_user, cfg_pass) = if configured_trailing {
+                ("alice ", "secret ")
+            } else {
+                ("alice", "secret")
+            };
+            let handler = if auth_enabled {
+                AuthHandler::new(Some(cfg_user.to_string()), Some(cfg_pass.to_string())).unwrap()
+            } else {
+                AuthHandler::new(None, None).unwrap()
+            };
+            let mut state = ClientAuthState::anonymous();
+            let mut model_user: Option<&str> = None;
+            let mut model_authed = false;
+
+            for op in ops {
+                let action = match op {
+                    0 => AuthAction::RequestPassword(cfg_user),
+                    1 => AuthAction::RequestPassword("alice  "),
+                    2 => AuthAction::RequestPassword("\u{00A0}"),
+                    3 => AuthAction::RequestPasswordBytes(b"\xff"),
+                    4 => AuthAction::ValidateAndRespond { password: cfg_pass },
+                    5 => AuthAction::ValidateAndRespond { password: "wrong" },
+                    6 => AuthAction::ValidateAndRespondBytes { password: b"\xff" },
+                    _ => AuthAction::UnknownSubcommand,
+                };
+                let decision =
+                    decide_auth_command_with_status(&handler, action, &state, model_authed)
+                        .expect("AUTHINFO decision must never disconnect on valid wire bytes");
+
+                let (exp_status, exp_auth) = if !auth_enabled || model_authed {
+                    (codes::ACCESS_DENIED, false)
+                } else {
+                    match action {
+                        AuthAction::RequestPassword(u) => {
+                            if model_user.is_some() {
+                                (codes::AUTH_OUT_OF_SEQUENCE, false)
+                            } else {
+                                model_user = Some(u);
+                                (codes::PASSWORD_REQUIRED, false)
+                            }
+                        }
+                        AuthAction::RequestPasswordBytes(_) => {
+                            if model_user.is_some() {
+                                (codes::AUTH_OUT_OF_SEQUENCE, false)
+                            } else {
+                                (codes::AUTH_REJECTED, false)
+                            }
+                        }
+                        AuthAction::ValidateAndRespond { password } => match model_user {
+                            None => (codes::AUTH_OUT_OF_SEQUENCE, false),
+                            Some(u) if u == cfg_user && password == cfg_pass => {
+                                model_authed = true;
+                                (codes::AUTH_ACCEPTED, true)
+                            }
+                            Some(_) => {
+                                model_user = None;
+                                (codes::AUTH_REJECTED, false)
+                            }
+                        },
+                        AuthAction::ValidateAndRespondBytes { .. } => match model_user {
+                            None => (codes::AUTH_OUT_OF_SEQUENCE, false),
+                            Some(_) => {
+                                model_user = None;
+                                (codes::AUTH_REJECTED, false)
+                            }
+                        },
+                        AuthAction::UnknownSubcommand => (codes::COMMAND_SYNTAX_ERROR, false),
+                    }
+                };
+
+                proptest::prop_assert_eq!(decision.response_metadata.status().as_u16(), exp_status);
+                proptest::prop_assert_eq!(decision.authenticated, exp_auth);
+                if let Some(next_state) = decision.next_state {
+                    state = next_state;
+                }
+            }
+        }
     }
 }
 
@@ -596,10 +847,14 @@ where
         *ctx.routing_mode,
     );
     match plan {
-        CommandPlan::Forward
-        | CommandPlan::RequireAuth
-        | CommandPlan::SwitchToStateful(_)
-        | CommandPlan::Reject(_) => {
+        CommandPlan::Reject(rejection) => {
+            let wire = rejection.as_bytes();
+            client_write.write_all(wire).await?;
+            Ok(AuthHandlerResult::Rejected {
+                bytes_written: wire.len() as u64,
+            })
+        }
+        CommandPlan::Forward | CommandPlan::RequireAuth | CommandPlan::SwitchToStateful(_) => {
             // Reject all non-auth commands before authentication
             use crate::protocol::AUTH_REQUIRED_FOR_COMMAND;
             client_write.write_all(AUTH_REQUIRED_FOR_COMMAND).await?;

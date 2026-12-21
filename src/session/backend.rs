@@ -27,9 +27,59 @@ pub(crate) use crate::session::multiline_framing::ClassifiedResponse;
 pub(crate) use crate::session::multiline_framing::ObservedExchange;
 pub(crate) use crate::session::multiline_framing::Receiving;
 pub(crate) use crate::session::multiline_framing::{
-    PackedWindowBatch, PackedWindowReadOutcome, PackedWindowWriteError,
+    BackendCapabilitiesProbeOutcome, PackedWindowBatch, PackedWindowReadOutcome,
+    PackedWindowWriteError, read_backend_capabilities_reply,
     read_exchange_for_already_sent_request, read_packed_window_responses,
 };
+
+/// Backend extension capabilities discovered lazily from upstream `CAPABILITIES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExtensionCaps {
+    pub(crate) over: bool,
+    pub(crate) hdr: bool,
+}
+
+impl ExtensionCaps {
+    pub(crate) const NONE: Self = Self {
+        over: false,
+        hdr: false,
+    };
+
+    const KNOWN_BIT: u8 = 0b001;
+    const OVER_BIT: u8 = 0b010;
+    const HDR_BIT: u8 = 0b100;
+
+    #[must_use]
+    pub(crate) const fn intersect(self, other: Self) -> Self {
+        Self {
+            over: self.over && other.over,
+            hdr: self.hdr && other.hdr,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn encode(self) -> u8 {
+        let mut bits = Self::KNOWN_BIT;
+        if self.over {
+            bits |= Self::OVER_BIT;
+        }
+        if self.hdr {
+            bits |= Self::HDR_BIT;
+        }
+        bits
+    }
+
+    #[must_use]
+    pub(crate) const fn decode(bits: u8) -> Option<Self> {
+        if bits & Self::KNOWN_BIT == 0 {
+            return None;
+        }
+        Some(Self {
+            over: bits & Self::OVER_BIT != 0,
+            hdr: bits & Self::HDR_BIT != 0,
+        })
+    }
+}
 
 /// Failure while reading a complete single-line backend reply into caller-owned
 /// scratch storage.
@@ -86,32 +136,157 @@ where
     }
 }
 
-/// Capabilities response for the local proxy capability command.
+/// Capabilities response for the local proxy capability command using
+/// lazily probed upstream extension capabilities.
+///
+/// `PerCommand` ignores `extensions` and always omits `READER`, `OVER`, and `HDR`.
+#[must_use]
+pub(crate) const fn capabilities_response_for_extensions(
+    routing_mode: crate::config::RoutingMode,
+    auth_enabled: bool,
+    extensions: ExtensionCaps,
+) -> &'static [u8] {
+    match (routing_mode, auth_enabled, extensions.over, extensions.hdr) {
+        (crate::config::RoutingMode::PerCommand, true, _, _) => {
+            crate::session::multiline_framing::PER_COMMAND_CAPABILITIES_WITH_AUTHINFO_RESPONSE
+        }
+        (crate::config::RoutingMode::PerCommand, false, _, _) => {
+            crate::session::multiline_framing::PER_COMMAND_CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE
+        }
+        (
+            crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid,
+            true,
+            false,
+            false,
+        ) => crate::session::multiline_framing::CAPABILITIES_WITH_AUTHINFO_BASE_RESPONSE,
+        (
+            crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid,
+            true,
+            true,
+            false,
+        ) => crate::session::multiline_framing::CAPABILITIES_WITH_AUTHINFO_OVER_RESPONSE,
+        (
+            crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid,
+            true,
+            false,
+            true,
+        ) => crate::session::multiline_framing::CAPABILITIES_WITH_AUTHINFO_HDR_RESPONSE,
+        (
+            crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid,
+            true,
+            true,
+            true,
+        ) => crate::session::multiline_framing::CAPABILITIES_WITH_AUTHINFO_RESPONSE,
+        (
+            crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid,
+            false,
+            false,
+            false,
+        ) => crate::session::multiline_framing::CAPABILITIES_WITHOUT_AUTHINFO_BASE_RESPONSE,
+        (
+            crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid,
+            false,
+            true,
+            false,
+        ) => crate::session::multiline_framing::CAPABILITIES_WITHOUT_AUTHINFO_OVER_RESPONSE,
+        (
+            crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid,
+            false,
+            false,
+            true,
+        ) => crate::session::multiline_framing::CAPABILITIES_WITHOUT_AUTHINFO_HDR_RESPONSE,
+        (
+            crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid,
+            false,
+            true,
+            true,
+        ) => crate::session::multiline_framing::CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE,
+    }
+}
+
+/// Capabilities response for the local proxy capability command when backend
+/// extension support is unknown (omits optional extensions per RFC 3977 §5.2).
 #[must_use]
 pub(crate) const fn capabilities_response(
     routing_mode: crate::config::RoutingMode,
     auth_enabled: bool,
 ) -> &'static [u8] {
-    match (routing_mode, auth_enabled) {
-        (crate::config::RoutingMode::PerCommand, true) => {
-            crate::session::multiline_framing::PER_COMMAND_CAPABILITIES_WITH_AUTHINFO_RESPONSE
-        }
-        (crate::config::RoutingMode::PerCommand, false) => {
-            crate::session::multiline_framing::PER_COMMAND_CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE
-        }
-        (crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid, true) => {
-            crate::session::multiline_framing::CAPABILITIES_WITH_AUTHINFO_RESPONSE
-        }
-        (crate::config::RoutingMode::Stateful | crate::config::RoutingMode::Hybrid, false) => {
-            crate::session::multiline_framing::CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE
-        }
-    }
+    capabilities_response_for_extensions(routing_mode, auth_enabled, ExtensionCaps::NONE)
 }
 
-/// Capabilities response used after authentication has already been satisfied.
+/// Capabilities response used after authentication has already been satisfied
+/// when backend extension support is unknown.
 #[must_use]
 pub(crate) const fn capabilities_without_authinfo_response() -> &'static [u8] {
-    crate::session::multiline_framing::CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE
+    capabilities_response_for_extensions(
+        crate::config::RoutingMode::Stateful,
+        false,
+        ExtensionCaps::NONE,
+    )
+}
+
+/// Send `CAPABILITIES` on an idle backend stream and classify the reply.
+///
+/// Only definitive responses (`101` capability lists and permanent
+/// `500`/`501`/`503` rejections) are cached on `provider`. Transient replies
+/// such as `200`, `4xx`, or `502` leave the cache unset and conservatively
+/// return [`ExtensionCaps::NONE`] for the current response.
+pub(crate) async fn probe_backend_extension_caps_on_stream<BR, BW>(
+    backend_read: &mut BR,
+    backend_write: &mut BW,
+    pool: &crate::pool::BufferPool,
+    provider: Option<&crate::pool::DeadpoolConnectionProvider>,
+) -> Result<ExtensionCaps>
+where
+    BR: tokio::io::AsyncRead + Unpin,
+    BW: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let write_deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+    let write_result = tokio::time::timeout_at(write_deadline, async {
+        backend_write.write_all(b"CAPABILITIES\r\n").await?;
+        backend_write.flush().await
+    })
+    .await;
+    if let Err(err) = match write_result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(anyhow::anyhow!(
+            "backend timed out writing CAPABILITIES probe"
+        )),
+    } {
+        if let Some(provider) = provider {
+            provider.record_extension_caps_transient_failure();
+        }
+        return Err(err);
+    }
+
+    let outcome = match read_backend_capabilities_reply(backend_read, pool).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            return Err(err);
+        }
+    };
+
+    match outcome {
+        BackendCapabilitiesProbeOutcome::Definitive { over, hdr } => {
+            let caps = ExtensionCaps { over, hdr };
+            if let Some(provider) = provider {
+                provider.cache_extension_caps(caps);
+            }
+            Ok(caps)
+        }
+        BackendCapabilitiesProbeOutcome::Transient => {
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            Ok(ExtensionCaps::NONE)
+        }
+    }
 }
 
 fn duration_micros_u64(duration: std::time::Duration) -> u64 {
@@ -497,6 +672,8 @@ mod tests {
         fn prop_capabilities_advertises_extensions_consistent_with_routing_mode_and_auth(
             mode_idx in 0u8..3u8,
             auth_enabled in proptest::prelude::any::<bool>(),
+            over in proptest::prelude::any::<bool>(),
+            hdr in proptest::prelude::any::<bool>(),
         ) {
             use crate::command::{AuthenticationAccess, CommandHandler, CommandPlan};
             use crate::config::RoutingMode;
@@ -508,7 +685,8 @@ mod tests {
                 _ => RoutingMode::Hybrid,
             };
 
-            let raw = capabilities_response(mode, auth_enabled);
+            let extensions = ExtensionCaps { over, hdr };
+            let raw = capabilities_response_for_extensions(mode, auth_enabled, extensions);
             let text = std::str::from_utf8(raw).expect("capabilities response is UTF-8");
             let lines: Vec<&str> = text.lines().collect();
             proptest::prop_assert_eq!(lines.first().copied(), Some("101 Capability list:"));
@@ -516,8 +694,7 @@ mod tests {
 
             let has_line = |cap: &str| lines.contains(&cap);
             proptest::prop_assert!(has_line("VERSION 2"));
-            proptest::prop_assert!(has_line("READER"));
-            proptest::prop_assert_eq!(has_line("AUTHINFO USER PASS"), auth_enabled);
+            proptest::prop_assert_eq!(has_line("AUTHINFO USER"), auth_enabled);
 
             let over_req = RequestContext::parse(b"OVER 1-10\r\n").unwrap();
             let hdr_req = RequestContext::parse(b"HDR Subject 1-10\r\n").unwrap();
@@ -534,20 +711,23 @@ mod tests {
 
             match mode {
                 RoutingMode::PerCommand => {
+                    proptest::prop_assert!(!has_line("READER"));
                     proptest::prop_assert!(!has_line("OVER"));
                     proptest::prop_assert!(!has_line("HDR"));
                     proptest::prop_assert!(matches!(over_plan, CommandPlan::Reject(_)));
                     proptest::prop_assert!(matches!(hdr_plan, CommandPlan::Reject(_)));
                 }
                 RoutingMode::Hybrid => {
-                    proptest::prop_assert!(has_line("OVER"));
-                    proptest::prop_assert!(has_line("HDR"));
+                    proptest::prop_assert!(has_line("READER"));
+                    proptest::prop_assert_eq!(has_line("OVER"), over);
+                    proptest::prop_assert_eq!(has_line("HDR"), hdr);
                     proptest::prop_assert!(matches!(over_plan, CommandPlan::SwitchToStateful(_)));
                     proptest::prop_assert!(matches!(hdr_plan, CommandPlan::SwitchToStateful(_)));
                 }
                 RoutingMode::Stateful => {
-                    proptest::prop_assert!(has_line("OVER"));
-                    proptest::prop_assert!(has_line("HDR"));
+                    proptest::prop_assert!(has_line("READER"));
+                    proptest::prop_assert_eq!(has_line("OVER"), over);
+                    proptest::prop_assert_eq!(has_line("HDR"), hdr);
                     proptest::prop_assert_eq!(
                         over_req.route_class(),
                         crate::protocol::RequestRouteClass::Stateful
@@ -558,6 +738,61 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_backend_extension_caps_records_cooldown_on_io_and_session_fatal_errors() {
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 4);
+
+        // Write error must record cooldown before returning Err.
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let (mut reader, _) = tokio::io::duplex(64);
+        let (mut writer, closed_peer) = tokio::io::duplex(64);
+        drop(closed_peer);
+        assert!(
+            probe_backend_extension_caps_on_stream(
+                &mut reader,
+                &mut writer,
+                &pool,
+                Some(&provider)
+            )
+            .await
+            .is_err()
+        );
+        assert!(!provider.should_probe_extension_caps());
+        assert!(provider.cached_extension_caps().is_none());
+
+        // Session-fatal replies (400/480/502) must return Err and record cooldown.
+        for reply in [
+            b"400 Bye\r\n".as_slice(),
+            b"480 Authentication required\r\n".as_slice(),
+            b"502 Permission denied\r\n".as_slice(),
+        ] {
+            let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let (mut reader, mut server_write) = tokio::io::duplex(128);
+            let (mut writer, _server_read) = tokio::io::duplex(128);
+            server_write.write_all(reply).await.unwrap();
+            assert!(
+                probe_backend_extension_caps_on_stream(
+                    &mut reader,
+                    &mut writer,
+                    &pool,
+                    Some(&provider),
+                )
+                .await
+                .is_err(),
+                "expected error for session-fatal reply {reply:?}"
+            );
+            assert!(!provider.should_probe_extension_caps());
+            assert!(provider.cached_extension_caps().is_none());
         }
     }
 }

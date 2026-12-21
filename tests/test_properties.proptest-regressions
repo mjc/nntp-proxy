@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 8b0fa89782e1fc8f6a0b7326f044438b5563799a2ff731fa8a60b5e735f421a3 # shrinks to code = 600
 cc ed7cf904fca044d8f80b90fe598945b9626981a1105bd3cdddfa738d7c942f02 # shrinks to code = 100
+cc 27103ca48ff5a5ec4b1c7fd4539cd47b36b8cdac9f7feddb0d21b38fa2744691 # shrinks to cmd = "ARTICLE", arg = ""

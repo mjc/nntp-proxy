@@ -66,10 +66,11 @@ impl<'a> Headers<'a> {
             let line_end = Self::find_line_end(data, pos)?;
             let line = &data[pos..line_end];
 
-            // Skip empty lines (shouldn't happen but be lenient)
+            // Reject empty lines (a blank line terminates headers, not a header field)
             if line.is_empty() {
-                pos = line_end + 2; // Skip CRLF
-                continue;
+                return Err(ParseError::InvalidHeader(
+                    "Empty line in header block".to_string(),
+                ));
             }
 
             // Check for folded header (starts with space/tab)
@@ -78,6 +79,13 @@ impl<'a> Headers<'a> {
                 if pos == 0 {
                     return Err(ParseError::InvalidHeader(
                         "Header cannot start with folding whitespace".to_string(),
+                    ));
+                }
+                // A continuation line must carry content after its folding
+                // whitespace; a line of only WSP is not a folded value.
+                if line.iter().all(|&byte| byte == b' ' || byte == b'\t') {
+                    return Err(ParseError::InvalidHeader(
+                        "Folded continuation line contains only whitespace".to_string(),
                     ));
                 }
                 folded = true;
@@ -130,9 +138,6 @@ impl<'a> Headers<'a> {
             if data[i] == b'\r' {
                 // Check for \n following \r
                 if i + 1 < data.len() && data[i + 1] == b'\n' {
-                    return Ok(i);
-                } else if i + 1 >= data.len() {
-                    // CR at end of buffer - might be incomplete
                     return Ok(i);
                 }
                 return Err(ParseError::InvalidHeader(
@@ -375,5 +380,72 @@ mod tests {
         let headers = Headers::parse(raw).unwrap();
 
         assert!(matches!(headers.unfolded_bytes(), Cow::Borrowed(bytes) if bytes == raw));
+    }
+
+    #[test]
+    fn headers_reject_empty_line_in_header_block() {
+        for raw in [
+            b"Subject: Test\r\n\r\nFrom: user@example.com\r\n".as_slice(),
+            b"\r\n".as_slice(),
+        ] {
+            assert!(matches!(
+                Headers::parse(raw),
+                Err(ParseError::InvalidHeader(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn headers_reject_bare_trailing_cr() {
+        assert!(matches!(
+            Headers::parse(b"Subject: Test\r"),
+            Err(ParseError::InvalidHeader(_))
+        ));
+    }
+
+    proptest::proptest! {
+        // Guards RFC 5322 §2.2.3: folded continuation lines containing only
+        // SP/TAB must be rejected, while continuations with content unfold cleanly.
+        #[test]
+        fn prop_headers_folded_continuations_require_non_whitespace(
+            folds in proptest::collection::vec(
+                (
+                    "[ \t]{1,4}",
+                    proptest::prop_oneof![
+                        proptest::strategy::Just(String::new()),
+                        "[a-zA-Z0-9]{1,8}",
+                    ],
+                ),
+                1..=3,
+            ),
+        ) {
+            let mut raw = b"Subject: Test".to_vec();
+            let mut expected_unfolded = b"Subject: Test".to_vec();
+            let mut has_blank_fold = false;
+            for (ws, content) in &folds {
+                raw.extend_from_slice(b"\r\n");
+                raw.extend_from_slice(ws.as_bytes());
+                raw.extend_from_slice(content.as_bytes());
+                expected_unfolded.extend_from_slice(ws.as_bytes());
+                expected_unfolded.extend_from_slice(content.as_bytes());
+                if content.is_empty() {
+                    has_blank_fold = true;
+                }
+            }
+            raw.extend_from_slice(b"\r\n");
+            expected_unfolded.extend_from_slice(b"\r\n");
+
+            let parsed = Headers::parse(&raw);
+            if has_blank_fold {
+                proptest::prop_assert!(
+                    matches!(parsed, Err(ParseError::InvalidHeader(_))),
+                    "accepted whitespace-only fold: {raw:?}"
+                );
+            } else {
+                let headers = parsed.expect("valid folded header");
+                let unfolded = headers.unfolded_bytes();
+                proptest::prop_assert_eq!(unfolded.as_ref(), expected_unfolded.as_slice());
+            }
+        }
     }
 }

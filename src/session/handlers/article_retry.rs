@@ -72,8 +72,13 @@ impl ClientSession {
     ) -> Result<(), SessionError> {
         self.log_route_request(request);
 
-        let preloaded_cache = match request.message_id() {
-            Some(message_id) => self.cache.get_request_message_id(message_id).await,
+        let preloaded_cache = match crate::command::CommandHandler::article_lookup_request(request)
+        {
+            Some(lookup) => {
+                self.cache
+                    .get_request_message_id(lookup.message_id().as_str())
+                    .await
+            }
             None => None,
         };
         let preloaded_availability = preloaded_cache
@@ -172,8 +177,10 @@ impl ClientSession {
         if let Some(detached) = detached_missing {
             missing_bits |= detached.load(Ordering::Acquire);
         }
-        if let Some(message_id) = request.message_id()
-            && let Some(fresh) = self.cache.availability_for_request_message_id(message_id)
+        if let Some(lookup) = crate::command::CommandHandler::article_lookup_request(request)
+            && let Some(fresh) = self
+                .cache
+                .availability_for_request_message_id(lookup.message_id().as_str())
         {
             missing_bits |= fresh.missing_bits();
         }
@@ -390,7 +397,7 @@ impl ClientSession {
                 debug!(
                     client = %self.client_addr,
                     msg_id = ?request.message_id_value(),
-                    "Article lookup budget expired before client delivery; returning 503"
+                    "Article lookup budget expired before client delivery; returning 403"
                 );
                 release_backend_lease(io.backend_connection);
                 let bytes_written = {
@@ -1383,7 +1390,7 @@ mod tests {
                     }
 
                     // 3. 430 is returned iff every eligible backend confirmed missing;
-                    //    incomplete lookups answer 503.
+                    //    incomplete lookups answer 403.
                     let all_confirmed_missing = (0..specs.len())
                         .all(|idx| (cached_missing & AvailabilitySlot::new(idx).unwrap().bit()) != 0);
                     assert_eq!(
@@ -1405,8 +1412,8 @@ mod tests {
                         } else {
                             assert_eq!(
                                 reply_status.as_u16(),
-                                crate::protocol::codes::FEATURE_NOT_SUPPORTED,
-                                "incomplete lookup must answer 503, got {}",
+                                crate::protocol::codes::INTERNAL_FAULT,
+                                "incomplete lookup must answer 403, got {}",
                                 reply_status
                             );
                         }
@@ -1603,10 +1610,7 @@ mod tests {
             let mut reply_line = String::new();
             client_reader.read_line(&mut reply_line).await.unwrap();
             let status = StatusCode::parse(reply_line.as_bytes()).unwrap();
-            assert_eq!(
-                status.as_u16(),
-                crate::protocol::codes::FEATURE_NOT_SUPPORTED
-            );
+            assert_eq!(status.as_u16(), crate::protocol::codes::INTERNAL_FAULT);
             assert_eq!(
                 tier0_stat_attempts.load(Ordering::SeqCst),
                 1,
@@ -2106,7 +2110,7 @@ mod tests {
             );
             assert_eq!(
                 StatusCode::parse(status.as_bytes()).unwrap().as_u16(),
-                if success { 222 } else { 503 }
+                if success { 222 } else { 403 }
             );
             if let Some(conn) = held {
                 conn.release();
@@ -2354,7 +2358,7 @@ mod tests {
             let mut transfer_mode = PassthroughTransferMode::Buffered;
 
             // Partial cached 430 enters parallel_retry_stat_sweep with zero direct attempts:
-            // sweep exhausts remaining backends and returns 430 (not 503), recording 1 user command.
+            // sweep exhausts remaining backends and returns 430 (not 403), recording 1 user command.
             session
                 .route_and_execute_request(
                     Arc::clone(&router),
@@ -2549,7 +2553,7 @@ mod tests {
             let mut client_reader = BufReader::new(client_read);
             let mut line = String::new();
             client_reader.read_line(&mut line).await.unwrap();
-            assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 503);
+            assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 403);
 
             // 2. Cross-client pipeline path receiving 480 must retire the backend connection.
             let fatal_stat = Arc::new(AtomicUsize::new(0));
@@ -2781,8 +2785,8 @@ mod tests {
             reader.read_line(&mut line).await.unwrap();
             assert_eq!(
                 StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
-                503,
-                "budget expiry with unconfirmed providers must return 503, got: {line}"
+                403,
+                "budget expiry with unconfirmed providers must return 403, got: {line}"
             );
 
             // Now verify releasing the held slot lets a subsequent lookup succeed within budget.
@@ -2958,8 +2962,8 @@ mod tests {
             reader.read_line(&mut line).await.unwrap();
             assert_eq!(
                 StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
-                503,
-                "pipeline budget expiry must return 503, got: {line}"
+                403,
+                "pipeline budget expiry must return 403, got: {line}"
             );
             if let PipelineAdmission::Queued = admission {
                 let mut expired = queue.try_pop().expect("request waited behind busy worker");
@@ -3500,8 +3504,8 @@ mod tests {
             reader.read_line(&mut line).await.unwrap();
             assert_eq!(
                 StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
-                503,
-                "silent lookup settling at article deadline must return 503, got: {line}"
+                403,
+                "silent lookup settling at article deadline must return 403, got: {line}"
             );
             router.shutdown_pipeline_queues();
             server_task.abort();
@@ -4040,8 +4044,8 @@ mod tests {
             client_reader.read_line(&mut line).await.unwrap();
             assert_eq!(
                 StatusCode::parse(line.as_bytes()).unwrap().as_u16(),
-                crate::protocol::codes::FEATURE_NOT_SUPPORTED,
-                "tier blocked by 451 + 430 must reply 503, got: {line}"
+                crate::protocol::codes::INTERNAL_FAULT,
+                "tier blocked by 451 + 430 must reply 403, got: {line}"
             );
             assert_eq!(b0_cmds.load(Ordering::SeqCst), 1);
             assert_eq!(b1_cmds.load(Ordering::SeqCst), 1);
@@ -4487,12 +4491,7 @@ mod tests {
                 b"BODY <pw-block@example.com>\r\n",
                 b"HEAD <pw-hit3@example.com>\r\n",
             ];
-            let expected_codes = [
-                222u16,
-                223,
-                crate::protocol::codes::FEATURE_NOT_SUPPORTED,
-                221,
-            ];
+            let expected_codes = [222u16, 223, crate::protocol::codes::INTERNAL_FAULT, 221];
 
             let mut tasks = Vec::new();
             for (idx, raw_cmd) in requests.into_iter().enumerate() {
@@ -4921,7 +4920,7 @@ mod tests {
                         let success = verb.success_status();
                         assert!(
                             got == success
-                                || got == crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                                || got == crate::protocol::codes::INTERNAL_FAULT,
                             "client {idx} leaked raw refusal or unexpected status {got} (clients={clients:?}, has_peer={has_peer})"
                         );
 
@@ -4937,17 +4936,17 @@ mod tests {
                             );
                         } else if b0_hit {
                             // A sibling on b0 triggered a session-fatal error, which may abort an
-                            // in-flight sibling on b0 as BackendRetryable -> 503 if b1 misses.
+                            // in-flight sibling on b0 as BackendRetryable -> 403 if b1 misses.
                             assert!(
                                 got == success
-                                    || got == crate::protocol::codes::FEATURE_NOT_SUPPORTED
+                                    || got == crate::protocol::codes::INTERNAL_FAULT
                             );
                         } else if b0_missing && b1_missing {
                             any_legit_tier1 = true;
                             if any_session_fatal_sent {
                                 assert!(
                                     got == success
-                                        || got == crate::protocol::codes::FEATURE_NOT_SUPPORTED
+                                        || got == crate::protocol::codes::INTERNAL_FAULT
                                 );
                             } else {
                                 assert_eq!(got, success);
@@ -4955,8 +4954,8 @@ mod tests {
                         } else {
                             assert_eq!(
                                 got,
-                                crate::protocol::codes::FEATURE_NOT_SUPPORTED,
-                                "tier blocked by refusal must reply 503 (never 430 or raw refusal)"
+                                crate::protocol::codes::INTERNAL_FAULT,
+                                "tier blocked by refusal must reply 403 (never 430 or raw refusal)"
                             );
                         }
                     }
@@ -5405,17 +5404,17 @@ mod tests {
                 "local 430 must count 1 user command and delivered downstream bytes"
             );
 
-            // 5. Local 503 (all tier-0 providers refuse with 451)
+            // 5. Local 403 (all tier-0 providers refuse with 451)
             let cmd_local_503 = b"BODY <local-503@example.com>\r\n";
             let (code, delivered) = run_one(cmd_local_503).await;
-            assert_eq!(code, crate::protocol::codes::FEATURE_NOT_SUPPORTED);
+            assert_eq!(code, crate::protocol::codes::INTERNAL_FAULT);
             expected_cmds += 1;
             expected_sent += cmd_local_503.len() as u64;
             expected_recv += delivered;
             assert_eq!(
                 alice_totals(&metrics),
                 (expected_cmds, expected_sent, expected_recv),
-                "local 503 after refusals must count 1 user command and delivered downstream bytes"
+                "local 403 after refusals must count 1 user command and delivered downstream bytes"
             );
         }
 
@@ -6132,8 +6131,8 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     StatusCode::parse(reply.as_bytes()).unwrap().as_u16(),
-                    crate::protocol::codes::FEATURE_NOT_SUPPORTED,
-                    "mode={mode:?}: budget expiry under backpressure must return 503"
+                    crate::protocol::codes::INTERNAL_FAULT,
+                    "mode={mode:?}: budget expiry under backpressure must return 403"
                 );
                 assert!(
                     elapsed >= budget_duration && elapsed < Duration::from_secs(1),
@@ -6745,8 +6744,8 @@ mod tests {
                             1 => assert_eq!(code, 430),
                             _ => assert_eq!(
                                 code,
-                                crate::protocol::codes::FEATURE_NOT_SUPPORTED,
-                                "inconclusive tier-1 failure must return 503, never false 430"
+                                crate::protocol::codes::INTERNAL_FAULT,
+                                "inconclusive tier-1 failure must return 403, never false 430"
                             ),
                         }
                     } else {
@@ -6757,8 +6756,8 @@ mod tests {
                         );
                         assert_eq!(
                             code,
-                            crate::protocol::codes::FEATURE_NOT_SUPPORTED,
-                            "inconclusive tier-0 failure must return 503, never false 430"
+                            crate::protocol::codes::INTERNAL_FAULT,
+                            "inconclusive tier-0 failure must return 403, never false 430"
                         );
                     }
 
