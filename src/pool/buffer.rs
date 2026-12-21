@@ -1522,8 +1522,13 @@ impl BufferPool {
     fn create_aligned_buffer(size: usize) -> BytesMut {
         const PAGE_SIZE: usize = 4096;
         let aligned_size = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        Self::create_page_aligned_with_capacity(aligned_size)
+    }
 
-        let mut buffer = BytesMut::with_capacity(aligned_size + PAGE_SIZE);
+    /// Allocate a 4096-byte pointer-aligned `BytesMut` while preserving exact `capacity`.
+    fn create_page_aligned_with_capacity(capacity: usize) -> BytesMut {
+        const PAGE_SIZE: usize = 4096;
+        let mut buffer = BytesMut::with_capacity(capacity + PAGE_SIZE);
         let misalign = (buffer.as_ptr() as usize) & (PAGE_SIZE - 1);
         let skip = if misalign == 0 {
             0
@@ -1531,17 +1536,17 @@ impl BufferPool {
             PAGE_SIZE - misalign
         };
 
-        // Keep exact `aligned_size` capacity and `ptr % 4096 == 0` with zero unsafe code:
+        // Keep exact `capacity` and `ptr % 4096 == 0` with zero unsafe code:
         // splitting off the misaligned head and excess tail preserves exact deallocation
         // layout inside `BytesMut`'s shared backing header.
-        buffer.resize(skip + aligned_size, 0);
+        buffer.resize(skip + capacity, 0);
         if skip > 0 {
             let _ = buffer.split_to(skip);
         }
-        let _ = buffer.split_off(aligned_size);
+        let _ = buffer.split_off(capacity);
         buffer.clear();
         debug_assert_eq!((buffer.as_ptr() as usize) % PAGE_SIZE, 0);
-        debug_assert_eq!(buffer.capacity(), aligned_size);
+        debug_assert_eq!(buffer.capacity(), capacity);
         buffer
     }
 
@@ -1788,7 +1793,7 @@ impl BufferPool {
             // used by chunked-response unit tests.
             let alloc_capture = |cap: usize| {
                 if cap >= 4096 {
-                    Self::create_aligned_buffer(cap)
+                    Self::create_page_aligned_with_capacity(cap)
                 } else {
                     BytesMut::with_capacity(cap)
                 }
@@ -2983,6 +2988,13 @@ mod tests {
         let cap_reused = pool.acquire_capture();
         assert_eq!(cap_reused.allocation_ptr(), cap_ptr);
         assert_eq!((cap_reused.allocation_ptr() as usize) % 4096, 0);
+
+        // Non-page-multiple capture capacities stay exact while remaining page-aligned.
+        let odd_cap_pool =
+            BufferPool::new(BufferSize::try_new(4096).unwrap(), 1).with_capture_pool(4097, 1);
+        let odd_cap = odd_cap_pool.acquire_capture();
+        assert_eq!((odd_cap.allocation_ptr() as usize) % 4096, 0);
+        assert_eq!(odd_cap.capacity(), 4097);
     }
 
     #[test]

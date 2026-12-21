@@ -177,7 +177,7 @@ impl ThreadCount {
 fn macos_perf_core_count() -> Option<NonZeroUsize> {
     static PERF_CORES: std::sync::OnceLock<Option<NonZeroUsize>> = std::sync::OnceLock::new();
     *PERF_CORES.get_or_init(|| {
-        let output = std::process::Command::new("sysctl")
+        let output = std::process::Command::new("/usr/sbin/sysctl")
             .args(["-n", "hw.perflevel0.physicalcpu"])
             .output()
             .ok()?;
