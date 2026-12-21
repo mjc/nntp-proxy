@@ -251,3 +251,296 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
     assert_eq!(provider.status_counts().available, 1);
     assert_eq!(provider.slot_accounting().cooling, 0);
 }
+
+fn pipeline_test_ctx(
+    provider: DeadpoolConnectionProvider,
+) -> (PipelineWorkerContext, crate::cache::AvailabilitySlot) {
+    let mut router = BackendSelector::new();
+    let backend_id = router.add_backend(
+        ServerName::try_new("primary".to_string()).unwrap(),
+        provider.clone(),
+        0,
+    );
+    let slot = router.availability_slot(backend_id).unwrap();
+    let ctx = PipelineWorkerContext {
+        router: Arc::new(router),
+        backend_id,
+        tier: CacheTier::new(0),
+        queue: Arc::new(BackendQueue::new(1, 2, 8)),
+        provider,
+        metrics: MetricsCollector::new(1),
+        buffer_pool: BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+        cache: Arc::new(UnifiedCache::availability(Duration::from_secs(60))),
+    };
+    (ctx, slot)
+}
+
+#[tokio::test]
+async fn buffered_430_records_cache_availability_when_client_stopped_waiting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider =
+        DeadpoolConnectionProvider::builder("127.0.0.1", listener.local_addr().unwrap().port())
+            .max_connections(1)
+            .build()
+            .unwrap();
+    let (ctx, slot) = pipeline_test_ctx(provider);
+    let msg_id = crate::types::MessageId::new("<dropped-waiter@example.com>".to_string()).unwrap();
+
+    let (writer, _peer) = client().await;
+    let addr = ClientAddress::new(_peer.peer_addr().unwrap());
+    let (tx, rx) = oneshot::channel();
+    let queued = QueuedPipelineRequest::with_deadline(
+        RequestContext::parse(b"BODY <dropped-waiter@example.com>\r\n").unwrap(),
+        writer,
+        addr,
+        tx,
+        Instant::now() + Duration::from_secs(5),
+    );
+    // Drop receiver so queued.is_client_waiting() is false when 430 arrives.
+    drop(rx);
+
+    let accept_task = tokio::spawn(async move {
+        let mut server = accept_backend(&listener).await;
+        read_body(&mut server, "<dropped-waiter@example.com>").await;
+        let _ = server.get_mut().write_all(b"430 No such article\r\n").await;
+        server
+    });
+    let run = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            let mut scratch = WorkerScratch {
+                in_flight: VecDeque::new(),
+                write_buf: SmallVec::new(),
+                transfer_mode: PassthroughTransferMode::Buffered,
+            };
+            let mut conn = ctx
+                .provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let mut state = ActiveBurstState {
+                ctx: &ctx,
+                effective_max_window: 1,
+                disposition: BurstDisposition::Continue,
+                refill_until: Instant::now() + Duration::from_secs(5),
+                in_flight: &mut scratch.in_flight,
+                write_buf: &mut scratch.write_buf,
+                transfer_mode: &mut scratch.transfer_mode,
+                #[cfg(target_os = "linux")]
+                splice_cursor: None,
+                in_flight_counter: crate::router::backend_queue::InFlightCounterGuard::new(
+                    &ctx.queue,
+                ),
+                burst_pipelined_responses: 0,
+                saw_multi_in_flight: false,
+                last_activity_at: std::time::Instant::now(),
+            };
+            let _ = queued.lookup.request.send_to(conn.stream_mut()).await;
+            let response = crate::session::backend::ClassifiedResponse::read_for_test(
+                conn.stream_mut(),
+                &queued.lookup.request,
+                ctx.buffer_pool.acquire(),
+            )
+            .await
+            .unwrap();
+            let exchange = BackendResponseExchange::new_for_test(
+                conn,
+                response,
+                &ctx.buffer_pool,
+                ctx.backend_id,
+            );
+            let sent_wire_len = queued.lookup.request.request_wire_len().as_u64();
+            let front = InFlightPipelineRequest {
+                queued,
+                sent_wire_len,
+            };
+            let _ = complete_in_flight_response(&mut state, front, exchange).await;
+        }
+    });
+
+    run.await.unwrap();
+    let _server = accept_task.await.unwrap();
+    let avail = ctx
+        .cache
+        .availability_for_request_message_id(msg_id.as_str())
+        .expect("430 for stopped waiter must be recorded in cache availability");
+    assert!(avail.is_missing_slot(slot));
+}
+
+#[tokio::test]
+async fn buffered_430_records_cache_availability_directly_when_receiver_dropped_after_check() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider =
+        DeadpoolConnectionProvider::builder("127.0.0.1", listener.local_addr().unwrap().port())
+            .max_connections(1)
+            .build()
+            .unwrap();
+    let (ctx, slot) = pipeline_test_ctx(provider);
+    let msg_id = crate::types::MessageId::new("<active-buf-430@example.com>".to_string()).unwrap();
+
+    let (writer, peer) = client().await;
+    let addr = ClientAddress::new(peer.peer_addr().unwrap());
+    let (tx, rx) = oneshot::channel();
+    let queued = QueuedPipelineRequest::with_deadline(
+        RequestContext::parse(b"BODY <active-buf-430@example.com>\r\n").unwrap(),
+        writer,
+        addr,
+        tx,
+        Instant::now() + Duration::from_secs(5),
+    );
+
+    let accept_task = tokio::spawn(async move {
+        let mut server = accept_backend(&listener).await;
+        read_body(&mut server, "<active-buf-430@example.com>").await;
+        let _ = server.get_mut().write_all(b"430 No such article\r\n").await;
+        server
+    });
+    let run = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            let mut scratch = WorkerScratch {
+                in_flight: VecDeque::new(),
+                write_buf: SmallVec::new(),
+                transfer_mode: PassthroughTransferMode::Buffered,
+            };
+            let mut conn = ctx
+                .provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let mut state = ActiveBurstState {
+                ctx: &ctx,
+                effective_max_window: 1,
+                disposition: BurstDisposition::Continue,
+                refill_until: Instant::now() + Duration::from_secs(5),
+                in_flight: &mut scratch.in_flight,
+                write_buf: &mut scratch.write_buf,
+                transfer_mode: &mut scratch.transfer_mode,
+                #[cfg(target_os = "linux")]
+                splice_cursor: None,
+                in_flight_counter: crate::router::backend_queue::InFlightCounterGuard::new(
+                    &ctx.queue,
+                ),
+                burst_pipelined_responses: 0,
+                saw_multi_in_flight: false,
+                last_activity_at: std::time::Instant::now(),
+            };
+            let _ = queued.lookup.request.send_to(conn.stream_mut()).await;
+            let response = crate::session::backend::ClassifiedResponse::read_for_test(
+                conn.stream_mut(),
+                &queued.lookup.request,
+                ctx.buffer_pool.acquire(),
+            )
+            .await
+            .unwrap();
+            let exchange = BackendResponseExchange::new_for_test(
+                conn,
+                response,
+                &ctx.buffer_pool,
+                ctx.backend_id,
+            );
+            let sent_wire_len = queued.lookup.request.request_wire_len().as_u64();
+            let front = InFlightPipelineRequest {
+                queued,
+                sent_wire_len,
+            };
+            // Keep receiver alive across `is_client_waiting()`, then drop before reading outcome.
+            let _ = complete_in_flight_response(&mut state, front, exchange).await;
+        }
+    });
+
+    run.await.unwrap();
+    let _server = accept_task.await.unwrap();
+    drop(rx);
+    let avail = ctx
+        .cache
+        .availability_for_request_message_id(msg_id.as_str())
+        .expect("active buffered 430 must be recorded in cache directly");
+    assert!(avail.is_missing_slot(slot));
+}
+
+#[tokio::test]
+async fn tls_430_records_cache_availability_directly() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = crate::session::multiline_framing::test_tls_acceptor();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        tls.write_all(b"200 Ready\r\n").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut reader = BufReader::new(&mut tls);
+        for (command, reply) in [
+            ("MODE READER", "200 Posting allowed\r\n"),
+            ("COMPRESS DEFLATE", "500 Not supported\r\n"),
+        ] {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end(), command);
+            reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            reader.get_mut().flush().await.unwrap();
+        }
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim_end(), "BODY <active-tls-430@example.com>");
+        reader
+            .get_mut()
+            .write_all(b"430 No such article\r\n")
+            .await
+            .unwrap();
+        reader.get_mut().flush().await.unwrap();
+    });
+
+    let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+        .max_connections(1)
+        .tls_config(
+            crate::tls::TlsConfig::builder()
+                .enabled(true)
+                .verify_cert(false)
+                .build(),
+        )
+        .build()
+        .unwrap();
+    let (ctx, slot) = pipeline_test_ctx(provider);
+    let msg_id = crate::types::MessageId::new("<active-tls-430@example.com>".to_string()).unwrap();
+
+    let (writer, peer) = client().await;
+    let addr = ClientAddress::new(peer.peer_addr().unwrap());
+    let (tx, rx) = oneshot::channel();
+    let req = QueuedPipelineRequest::with_deadline(
+        RequestContext::parse(b"BODY <active-tls-430@example.com>\r\n").unwrap(),
+        writer,
+        addr,
+        tx,
+        Instant::now() + Duration::from_secs(5),
+    );
+
+    let mut scratch = WorkerScratch {
+        in_flight: VecDeque::new(),
+        write_buf: SmallVec::new(),
+        transfer_mode: PassthroughTransferMode::Buffered,
+    };
+    let conn = ctx
+        .provider
+        .checkout_connection_guard()
+        .await
+        .unwrap()
+        .activate();
+    let _busy = ctx.queue.enter_busy();
+    let maybe_conn = run_active_burst(&ctx, conn, req, 1, &mut scratch).await;
+    if let Some(conn) = maybe_conn {
+        conn.complete_success();
+    }
+    drop(rx);
+    server_task.await.unwrap();
+
+    let avail = ctx
+        .cache
+        .availability_for_request_message_id(msg_id.as_str())
+        .expect("active TLS 430 must be recorded in cache directly");
+    assert!(avail.is_missing_slot(slot));
+}

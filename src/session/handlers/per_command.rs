@@ -2247,6 +2247,7 @@ impl ClientSession {
                                 context,
                             ))
                             .await
+                            .map(|(next_conn, next_cursor)| (Some(next_conn), next_cursor))
                         } else {
                             self.forward_response_for_already_sent_request(
                                 response_conn,
@@ -2270,19 +2271,6 @@ impl ClientSession {
                                 let (next_conn, next_cursor) = ok;
                                 #[cfg(not(target_os = "linux"))]
                                 let next_conn = ok;
-                                conn = Some(next_conn);
-                                #[cfg(target_os = "linux")]
-                                {
-                                    // Release empty cursors immediately instead of retaining a pipe
-                                    // pair and 1 MiB scan buffer across subsequent awaits.
-                                    splice_cursor = match next_cursor {
-                                        Some(cursor) if cursor.is_empty() => {
-                                            cursor.release_or_drop(&self.buffer_pool);
-                                            None
-                                        }
-                                        other => other,
-                                    };
-                                }
                                 has_unflushed_known_missing = false;
                                 let completed_request = params.batch.context(i).request();
                                 if let Some(meta) = completed_request.response_metadata() {
@@ -2299,7 +2287,44 @@ impl ClientSession {
                                     .complete();
                                 in_flight -= 1;
                                 self.record_user_command();
-                                (1usize, true)
+                                if let Some(next_conn) = next_conn {
+                                    conn = Some(next_conn);
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        // Release empty cursors immediately instead of retaining a pipe
+                                        // pair and 1 MiB scan buffer across subsequent awaits.
+                                        splice_cursor = match next_cursor {
+                                            Some(cursor) if cursor.is_empty() => {
+                                                cursor.release_or_drop(&self.buffer_pool);
+                                                None
+                                            }
+                                            other => other,
+                                        };
+                                    }
+                                    (1usize, true)
+                                } else {
+                                    if i + 1 < requests.len() {
+                                        let retired_err = anyhow::anyhow!(
+                                            "TLS backend connection retired after authoritative 430"
+                                        );
+                                        return self
+                                            .retry_window_sequentially_from(
+                                                WindowSequentialRetry {
+                                                    backend_id,
+                                                    start_index: i + 1,
+                                                    conn: None,
+                                                    #[cfg(target_os = "linux")]
+                                                    splice_cursor: None,
+                                                    requests,
+                                                    reason: "Upstream TLS connection retired after 430; retrying remaining requests sequentially",
+                                                    error: &retired_err,
+                                                },
+                                                params,
+                                            )
+                                            .await;
+                                    }
+                                    return Ok(());
+                                }
                             }
                             Err(
                                 crate::session::handlers::command_execution::AlreadySentResponseError::Read(

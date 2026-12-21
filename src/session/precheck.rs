@@ -105,7 +105,11 @@ fn summarize_tier_results(results: &[QueryResult]) -> TierQuerySummary {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 enum RacingQueryOutcome {
-    Hit(BackendId, PrecheckHit),
+    Hit(
+        BackendId,
+        PrecheckHit,
+        tokio::task::JoinHandle<ArticleAvailability>,
+    ),
     Missing,
     Inconclusive,
 }
@@ -593,11 +597,15 @@ async fn query_all_backends_racing(
                 QueryResult::Found(id, response) => {
                     let cache = deps.cache.clone();
                     let msg_id_owned = msg_id.to_owned();
-                    tokio::spawn(async move {
+                    let sibling_drain = tokio::spawn(async move {
+                        let mut missing = ArticleAvailability::new();
                         while let Some(result) = pending.next().await {
                             let Ok(result) = result else {
                                 continue;
                             };
+                            if let QueryResult::Missing(backend) = &result {
+                                missing.record_missing_slot(backend.availability_slot());
+                            }
                             let Some((backend, hit)) =
                                 record_precheck_result(&cache, msg_id_owned.clone(), result).await
                             else {
@@ -607,8 +615,9 @@ async fn query_all_backends_racing(
                             cache_precheck_hit(&cache, msg_id_owned.clone(), backend, hit, tier)
                                 .await;
                         }
+                        missing
                     });
-                    return RacingQueryOutcome::Hit(id, response);
+                    return RacingQueryOutcome::Hit(id, response, sibling_drain);
                 }
                 QueryResult::Missing(backend) => {
                     let slot = backend.availability_slot();
@@ -742,13 +751,13 @@ pub(crate) async fn precheck(
 
     // Cache the found result and return it
     match outcome {
-        RacingQueryOutcome::Hit(backend, data) => {
+        RacingQueryOutcome::Hit(backend, data, sibling_drain) => {
             // NOTE: We intentionally use tier 0 for articles found via racing queries.
             // Racing all backends can cause higher-tier backends to respond slightly faster,
             // incorrectly caching an article as "higher tier" (longer TTL) even if a lower-tier
             // backend also has it but responded slower. Using tier 0 conservatively ensures
             // we don't overestimate TTL. Regular routing will discover higher-tier availability.
-            match data {
+            let response = match data {
                 PrecheckHit::Payload(response) => {
                     if owned.cache.stores_payload_responses() {
                         let tier = crate::cache::ttl::CacheTier::new(0);
@@ -797,7 +806,15 @@ pub(crate) async fn precheck(
                     }
                     None
                 }
+            };
+            if response.is_none()
+                && let Ok(late_missing) = sibling_drain.await
+            {
+                *availability = ArticleAvailability::from_missing_bits(
+                    availability.missing_bits() | late_missing.missing_bits(),
+                );
             }
+            response
         }
         RacingQueryOutcome::Missing | RacingQueryOutcome::Inconclusive => None,
     }
@@ -2495,5 +2512,98 @@ mod tests {
                 s1.abort();
             });
         }
+    }
+
+    #[tokio::test]
+    async fn precheck_merges_late_sibling_430_when_returning_none_under_zero_ttl() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let spawn_server = |reply: &'static [u8], delay: Duration| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (r, mut w) = socket.into_split();
+                        let mut reader = BufReader::new(r);
+                        let _ = w.write_all(b"200 Ready\r\n").await;
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            let req = RequestContext::parse(line.as_bytes());
+                            let resp = match req.as_ref().map(RequestContext::kind) {
+                                Some(crate::protocol::RequestKind::Mode) => {
+                                    b"200 Reader\r\n".as_slice()
+                                }
+                                Some(crate::protocol::RequestKind::Compress) => {
+                                    b"500 Unsupported\r\n".as_slice()
+                                }
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    if !delay.is_zero() {
+                                        tokio::time::sleep(delay).await;
+                                    }
+                                    reply
+                                }
+                                _ => b"200 OK\r\n".as_slice(),
+                            };
+                            if w.write_all(resp).await.is_err() {
+                                break;
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+            (port, handle)
+        };
+
+        let (p0, s0) = spawn_server(b"223 0 <late-sibling@example.com>\r\n", Duration::ZERO).await;
+        let (p1, s1) = spawn_server(b"430 No such article\r\n", Duration::from_millis(50)).await;
+
+        let mut router = BackendSelector::new();
+        for (idx, port) in [p0, p1].into_iter().enumerate() {
+            let prov = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(2)
+                .build()
+                .unwrap();
+            router.add_backend_with_slot(
+                crate::types::ServerName::try_new(format!("pc-late-{idx}")).unwrap(),
+                prov,
+                0,
+                crate::cache::AvailabilitySlot::new(idx).unwrap(),
+            );
+        }
+
+        // Zero TTL makes cache.get() return None after cache_precheck_hit() so
+        // precheck() falls back to None while the slower sibling 430 is in flight.
+        let cache = Arc::new(UnifiedCache::memory(1_000_000, Duration::ZERO));
+        let router = Arc::new(router);
+        let buffer_pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 4);
+        let metrics = MetricsCollector::new(2);
+        let precheck_deps = PrecheckDeps {
+            router: &router,
+            cache: &cache,
+            buffer_pool: &buffer_pool,
+            metrics: &metrics,
+        };
+
+        let req = RequestContext::parse(b"STAT <late-sibling@example.com>\r\n").unwrap();
+        let msg_id =
+            crate::types::MessageId::new("<late-sibling@example.com>".to_string()).unwrap();
+        let mut caller_avail = crate::cache::ArticleAvailability::new();
+
+        let res = precheck(&precheck_deps, &req, &msg_id, &mut caller_avail).await;
+        assert!(res.is_none(), "zero-TTL cache miss must return None");
+        assert!(
+            caller_avail.is_missing_slot(crate::cache::AvailabilitySlot::new(1).unwrap()),
+            "late sibling 430 must be merged into caller availability when precheck returns None"
+        );
+        assert!(
+            !caller_avail.is_missing_slot(crate::cache::AvailabilitySlot::new(0).unwrap()),
+            "winning 223 backend must not be marked missing"
+        );
+
+        s0.abort();
+        s1.abort();
     }
 }

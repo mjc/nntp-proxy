@@ -1299,20 +1299,20 @@ impl ClientSession {
                 } else {
                     completion.record_backend_metrics(&metrics, id, &stat);
                 }
-                match completion.clean_status() {
-                    Some(status) if status.as_u16() == 430 => {
-                        let slot = router.availability_slot(id).expect("registered backend");
-                        if let Some(detached_missing) = &detached_missing {
-                            detached_missing.fetch_or(slot.bit(), Ordering::Release);
-                        }
-                        metrics.record_error_4xx(id);
-                        if let Some(msg_id) = stat.message_id_value() {
-                            cache.record_availability_missing(msg_id, slot).await;
-                        }
-                        Probe::Missing
+                if completion.authoritative_missing_status().is_some() {
+                    let slot = router.availability_slot(id).expect("registered backend");
+                    if let Some(detached_missing) = &detached_missing {
+                        detached_missing.fetch_or(slot.bit(), Ordering::Release);
                     }
-                    Some(_) => Probe::Fetch,
-                    None => transport_failure,
+                    metrics.record_error_4xx(id);
+                    if let Some(msg_id) = stat.message_id_value() {
+                        cache.record_availability_missing(msg_id, slot).await;
+                    }
+                    Probe::Missing
+                } else if completion.clean_status().is_some() {
+                    Probe::Fetch
+                } else {
+                    transport_failure
                 }
             }
             .await;
@@ -1584,13 +1584,15 @@ impl ClientSession {
                     request.request_wire_len().as_u64(),
                     bytes_read,
                 );
-                self.release_or_reuse_connection_for_status(
-                    conn,
-                    backend_id,
-                    request,
-                    status_code,
-                    Some(backend_connection),
-                );
+                if let Some(conn) = conn {
+                    self.release_or_reuse_connection_for_status(
+                        conn,
+                        backend_id,
+                        request,
+                        status_code,
+                        Some(backend_connection),
+                    );
+                }
                 Ok(Ok(PassthroughAttemptResult::ArticleNotFound(status_code)))
             }
             Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
@@ -2330,6 +2332,19 @@ impl StatProbeCompletion {
         }
     }
 
+    const fn authoritative_missing_status(self) -> Option<StatusCode> {
+        match self {
+            Self::Clean { status_code, .. }
+            | Self::Retired {
+                status_code: Some(status_code),
+                ..
+            } if status_code.as_u16() == crate::protocol::codes::NO_SUCH_ARTICLE_ID => {
+                Some(status_code)
+            }
+            Self::Clean { .. } | Self::Retired { .. } | Self::Failed => None,
+        }
+    }
+
     fn record_backend_metrics(
         self,
         metrics: &crate::metrics::MetricsCollector,
@@ -2979,10 +2994,8 @@ impl ClientSession {
                     );
                 }
             }
-            if guard.has_pending_bytes() || guard.has_tls_buffered_plaintext() {
-                guard.fail_backend();
-                anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
-            }
+            let has_trailing_bytes =
+                guard.has_pending_bytes() || guard.has_tls_buffered_plaintext();
             let Some(status) = probe_status
                 .filter(|status| !status.is_continuation() && !status.is_session_fatal())
             else {
@@ -2997,15 +3010,24 @@ impl ClientSession {
                     backend = backend.backend_id().as_index(),
                     command_verb = ?request.verb(),
                     msg_id = ?request.message_id_value(),
+                    dirty = has_trailing_bytes,
                     "STAT miss probe returned 430; skipping backend article fetch"
                 );
-                self.release_or_reuse_connection(
-                    guard,
-                    backend_id,
-                    &stat_request,
-                    Some(backend_connection),
-                );
+                if has_trailing_bytes {
+                    guard.fail_backend();
+                } else {
+                    self.release_or_reuse_connection(
+                        guard,
+                        backend_id,
+                        &stat_request,
+                        Some(backend_connection),
+                    );
+                }
                 return Ok(BackendAttemptOutcome::StatProbeMissing(missing));
+            }
+            if has_trailing_bytes {
+                guard.fail_backend();
+                anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
             }
             let attempt = self
                 .execute_and_read_response_with_deadline(
@@ -3229,7 +3251,7 @@ impl ClientSession {
         conn: crate::pool::ConnectionGuard,
         client_write: &mut W,
         context: AlreadySentRequestContext<'_>,
-    ) -> Result<crate::pool::ConnectionGuard, AlreadySentResponseError>
+    ) -> Result<Option<crate::pool::ConnectionGuard>, AlreadySentResponseError>
     where
         W: AsyncWrite + Unpin,
     {
@@ -3269,7 +3291,7 @@ impl ClientSession {
                         bytes_written,
                         context.backend_to_client_bytes,
                     );
-                    Ok(conn)
+                    Ok(Some(conn))
                 }
                 Ok(TlsForwardOutcome::ArticleNotFound {
                     conn,
@@ -3299,13 +3321,19 @@ impl ClientSession {
                         Err(error) => Err(error),
                     };
                     if let Err(error) = write_result {
-                        return Err(self.already_sent_transfer_error(
-                            conn,
-                            backend_id,
-                            context.request,
-                            ResponseTransferError::from_client_write(error),
-                            reuse_policy,
-                        ));
+                        let transfer_error = ResponseTransferError::from_client_write(error);
+                        if let Some(conn) = conn {
+                            return Err(self.already_sent_transfer_error(
+                                conn,
+                                backend_id,
+                                context.request,
+                                transfer_error,
+                                reuse_policy,
+                            ));
+                        }
+                        return Err(AlreadySentResponseError::Transfer(SessionError::from(
+                            transfer_error,
+                        )));
                     }
                     self.record_user_bytes_transferred(
                         context.request.request_wire_len().as_u64(),
@@ -3313,10 +3341,10 @@ impl ClientSession {
                     );
                     Ok(conn)
                 }
-                Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
-                    self.complete_already_sent_exchange(exchange, client_write, context)
-                        .await
-                }
+                Ok(TlsForwardOutcome::FallbackExchange(exchange)) => self
+                    .complete_already_sent_exchange(exchange, client_write, context)
+                    .await
+                    .map(Some),
                 Err(err) => match *err {
                     TlsForwardError::BeforeClientDelivery {
                         conn,
@@ -3370,6 +3398,7 @@ impl ClientSession {
         .map_err(AlreadySentResponseError::Read)?;
         self.complete_already_sent_exchange(exchange, client_write, context)
             .await
+            .map(Some)
     }
 
     pub(super) async fn forward_packed_window_responses<W>(
@@ -7125,6 +7154,17 @@ mod tests {
                         "unexpected complete_stat_probe outcome for {:?}",
                         reply
                     );
+                    let expected_missing = matches!(
+                        reply,
+                        StatProbeWireReply::Clean430 | StatProbeWireReply::Dirty430
+                    )
+                    .then_some(StatusCode::new(crate::protocol::codes::NO_SUCH_ARTICLE_ID));
+                    assert_eq!(
+                        outcome.authoritative_missing_status(),
+                        expected_missing,
+                        "unexpected authoritative_missing_status for {:?}",
+                        reply
+                    );
                     let observed_bytes = match outcome {
                         super::super::StatProbeCompletion::Clean { reply_bytes, .. }
                         | super::super::StatProbeCompletion::Retired { reply_bytes, .. } => {
@@ -7154,7 +7194,7 @@ mod tests {
             }
 
             #[test]
-            fn prop_prelookup_stat_probe_retires_fatal_and_never_adds_dirty_missing_bits(
+            fn prop_prelookup_stat_probe_retires_fatal_and_preserves_dirty_430(
                 reply in stat_probe_wire_reply_strategy(),
             ) {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -7205,31 +7245,51 @@ mod tests {
                             assert!(availability.is_missing_slot(crate::cache::AvailabilitySlot::new(0).unwrap()));
                             assert_eq!(body_cmds.load(Ordering::SeqCst), 0);
                         }
+                        StatProbeWireReply::Dirty430 => {
+                            assert!(
+                                matches!(result, BackendAttemptResult::ArticleNotFound { .. }),
+                                "dirty 430 STAT reply must preserve authoritative ArticleNotFound"
+                            );
+                            assert!(
+                                availability.is_missing_slot(crate::cache::AvailabilitySlot::new(0).unwrap()),
+                                "dirty 430 STAT reply must record authoritative 430 bit"
+                            );
+                            assert_eq!(
+                                body_cmds.load(Ordering::SeqCst),
+                                0,
+                                "dirty 430 STAT reply must not send BODY on the bad connection"
+                            );
+                            let fresh = provider.checkout_connection_guard().await.unwrap();
+                            fresh.release();
+                            assert!(
+                                accept_count.load(Ordering::SeqCst) >= 2,
+                                "dirty 430 STAT reply must still retire its connection"
+                            );
+                        }
                         StatProbeWireReply::Continuation340
-                        | StatProbeWireReply::SessionFatal(_)
-                        | StatProbeWireReply::Dirty430 => {
+                        | StatProbeWireReply::SessionFatal(_) => {
                             assert!(
                                 matches!(result, BackendAttemptResult::BackendUnavailable),
-                                "fatal/dirty STAT reply {:?} must yield BackendUnavailable",
+                                "fatal STAT reply {:?} must yield BackendUnavailable",
                                 reply
                             );
                             assert_eq!(
                                 availability.missing_bits(),
                                 0,
-                                "fatal/dirty STAT reply {:?} must never record 430 bits",
+                                "fatal STAT reply {:?} must never record 430 bits",
                                 reply
                             );
                             assert_eq!(
                                 body_cmds.load(Ordering::SeqCst),
                                 0,
-                                "fatal/dirty STAT reply {:?} must not send BODY on the bad connection",
+                                "fatal STAT reply {:?} must not send BODY on the bad connection",
                                 reply
                             );
                             let fresh = provider.checkout_connection_guard().await.unwrap();
                             fresh.release();
                             assert!(
                                 accept_count.load(Ordering::SeqCst) >= 2,
-                                "fatal/dirty STAT reply {:?} must retire its connection",
+                                "fatal STAT reply {:?} must retire its connection",
                                 reply
                             );
                         }
@@ -7362,23 +7422,38 @@ mod tests {
                             assert!(state.availability.is_missing_slot(backup_slot));
                             assert!(!state.unavailable_backends.contains(backup_id));
                         }
+                        BackupSweepOutcome::Dirty430 => {
+                            assert!(
+                                state.availability.is_missing_slot(backup_slot),
+                                "dirty 430 reply must preserve authoritative missing bit"
+                            );
+                            assert!(
+                                !state.unavailable_backends.contains(backup_id),
+                                "dirty 430 reply must not suppress backup backend"
+                            );
+                            let fresh = provider2.checkout_connection_guard().await.unwrap();
+                            fresh.release();
+                            assert!(
+                                backup_accepts.load(Ordering::SeqCst) >= 2,
+                                "dirty 430 reply must still retire backup connection"
+                            );
+                        }
                         BackupSweepOutcome::Clean223 | BackupSweepOutcome::Clean451 => {
                             assert!(!state.availability.is_missing_slot(backup_slot));
                             assert!(!state.unavailable_backends.contains(backup_id));
                         }
                         BackupSweepOutcome::SessionFatal(_)
-                        | BackupSweepOutcome::Dirty430
                         | BackupSweepOutcome::UnfinishedEof => {
                             assert!(
                                 !state.availability.is_missing_slot(backup_slot),
-                                "unfinished/fatal/dirty reply {:?} must never add missing bits",
+                                "unfinished/fatal reply {:?} must never add missing bits",
                                 backup_outcome
                             );
                             let fresh = provider2.checkout_connection_guard().await.unwrap();
                             fresh.release();
                             assert!(
                                 backup_accepts.load(Ordering::SeqCst) >= 2,
-                                "unfinished/fatal/dirty reply {:?} must retire backup connection",
+                                "unfinished/fatal reply {:?} must retire backup connection",
                                 backup_outcome
                             );
                         }
@@ -7528,8 +7603,11 @@ mod tests {
                         .is_some_and(|e| e.availability().is_missing_slot(slot1));
                     assert_eq!(
                         recorded,
-                        reply == StatProbeWireReply::Clean430,
-                        "prefetch must record 430 iff reply is Clean430 (got {:?})",
+                        matches!(
+                            reply,
+                            StatProbeWireReply::Clean430 | StatProbeWireReply::Dirty430
+                        ),
+                        "prefetch must record 430 iff reply is Clean430 or Dirty430 (got {:?})",
                         reply
                     );
                     if reply.should_retire() {

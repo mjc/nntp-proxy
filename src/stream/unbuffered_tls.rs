@@ -251,9 +251,19 @@ fn try_drain_alert_records(
     mut incoming: &mut [u8],
     tx_buf: &mut Vec<u8>,
 ) {
+    // Only handshake errors have buffered `hs_deframer` ranges that rustls
+    // expects to remain present; post-handshake callers must pass an empty
+    // slice so rustls drains queued alerts without re-parsing the corrupt
+    // record and hitting `debug_assert!(!self.sent_fatal_alert)`.
+    let pass_incoming = conn.is_handshaking();
     for _ in 0..4 {
         let (discard, should_continue) = {
-            let UnbufferedStatus { discard, state } = conn.process_tls_records(incoming);
+            let input: &mut [u8] = if pass_incoming {
+                &mut *incoming
+            } else {
+                &mut []
+            };
+            let UnbufferedStatus { discard, state } = conn.process_tls_records(input);
             let should_continue = match state {
                 Ok(ConnectionState::EncodeTlsData(mut enc)) => {
                     encode_into_vec(&mut enc, tx_buf).is_ok()
@@ -266,8 +276,10 @@ fn try_drain_alert_records(
             };
             (discard, should_continue)
         };
-        let discard = discard.min(incoming.len());
-        incoming = &mut incoming[discard..];
+        if pass_incoming {
+            let discard = discard.min(incoming.len());
+            incoming = &mut incoming[discard..];
+        }
         if !should_continue {
             break;
         }
@@ -503,8 +515,8 @@ impl UnbufferedTlsStream {
     /// `remaining_incoming` must be the unconsumed slice left in the buffer
     /// after advancing past the failing `UnbufferedStatus::discard` so rustls's
     /// handshake deframer retains valid byte spans while draining queued alerts.
-    pub(crate) async fn send_pending_alert(&mut self, remaining_incoming: &mut [u8]) {
-        try_drain_alert_records(&mut self.conn, remaining_incoming, &mut self.tx_buf);
+    pub(crate) async fn send_pending_alert(&mut self) {
+        try_drain_alert_records(&mut self.conn, &mut [], &mut self.tx_buf);
         if self.tx_pos < self.tx_buf.len() {
             let _ = self.io.write_all(&self.tx_buf[self.tx_pos..]).await;
             self.tx_buf.clear();
@@ -807,12 +819,7 @@ impl AsyncRead for UnbufferedTlsStream {
                         need_socket_read = true;
                     }
                     Err(err) => {
-                        let start = (this.rx_partial_pos + discard).min(this.rx_partial.len());
-                        try_drain_alert_records(
-                            &mut this.conn,
-                            &mut this.rx_partial[start..],
-                            &mut this.tx_buf,
-                        );
+                        try_drain_alert_records(&mut this.conn, &mut [], &mut this.tx_buf);
                         let _ = this.poll_flush_tx(cx);
                         return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
                     }
