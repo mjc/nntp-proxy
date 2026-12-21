@@ -413,7 +413,7 @@ impl std::ops::AddAssign for ResponseWriteStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PackedPendingBytesPolicy {
     Reject,
-    AllowIfStatusPrefix,
+    Allow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,7 +888,7 @@ where
                 let initial_progress = framer
                     .split_chunk(
                         &buffer[status_line_end..filled],
-                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        PackedPendingBytesPolicy::Allow,
                     )
                     .expect("pending bytes policy cannot reject trailing bytes");
 
@@ -907,10 +907,7 @@ where
                                 }
                             };
                             framer
-                                .split_appended(
-                                    appended,
-                                    PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                                )
+                                .split_appended(appended, PackedPendingBytesPolicy::Allow)
                                 .expect("pending bytes policy cannot reject trailing bytes")
                         } else {
                             ResponseWindow::Incomplete(IncompleteResponseWindow {
@@ -979,7 +976,7 @@ where
                         next_framer.update(&tail[..next_status_line_end]);
                         match next_framer.split_chunk(
                             &tail[next_status_line_end..],
-                            PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                            PackedPendingBytesPolicy::Allow,
                         ) {
                             Ok(ChunkProgress::Complete(CompleteChunk { consumed })) => {
                                 let wire_len = next_status_line_end + consumed.0;
@@ -2956,7 +2953,7 @@ impl<'a> StreamingResponse<'a> {
                             response: framed.response,
                             next_response_input: framed.next_response_input,
                         }),
-                        packed_policy: PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        packed_policy: PackedPendingBytesPolicy::Allow,
                     },
                     false,
                 ),
@@ -2974,7 +2971,7 @@ impl<'a> StreamingResponse<'a> {
                         conn,
                         io_buffer,
                         status_line_end,
-                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        PackedPendingBytesPolicy::Allow,
                     )
                     .map_err(|error| {
                         crate::session::response_transfer::ResponseTransferError::Io(
@@ -3001,7 +2998,7 @@ impl<'a> StreamingResponse<'a> {
                         io_buffer,
                         framer,
                         frame: window,
-                        packed_policy: PackedPendingBytesPolicy::AllowIfStatusPrefix,
+                        packed_policy: PackedPendingBytesPolicy::Allow,
                     },
                     retained_append_attempted,
                 ),
@@ -3374,7 +3371,7 @@ impl MultilineFramer {
 
     #[cfg(test)]
     fn frame_multiline_chunk(&mut self, chunk: &[u8]) -> ResponseWindow {
-        self.frame_with_policy(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+        self.frame_with_policy(chunk, PackedPendingBytesPolicy::Allow)
             .expect("pending bytes policy cannot reject trailing bytes")
     }
 
@@ -3430,60 +3427,18 @@ impl MultilineFramer {
         chunk: &[u8],
         suffix_policy: PackedPendingBytesPolicy,
     ) -> Result<ChunkProgress, FramingError> {
-        if let Some(end) = self.find_spanning_terminator(chunk) {
-            if end == chunk.len()
-                || matches!(suffix_policy, PackedPendingBytesPolicy::AllowIfStatusPrefix)
-                    && plausible_status_prefix(&chunk[end..])
-            {
-                return Ok(ChunkProgress::Complete(CompleteChunk {
-                    consumed: ChunkConsumed(end),
-                }));
-            }
-            if matches!(suffix_policy, PackedPendingBytesPolicy::Reject) {
-                return Err(FramingError::UnexpectedTrailingResponseBytes);
-            }
-            // A demoted offset-1 spanning match (`\r\n.\r` + `\n`) leaves its trailing
-            // `\r` in `self.data`, so check whether an offset-4 spanning terminator
-            // (`\r` + `\n.\r\n`) shares that `\r\n`.
-            if end == 1 && chunk.len() >= 4 && chunk[..4] == *b"\n.\r\n" {
-                let overlap_end = 4;
-                if overlap_end == chunk.len() || plausible_status_prefix(&chunk[overlap_end..]) {
-                    return Ok(ChunkProgress::Complete(CompleteChunk {
-                        consumed: ChunkConsumed(overlap_end),
-                    }));
-                }
-            }
+        // RFC 3977 §3.1.1 makes the first dot-only line final. Even a
+        // malformed next status belongs to the next request, independent
+        // of how TCP or TLS divided the two replies.
+        let Some(end) = self.advance_to_next_terminator_end(chunk) else {
+            return Ok(ChunkProgress::Incomplete);
+        };
+        if end != chunk.len() && suffix_policy == PackedPendingBytesPolicy::Reject {
+            return Err(FramingError::UnexpectedTrailingResponseBytes);
         }
-        let mut scan_start = 0usize;
-        while let Some(rel_end) = first_terminator_end(&chunk[scan_start..]) {
-            let end = scan_start + rel_end;
-            if end == chunk.len() {
-                return Ok(ChunkProgress::Complete(CompleteChunk {
-                    consumed: ChunkConsumed(end),
-                }));
-            }
-
-            match suffix_policy {
-                PackedPendingBytesPolicy::Reject => {
-                    return Err(FramingError::UnexpectedTrailingResponseBytes);
-                }
-                PackedPendingBytesPolicy::AllowIfStatusPrefix
-                    if plausible_status_prefix(&chunk[end..]) =>
-                {
-                    return Ok(ChunkProgress::Complete(CompleteChunk {
-                        consumed: ChunkConsumed(end),
-                    }));
-                }
-                PackedPendingBytesPolicy::AllowIfStatusPrefix => {
-                    // Two `\r\n.\r\n` terminators can overlap at their 2-byte `\r\n`
-                    // border, so resume at `start + 3` (`end - 2`) after demotion.
-                    scan_start = end - 2;
-                }
-            }
-        }
-
-        self.update(chunk);
-        Ok(ChunkProgress::Incomplete)
+        Ok(ChunkProgress::Complete(CompleteChunk {
+            consumed: ChunkConsumed(end),
+        }))
     }
 
     /// Find spanning terminator offset in chunk
@@ -3733,31 +3688,6 @@ fn scan_status_line(bytes: &[u8]) -> StatusLineScan {
         Some(pos) if pos > 0 && bytes[pos - 1] == b'\r' => StatusLineScan::Complete(pos + 1),
         Some(_) => StatusLineScan::BareLf,
         None => StatusLineScan::Incomplete,
-    }
-}
-
-fn plausible_status_prefix(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    if !matches!(bytes[0], b'1'..=b'5') {
-        return false;
-    }
-    match scan_status_line(bytes) {
-        StatusLineScan::Complete(end) => {
-            crate::protocol::StatusCode::parse(&bytes[..end]).is_some()
-        }
-        StatusLineScan::BareLf => false,
-        StatusLineScan::Incomplete => {
-            if !bytes.iter().take(3).all(u8::is_ascii_digit) {
-                return false;
-            }
-            match bytes.get(3) {
-                None | Some(b' ') => true,
-                Some(b'\r') => bytes.len() == 4,
-                Some(_) => false,
-            }
-        }
     }
 }
 
@@ -5029,7 +4959,7 @@ pub fn benchmark_incremental_multiline_frame(response: &[u8], chunk_size: usize)
 
     for chunk in response.chunks(chunk_size) {
         if let Ok(ChunkProgress::Complete(complete)) =
-            framer.split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+            framer.split_chunk(chunk, PackedPendingBytesPolicy::Allow)
         {
             return complete.consumed.0;
         }
@@ -5048,10 +4978,9 @@ pub fn benchmark_stateless_multiline_frame(response: &[u8], chunk_size: usize) -
     for chunk in response.chunks(chunk_size) {
         received += chunk.len();
         let mut framer = MultilineFramer::default();
-        if let Ok(ChunkProgress::Complete(complete)) = framer.split_chunk(
-            &response[..received],
-            PackedPendingBytesPolicy::AllowIfStatusPrefix,
-        ) {
+        if let Ok(ChunkProgress::Complete(complete)) =
+            framer.split_chunk(&response[..received], PackedPendingBytesPolicy::Allow)
+        {
             return complete.consumed.0;
         }
     }
@@ -5087,7 +5016,7 @@ pub fn benchmark_framed_cache_response(
         let mut complete = false;
         for chunk in response[status_line_end..].chunks(chunk_size) {
             match framer
-                .split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+                .split_chunk(chunk, PackedPendingBytesPolicy::Allow)
                 .expect("benchmark response must satisfy packed-byte policy")
             {
                 ChunkProgress::Incomplete => response_end += chunk.len(),
@@ -5787,12 +5716,6 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
     forward_spliced_with_policy(params, crate::stream::write_idle::WritePolicy::Dedicated).await
 }
 
-/// Minimum trailing bytes needed after a candidate `\r\n.\r\n` terminator for
-/// [`plausible_status_prefix`] to check the 3-digit status code, byte-3 `SP`/`CR`
-/// separator, and byte-4 `LF` (when byte 3 is `CR`) without seeing further bytes in `p2`.
-#[cfg(target_os = "linux")]
-const PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD: usize = 5;
-
 #[cfg(target_os = "linux")]
 fn scan_spliced_body_tiles(
     pipe: &mut crate::stream::SplicePipePair,
@@ -5801,31 +5724,16 @@ fn scan_spliced_body_tiles(
     let mut body_to_send = 0usize;
     let mut complete = false;
     while !complete {
-        if pipe.next_scan_chunk()?.is_empty() {
+        let chunk = pipe.next_scan_chunk()?;
+        if chunk.is_empty() {
             break;
         }
-        let chunk = pipe.current_scan_chunk();
         let chunk_len = chunk.len();
         match framer
-            .split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+            .split_chunk(chunk, PackedPendingBytesPolicy::Allow)
             .expect("pending bytes policy cannot reject trailing bytes")
         {
             ChunkProgress::Complete(CompleteChunk { consumed }) => {
-                let suffix_len = chunk_len - consumed.0;
-                if suffix_len < PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD && pipe.has_unscanned_p2_bytes() {
-                    // Retain the candidate terminator plus its short trailing suffix so
-                    // refilling from `p2` lets `split_chunk` validate or demote it
-                    // (including overlapping `\r\n.\r\n` cases) with full lookahead.
-                    let keep_from = consumed.0.saturating_sub(TERMINATOR.len());
-                    if keep_from > 0 {
-                        framer.update(&chunk[..keep_from]);
-                        body_to_send += keep_from;
-                        pipe.consume_scan_bytes(keep_from);
-                    }
-                    let unread = chunk_len - keep_from;
-                    pipe.fill_scan_buf_if_short(unread + PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD)?;
-                    continue;
-                }
                 body_to_send += consumed.0;
                 pipe.consume_scan_bytes(consumed.0);
                 complete = true;
@@ -5889,10 +5797,7 @@ fn take_incomplete_pending_prefix_for_splice(
     let mut framer = MultilineFramer::default();
     framer.update(&prefix[..status_line_end]);
     match framer
-        .split_chunk(
-            &prefix[status_line_end..],
-            PackedPendingBytesPolicy::AllowIfStatusPrefix,
-        )
+        .split_chunk(&prefix[status_line_end..], PackedPendingBytesPolicy::Allow)
         .expect("pending bytes policy cannot reject trailing bytes")
     {
         ChunkProgress::Incomplete => PendingSplicePrefix::Ready {
@@ -6504,7 +6409,7 @@ async fn drain_tls_multiline(
     use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
 
     while let Some(data) = tls.peek_plaintext() {
-        match framer.split_chunk(data, PackedPendingBytesPolicy::AllowIfStatusPrefix) {
+        match framer.split_chunk(data, PackedPendingBytesPolicy::Allow) {
             Ok(ChunkProgress::Complete(complete)) => {
                 let end = complete.consumed.0;
                 *bytes_received += end as u64;
@@ -6571,10 +6476,7 @@ async fn drain_tls_multiline(
                                 trailing_plaintext.push(rec.payload.to_vec());
                                 continue;
                             }
-                            match framer.split_chunk(
-                                rec.payload,
-                                PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                            ) {
+                            match framer.split_chunk(rec.payload, PackedPendingBytesPolicy::Allow) {
                                 Ok(ChunkProgress::Complete(complete)) => {
                                     let end = complete.consumed.0;
                                     *bytes_received += end as u64;
@@ -6814,7 +6716,7 @@ async fn process_tls_plaintext_slice<W: AsyncWrite + Unpin>(
     let scan_slice = &slice[status_line_prefix_len..];
     match progress
         .framer
-        .split_chunk(scan_slice, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+        .split_chunk(scan_slice, PackedPendingBytesPolicy::Allow)
     {
         Ok(ChunkProgress::Complete(complete)) => {
             let end = status_line_prefix_len + complete.consumed.0;
@@ -7797,31 +7699,19 @@ mod tests {
             #[test]
             fn adversarial_framer_suffix_policies_have_distinct_contracts(
                 lines in body_lines(),
-                suffix in prop::sample::select(vec![
-                    (b"".as_slice(), true), (b"2", true), (b"22", true), (b"222", true),
-                    (b"222 next\r\n", true), (b"222 next\r", true),
-                    (b"x", false), (b"\0", false), (b".", false), (b"\r", false),
-                    (b"0", false), (b"6", false), (b"2x", false), (b"22x", false),
-                    (b"999 invalid\r\n", false),
-                ]),
+                suffix in prop::collection::vec(any::<u8>(), 0..128),
             ) {
                 let response = reply(3, lines).wire;
                 for split in [0, response.len() - 1, response.len() - 2, response.len() - 3, response.len() - 4] {
-                    let tail = [&response[split..], suffix.0].concat();
-                    for policy in [PackedPendingBytesPolicy::Reject, PackedPendingBytesPolicy::AllowIfStatusPrefix] {
+                    let tail = [&response[split..], suffix.as_slice()].concat();
+                    for policy in [PackedPendingBytesPolicy::Reject, PackedPendingBytesPolicy::Allow] {
                         let mut framer = MultilineFramer::default();
                         prop_assert_eq!(framer.split_chunk(&response[..split], policy), Ok(ChunkProgress::Incomplete));
                         let expected = match policy {
-                            PackedPendingBytesPolicy::Reject if !suffix.0.is_empty() => Err(FramingError::UnexpectedTrailingResponseBytes),
-                            PackedPendingBytesPolicy::AllowIfStatusPrefix if !suffix.1 => Ok(ChunkProgress::Incomplete),
+                            PackedPendingBytesPolicy::Reject if !suffix.is_empty() => Err(FramingError::UnexpectedTrailingResponseBytes),
                             _ => Ok(ChunkProgress::Complete(CompleteChunk { consumed: ChunkConsumed(response.len() - split) })),
                         };
                         prop_assert_eq!(framer.split_chunk(&tail, policy), expected);
-                        if matches!(policy, PackedPendingBytesPolicy::AllowIfStatusPrefix) && !suffix.1 {
-                            let later = b"ignored payload\r\n.\r\n";
-                            prop_assert_eq!(framer.split_chunk(later, policy),
-                                Ok(ChunkProgress::Complete(CompleteChunk { consumed: ChunkConsumed(later.len()) })));
-                        }
                     }
                 }
             }
@@ -9066,7 +8956,7 @@ mod tests {
                     while chunk_offset < chunk.len() {
                         let remaining = &chunk[chunk_offset..];
                         match framer
-                            .split_chunk(remaining, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+                            .split_chunk(remaining, PackedPendingBytesPolicy::Allow)
                             .expect("allowing packed status prefixes cannot reject generated input")
                         {
                             ChunkProgress::Incomplete => {
@@ -9591,7 +9481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_response_errors_on_full_buffer_mid_response() {
+    async fn capture_preserves_first_response_before_a_full_buffer_of_bad_status_bytes() {
         let first_chunk = b"220 Article follows\r\nLong body content here";
         let expected_tail = b" more body\r\n.\r\n";
         let mut second_chunk = expected_tail.to_vec();
@@ -9601,13 +9491,16 @@ mod tests {
             crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 2);
         let mut conn = mock_backend_conn(vec![second_chunk]).await;
 
-        let err =
+        let captured =
             capture_response_for_test(&mut conn, first_chunk, b"ARTICLE <test@example>\r\n", &pool)
                 .await
-                .unwrap_err();
+                .unwrap();
 
-        assert!(matches!(err, ResponseTransferError::BackendEof { .. }));
-        assert!(!conn.has_pending_bytes());
+        assert_eq!(
+            captured.to_vec(),
+            [first_chunk.as_slice(), expected_tail].concat()
+        );
+        assert!(conn.has_pending_bytes());
     }
 
     #[tokio::test]
@@ -10772,46 +10665,23 @@ mod tests {
     }
 
     #[test]
-    fn allow_if_status_prefix_recognizes_overlapping_terminators_after_demotion() {
-        // Single overlapping pair sharing `\r\n`: `\r\n.\r\n` demoted before `.\r\n223`,
-        // followed by overlapping `\r\n.\r\n` ending before `223 0\r\n`.
-        let mut framer = MultilineFramer::default();
-        let one_overlap = b"220 0\r\n.\r\n.\r\n223 0 <next>\r\n";
-        assert_eq!(
-            framer.split_chunk(one_overlap, PackedPendingBytesPolicy::AllowIfStatusPrefix),
-            Ok(ChunkProgress::Complete(CompleteChunk {
-                consumed: ChunkConsumed(b"220 0\r\n.\r\n.\r\n".len()),
-            }))
-        );
-
-        // Consecutive overlapping terminators sharing `\r\n` borders.
-        let mut framer = MultilineFramer::default();
-        let multi_overlap = b"220 0\r\n.\r\n.\r\n.\r\n223 0 <next>\r\n";
-        assert_eq!(
-            framer.split_chunk(multi_overlap, PackedPendingBytesPolicy::AllowIfStatusPrefix),
-            Ok(ChunkProgress::Complete(CompleteChunk {
-                consumed: ChunkConsumed(b"220 0\r\n.\r\n.\r\n.\r\n".len()),
-            }))
-        );
-
-        // Spanning overlap where offset 1 (\r\n.\r + \n) is demoted and offset 4 (\r + \n.\r\n) completes.
-        let mut framer = MultilineFramer::default();
-        assert_eq!(
-            framer.split_chunk(
-                b"220 0\r\n.\r",
-                PackedPendingBytesPolicy::AllowIfStatusPrefix
-            ),
-            Ok(ChunkProgress::Incomplete)
-        );
-        assert_eq!(
-            framer.split_chunk(
-                b"\n.\r\n223 0 <next>\r\n",
-                PackedPendingBytesPolicy::AllowIfStatusPrefix
-            ),
-            Ok(ChunkProgress::Complete(CompleteChunk {
-                consumed: ChunkConsumed(b"\n.\r\n".len()),
-            }))
-        );
+    fn packed_overlapping_terminators_preserve_the_first_boundary() {
+        let first = b"220 0\r\n.\r\n";
+        let wire = b"220 0\r\n.\r\n.\r\n.\r\n223 0 <next>\r\n";
+        for split in 0..first.len() {
+            let mut framer = MultilineFramer::default();
+            let policy = PackedPendingBytesPolicy::Allow;
+            assert_eq!(
+                framer.split_chunk(&wire[..split], policy),
+                Ok(ChunkProgress::Incomplete)
+            );
+            assert_eq!(
+                framer.split_chunk(&wire[split..], policy),
+                Ok(ChunkProgress::Complete(CompleteChunk {
+                    consumed: ChunkConsumed(first.len() - split),
+                }))
+            );
+        }
     }
 
     #[test]
@@ -11123,7 +10993,7 @@ mod tests {
         let mut framer = MultilineFramer::default();
         let chunk = b"220 article\r\nbody\r\n.\r\n223 0 <next>\r\n";
 
-        let split = framer.split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix);
+        let split = framer.split_chunk(chunk, PackedPendingBytesPolicy::Allow);
 
         assert_eq!(
             split,
@@ -11144,72 +11014,33 @@ mod tests {
     }
 
     #[test]
-    fn split_chunk_treats_invalid_suffix_terminator_as_payload() {
-        let mut framer = MultilineFramer::default();
-        let chunk = b"220 article\r\npayload\r\n.\r\nnot-a-status\r\n.\r\n";
-
-        let split = framer.split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix);
-
-        assert_eq!(
-            split,
-            Ok(ChunkProgress::Complete(CompleteChunk {
-                consumed: ChunkConsumed(chunk.len()),
-            }))
-        );
-
-        for invalid_suffix in [
-            b"220garbage\r\n.\r\n".as_slice(),
-            b"200\tOK\r\n.\r\n".as_slice(),
-            b"220 OK\n.\r\n".as_slice(),
-            b"220garbage".as_slice(),
+    fn first_body_is_independent_of_next_reply_and_read_split() {
+        let first = b"222 0 <a@test>\r\n..\r\nbody A\r\n.\r\n";
+        for next in [
+            b"222 0 <b@test>\r\nbody B\r\n.\r\n".as_slice(),
+            b"222\t0 <b@test>\r\nbody B\r\n.\r\n",
+            b"bad status\r\n222 0 <c@test>\r\nbody C\r\n.\r\n",
+            b"400 unavailable\r\n",
         ] {
-            let mut framer = MultilineFramer::default();
-            let mut chunk = b"220 article\r\npayload\r\n.\r\n".to_vec();
-            chunk.extend_from_slice(invalid_suffix);
-            let expected = if matches!(invalid_suffix, b"220garbage\r\n.\r\n" | b"200\tOK\r\n.\r\n")
-            {
-                Ok(ChunkProgress::Complete(CompleteChunk {
-                    consumed: ChunkConsumed(chunk.len()),
-                }))
-            } else {
-                Ok(ChunkProgress::Incomplete)
-            };
-            assert_eq!(
-                framer.split_chunk(&chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix),
-                expected,
-                "suffix={:?}",
-                String::from_utf8_lossy(invalid_suffix)
-            );
-        }
-    }
-
-    #[test]
-    fn split_chunk_allow_if_status_prefix_validates_separator_and_crlf() {
-        let cases: &[(&[u8], Option<usize>)] = &[
-            (b"body\r\n.\r\n", Some(9)),
-            (b"body\r\n.\r\n220", Some(9)),
-            (b"body\r\n.\r\n220garbage", None),
-            (b"body\r\n.\r\n220\r", Some(9)),
-            (b"body\r\n.\r\n220\rX", None),
-            (b"body\r\n.\r\n220\r\n", Some(9)),
-            (b"body\r\n.\r\n220 0 <a@b>\r\n", Some(9)),
-            (b"body\r\n.\r\n205\r\n", Some(9)),
-        ];
-        for &(chunk, expected_consumed) in cases {
-            let mut framer = MultilineFramer::default();
-            let actual = framer.split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix);
-            let expected = match expected_consumed {
-                Some(len) => Ok(ChunkProgress::Complete(CompleteChunk {
-                    consumed: ChunkConsumed(len),
-                })),
-                None => Ok(ChunkProgress::Incomplete),
-            };
-            assert_eq!(
-                actual,
-                expected,
-                "chunk={:?}",
-                String::from_utf8_lossy(chunk)
-            );
+            let wire = [first.as_slice(), next].concat();
+            for split in 0..=wire.len() {
+                let mut framer = MultilineFramer::default();
+                let mut total = 0;
+                for chunk in [&wire[..split], &wire[split..]] {
+                    match framer
+                        .split_chunk(chunk, PackedPendingBytesPolicy::Allow)
+                        .unwrap()
+                    {
+                        ChunkProgress::Complete(done) => {
+                            total += done.consumed.0;
+                            break;
+                        }
+                        ChunkProgress::Incomplete => total += chunk.len(),
+                    }
+                }
+                assert_eq!(total, first.len(), "split={split}, next={next:?}");
+                assert_eq!(&wire[total..], next);
+            }
         }
     }
 
@@ -11277,18 +11108,12 @@ mod tests {
         for split in 0..=response.len() {
             let mut framer = MultilineFramer::default();
             let first = framer
-                .split_chunk(
-                    &response[..split],
-                    PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                )
+                .split_chunk(&response[..split], PackedPendingBytesPolicy::Allow)
                 .expect("first push should not reject a valid response");
             let actual = match first {
                 ChunkProgress::Complete(complete) => Some(complete.consumed.0),
                 ChunkProgress::Incomplete => framer
-                    .split_chunk(
-                        &response[split..],
-                        PackedPendingBytesPolicy::AllowIfStatusPrefix,
-                    )
+                    .split_chunk(&response[split..], PackedPendingBytesPolicy::Allow)
                     .ok()
                     .and_then(|result| match result {
                         ChunkProgress::Complete(complete) => Some(split + complete.consumed.0),
@@ -11300,7 +11125,7 @@ mod tests {
 
             let mut stateless = MultilineFramer::default();
             let rescanned_end = stateless
-                .split_chunk(response, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+                .split_chunk(response, PackedPendingBytesPolicy::Allow)
                 .expect("rescan should accept a valid response");
             let ChunkProgress::Complete(rescanned) = rescanned_end else {
                 panic!("rescan did not complete for split={split}");
@@ -13712,7 +13537,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn spliced_passthrough_demotes_unescaped_dot_at_scan_tile_boundary() {
+        async fn spliced_passthrough_preserves_malformed_next_reply_at_scan_tile_boundary() {
             const TILE_BYTES: usize = 64 * 1024;
             let status = b"222 body\r\n";
 
@@ -13730,7 +13555,9 @@ mod tests {
             split_prefix.resize(TILE_BYTES - b"\r\n.\r\n22".len(), b'y');
             split_prefix.extend_from_slice(b"\r\n.\r\n22x-not-status\r\n.\r\n");
 
-            for expected in [exact_boundary, split_prefix] {
+            for (expected, first_len) in
+                [(exact_boundary, TILE_BYTES), (split_prefix, TILE_BYTES - 2)]
+            {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let (written_tx, written_rx) = tokio::sync::oneshot::channel();
@@ -13784,7 +13611,7 @@ mod tests {
                 }
                 let cursor = SplicedBackendCursor::new(pipe);
 
-                let expected_copy = expected.clone();
+                let expected_copy = expected[..first_len].to_vec();
                 let reader_task = tokio::spawn(async move {
                     let mut got = vec![0u8; expected_copy.len()];
                     client_peer.read_exact(&mut got).await.unwrap();
@@ -13802,7 +13629,7 @@ mod tests {
                     status_deadline: StatusLineDeadline::default_backend_read(),
                 })
                 .await
-                .unwrap_or_else(|_| panic!("tile-boundary demotion splice must succeed"));
+                .unwrap_or_else(|_| panic!("tile-boundary splice must succeed"));
 
                 let SplicedForwardOutcome::Forwarded {
                     conn,
@@ -13813,10 +13640,10 @@ mod tests {
                 else {
                     panic!("expected Forwarded outcome");
                 };
-                assert_eq!(bytes_written, expected.len() as u64);
-                assert!(cursor.is_empty());
+                assert_eq!(bytes_written, first_len as u64);
+                assert!(!cursor.is_empty());
                 cursor.release_or_drop(&pool);
-                conn.complete_success();
+                drop(conn);
 
                 reader_task.await.unwrap();
                 drop(provider);
@@ -13960,7 +13787,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn scan_spliced_body_tiles_lookahead_validates_split_status_prefix() {
+        async fn scan_spliced_body_tiles_preserves_split_next_reply() {
             const TILE_BYTES: usize = 64 * 1024;
             let status = b"222 body\r\n";
 
@@ -13991,28 +13818,21 @@ mod tests {
                 let mut framer = MultilineFramer::default();
                 let (body_to_send, complete) =
                     scan_spliced_body_tiles(&mut pipe, &mut framer).unwrap();
-                let remaining = pipe.current_scan_chunk().to_vec();
+                let remaining = pipe.fill_scan_buf_if_short(32).unwrap().to_vec();
                 Some((body_to_send, complete, remaining))
             };
 
-            // Split right after "220" followed by "garbage" in p2 -> demotes candidate terminator.
-            let mut case_220_garbage = make_tile(b"\r\n.\r\n220");
-            case_220_garbage.extend_from_slice(b"garbage\r\n.\r\n");
-            let total_len = case_220_garbage.len();
-            if let Some((sent, complete, remaining)) = run_scan(case_220_garbage).await {
-                assert!(complete);
-                assert_eq!(sent, total_len);
-                assert!(remaining.is_empty());
-            }
-
-            // Split right after "220\r" followed by "X" in p2 -> demotes candidate terminator.
-            let mut case_220_cr_x = make_tile(b"\r\n.\r\n220\r");
-            case_220_cr_x.extend_from_slice(b"X");
-            let total_len = case_220_cr_x.len();
-            if let Some((sent, complete, remaining)) = run_scan(case_220_cr_x).await {
-                assert!(!complete);
-                assert_eq!(sent, total_len);
-                assert!(remaining.is_empty());
+            for (prefix, rest) in [
+                (b"220".as_slice(), b"garbage\r\n.\r\n".as_slice()),
+                (b"220\r", b"X"),
+            ] {
+                let mut wire = make_tile(&[b"\r\n.\r\n".as_slice(), prefix].concat());
+                wire.extend_from_slice(rest);
+                if let Some((sent, complete, remaining)) = run_scan(wire).await {
+                    assert!(complete);
+                    assert_eq!(sent, TILE_BYTES - prefix.len());
+                    assert_eq!(remaining, [prefix, rest].concat());
+                }
             }
 
             // Split right after "220" followed by " 0 <a@b>\r\n" in p2 -> accepts and preserves next reply.

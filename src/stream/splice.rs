@@ -442,20 +442,6 @@ impl SplicePipePair {
         self.fill_scan_buf_if_short(1)
     }
 
-    /// Return the currently buffered unread slice in the L2-resident scan buffer
-    /// without mutably borrowing the pipe pair.
-    #[inline]
-    pub(crate) fn current_scan_chunk(&self) -> &[u8] {
-        &self.scan_buf[self.scan_pos..self.scan_end]
-    }
-
-    /// Returns `true` when additional mirrored bytes from the current `p1` load
-    /// remain unread in `p2` beyond the current `scan_buf` slice.
-    #[inline]
-    pub(crate) const fn has_unscanned_p2_bytes(&self) -> bool {
-        self.p2_buffered > 0
-    }
-
     /// Mark `len` leading bytes of the current scan slice as framed for the active
     /// response so they stay aligned with `p1` without being rescanned.
     #[inline]
