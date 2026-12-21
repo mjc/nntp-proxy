@@ -1144,14 +1144,18 @@ mod tests {
     #[test]
     fn test_memory_default() {
         let memory = Memory::default();
-        assert_eq!(
-            memory.socket_recv_buffer_size,
-            crate::constants::socket::HIGH_THROUGHPUT_RECV_BUFFER
+        #[cfg(target_os = "macos")]
+        let (expected_recv, expected_send) = (
+            crate::constants::buffer::POOL,
+            crate::constants::buffer::POOL,
         );
-        assert_eq!(
-            memory.socket_send_buffer_size,
-            crate::constants::socket::HIGH_THROUGHPUT_SEND_BUFFER
+        #[cfg(not(target_os = "macos"))]
+        let (expected_recv, expected_send) = (
+            crate::constants::socket::HIGH_THROUGHPUT_RECV_BUFFER,
+            crate::constants::socket::HIGH_THROUGHPUT_SEND_BUFFER,
         );
+        assert_eq!(memory.socket_recv_buffer_size, expected_recv);
+        assert_eq!(memory.socket_send_buffer_size, expected_send);
         assert_eq!(memory.buffer_pool_size, crate::constants::buffer::POOL);
         assert_eq!(
             memory.buffer_pool_count,
