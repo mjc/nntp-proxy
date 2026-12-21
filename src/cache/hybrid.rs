@@ -261,11 +261,15 @@ impl HybridArticleCache {
         // Create a dedicated tokio runtime for foyer disk I/O.
         // With WriteOnInsertion, every cache insert triggers a background disk write.
         // A separate runtime prevents disk I/O from starving the main proxy event loop.
-        let foyer_runtime = tokio::runtime::Builder::new_multi_thread()
+        let mut foyer_runtime_builder = tokio::runtime::Builder::new_multi_thread();
+        foyer_runtime_builder
             .worker_threads(8)
             .max_blocking_threads(16)
             .thread_name("foyer-disk-io")
-            .enable_all()
+            .enable_all();
+        #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+        crate::runtime::install_hotlap_tokio(&mut foyer_runtime_builder);
+        let foyer_runtime = foyer_runtime_builder
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to create foyer runtime: {e}"))?;
 

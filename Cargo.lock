@@ -1493,6 +1493,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hotlap-tokio"
+version = "0.1.0"
+source = "git+https://github.com/mjc/hotlap?rev=42db562e8c6ac87c82444cec5ed8ac04c779dd0f#42db562e8c6ac87c82444cec5ed8ac04c779dd0f"
+dependencies = [
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2173,6 +2182,7 @@ dependencies = [
  "futures",
  "gungraun",
  "hickory-resolver",
+ "hotlap-tokio",
  "memchr",
  "moka",
  "nutype",
