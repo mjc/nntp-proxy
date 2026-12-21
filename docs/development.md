@@ -189,7 +189,23 @@ When you want fresh numbers:
 
 - microbenchmarks live under `benches/`
 - end-to-end cache-miss benchmarking uses `scripts/bench-release-cache-miss-e2e.sh`
-- profiling helpers include `scripts/parse_perfdata` and `scripts/parse_flamegraph`
+- profiling uses Hot Lap (`hotlap` / `cargo hotlap`) with `perf` and `heaptrack` on `PATH`
+
+### Profiling with Hot Lap
+
+Use a distinct `--out` directory per capture and keep `--profile profiling` for DWARF debug info:
+
+```bash
+cargo hotlap --profile profiling cpu --json --out hotlap-runs/before -- --config path/to/config.toml --ui headless
+hotlap plumbing summarize hotlap-runs/before --json
+hotlap analyze hotlap-runs/before top --self --limit 10 --json
+hotlap analyze hotlap-runs/before search foyer --json
+hotlap analyze hotlap-runs/before summary --json
+```
+
+Compare matched captures with `hotlap analyze hotlap-runs/before diff hotlap-runs/after --self --json` (deltas are percentage-point share shifts, not speedups; verify wall-time changes with unprofiled runs). Use `cargo hotlap memory`, `latency`, `offcpu`, or `async` for follow-up measurements, and `hotlap plumbing fold` / `flamegraph` / `parse perf summary` to replay existing `perf.data` files.
+
+In `scripts/bench-release-cache-miss-e2e.sh`, `PROFILE_MEASURED=1`, `PROFILE_UPSTREAM=1`, and `PROFILE_MEASURED_HEAP=1` record Hot Lap runs under `$WORK_DIR/hotlap/`. `PROFILE_EVENT` (default `cpu-clock`), `PROFILE_FREQ` (default `997`), and `PROFILE_CALL_GRAPH` (default `dwarf`) control CPU captures.
 
 Do not treat old README benchmark values as current project guarantees.
 
