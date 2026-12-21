@@ -353,8 +353,26 @@ async fn execute_checked_out_backend_query(
     };
 
     // Use shared backend request execution with sampled timing
-    let (mut exchange, timings) = response.map_err(crate::session::SessionError::Backend)?;
+    let (mut exchange, timings) = match response {
+        Ok(pair) => pair,
+        Err(err) => {
+            let bytes_read = crate::session::multiline_framing::status_line_bytes_read(&err);
+            if bytes_read > 0 {
+                deps.metrics.record_backend_transfer_bytes(
+                    backend_id,
+                    request.request_wire_len().as_u64(),
+                    bytes_read,
+                );
+            }
+            return Err(crate::session::SessionError::Backend(err));
+        }
+    };
     let Some(status_code) = exchange.status_code() else {
+        deps.metrics.record_backend_transfer_bytes(
+            backend_id,
+            request.request_wire_len().as_u64(),
+            exchange.received_len() as u64,
+        );
         exchange.log_warnings("adaptive-precheck");
         exchange.fail_backend();
         return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
@@ -370,6 +388,11 @@ async fn execute_checked_out_backend_query(
             build_precheck_hit(deps, request, status_code, single_line_payload, response).await
         }
         Err(err) => {
+            deps.metrics.record_backend_transfer_bytes(
+                backend_id,
+                request.request_wire_len().as_u64(),
+                exchange.received_len() as u64,
+            );
             exchange.fail_backend();
             return Err(crate::session::SessionError::Backend(err));
         }
@@ -377,6 +400,11 @@ async fn execute_checked_out_backend_query(
     let (response, reply_bytes) = match response {
         Ok(pair) => pair,
         Err(err) => {
+            deps.metrics.record_backend_transfer_bytes(
+                backend_id,
+                request.request_wire_len().as_u64(),
+                exchange.received_len() as u64,
+            );
             exchange.into_connection_after_failure().fail_backend();
             return Err(err);
         }

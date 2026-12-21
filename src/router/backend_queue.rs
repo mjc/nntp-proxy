@@ -54,6 +54,7 @@ pub(crate) enum PipelineRequestOutcome {
         client_writer: ClientWriter,
         error: ResponseTransferError,
         sent_wire_len: u64,
+        client_bytes_written: crate::session::response_transfer::ClientBytesWritten,
     },
 }
 
@@ -207,7 +208,12 @@ impl QueuedPipelineRequest {
         });
     }
 
-    pub(crate) fn complete_transfer_error(self, error: ResponseTransferError, sent_wire_len: u64) {
+    pub(crate) fn complete_transfer_error(
+        self,
+        error: ResponseTransferError,
+        sent_wire_len: u64,
+        client_bytes_written: crate::session::response_transfer::ClientBytesWritten,
+    ) {
         let Self {
             lookup,
             client_writer,
@@ -219,6 +225,7 @@ impl QueuedPipelineRequest {
             client_writer,
             error,
             sent_wire_len,
+            client_bytes_written,
         });
     }
 

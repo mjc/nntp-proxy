@@ -1268,18 +1268,37 @@ impl ClientSession {
                 .await
                 {
                     Ok(exchange) => exchange,
-                    Err(err)
+                    Err(err) => {
+                        let bytes_read =
+                            crate::session::multiline_framing::status_line_bytes_read(&err);
+                        if bytes_read > 0 {
+                            metrics.record_backend_transfer_bytes(
+                                id,
+                                stat.request_wire_len().as_u64(),
+                                bytes_read,
+                            );
+                        }
                         if err
                             .downcast_ref::<crate::session::multiline_framing::StatusLineTimeout>()
                             .is_some()
-                            || deadline.is_some_and(|d| tokio::time::Instant::now() >= d) =>
-                    {
-                        return Probe::Inconclusive;
+                            || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                        {
+                            return Probe::Inconclusive;
+                        }
+                        return transport_failure;
                     }
-                    Err(_) => return transport_failure,
                 };
+                let stat_initial_bytes = exchange.received_len() as u64;
                 let completion = complete_stat_probe(exchange).await;
-                completion.record_backend_metrics(&metrics, id, &stat);
+                if matches!(completion, StatProbeCompletion::Failed) {
+                    metrics.record_backend_transfer_bytes(
+                        id,
+                        stat.request_wire_len().as_u64(),
+                        stat_initial_bytes,
+                    );
+                } else {
+                    completion.record_backend_metrics(&metrics, id, &stat);
+                }
                 match completion.clean_status() {
                     Some(status) if status.as_u16() == 430 => {
                         let slot = router.availability_slot(id).expect("registered backend");
@@ -1478,12 +1497,12 @@ impl ClientSession {
         let service_start = std::time::Instant::now();
         let sample_timing = should_sample_backend_timing();
         let start = sample_timing.then_some(service_start);
-        self.metrics.record_command(backend_id);
 
         if let Err(error) = request.send_to(conn.stream_mut()).await {
             conn.fail_backend();
             return Err(error.into());
         }
+        self.metrics.record_command(backend_id);
         let after_send = start.map(|_| std::time::Instant::now());
 
         match forward_tls_passthrough_response(TlsForwardRequest {
@@ -1504,6 +1523,16 @@ impl ClientSession {
                 first_read_at,
             }) => {
                 if let Err(io_err) = client_write.flush().await {
+                    self.record_partial_transfer(
+                        backend_id,
+                        request.request_wire_len().as_u64(),
+                        crate::session::response_transfer::TransferProgress::new(
+                            crate::session::response_transfer::BackendBytesRead::new(bytes_written),
+                            crate::session::response_transfer::ClientBytesWritten::new(
+                                bytes_written,
+                            ),
+                        ),
+                    );
                     return Ok(Err(self.handle_response_transfer_error_for_status(
                         conn,
                         backend_id,
@@ -1577,20 +1606,39 @@ impl ClientSession {
                 ))))
             }
             Err(err) => match *err {
-                TlsForwardError::BeforeClientDelivery { conn, error } => {
+                TlsForwardError::BeforeClientDelivery {
+                    conn,
+                    error,
+                    progress,
+                } => {
+                    self.metrics.record_backend_transfer_bytes(
+                        backend_id,
+                        request.request_wire_len().as_u64(),
+                        progress.backend_bytes_read.as_u64(),
+                    );
                     if let Some(conn) = conn {
                         conn.fail_backend();
                     }
                     Err(error)
                 }
-                TlsForwardError::AfterClientDelivery { conn, error } => Ok(Err(self
-                    .handle_passthrough_response_transfer_error(
+                TlsForwardError::AfterClientDelivery {
+                    conn,
+                    error,
+                    progress,
+                } => {
+                    self.record_partial_transfer(
+                        backend_id,
+                        request.request_wire_len().as_u64(),
+                        progress,
+                    );
+                    Ok(Err(self.handle_passthrough_response_transfer_error(
                         conn,
                         backend_id,
                         request,
                         error,
                         PipelineReusePolicy::SingleInFlight,
-                    ))),
+                    )))
+                }
             },
         }
     }
@@ -1678,13 +1726,13 @@ impl ClientSession {
         let service_start = std::time::Instant::now();
         let sample_timing = should_sample_backend_timing();
         let start = sample_timing.then_some(service_start);
-        self.metrics.record_command(backend_id);
 
         if let Err(error) = request.send_to(conn.stream_mut()).await {
             self.buffer_pool.release_splice_pipe(pipe);
             conn.fail_backend();
             return Err(error.into());
         }
+        self.metrics.record_command(backend_id);
         let after_send = start.map(|_| std::time::Instant::now());
 
         let cursor = SplicedBackendCursor::new(pipe);
@@ -1706,7 +1754,7 @@ impl ClientSession {
                 status_code,
                 bytes_written,
                 first_read_at,
-                ..
+                bytes_received,
             }) => {
                 if let (Some(start), Some(after_send), Some(first_read_at)) =
                     (start, after_send, first_read_at)
@@ -1715,10 +1763,11 @@ impl ClientSession {
                     self.record_timing_metrics(backend_id, ttfb, send, recv);
                 }
 
-                let metadata = self.record_passthrough_response_completion(
+                let metadata = self.record_passthrough_response_completion_with_backend_bytes(
                     backend_id,
                     request,
                     status_code,
+                    bytes_received,
                     bytes_written,
                 );
                 self.record_user_command();
@@ -1762,20 +1811,39 @@ impl ClientSession {
                 ))))
             }
             Err(err) => match *err {
-                SplicedForwardError::BeforeClientDelivery { conn, error } => {
+                SplicedForwardError::BeforeClientDelivery {
+                    conn,
+                    error,
+                    progress,
+                } => {
+                    self.metrics.record_backend_transfer_bytes(
+                        backend_id,
+                        request.request_wire_len().as_u64(),
+                        progress.backend_bytes_read.as_u64(),
+                    );
                     if let Some(conn) = conn {
                         conn.fail_backend();
                     }
                     Err(error)
                 }
-                SplicedForwardError::AfterClientDelivery { conn, error } => Ok(Err(self
-                    .handle_passthrough_response_transfer_error(
+                SplicedForwardError::AfterClientDelivery {
+                    conn,
+                    error,
+                    progress,
+                } => {
+                    self.record_partial_transfer(
+                        backend_id,
+                        request.request_wire_len().as_u64(),
+                        progress,
+                    );
+                    Ok(Err(self.handle_passthrough_response_transfer_error(
                         conn,
                         backend_id,
                         request,
                         error,
                         PipelineReusePolicy::SingleInFlight,
-                    ))),
+                    )))
+                }
             },
         }
     }
@@ -1802,6 +1870,53 @@ impl ClientSession {
         RequestResponseMetadata::new(status_code, wire_len)
     }
 
+    fn record_partial_transfer(
+        &self,
+        backend_id: BackendId,
+        request_wire_len: u64,
+        progress: crate::session::response_transfer::TransferProgress,
+    ) {
+        let backend_bytes_read = progress.backend_bytes_read.as_u64();
+        let client_bytes_written = progress.client_bytes_written.as_u64();
+        if request_wire_len > 0 || backend_bytes_read > 0 {
+            self.metrics.record_backend_transfer_bytes(
+                backend_id,
+                request_wire_len,
+                backend_bytes_read,
+            );
+        }
+        if request_wire_len > 0 || client_bytes_written > 0 {
+            self.record_user_bytes_transferred(request_wire_len, client_bytes_written);
+        }
+    }
+
+    fn record_passthrough_response_completion_with_backend_bytes(
+        &self,
+        backend_id: BackendId,
+        request: &RequestContext,
+        status_code: StatusCode,
+        bytes_received: crate::session::response_transfer::BackendBytesRead,
+        bytes_written: crate::session::response_transfer::ClientBytesWritten,
+    ) -> RequestResponseMetadata {
+        let metadata = self.record_passthrough_cache_action_and_metadata(
+            backend_id,
+            request,
+            status_code,
+            usize::try_from(bytes_written.as_u64())
+                .unwrap_or(usize::MAX)
+                .into(),
+        );
+        self.record_response_metrics_with_backend_bytes(
+            backend_id,
+            request,
+            status_code,
+            request.request_wire_len().as_u64(),
+            bytes_received,
+            bytes_written,
+        );
+        metadata
+    }
+
     fn record_passthrough_response_completion(
         &self,
         backend_id: BackendId,
@@ -1809,20 +1924,33 @@ impl ClientSession {
         status_code: StatusCode,
         bytes_written: u64,
     ) -> RequestResponseMetadata {
-        let metadata = self.record_passthrough_cache_action_and_metadata(
+        self.record_passthrough_response_completion_with_backend_bytes(
             backend_id,
             request,
             status_code,
-            usize::try_from(bytes_written).unwrap_or(usize::MAX).into(),
-        );
-        self.record_response_metrics(
+            crate::session::response_transfer::BackendBytesRead::new(bytes_written),
+            crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
+        )
+    }
+
+    fn record_already_sent_passthrough_completion_with_backend_bytes(
+        &self,
+        backend_id: BackendId,
+        request: &mut RequestContext,
+        status_code: StatusCode,
+        bytes_received: crate::session::response_transfer::BackendBytesRead,
+        bytes_written: crate::session::response_transfer::ClientBytesWritten,
+        backend_to_client_bytes: &mut BackendToClientBytes,
+    ) {
+        let metadata = self.record_passthrough_response_completion_with_backend_bytes(
             backend_id,
             request,
             status_code,
-            request.request_wire_len().as_u64(),
+            bytes_received,
             bytes_written,
         );
-        metadata
+        request.record_backend_response(backend_id, metadata);
+        *backend_to_client_bytes = backend_to_client_bytes.add(metadata.wire_len().get());
     }
 
     fn record_already_sent_passthrough_completion(
@@ -1833,14 +1961,14 @@ impl ClientSession {
         bytes_written: u64,
         backend_to_client_bytes: &mut BackendToClientBytes,
     ) {
-        let metadata = self.record_passthrough_response_completion(
+        self.record_already_sent_passthrough_completion_with_backend_bytes(
             backend_id,
             request,
             status_code,
-            bytes_written,
+            crate::session::response_transfer::BackendBytesRead::new(bytes_written),
+            crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
+            backend_to_client_bytes,
         );
-        request.record_backend_response(backend_id, metadata);
-        *backend_to_client_bytes = backend_to_client_bytes.add(metadata.wire_len().get());
     }
 
     /// Record cache updates, response metadata, and batched metrics for a packed window.
@@ -1868,15 +1996,15 @@ impl ClientSession {
 
             let cmd_bytes = request.request_wire_len().as_u64();
             let resp_bytes = meta.wire_len as u64;
-            total_cmd_bytes = total_cmd_bytes.wrapping_add(cmd_bytes);
-            total_resp_bytes = total_resp_bytes.wrapping_add(resp_bytes);
+            total_cmd_bytes = total_cmd_bytes.saturating_add(cmd_bytes);
+            total_resp_bytes = total_resp_bytes.saturating_add(resp_bytes);
 
             match determine_metrics_action_for_request(request, meta.status_code) {
                 MetricsAction::Error4xx => self.metrics.record_error_4xx(backend_id),
                 MetricsAction::Error5xx => self.metrics.record_error_5xx(backend_id),
                 MetricsAction::Article => {
                     article_count += 1;
-                    total_article_bytes = total_article_bytes.wrapping_add(resp_bytes);
+                    total_article_bytes = total_article_bytes.saturating_add(resp_bytes);
                 }
                 MetricsAction::None => {}
             }
@@ -1965,6 +2093,11 @@ impl ClientSession {
         }
 
         let Some(status_code) = attempt.exchange.status_code() else {
+            self.metrics.record_backend_transfer_bytes(
+                backend_id,
+                request.request_wire_len().as_u64(),
+                attempt.exchange.received_len() as u64,
+            );
             attempt.exchange.log_warnings(self.client_addr);
             trace!(
                 client = %self.client_addr,
@@ -2058,12 +2191,24 @@ impl ClientSession {
                 return Err(SessionError::from(error));
             }
         };
+        let mut progress = crate::session::response_transfer::TransferProgress::default();
         let write_result = match self
-            .write_response_to_client(client_write, backend_id, backend_bytes, context)
+            .write_response_to_client(
+                client_write,
+                backend_id,
+                backend_bytes,
+                context,
+                &mut progress,
+            )
             .await
         {
             Ok(result) => result,
             Err(e) => {
+                self.record_partial_transfer(
+                    backend_id,
+                    context.request.request_wire_len().as_u64(),
+                    progress,
+                );
                 return Err(self.handle_response_transfer_error_for_status(
                     exchange.into_connection_after_failure(),
                     backend_id,
@@ -2078,6 +2223,9 @@ impl ClientSession {
             status_code,
             bytes_written,
         } = write_result;
+        let backend_bytes_read = progress.backend_bytes_read.max(
+            crate::session::response_transfer::BackendBytesRead::new(bytes_written),
+        );
         debug!(
             client = %self.client_addr,
             backend = backend_id.as_index(),
@@ -2087,6 +2235,14 @@ impl ClientSession {
             "Writing backend response to client"
         );
         if let Err(e) = client_write.flush().await {
+            self.record_partial_transfer(
+                backend_id,
+                context.request.request_wire_len().as_u64(),
+                crate::session::response_transfer::TransferProgress::new(
+                    backend_bytes_read,
+                    crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
+                ),
+            );
             return Err(self.handle_response_transfer_error_for_status(
                 exchange.into_connection(),
                 backend_id,
@@ -2105,12 +2261,13 @@ impl ClientSession {
             "Backend response write complete"
         );
         self.record_user_command();
-        self.record_response_metrics(
+        self.record_response_metrics_with_backend_bytes(
             backend_id,
             context.request,
             status_code,
             context.request.request_wire_len().as_u64(),
-            bytes_written,
+            backend_bytes_read,
+            crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
         );
         self.release_or_reuse_connection_for_status(
             exchange.into_connection(),
@@ -2787,11 +2944,22 @@ impl ClientSession {
                 .await
                 .map_err(|BackendReadAttemptError::Backend(e)| e)?;
             let probe_status = probe.exchange.status_code();
+            let probe_initial_bytes = probe.exchange.received_len() as u64;
+            let stat_cmd_bytes = stat_request.request_wire_len().as_u64();
             let crate::session::backend::ObservedExchange {
                 conn: mut guard,
                 wire_len: probe_reply_bytes,
-            } = probe.observe().await?;
-            let stat_cmd_bytes = stat_request.request_wire_len().as_u64();
+            } = match probe.observe().await {
+                Ok(observed) => observed,
+                Err(err) => {
+                    self.metrics.record_backend_transfer_bytes(
+                        backend_id,
+                        stat_cmd_bytes,
+                        probe_initial_bytes,
+                    );
+                    return Err(err.into());
+                }
+            };
             match probe_status {
                 Some(status) => {
                     super::record_backend_response_metrics(
@@ -2879,24 +3047,10 @@ impl ClientSession {
     ) -> Result<PreparedBackendAttempt<'_>, BackendReadAttemptError> {
         let backend_id = backend.backend_id();
         let service_start = std::time::Instant::now();
-        self.metrics.record_command(backend_id);
 
         let buffer = self.buffer_pool.acquire();
         let result = if should_sample_backend_timing() {
-            let (exchange, ttfb, send, recv) =
-                backend::execute_request_exchange_timed_with_deadline(
-                    conn,
-                    request,
-                    buffer,
-                    &self.buffer_pool,
-                    backend_id,
-                    status_deadline,
-                )
-                .await
-                .map_err(BackendReadAttemptError::Backend)?;
-            (exchange, Some((ttfb, send, recv)))
-        } else {
-            let exchange = backend::execute_request_exchange_with_deadline(
+            match backend::execute_request_exchange_timed_with_deadline(
                 conn,
                 request,
                 buffer,
@@ -2905,8 +3059,54 @@ impl ClientSession {
                 status_deadline,
             )
             .await
-            .map_err(BackendReadAttemptError::Backend)?;
-            (exchange, None)
+            {
+                Ok((exchange, ttfb, send, recv)) => {
+                    self.metrics.record_command(backend_id);
+                    (exchange, Some((ttfb, send, recv)))
+                }
+                Err(err) => {
+                    let bytes_read =
+                        crate::session::multiline_framing::status_line_bytes_read(&err);
+                    if bytes_read > 0 {
+                        self.metrics.record_command(backend_id);
+                        self.metrics.record_backend_transfer_bytes(
+                            backend_id,
+                            request.request_wire_len().as_u64(),
+                            bytes_read,
+                        );
+                    }
+                    return Err(BackendReadAttemptError::Backend(err));
+                }
+            }
+        } else {
+            match backend::execute_request_exchange_with_deadline(
+                conn,
+                request,
+                buffer,
+                &self.buffer_pool,
+                backend_id,
+                status_deadline,
+            )
+            .await
+            {
+                Ok(exchange) => {
+                    self.metrics.record_command(backend_id);
+                    (exchange, None)
+                }
+                Err(err) => {
+                    let bytes_read =
+                        crate::session::multiline_framing::status_line_bytes_read(&err);
+                    if bytes_read > 0 {
+                        self.metrics.record_command(backend_id);
+                        self.metrics.record_backend_transfer_bytes(
+                            backend_id,
+                            request.request_wire_len().as_u64(),
+                            bytes_read,
+                        );
+                    }
+                    return Err(BackendReadAttemptError::Backend(err));
+                }
+            }
         };
         debug!(
             client = %self.client_addr,
@@ -2964,12 +3164,14 @@ impl ClientSession {
                 cursor,
                 status_code,
                 bytes_written,
+                bytes_received,
                 ..
             }) => {
-                self.record_already_sent_passthrough_completion(
+                self.record_already_sent_passthrough_completion_with_backend_bytes(
                     backend_id,
                     context.request,
                     status_code,
+                    bytes_received,
                     bytes_written,
                     context.backend_to_client_bytes,
                 );
@@ -2980,13 +3182,34 @@ impl ClientSession {
                 .await
                 .map(|conn| (conn, None)),
             Err(err) => match *err {
-                SplicedForwardError::BeforeClientDelivery { conn, error } => {
+                SplicedForwardError::BeforeClientDelivery {
+                    conn,
+                    error,
+                    progress,
+                } => {
+                    // `cmd_bytes` is charged once by `retry_window_sequentially_from`.
+                    if progress.backend_bytes_read.as_u64() > 0 {
+                        self.metrics.record_backend_transfer_bytes(
+                            backend_id,
+                            0,
+                            progress.backend_bytes_read.as_u64(),
+                        );
+                    }
                     if let Some(conn) = conn {
                         conn.fail_backend();
                     }
                     Err(AlreadySentResponseError::Read(error))
                 }
-                SplicedForwardError::AfterClientDelivery { conn, error } => {
+                SplicedForwardError::AfterClientDelivery {
+                    conn,
+                    error,
+                    progress,
+                } => {
+                    self.record_partial_transfer(
+                        backend_id,
+                        context.request.request_wire_len().as_u64(),
+                        progress,
+                    );
                     Err(AlreadySentResponseError::Transfer(
                         self.handle_passthrough_response_transfer_error(
                             conn,
@@ -3095,13 +3318,34 @@ impl ClientSession {
                         .await
                 }
                 Err(err) => match *err {
-                    TlsForwardError::BeforeClientDelivery { conn, error } => {
+                    TlsForwardError::BeforeClientDelivery {
+                        conn,
+                        error,
+                        progress,
+                    } => {
+                        // `cmd_bytes` is charged once by `retry_window_sequentially_from`.
+                        if progress.backend_bytes_read.as_u64() > 0 {
+                            self.metrics.record_backend_transfer_bytes(
+                                backend_id,
+                                0,
+                                progress.backend_bytes_read.as_u64(),
+                            );
+                        }
                         if let Some(conn) = conn {
                             conn.fail_backend();
                         }
                         Err(AlreadySentResponseError::Read(error))
                     }
-                    TlsForwardError::AfterClientDelivery { conn, error } => {
+                    TlsForwardError::AfterClientDelivery {
+                        conn,
+                        error,
+                        progress,
+                    } => {
+                        self.record_partial_transfer(
+                            backend_id,
+                            context.request.request_wire_len().as_u64(),
+                            progress,
+                        );
                         Err(AlreadySentResponseError::Transfer(
                             self.handle_passthrough_response_transfer_error(
                                 conn,
@@ -3190,7 +3434,22 @@ impl ClientSession {
                         Ok((conn, count))
                     }
                     Err(err) => Err(match err {
-                        backend::PackedWindowWriteError::ClientWrite { conn, error, count } => {
+                        backend::PackedWindowWriteError::ClientWrite {
+                            conn,
+                            error,
+                            count,
+                            progress,
+                        } => {
+                            let total_cmd_bytes = (0..count).fold(0u64, |acc, offset| {
+                                acc.saturating_add(
+                                    batch
+                                        .context(start_index + offset)
+                                        .request()
+                                        .request_wire_len()
+                                        .as_u64(),
+                                )
+                            });
+                            self.record_partial_transfer(backend_id, total_cmd_bytes, progress);
                             let reuse_policy = Self::window_reuse_policy(batch, in_flight, count);
                             self.already_sent_transfer_error(
                                 *conn,
@@ -3200,7 +3459,17 @@ impl ClientSession {
                                 reuse_policy,
                             )
                         }
-                        backend::PackedWindowWriteError::SuffixQueueRetired(error) => {
+                        backend::PackedWindowWriteError::SuffixQueueRetired {
+                            error,
+                            responses,
+                        } => {
+                            self.record_packed_window_completions(
+                                backend_id,
+                                batch,
+                                start_index,
+                                &responses,
+                                backend_to_client_bytes,
+                            );
                             AlreadySentResponseError::Transfer(SessionError::from(error))
                         }
                     }),
@@ -3227,6 +3496,12 @@ impl ClientSession {
         } = context;
         let backend_id = backend.backend_id();
         let Some(status_code) = exchange.status_code() else {
+            // `cmd_bytes` is charged once by `retry_window_sequentially_from`.
+            let received = exchange.received_len() as u64;
+            if received > 0 {
+                self.metrics
+                    .record_backend_transfer_bytes(backend_id, 0, received);
+            }
             exchange.log_warnings(self.client_addr);
             exchange.fail_backend();
             return Err(AlreadySentResponseError::Read(anyhow::anyhow!(
@@ -3345,12 +3620,18 @@ impl ClientSession {
         let response = exchange
             .receiving()
             .map_err(AlreadySentResponseError::Read)?;
+        let mut progress = crate::session::response_transfer::TransferProgress::default();
         let write_result = match self
-            .write_response_to_client(client_write, backend_id, response, context)
+            .write_response_to_client(client_write, backend_id, response, context, &mut progress)
             .await
         {
             Ok(result) => result,
             Err(error) => {
+                self.record_partial_transfer(
+                    backend_id,
+                    request.request_wire_len().as_u64(),
+                    progress,
+                );
                 return Err(AlreadySentResponseError::Transfer(
                     self.handle_response_transfer_error_for_status(
                         exchange.into_connection_after_failure(),
@@ -3367,8 +3648,19 @@ impl ClientSession {
             status_code: written_status_code,
             bytes_written,
         } = write_result;
+        let backend_bytes_read = progress.backend_bytes_read.max(
+            crate::session::response_transfer::BackendBytesRead::new(bytes_written),
+        );
         let conn = exchange.into_connection();
         if let Err(error) = client_write.flush().await {
+            self.record_partial_transfer(
+                backend_id,
+                request.request_wire_len().as_u64(),
+                crate::session::response_transfer::TransferProgress::new(
+                    backend_bytes_read,
+                    crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
+                ),
+            );
             return Err(AlreadySentResponseError::Transfer(
                 self.handle_response_transfer_error_for_status(
                     conn,
@@ -3380,12 +3672,13 @@ impl ClientSession {
                 ),
             ));
         }
-        self.record_response_metrics(
+        self.record_response_metrics_with_backend_bytes(
             backend_id,
             request,
             written_status_code,
             request.request_wire_len().as_u64(),
-            bytes_written,
+            backend_bytes_read,
+            crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
         );
         let response = RequestResponseMetadata::new(
             written_status_code,
@@ -3429,6 +3722,7 @@ impl ClientSession {
         backend_id: BackendId,
         backend_bytes: crate::session::backend::Receiving<'_>,
         context: ResponseWriteContext<'_>,
+        progress: &mut crate::session::response_transfer::TransferProgress,
     ) -> Result<ResponseWriteResult, ResponseTransferError>
     where
         W: AsyncWrite + Unpin,
@@ -3466,7 +3760,7 @@ impl ClientSession {
             match ResponseRetention::for_request(params.request, cache_action) {
                 ResponseRetention::DiscardAfterWrite => {
                     let bytes = self
-                        .write_response_without_retention(client_write, backend_bytes)
+                        .write_response_without_retention(client_write, backend_bytes, progress)
                         .await?;
                     (bytes, None)
                 }
@@ -3477,6 +3771,7 @@ impl ClientSession {
                             backend_bytes,
                             params,
                             backend_id,
+                            progress,
                         )
                         .await?;
                     (bytes, response)
@@ -3517,11 +3812,14 @@ impl ClientSession {
         &self,
         client_write: &mut W,
         backend_bytes: crate::session::backend::Receiving<'_>,
+        progress: &mut crate::session::response_transfer::TransferProgress,
     ) -> Result<u64, ResponseTransferError>
     where
         W: AsyncWrite + Unpin,
     {
-        backend_bytes.write(client_write).await
+        backend_bytes
+            .write_with_progress(client_write, progress)
+            .await
     }
 
     async fn write_response_with_retention<W>(
@@ -3530,6 +3828,7 @@ impl ClientSession {
         backend_bytes: crate::session::backend::Receiving<'_>,
         params: ResponseWriteParams<'_>,
         backend_id: BackendId,
+        progress: &mut crate::session::response_transfer::TransferProgress,
     ) -> Result<
         (
             u64,
@@ -3546,7 +3845,7 @@ impl ClientSession {
         // without cache insertion so normal delivery and backend reuse can
         // continue.
         let (bytes_written, captured) = backend_bytes
-            .capture_and_write(client_write, &mut captured)
+            .capture_and_write_with_progress(client_write, &mut captured, progress)
             .await?;
         self.log_body_response_written(backend_id, params, bytes_written as usize);
         if captured.is_some()
@@ -3621,17 +3920,15 @@ impl ClientSession {
         self.metrics.record_timing(backend_id, ttfb, send, recv);
     }
 
-    /// Record response metrics (errors, article sizes, transfer bytes).
-    ///
-    /// Command counts are already recorded when the request is dispatched to the
-    /// backend, so this records only outcome-specific metrics and byte totals.
-    fn record_response_metrics(
+    /// Record response metrics when backend wire bytes differ from client bytes written.
+    fn record_response_metrics_with_backend_bytes(
         &self,
         backend_id: crate::types::BackendId,
         request: &RequestContext,
         status_code: StatusCode,
         cmd_bytes: u64,
-        resp_bytes: u64,
+        backend_resp_bytes: crate::session::response_transfer::BackendBytesRead,
+        client_resp_bytes: crate::session::response_transfer::ClientBytesWritten,
     ) {
         super::record_backend_response_metrics(
             &self.metrics,
@@ -3639,9 +3936,9 @@ impl ClientSession {
             request,
             status_code,
             cmd_bytes,
-            resp_bytes,
+            backend_resp_bytes.as_u64(),
         );
-        self.record_user_bytes_transferred(cmd_bytes, resp_bytes);
+        self.record_user_bytes_transferred(cmd_bytes, client_resp_bytes.as_u64());
     }
 }
 

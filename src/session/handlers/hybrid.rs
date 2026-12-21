@@ -173,6 +173,7 @@ impl ClientSession {
         match self.mode_state.switch_to_stateful() {
             crate::session::ModeTransition::Switched => {}
             transition => {
+                state.flush_byte_deltas_for_session(self, backend.backend_id());
                 backend.connection.fail_backend();
                 return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
                     "stateful handoff entered from invalid mode: {transition:?}"

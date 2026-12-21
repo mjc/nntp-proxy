@@ -836,12 +836,22 @@ impl ClientSession {
                 client_writer,
                 error,
                 sent_wire_len,
+                client_bytes_written,
             }) => {
+                let client_bytes_written = client_bytes_written.as_u64();
                 io.client_writer.restore_detached(client_writer);
                 if sent_wire_len > 0 {
                     *io.client_to_backend_bytes = io
                         .client_to_backend_bytes
                         .add(usize::try_from(sent_wire_len).unwrap_or(usize::MAX));
+                }
+                if client_bytes_written > 0 {
+                    *io.backend_to_client_bytes = io
+                        .backend_to_client_bytes
+                        .add(usize::try_from(client_bytes_written).unwrap_or(usize::MAX));
+                }
+                if sent_wire_len > 0 || client_bytes_written > 0 {
+                    self.record_user_bytes_transferred(sent_wire_len, client_bytes_written);
                 }
                 let session_error = SessionError::from(error);
                 match session_error {

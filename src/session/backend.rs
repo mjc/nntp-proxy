@@ -28,8 +28,7 @@ pub(crate) use crate::session::multiline_framing::ObservedExchange;
 pub(crate) use crate::session::multiline_framing::Receiving;
 pub(crate) use crate::session::multiline_framing::{
     BackendCapabilitiesProbeOutcome, PackedWindowBatch, PackedWindowReadOutcome,
-    PackedWindowWriteError, read_backend_capabilities_reply,
-    read_exchange_for_already_sent_request, read_packed_window_responses,
+    PackedWindowWriteError, read_exchange_for_already_sent_request, read_packed_window_responses,
 };
 
 /// Backend extension capabilities discovered lazily from upstream `CAPABILITIES`.
@@ -231,11 +230,12 @@ pub(crate) const fn capabilities_without_authinfo_response() -> &'static [u8] {
 /// `500`/`501`/`503` rejections) are cached on `provider`. Transient replies
 /// such as `200`, `4xx`, or `502` leave the cache unset and conservatively
 /// return [`ExtensionCaps::NONE`] for the current response.
-pub(crate) async fn probe_backend_extension_caps_on_stream<BR, BW>(
+pub(crate) async fn probe_backend_extension_caps_on_stream_with_metrics<BR, BW>(
     backend_read: &mut BR,
     backend_write: &mut BW,
     pool: &crate::pool::BufferPool,
     provider: Option<&crate::pool::DeadpoolConnectionProvider>,
+    metrics: Option<(&crate::metrics::MetricsCollector, crate::types::BackendId)>,
 ) -> Result<ExtensionCaps>
 where
     BR: tokio::io::AsyncRead + Unpin,
@@ -243,26 +243,58 @@ where
 {
     use tokio::io::AsyncWriteExt;
 
+    const PROBE_CMD: &[u8] = b"CAPABILITIES\r\n";
+
     let write_deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
     let write_result = tokio::time::timeout_at(write_deadline, async {
-        backend_write.write_all(b"CAPABILITIES\r\n").await?;
-        backend_write.flush().await
+        match crate::session::response_transfer::write_all_counting(backend_write, PROBE_CMD).await
+        {
+            Ok(written) => match backend_write.flush().await {
+                Ok(()) => Ok(written),
+                Err(err) => Err((written, anyhow::Error::from(err))),
+            },
+            Err((written, err)) => Err((written, anyhow::Error::from(err))),
+        }
     })
     .await;
-    if let Err(err) = match write_result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(err.into()),
-        Err(_) => Err(anyhow::anyhow!(
-            "backend timed out writing CAPABILITIES probe"
-        )),
-    } {
-        if let Some(provider) = provider {
-            provider.record_extension_caps_transient_failure();
+    let bytes_sent = match write_result {
+        Ok(Ok(written)) => written as u64,
+        Ok(Err((written, err))) => {
+            if let Some((collector, backend_id)) = metrics
+                && written > 0
+            {
+                collector.record_backend_transfer_bytes(backend_id, written as u64, 0);
+            }
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            return Err(err);
         }
-        return Err(err);
+        Err(_) => {
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            return Err(anyhow::anyhow!(
+                "backend timed out writing CAPABILITIES probe"
+            ));
+        }
+    };
+
+    if let Some((collector, backend_id)) = metrics {
+        collector.record_command(backend_id);
     }
 
-    let outcome = match read_backend_capabilities_reply(backend_read, pool).await {
+    let mut bytes_read = 0u64;
+    let outcome = crate::session::multiline_framing::read_backend_capabilities_reply_counting(
+        backend_read,
+        pool,
+        &mut bytes_read,
+    )
+    .await;
+    if let Some((collector, backend_id)) = metrics {
+        collector.record_backend_transfer_bytes(backend_id, bytes_sent, bytes_read);
+    }
+    let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
             if let Some(provider) = provider {
@@ -287,6 +319,27 @@ where
             Ok(ExtensionCaps::NONE)
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn probe_backend_extension_caps_on_stream<BR, BW>(
+    backend_read: &mut BR,
+    backend_write: &mut BW,
+    pool: &crate::pool::BufferPool,
+    provider: Option<&crate::pool::DeadpoolConnectionProvider>,
+) -> Result<ExtensionCaps>
+where
+    BR: tokio::io::AsyncRead + Unpin,
+    BW: tokio::io::AsyncWrite + Unpin,
+{
+    probe_backend_extension_caps_on_stream_with_metrics(
+        backend_read,
+        backend_write,
+        pool,
+        provider,
+        None,
+    )
+    .await
 }
 
 fn duration_micros_u64(duration: std::time::Duration) -> u64 {

@@ -5,6 +5,138 @@
 //! whether a response was completely consumed, partially consumed, or left the
 //! backend connection with queued bytes.
 
+/// Backend response bytes read off the wire (before any local rewriting).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BackendBytesRead(u64);
+
+impl BackendBytesRead {
+    #[inline]
+    pub(crate) const fn new(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn max(self, other: Self) -> Self {
+        if self.0 >= other.0 { self } else { other }
+    }
+}
+
+/// Response bytes written toward the client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ClientBytesWritten(u64);
+
+impl ClientBytesWritten {
+    #[inline]
+    pub(crate) const fn new(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Exact byte progress observed before a transfer completed or failed.
+///
+/// Kept small and `Copy` so error paths carry byte counts without allocation,
+/// while distinct newtypes prevent swapping backend wire bytes and client writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TransferProgress {
+    pub(crate) backend_bytes_read: BackendBytesRead,
+    pub(crate) client_bytes_written: ClientBytesWritten,
+}
+
+impl TransferProgress {
+    #[inline]
+    pub(crate) const fn new(
+        backend_bytes_read: BackendBytesRead,
+        client_bytes_written: ClientBytesWritten,
+    ) -> Self {
+        Self {
+            backend_bytes_read,
+            client_bytes_written,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn add_client_written(&mut self, bytes: u64) {
+        self.client_bytes_written =
+            ClientBytesWritten(self.client_bytes_written.0.saturating_add(bytes));
+    }
+
+    #[inline]
+    pub(crate) const fn set_backend_read(&mut self, bytes: u64) {
+        self.backend_bytes_read = BackendBytesRead(bytes);
+    }
+}
+
+/// Error returned when reading a backend status line after sending a request,
+/// preserving any partial response bytes read before the failure.
+#[derive(Debug)]
+pub(crate) struct StatusLineReadError {
+    pub(crate) source: anyhow::Error,
+    pub(crate) bytes_read: u64,
+}
+
+impl StatusLineReadError {
+    #[inline]
+    pub(crate) fn new(source: anyhow::Error, bytes_read: u64) -> Self {
+        Self { source, bytes_read }
+    }
+}
+
+impl std::fmt::Display for StatusLineReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for StatusLineReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+/// Write all bytes to `writer`, returning how many bytes were written before an error.
+pub(crate) async fn write_all_counting<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut buf: &[u8],
+) -> Result<usize, (usize, std::io::Error)> {
+    use tokio::io::AsyncWriteExt;
+
+    let total = buf.len();
+    let mut written = 0usize;
+    while !buf.is_empty() {
+        match writer.write(buf).await {
+            Ok(0) => {
+                return Err((
+                    written,
+                    std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ),
+                ));
+            }
+            Ok(n) => {
+                written += n;
+                buf = &buf[n..];
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err((written, err)),
+        }
+    }
+    Ok(total)
+}
+
 /// Outcome of transferring a backend response.
 #[derive(Debug)]
 pub(crate) enum ResponseTransferError {
@@ -303,5 +435,78 @@ mod tests {
             backend_eof.to_string().contains("99 bytes received"),
             "display should include received byte count"
         );
+    }
+
+    #[tokio::test]
+    async fn write_all_counting_reports_partial_progress_on_error_and_write_zero() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct PartialFailWriter {
+            step: usize,
+            write_zero: bool,
+        }
+
+        impl tokio::io::AsyncWrite for PartialFailWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.step == 0 {
+                    self.step = 1;
+                    Poll::Ready(Ok(buf.len().min(3)))
+                } else if self.write_zero {
+                    Poll::Ready(Ok(0))
+                } else {
+                    Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+                }
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut writer = PartialFailWriter {
+            step: 0,
+            write_zero: false,
+        };
+        let (written, err) = write_all_counting(&mut writer, b"abcdef")
+            .await
+            .expect_err("expected broken pipe after partial write");
+        assert_eq!(written, 3);
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let mut zero_writer = PartialFailWriter {
+            step: 0,
+            write_zero: true,
+        };
+        let (written, err) = write_all_counting(&mut zero_writer, b"abcdef")
+            .await
+            .expect_err("expected WriteZero after partial write");
+        assert_eq!(written, 3);
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn status_line_read_error_preserves_bytes_and_message() {
+        let err = anyhow::Error::new(StatusLineReadError::new(
+            anyhow::anyhow!("unexpected EOF"),
+            42,
+        ));
+        let read_err = err
+            .downcast_ref::<StatusLineReadError>()
+            .expect("downcast StatusLineReadError");
+        assert_eq!(read_err.bytes_read, 42);
+        assert!(err.to_string().contains("unexpected EOF"));
     }
 }
