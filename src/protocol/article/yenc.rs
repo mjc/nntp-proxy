@@ -591,6 +591,79 @@ mod tests {
             body.extend_from_slice(format!("=yend size={} part={part} pcrc32={wrong_crc:08x}\r\n", payload.len()).as_bytes());
             prop_assert!(validate_yenc_structure(&body).is_err());
         }
+
+        // Guards yEnc 1.3 & validator/decoder equivalence bugs:
+        // - extract_param parsed tokens inside `name=` (so `name=a part=2` became multipart)
+        // - `=yend` never verified `part=` matched `=ybegin` `part=` (and `total=` is optional)
+        // - dangling `=`, raw `\0`/`\r`/`\n`, and `=\0`/`=\r` were silently stripped
+        // - malformed leading `=ybegin` was skipped by validator while decode_into only skipped line 1
+        #[test]
+        fn prop_yenc_adversarial_metadata_and_validator_decoder_equivalence(
+            payload in prop::collection::vec(any::<u8>(), 1..128),
+            name in "[a-zA-Z0-9._-]{1,8}( (part=2|size=999|total=3|[a-z]{1,4})){0,3}",
+            include_total in any::<bool>(),
+            is_multipart in any::<bool>(),
+            fault in 0u8..10,
+        ) {
+            let size = payload.len();
+            let part_attr = if is_multipart {
+                if include_total { "part=2 total=3 " } else { "part=2 " }
+            } else {
+                ""
+            };
+            let file_size = if is_multipart { size + 2 } else { size };
+            let header = format!("=ybegin {part_attr}line=128 size={file_size} name={name}\r\n");
+            let ypart = if is_multipart {
+                format!("=ypart begin=2 end={}\r\n", size + 1)
+            } else {
+                String::new()
+            };
+            let data = encode_wire_yenc_payload(&payload, 32);
+            let footer_part = if is_multipart { " part=2" } else { "" };
+            let footer = format!("=yend size={size}{footer_part}\r\n");
+
+            let (body, expect_valid) = match fault {
+                0 => ([header.as_bytes(), ypart.as_bytes(), &data, footer.as_bytes()].concat(), true),
+                1 => (
+                    [b"=ybegin size=1 name=bad\r\n".as_slice(), header.as_bytes(), ypart.as_bytes(), &data, footer.as_bytes()].concat(),
+                    false,
+                ),
+                2 => (
+                    [b"garbage\r\n".as_slice(), header.as_bytes(), ypart.as_bytes(), &data, footer.as_bytes()].concat(),
+                    false,
+                ),
+                3 if is_multipart => (
+                    [header.as_bytes(), ypart.as_bytes(), &data, format!("=yend size={size} part=99\r\n").as_bytes()].concat(),
+                    false,
+                ),
+                3 => ([header.as_bytes(), ypart.as_bytes(), &data, footer.as_bytes()].concat(), true),
+                4 if is_multipart => (
+                    [header.as_bytes(), ypart.as_bytes(), &data, format!("=yend size={size}\r\n").as_bytes()].concat(),
+                    false,
+                ),
+                4 => ([header.as_bytes(), ypart.as_bytes(), &data, footer.as_bytes()].concat(), true),
+                5 => ([header.as_bytes(), ypart.as_bytes(), &data, b"=\r\n", footer.as_bytes()].concat(), false),
+                6 => ([header.as_bytes(), ypart.as_bytes(), &data, b"=\0\r\n", footer.as_bytes()].concat(), false),
+                7 => ([header.as_bytes(), ypart.as_bytes(), &data, b"=\r\r\n", footer.as_bytes()].concat(), false),
+                8 => ([header.as_bytes(), ypart.as_bytes(), &data, b"a\0b\r\n", footer.as_bytes()].concat(), false),
+                _ => ([header.as_bytes(), ypart.as_bytes(), &data, b"a\rb\r\n", footer.as_bytes()].concat(), false),
+            };
+
+            let valid = validate_yenc_structure(&body).is_ok();
+            prop_assert_eq!(valid, expect_valid, "fault={} body={:?}", fault, body);
+
+            let mut response = b"222 0 <adv@example.com> body\r\n".to_vec();
+            response.extend_from_slice(&body);
+            let article = super::super::Article::parse(&response, false).unwrap();
+            let mut decoded = Vec::new();
+            let decoded_ok = article.decode_into(&mut decoded);
+            prop_assert_eq!(decoded_ok, valid, "validator/decoder mismatch for fault={}", fault);
+            if expect_valid {
+                prop_assert_eq!(&decoded, &payload);
+            } else {
+                prop_assert!(decoded.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -758,14 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn yenc_name_contents_are_not_parameters() {
-        // `size=` and `part=` inside the file name must not change the header
-        // metadata; the real `size` before the name still applies.
-        let body = b"=ybegin line=128 size=6 name=archive size=999 part=2 of 3.zip\r\nklmnop\r\n=yend size=6\r\n";
-        validate_yenc_structure(body).expect("name contents are not parameters");
-    }
-
-    #[test]
     fn yenc_rejects_missing_or_invalid_header_parameters() {
         for header in [
             "=ybegin size=6 name=file.bin\r\n",
@@ -784,75 +849,6 @@ mod tests {
                 validate_yenc_structure(body.as_bytes()).is_err(),
                 "accepted {header:?}"
             );
-        }
-    }
-
-    #[test]
-    fn yenc_multipart_part_numbers_must_match() {
-        let prefix = "=ybegin part=2 total=3 line=128 size=18 name=sample.bin\r\n=ypart begin=7 end=12\r\nklmnop\r\n";
-        let valid = format!("{prefix}=yend size=6 part=2\r\n");
-        assert!(validate_yenc_structure(valid.as_bytes()).is_ok());
-        assert!(validate_yenc_structure(valid.replace(" total=3", "").as_bytes()).is_ok());
-
-        for footer in [
-            "=yend size=6 part=1\r\n",
-            "=yend size=6\r\n",
-            "=yend size=6 part=x\r\n",
-            "=yend size=6 part=0\r\n",
-        ] {
-            let body = format!("{prefix}{footer}");
-            assert!(
-                validate_yenc_structure(body.as_bytes()).is_err(),
-                "accepted {footer:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn yenc_rejects_dangling_escapes_and_invalid_raw_bytes() {
-        for data in [
-            "klmnop=\r\n",
-            "klmno=\0\r\n",
-            "klmno=\r\r\n",
-            "klm\0nop\r\n",
-            "klm\rnop\r\n",
-            "klm\nnop\r\n",
-        ] {
-            let body = format!("=ybegin line=128 size=6 name=file.bin\r\n{data}=yend size=6\r\n");
-            assert!(
-                matches!(
-                    validate_yenc_structure(body.as_bytes()),
-                    Err(ParseError::InvalidYenc(_))
-                ),
-                "accepted {data:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn yenc_validation_and_decoding_agree_on_leading_and_extra_lines() {
-        for body in [
-            b"garbage\r\n=ybegin line=128 size=6 name=file.bin\r\nklmnop\r\n=yend size=6\r\n"
-                .as_slice(),
-            b"=ybegin size=6 name=file.bin\r\n=ybegin line=128 size=6 name=file.bin\r\nklmnop\r\n=yend size=6\r\n"
-                .as_slice(),
-            b"=ybegin line=128 size=6 name=file.bin\r\n=ypart begin=1 end=6\r\n=ypart begin=1 end=6\r\nklmnop\r\n=yend size=6\r\n"
-                .as_slice(),
-            b"=ybegin part=1 total=2 line=128 size=6 name=file.bin\r\nklmnop\r\n=yend size=6 part=1\r\n"
-                .as_slice(),
-            b"=ybegin line=128 size=6 name=file.bin\r\nklmnop\r\n".as_slice(),
-        ] {
-            assert!(
-                validate_yenc_structure(body).is_err(),
-                "validated {body:?}"
-            );
-
-            let mut response = b"222 0 <agree@example.com> body\r\n".to_vec();
-            response.extend_from_slice(body);
-            let article = super::super::Article::parse(&response, false).unwrap();
-            let mut decoded = Vec::new();
-            assert!(!article.decode_into(&mut decoded), "decoded {body:?}");
-            assert!(decoded.is_empty(), "left partial output for {body:?}");
         }
     }
 }

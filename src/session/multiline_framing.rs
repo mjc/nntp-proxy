@@ -7545,32 +7545,60 @@ mod tests {
             assert!(!state.has_deferred_replies());
         }
 
-        #[test]
-        fn terminal_status_stops_before_local_and_later_backend_replies() {
-            let mut overlong = b"222 ".to_vec();
-            overlong.resize(511, b'x');
-            overlong.extend_from_slice(b"\r\n");
-            for terminal in [
-                overlong.as_slice(),
-                b"400 bye\r\n",
-                b"222 x\ry\r\n",
-                b"222 x\0y\r\n",
-            ] {
-                let wire = [terminal, b"111 later\r\n"].concat();
-                for split in 0..=wire.len() {
+        proptest! {
+            // Guards RFC 3977 §3.2.1/§3.5 bugs in stateful pipelining:
+            // - backend 400 or malformed/overlong status lines let deferred local replies
+            //   (like 101 CAPABILITIES or 205 QUIT) flush after 400 or mid-response
+            // - trailing bytes after a terminal status were forwarded instead of closing
+            #[test]
+            fn prop_terminal_status_stops_before_local_and_later_backend_replies(
+                kind in 0u8..5,
+                extra in 0usize..64,
+                is_multiline_req in any::<bool>(),
+                tail in prop_oneof![
+                    Just(b"111 later\r\n".to_vec()),
+                    Just(b"body\r\n.\r\n200 after\r\n".to_vec()),
+                    prop::collection::vec(any::<u8>(), 0..32),
+                ],
+                split_positions in prop::collection::vec(0usize..128, 1..8),
+            ) {
+                let terminal: Vec<u8> = match kind {
+                    0 => {
+                        let mut line = b"222 ".to_vec();
+                        line.resize(crate::constants::buffer::COMMAND - 1 + extra, b'x');
+                        line.extend_from_slice(b"\r\n");
+                        line
+                    }
+                    1 => b"400 bye\r\n".to_vec(),
+                    2 => b"222 x\ry\r\n".to_vec(),
+                    3 => b"222 x\0y\r\n".to_vec(),
+                    _ => b"222 bare-lf\n".to_vec(),
+                };
+                let wire = [terminal.as_slice(), tail.as_slice()].concat();
+                let mut cuts: Vec<usize> = split_positions
+                    .into_iter()
+                    .map(|p| p % (wire.len() + 1))
+                    .collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                for cuts in [&[][..], cuts.as_slice()] {
                     let mut order = BackendResponseOrder::default();
-                    order.push_request(crate::protocol::RequestKind::Body);
+                    order.push_request(if is_multiline_req {
+                        crate::protocol::RequestKind::Body
+                    } else {
+                        crate::protocol::RequestKind::Date
+                    });
                     order.push_deferred_reply(b"205 bye\r\n");
                     order.push_request(crate::protocol::RequestKind::Date);
                     let mut got = Vec::new();
-                    for chunk in [&wire[..split], &wire[split..]] {
+                    for chunk in fragments(&wire, cuts) {
                         for piece in order.client_writes_for_backend_read(chunk) {
                             got.extend_from_slice(piece.as_bytes());
                         }
                     }
-                    assert!(order.must_close());
-                    assert_eq!(got, terminal);
-                    assert!(order.take_ready_deferred_replies().is_empty());
+                    prop_assert!(order.must_close(), "kind={kind} wire={wire:?}");
+                    prop_assert_eq!(&got, &terminal, "kind={} cuts={:?}", kind, cuts);
+                    prop_assert!(order.take_ready_deferred_replies().is_empty());
                 }
             }
         }
@@ -11146,34 +11174,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn first_body_is_independent_of_next_reply_and_read_split() {
-        let first = b"222 0 <a@test>\r\n..\r\nbody A\r\n.\r\n";
-        for next in [
-            b"222 0 <b@test>\r\nbody B\r\n.\r\n".as_slice(),
-            b"222\t0 <b@test>\r\nbody B\r\n.\r\n",
-            b"bad status\r\n222 0 <c@test>\r\nbody C\r\n.\r\n",
-            b"400 unavailable\r\n",
-        ] {
-            let wire = [first.as_slice(), next].concat();
-            for split in 0..=wire.len() {
-                let mut framer = MultilineFramer::default();
-                let mut total = 0;
-                for chunk in [&wire[..split], &wire[split..]] {
-                    match framer
-                        .split_chunk(chunk, PackedPendingBytesPolicy::Allow)
-                        .unwrap()
-                    {
-                        ChunkProgress::Complete(done) => {
-                            total += done.consumed.0;
-                            break;
-                        }
-                        ChunkProgress::Incomplete => total += chunk.len(),
-                    }
-                }
-                assert_eq!(total, first.len(), "split={split}, next={next:?}");
-                assert_eq!(&wire[total..], next);
+    proptest::proptest! {
+        // Guards against terminator demotion: under Allow, the first dot-only
+        // line terminates response 1 regardless of whether the next pipelined
+        // reply is valid, malformed, or split at arbitrary TCP boundaries.
+        #[test]
+        fn prop_first_body_is_independent_of_next_reply_and_read_split(
+            body_lines in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just(b"..".to_vec()),
+                    proptest::strategy::Just(b"..dot".to_vec()),
+                    proptest::strategy::Just(b"body A".to_vec()),
+                    proptest::strategy::Just(Vec::new()),
+                ],
+                0..=5,
+            ),
+            next in proptest::prop_oneof![
+                proptest::strategy::Just(b"222 0 <b@test>\r\nbody B\r\n.\r\n".to_vec()),
+                proptest::strategy::Just(b"222\t0 <b@test>\r\nbody B\r\n.\r\n".to_vec()),
+                proptest::strategy::Just(b"bad status\r\n222 0 <c@test>\r\nbody C\r\n.\r\n".to_vec()),
+                proptest::strategy::Just(b"400 unavailable\r\n".to_vec()),
+                proptest::collection::vec(proptest::prelude::any::<u8>(), 1..32),
+            ],
+            split_positions in proptest::collection::vec(0usize..128, 1..8),
+        ) {
+            let mut first = b"222 0 <a@test>\r\n".to_vec();
+            for line in body_lines {
+                first.extend_from_slice(&line);
+                first.extend_from_slice(b"\r\n");
             }
+            first.extend_from_slice(b".\r\n");
+            let wire = [first.as_slice(), next.as_slice()].concat();
+            let mut cuts: Vec<usize> = split_positions
+                .into_iter()
+                .map(|p| p % (wire.len() + 1))
+                .collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            cuts.push(wire.len());
+
+            let mut framer = MultilineFramer::default();
+            let mut start = 0usize;
+            let mut total = 0usize;
+            for end in cuts {
+                if end <= start {
+                    continue;
+                }
+                match framer
+                    .split_chunk(&wire[start..end], PackedPendingBytesPolicy::Allow)
+                    .unwrap()
+                {
+                    ChunkProgress::Complete(done) => {
+                        total += done.consumed.0;
+                        break;
+                    }
+                    ChunkProgress::Incomplete => total += end - start,
+                }
+                start = end;
+            }
+            proptest::prop_assert_eq!(total, first.len(), "next={:?}", next);
+            proptest::prop_assert_eq!(&wire[total..], next.as_slice());
         }
     }
 

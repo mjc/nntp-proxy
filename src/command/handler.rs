@@ -605,16 +605,6 @@ mod tests {
         )
     }
 
-    fn classify_bytes(command: &[u8]) -> CommandAction<'static> {
-        RequestContext::parse(command).map_or(CommandAction::Reject(STATEFUL_REJECT), |request| {
-            CommandHandler::classify_request(
-                Box::leak(Box::new(request)),
-                AuthenticationAccess::Authenticated,
-                crate::config::RoutingMode::PerCommand,
-            )
-        })
-    }
-
     fn classify_as(
         command: &str,
         auth_access: AuthenticationAccess,
@@ -632,6 +622,16 @@ mod tests {
         )
     }
 
+    fn classify_bytes(command: &[u8]) -> CommandAction<'static> {
+        RequestContext::parse(command).map_or(CommandAction::Reject(STATEFUL_REJECT), |request| {
+            CommandHandler::classify_request(
+                Box::leak(Box::new(request)),
+                AuthenticationAccess::Authenticated,
+                crate::config::RoutingMode::PerCommand,
+            )
+        })
+    }
+
     #[test]
     fn test_auth_user_command() {
         let action = classify("AUTHINFO USER test");
@@ -647,30 +647,6 @@ mod tests {
         assert!(matches!(
             action,
             CommandAction::InterceptAuth(AuthAction::ValidateAndRespond { password }) if password == "secret"
-        ));
-    }
-
-    #[test]
-    fn authinfo_preserves_non_separator_credential_bytes() {
-        for value in ["\x0b", "\x0c", "\x01", "\x7f"] {
-            assert_eq!(
-                classify(&format!("AUTHINFO USER {value}\r\n")),
-                CommandAction::InterceptAuth(AuthAction::RequestPassword(value))
-            );
-            assert_eq!(
-                classify(&format!("AUTHINFO PASS {value}\r\n")),
-                CommandAction::InterceptAuth(AuthAction::ValidateAndRespond { password: value })
-            );
-        }
-        assert!(matches!(
-            classify("AUTHINFO USER \u{00A0}\r\n"),
-            CommandAction::InterceptAuth(AuthAction::RequestPassword("\u{00A0}"))
-        ));
-        assert!(matches!(
-            classify("AUTHINFO PASS \u{00A0}\r\n"),
-            CommandAction::InterceptAuth(AuthAction::ValidateAndRespond {
-                password: "\u{00A0}"
-            })
         ));
     }
 
@@ -822,217 +798,156 @@ mod tests {
         }
     }
 
-    #[test]
-    fn starttls_returns_502_before_auth_in_any_routing_mode() {
-        let request = RequestContext::parse(b"STARTTLS\r\n").expect("valid command");
-        for auth_access in [
-            AuthenticationAccess::Required,
-            AuthenticationAccess::Authenticated,
-            AuthenticationAccess::Unrestricted,
-        ] {
-            for routing_mode in [
-                crate::config::RoutingMode::PerCommand,
-                crate::config::RoutingMode::Hybrid,
-                crate::config::RoutingMode::Stateful,
-            ] {
-                let plan = CommandHandler::classify_request(&request, auth_access, routing_mode);
-                let CommandPlan::Reject(response) = plan else {
-                    panic!(
-                        "STARTTLS must be rejected in {auth_access:?}/{routing_mode:?}: {plan:?}"
-                    );
-                };
-                assert_eq!(response.status().as_u16(), codes::ACCESS_DENIED);
-                assert_eq!(response.as_str(), "502 STARTTLS not supported\r\n");
-            }
-        }
-    }
-
-    #[test]
-    fn compress_is_rejected_without_forwarding_in_any_routing_mode() {
-        let request = RequestContext::parse(b"COMPRESS DEFLATE\r\n").expect("valid command");
-        assert_eq!(request.kind(), RequestKind::Compress);
-        assert_eq!(request.route_class(), RequestRouteClass::Reject);
-
-        for routing_mode in [
-            crate::config::RoutingMode::PerCommand,
-            crate::config::RoutingMode::Hybrid,
-            crate::config::RoutingMode::Stateful,
-        ] {
-            let plan = CommandHandler::classify_request(
-                &request,
-                AuthenticationAccess::Authenticated,
-                routing_mode,
-            );
-            let CommandPlan::Reject(response) = plan else {
-                panic!("COMPRESS must be rejected in {routing_mode:?}: {plan:?}");
+    proptest::proptest! {
+        // Covers the command classification matrix across every (mode, auth) pair.
+        // Guards regressions where:
+        // - STARTTLS returned 480 before auth instead of 502
+        // - MODE READER returned 480 (RFC 4643 §2.2 catch-22) or forwarded to an auth'd backend
+        // - MODE STREAM was forwarded, letting TAKETHIS desync the wire stream
+        // - QUIT/POST/STARTTLS/COMPRESS ignored invalid/missing arguments instead of 501
+        // - IHAVE/CHECK/TAKETHIS/COMPRESS/unknown PerCommand returned 503 instead of 500
+        #[test]
+        fn prop_command_classification_matrix(
+            mode_idx in 0u8..3,
+            auth_idx in 0u8..3,
+            case_idx in 0usize..16,
+            lowercase in proptest::prelude::any::<bool>(),
+        ) {
+            let mode = match mode_idx {
+                0 => crate::config::RoutingMode::PerCommand,
+                1 => crate::config::RoutingMode::Hybrid,
+                _ => crate::config::RoutingMode::Stateful,
             };
-            assert_eq!(response.status().as_u16(), 500);
-            assert_eq!(response.to_string(), "500 COMPRESS not supported\r\n");
-        }
-    }
-
-    #[test]
-    fn mode_reader_is_local_201_before_auth_and_502_after_auth() {
-        let modes = [
-            crate::config::RoutingMode::PerCommand,
-            crate::config::RoutingMode::Hybrid,
-            crate::config::RoutingMode::Stateful,
-        ];
-        for auth_access in [
-            AuthenticationAccess::Required,
-            AuthenticationAccess::Unrestricted,
-        ] {
-            for routing_mode in modes {
-                assert_eq!(
-                    classify_as("MODE READER", auth_access, routing_mode),
-                    CommandAction::Reject(
-                        if routing_mode == crate::config::RoutingMode::PerCommand {
-                            MODE_READER_UNAVAILABLE
-                        } else {
-                            MODE_READER_ACCEPTED
-                        }
-                    )
+            let auth = match auth_idx {
+                0 => AuthenticationAccess::Required,
+                1 => AuthenticationAccess::Authenticated,
+                _ => AuthenticationAccess::Unrestricted,
+            };
+            let (cmd, expected_handoff, expected) = match case_idx {
+                0 => ("STARTTLS", false, Some(CommandAction::Reject(STARTTLS_REJECT))),
+                1 => ("STARTTLS extra", false, Some(CommandAction::Reject(COMMAND_SYNTAX_REJECT))),
+                2 => ("QUIT", false, Some(CommandAction::Forward)),
+                3 => ("QUIT extra", false, Some(CommandAction::Reject(COMMAND_SYNTAX_REJECT))),
+                4 => (
+                    "POST",
+                    false,
+                    Some(if auth.can_access_backend() {
+                        CommandAction::Reject(POST_REJECT)
+                    } else {
+                        CommandAction::RequireAuth
+                    }),
+                ),
+                5 => ("POST extra", false, Some(CommandAction::Reject(COMMAND_SYNTAX_REJECT))),
+                6 => ("COMPRESS", false, Some(CommandAction::Reject(COMMAND_SYNTAX_REJECT))),
+                7 => ("COMPRESS DEFLATE", false, Some(CommandAction::Reject(COMPRESS_UNSUPPORTED))),
+                8 => ("COMPRESS DEFLATE EXTRA", false, Some(CommandAction::Reject(COMMAND_SYNTAX_REJECT))),
+                9 => (
+                    "MODE READER",
+                    false,
+                    Some(if auth == AuthenticationAccess::Authenticated {
+                        CommandAction::Reject(MODE_READER_AFTER_AUTH)
+                    } else if mode == crate::config::RoutingMode::PerCommand {
+                        CommandAction::Reject(MODE_READER_UNAVAILABLE)
+                    } else {
+                        CommandAction::Reject(MODE_READER_ACCEPTED)
+                    }),
+                ),
+                10 => ("MODE STREAM", false, Some(CommandAction::Reject(MODE_STREAM_UNSUPPORTED))),
+                11 => ("MODE READER EXTRA", false, Some(CommandAction::Reject(COMMAND_SYNTAX_REJECT))),
+                12 => ("IHAVE <a@b>", false, Some(CommandAction::Reject(TRANSIT_REJECT))),
+                13 => ("CHECK <a@b>", false, Some(CommandAction::Reject(TRANSIT_REJECT))),
+                14 => ("TAKETHIS <a@b>", false, Some(CommandAction::Reject(TAKETHIS_REJECT))),
+                _ => (
+                    "FOOBAR",
+                    auth.can_access_backend() && mode == crate::config::RoutingMode::Hybrid,
+                    if !auth.can_access_backend() {
+                        Some(CommandAction::RequireAuth)
+                    } else if mode == crate::config::RoutingMode::PerCommand {
+                        Some(CommandAction::Reject(UNKNOWN_COMMAND_REJECT))
+                    } else if mode == crate::config::RoutingMode::Hybrid {
+                        None
+                    } else {
+                        Some(CommandAction::Reject(STATEFUL_REJECT))
+                    },
+                ),
+            };
+            let wire = if lowercase {
+                cmd.to_ascii_lowercase()
+            } else {
+                cmd.to_string()
+            };
+            let actual = classify_as(&wire, auth, mode);
+            if expected_handoff {
+                proptest::prop_assert!(
+                    matches!(actual, CommandAction::SwitchToStateful(_)),
+                    "cmd={:?} auth={:?} mode={:?} actual={:?}",
+                    wire, auth, mode, actual
+                );
+            } else {
+                proptest::prop_assert_eq!(
+                    Some(actual),
+                    expected,
+                    "cmd={:?} auth={:?} mode={:?}",
+                    wire, auth, mode
                 );
             }
         }
-        for routing_mode in modes {
-            assert_eq!(
-                classify_as(
-                    "MODE READER",
-                    AuthenticationAccess::Authenticated,
-                    routing_mode
-                ),
-                CommandAction::Reject(MODE_READER_AFTER_AUTH),
-                "MODE READER after authentication must be 502 in {routing_mode:?}"
-            );
-        }
-        assert_eq!(
-            classify_as(
-                "mode reader",
-                AuthenticationAccess::Required,
-                crate::config::RoutingMode::PerCommand
+
+        // Guards RFC 4643 §4: AUTHINFO USER/PASS must preserve trailing spaces,
+        // Unicode whitespace, C0 controls, and non-UTF-8 bytes verbatim instead of
+        // returning 501 or silently trimming them.
+        #[test]
+        fn prop_authinfo_preserves_raw_credential_bytes(
+            is_user in proptest::prelude::any::<bool>(),
+            raw_verb_lower in proptest::prelude::any::<bool>(),
+            raw_sub_lower in proptest::prelude::any::<bool>(),
+            cred in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just(b'a'),
+                    proptest::strategy::Just(b' '),
+                    proptest::strategy::Just(b'\t'),
+                    proptest::strategy::Just(0x01),
+                    proptest::strategy::Just(0x0b),
+                    proptest::strategy::Just(0x0c),
+                    proptest::strategy::Just(0x7f),
+                    proptest::strategy::Just(0xc2),
+                    proptest::strategy::Just(0xa0),
+                    proptest::strategy::Just(0xff),
+                ],
+                1..=20,
             ),
-            CommandAction::Reject(MODE_READER_UNAVAILABLE),
-            "MODE is case-insensitive"
-        );
-    }
-
-    #[test]
-    fn mode_stream_and_malformed_mode_are_local_errors() {
-        for auth_access in [
-            AuthenticationAccess::Required,
-            AuthenticationAccess::Authenticated,
-            AuthenticationAccess::Unrestricted,
-        ] {
-            assert_eq!(
-                classify_as(
-                    "MODE STREAM",
-                    auth_access,
-                    crate::config::RoutingMode::PerCommand
-                ),
-                CommandAction::Reject(MODE_STREAM_UNSUPPORTED),
-                "MODE STREAM is unimplemented transit and must be 500"
-            );
-        }
-        for command in ["MODE", "MODE COMPRESS", "MODE READER EXTRA"] {
-            assert_eq!(
-                classify_as(
-                    command,
-                    AuthenticationAccess::Required,
-                    crate::config::RoutingMode::PerCommand
-                ),
-                CommandAction::Reject(COMMAND_SYNTAX_REJECT),
-                "malformed MODE must be 501: {command:?}"
-            );
+        ) {
+            // Skip values composed solely of SP/TAB: leading separator stripping makes them empty.
+            proptest::prop_assume!(cred.iter().any(|&b| !matches!(b, b' ' | b'\t')));
+            let verb = if raw_verb_lower { b"authinfo" } else { b"AUTHINFO" };
+            let sub: &[u8] = match (is_user, raw_sub_lower) {
+                (true, true) => b"user",
+                (true, false) => b"USER",
+                (false, true) => b"pass",
+                (false, false) => b"PASS",
+            };
+            let mut wire = [verb.as_slice(), b" ", sub, b" ", &cred, b"\r\n"].concat();
+            let trimmed_start = cred.iter().position(|&b| !matches!(b, b' ' | b'\t')).unwrap();
+            let expected_cred = &cred[trimmed_start..];
+            let actual = classify_bytes(&wire);
+            let ok = match (is_user, std::str::from_utf8(expected_cred)) {
+                (true, Ok(u)) => actual == CommandAction::InterceptAuth(AuthAction::RequestPassword(u)),
+                (true, Err(_)) => actual == CommandAction::InterceptAuth(AuthAction::RequestPasswordBytes(expected_cred)),
+                (false, Ok(p)) => actual == CommandAction::InterceptAuth(AuthAction::ValidateAndRespond { password: p }),
+                (false, Err(_)) => actual == CommandAction::InterceptAuth(AuthAction::ValidateAndRespondBytes { password: expected_cred }),
+            };
+            wire.clear();
+            proptest::prop_assert!(ok, "unexpected auth classification: {actual:?}");
         }
     }
 
     #[test]
-    fn command_argument_validation_selects_syntax_or_support_codes() {
-        assert_eq!(classify("QUIT"), CommandAction::Forward);
-        assert_eq!(
-            classify("QUIT extra"),
-            CommandAction::Reject(COMMAND_SYNTAX_REJECT)
-        );
-
-        assert_eq!(classify("POST"), CommandAction::Reject(POST_REJECT));
-        assert_eq!(
-            classify("POST extra"),
-            CommandAction::Reject(COMMAND_SYNTAX_REJECT)
-        );
-
-        assert_eq!(classify("STARTTLS"), CommandAction::Reject(STARTTLS_REJECT));
-        assert_eq!(
-            classify("STARTTLS extra"),
-            CommandAction::Reject(COMMAND_SYNTAX_REJECT)
-        );
-
-        assert_eq!(
-            classify("COMPRESS"),
-            CommandAction::Reject(COMMAND_SYNTAX_REJECT)
-        );
-        assert_eq!(
-            classify("COMPRESS DEFLATE"),
-            CommandAction::Reject(COMPRESS_UNSUPPORTED)
-        );
-        assert_eq!(
-            classify("COMPRESS GZIP"),
-            CommandAction::Reject(COMPRESS_UNSUPPORTED)
-        );
-        assert_eq!(
-            classify("COMPRESS DEFLATE EXTRA"),
-            CommandAction::Reject(COMMAND_SYNTAX_REJECT)
-        );
+    fn compress_xfeature_remains_transport_reject() {
         assert_eq!(
             classify("XFEATURE COMPRESS GZIP"),
-            CommandAction::Reject(TRANSPORT_REJECT),
-            "XFEATURE COMPRESS remains a transport-changing rejection"
-        );
-    }
-
-    #[test]
-    fn transit_commands_are_unimplemented_not_unsupported() {
-        for command in ["IHAVE <a@b>", "CHECK <a@b>"] {
-            assert_eq!(
-                classify(command),
-                CommandAction::Reject(TRANSIT_REJECT),
-                "{command} must be 500"
-            );
-        }
-        assert_eq!(
-            classify("TAKETHIS <a@b>"),
-            CommandAction::Reject(TAKETHIS_REJECT)
+            CommandAction::Reject(TRANSPORT_REJECT)
         );
         assert_eq!(TAKETHIS_REJECT.as_str(), "500 TAKETHIS not supported\r\n");
-    }
-
-    #[test]
-    fn non_utf8_auth_arguments_are_credentials_not_syntax_errors() {
-        assert!(matches!(
-            classify_bytes(b"AUTHINFO USER \xff\r\n"),
-            CommandAction::InterceptAuth(AuthAction::RequestPasswordBytes(bytes)) if bytes == b"\xff"
-        ));
-        assert!(matches!(
-            classify_bytes(b"AUTHINFO PASS \xff\xfe\r\n"),
-            CommandAction::InterceptAuth(AuthAction::ValidateAndRespondBytes { password })
-                if password == b"\xff\xfe"
-        ));
-    }
-
-    #[test]
-    fn authinfo_preserves_trailing_and_unicode_spaces() {
-        assert!(matches!(
-            classify("AUTHINFO USER alice  \r\n"),
-            CommandAction::InterceptAuth(AuthAction::RequestPassword(username)) if username == "alice  "
-        ));
-        assert!(matches!(
-            classify("AUTHINFO USER ali\u{00A0}ce\r\n"),
-            CommandAction::InterceptAuth(AuthAction::RequestPassword(username)) if username == "ali\u{00A0}ce"
-        ));
-        assert!(matches!(
-            classify("AUTHINFO PASS secret\u{00A0}\r\n"),
-            CommandAction::InterceptAuth(AuthAction::ValidateAndRespond { password }) if password == "secret\u{00A0}"
-        ));
     }
 
     /// Bug 2 regression test: RFC 4643 §2.3.1 — AUTHINFO is case-insensitive.

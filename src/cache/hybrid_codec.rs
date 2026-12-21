@@ -1282,48 +1282,6 @@ mod tests {
     }
 
     #[test]
-    fn decodes_v9_entries_by_skipping_legacy_article_number() {
-        let cases: &[(RequestKind, &[u8], &[u8])] = &[
-            (
-                RequestKind::Article,
-                b"220 7 <v9@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n",
-                b"220 0 <v9@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n",
-            ),
-            (
-                RequestKind::Head,
-                b"221 7 <v9@example.com>\r\nSubject: H\r\n.\r\n",
-                b"221 0 <v9@example.com>\r\nSubject: H\r\n.\r\n",
-            ),
-            (
-                RequestKind::Body,
-                b"222 7 <v9@example.com>\r\nBody\r\n.\r\n",
-                b"222 0 <v9@example.com>\r\nBody\r\n.\r\n",
-            ),
-            (
-                RequestKind::Stat,
-                b"223 7 <v9@example.com>\r\n",
-                b"223 0 <v9@example.com>\r\n",
-            ),
-        ];
-
-        for &(kind, wire, expected) in cases {
-            let entry = disk_cached_article_from_ingest_bytes(wire).expect("valid v9 entry");
-            let mut encoded = Vec::new();
-            entry.encode(&mut encoded).unwrap();
-            encoded[..4].copy_from_slice(&DISK_ENTRY_MAGIC_V9.to_le_bytes());
-            let kind_pos = DISK_ENTRY_FIXED_SIZE;
-            encoded.splice(kind_pos + 1..kind_pos + 1, 7u64.to_le_bytes());
-
-            let decoded = DiskCachedArticle::decode(&mut encoded.as_slice()).unwrap();
-            assert_eq!(
-                render_response(&decoded, kind, "<v9@example.com>").unwrap(),
-                expected,
-                "{kind:?}"
-            );
-        }
-    }
-
-    #[test]
     fn test_disk_cached_article_response_do_not_clone_payload() {
         let buffer = b"220 7 <test@example.com>\r\nSubject: Test\r\n\r\nBody\r\n.\r\n".to_vec();
         let entry = disk_cached_article_from_ingest_bytes(buffer).expect("valid status code");
@@ -1755,47 +1713,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn merging_blank_only_head_strips_every_blank_line() {
-        let head_bytes = b"221 0 <hb@example.com>\r\n\r\n\r\n.\r\n";
-        let body_bytes = b"222 0 <hb@example.com>\r\nBody\r\n.\r\n";
+    proptest::proptest! {
+        // Guards disk cache merge & V9/V10 backward-compat bugs:
+        // - merging empty or blank-only/repeated-blank 221 HEAD with 222 BODY corrupted ARTICLE
+        // - V9 entries carried an 8-byte article number that must be skipped cleanly and render as 0
+        #[test]
+        fn prop_disk_article_merge_and_legacy_decode_roundtrip(
+            headers in prop::collection::vec(
+                (prop_oneof![Just("Subject"), Just("From")], "[a-zA-Z0-9 -]{1,12}"),
+                0..=2,
+            ),
+            trailing_blanks in 0usize..=3,
+            body_lines in prop::collection::vec("[a-zA-Z0-9 ]{0,12}", 0..=3),
+            legacy_v9 in any::<bool>(),
+            head_first in any::<bool>(),
+        ) {
+            let msg_id = "<disk@example.com>";
+            let hdr_bytes: Vec<u8> = headers
+                .iter()
+                .flat_map(|(k, v)| format!("{k}: {v}\r\n").into_bytes())
+                .collect();
+            let body_bytes: Vec<u8> = body_lines
+                .iter()
+                .flat_map(|l| format!("{l}\r\n").into_bytes())
+                .collect();
+            let extra_blanks = b"\r\n".repeat(trailing_blanks);
 
-        let mut head = disk_cached_article_from_ingest_bytes(head_bytes).unwrap();
-        let body = disk_cached_article_from_ingest_bytes(body_bytes).unwrap();
-        assert!(head.merge_compatible_sections(&body));
-        assert_eq!(
-            render_response(&head, RequestKind::Article, "<hb@example.com>").as_deref(),
-            Some(b"220 0 <hb@example.com>\r\n\r\nBody\r\n.\r\n".as_slice())
-        );
-    }
+            let head_wire = [b"221 7 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, &extra_blanks, b".\r\n"].concat();
+            let body_wire = [b"222 9 ".as_slice(), msg_id.as_bytes(), b"\r\n", &body_bytes, b".\r\n"].concat();
+            let expected_article = [b"220 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, b"\r\n", &body_bytes, b".\r\n"].concat();
+            let expected_head = [b"221 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, b".\r\n"].concat();
+            let expected_body = [b"222 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &body_bytes, b".\r\n"].concat();
 
-    #[test]
-    fn merging_head_with_repeated_trailing_blank_lines_emits_single_separator() {
-        let head_bytes = b"221 0 <hb@example.com>\r\nSubject: H\r\n\r\n\r\n.\r\n";
-        let body_bytes = b"222 0 <hb@example.com>\r\nBody\r\n.\r\n";
+            let (mut first, second) = if head_first {
+                (disk_cached_article_from_ingest_bytes(&head_wire).unwrap(), disk_cached_article_from_ingest_bytes(&body_wire).unwrap())
+            } else {
+                (disk_cached_article_from_ingest_bytes(&body_wire).unwrap(), disk_cached_article_from_ingest_bytes(&head_wire).unwrap())
+            };
+            prop_assert!(first.merge_compatible_sections(&second));
+            prop_assert!(first.is_complete_article());
 
-        let mut head = disk_cached_article_from_ingest_bytes(head_bytes).unwrap();
-        let body = disk_cached_article_from_ingest_bytes(body_bytes).unwrap();
-        assert!(head.merge_compatible_sections(&body));
-        assert_eq!(
-            render_response(&head, RequestKind::Article, "<hb@example.com>").as_deref(),
-            Some(b"220 0 <hb@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n".as_slice())
-        );
-    }
-
-    #[test]
-    fn merging_empty_head_and_body_keeps_the_article_separator() {
-        let head_bytes = crate::session::multiline_framing::empty_multiline_response_fixture(221);
-        let body_bytes = crate::session::multiline_framing::empty_multiline_response_fixture(222);
-
-        let mut head = disk_cached_article_from_ingest_bytes(&head_bytes).unwrap();
-        let body = disk_cached_article_from_ingest_bytes(&body_bytes).unwrap();
-        assert!(head.merge_compatible_sections(&body));
-        assert!(head.is_complete_article());
-        assert_eq!(
-            render_response(&head, RequestKind::Article, "<test@example.com>").as_deref(),
-            Some(b"220 0 <test@example.com>\r\n\r\n.\r\n".as_slice())
-        );
+            let mut encoded = Vec::new();
+            first.encode(&mut encoded).unwrap();
+            if legacy_v9 {
+                encoded[..4].copy_from_slice(&DISK_ENTRY_MAGIC_V9.to_le_bytes());
+                let kind_pos = DISK_ENTRY_FIXED_SIZE;
+                encoded.splice(kind_pos + 1..kind_pos + 1, 7u64.to_le_bytes());
+            }
+            let decoded = DiskCachedArticle::decode(&mut encoded.as_slice()).unwrap();
+            prop_assert!(decoded.is_complete_article());
+            let expected_stat = format!("223 0 {msg_id}\r\n");
+            let rendered_article = render_response(&decoded, RequestKind::Article, msg_id);
+            let rendered_head = render_response(&decoded, RequestKind::Head, msg_id);
+            let rendered_body = render_response(&decoded, RequestKind::Body, msg_id);
+            let rendered_stat = render_response(&decoded, RequestKind::Stat, msg_id);
+            prop_assert_eq!(rendered_article.as_deref(), Some(expected_article.as_slice()));
+            prop_assert_eq!(rendered_head.as_deref(), Some(expected_head.as_slice()));
+            prop_assert_eq!(rendered_body.as_deref(), Some(expected_body.as_slice()));
+            prop_assert_eq!(rendered_stat.as_deref(), Some(expected_stat.as_bytes()));
+        }
     }
 
     #[test]

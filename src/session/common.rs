@@ -386,115 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn decide_auth_command_preserves_credential_bytes_without_disconnect() {
-        let handler =
-            AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap();
-        let auth_state = crate::session::AuthState::new();
-        let anon = ClientAuthState::anonymous();
-
-        // A Unicode-space username is kept as-is and gets a 381, not an error
-        // that would drop the connection.
-        let nbsp = decide_auth_command(
-            &handler,
-            AuthAction::RequestPassword("\u{00A0}"),
-            &anon,
-            &auth_state,
-        )
-        .unwrap();
-        assert_eq!(nbsp.response, crate::protocol::AUTH_REQUIRED);
-        assert_eq!(
-            nbsp.next_state,
-            Some(ClientAuthState::AwaitingPassword(
-                crate::types::Username::try_new("\u{00A0}".to_owned()).unwrap()
-            ))
-        );
-
-        // Trailing spaces are significant: "alice  " is not an alias for "alice".
-        let trailing = decide_auth_command(
-            &handler,
-            AuthAction::RequestPassword("alice  "),
-            &anon,
-            &auth_state,
-        )
-        .unwrap();
-        let failed = decide_auth_command(
-            &handler,
-            AuthAction::ValidateAndRespond { password: "secret" },
-            trailing.next_state.as_ref().unwrap(),
-            &auth_state,
-        )
-        .unwrap();
-        assert_eq!(failed.response, crate::protocol::AUTH_FAILED);
-        assert_eq!(failed.next_state, Some(ClientAuthState::Anonymous));
-
-        // Non-UTF-8 USER fails as credentials (481) without disconnecting.
-        let non_utf8_user = decide_auth_command(
-            &handler,
-            AuthAction::RequestPasswordBytes(b"\xff"),
-            &anon,
-            &auth_state,
-        )
-        .unwrap();
-        assert_eq!(non_utf8_user.response, crate::protocol::AUTH_FAILED);
-        assert_eq!(
-            non_utf8_user.response_metadata.status(),
-            StatusCode::new(codes::AUTH_REJECTED)
-        );
-        assert_eq!(non_utf8_user.next_state, None);
-        assert!(!non_utf8_user.authenticated);
-
-        // Non-UTF-8 PASS is validated as bytes and clears the pending username.
-        let awaiting = ClientAuthState::AwaitingPassword(
-            crate::types::Username::try_new("alice".to_owned()).unwrap(),
-        );
-        let repeated = decide_auth_command(
-            &handler,
-            AuthAction::RequestPasswordBytes(b"\xff"),
-            &awaiting,
-            &auth_state,
-        )
-        .unwrap();
-        assert_eq!(repeated.response, crate::protocol::AUTH_OUT_OF_SEQUENCE);
-        assert_eq!(repeated.next_state, None);
-
-        let non_utf8_pass = decide_auth_command(
-            &handler,
-            AuthAction::ValidateAndRespondBytes { password: b"\xff" },
-            &awaiting,
-            &auth_state,
-        )
-        .unwrap();
-        assert_eq!(non_utf8_pass.response, crate::protocol::AUTH_FAILED);
-        assert_eq!(non_utf8_pass.next_state, Some(ClientAuthState::Anonymous));
-    }
-
-    #[test]
-    fn decide_auth_command_matches_exact_credential_bytes() {
-        let handler =
-            AuthHandler::new(Some("alice ".to_string()), Some("secret ".to_string())).unwrap();
-        let auth_state = crate::session::AuthState::new();
-
-        let user = decide_auth_command(
-            &handler,
-            AuthAction::RequestPassword("alice "),
-            &ClientAuthState::anonymous(),
-            &auth_state,
-        )
-        .unwrap();
-        let accepted = decide_auth_command(
-            &handler,
-            AuthAction::ValidateAndRespond {
-                password: "secret ",
-            },
-            user.next_state.as_ref().unwrap(),
-            &auth_state,
-        )
-        .unwrap();
-        assert_eq!(accepted.response, crate::protocol::AUTH_ACCEPTED);
-        assert!(accepted.authenticated);
-    }
-
-    #[test]
     fn test_auth_result_equality() {
         let response = crate::protocol::RequestResponseMetadata::new(
             crate::protocol::StatusCode::new(281),
@@ -795,6 +686,95 @@ mod tests {
             .expect("valid UTF-8 logs");
             proptest::prop_assert!(!output.contains(&username));
             proptest::prop_assert!(output.contains("authenticated=true"));
+        }
+
+        // Guards RFC 4643 state-machine & raw B-CHAR bugs:
+        // - NBSP-only usernames used to be trimmed to empty and drop TCP with 0 bytes
+        // - trailing spaces were trimmed so "alice  " aliased "alice"
+        // - non-UTF-8 USER/PASS failed with 501 or disconnected instead of 481/482
+        // - failed PASS left pending username set instead of resetting to Anonymous
+        #[test]
+        fn prop_decide_auth_command_matches_rfc4643_model(
+            auth_enabled in proptest::prelude::any::<bool>(),
+            configured_trailing in proptest::prelude::any::<bool>(),
+            ops in proptest::collection::vec(0u8..8, 1..20),
+        ) {
+            let (cfg_user, cfg_pass) = if configured_trailing {
+                ("alice ", "secret ")
+            } else {
+                ("alice", "secret")
+            };
+            let handler = if auth_enabled {
+                AuthHandler::new(Some(cfg_user.to_string()), Some(cfg_pass.to_string())).unwrap()
+            } else {
+                AuthHandler::new(None, None).unwrap()
+            };
+            let mut state = ClientAuthState::anonymous();
+            let mut model_user: Option<&str> = None;
+            let mut model_authed = false;
+
+            for op in ops {
+                let action = match op {
+                    0 => AuthAction::RequestPassword(cfg_user),
+                    1 => AuthAction::RequestPassword("alice  "),
+                    2 => AuthAction::RequestPassword("\u{00A0}"),
+                    3 => AuthAction::RequestPasswordBytes(b"\xff"),
+                    4 => AuthAction::ValidateAndRespond { password: cfg_pass },
+                    5 => AuthAction::ValidateAndRespond { password: "wrong" },
+                    6 => AuthAction::ValidateAndRespondBytes { password: b"\xff" },
+                    _ => AuthAction::UnknownSubcommand,
+                };
+                let decision =
+                    decide_auth_command_with_status(&handler, action, &state, model_authed)
+                        .expect("AUTHINFO decision must never disconnect on valid wire bytes");
+
+                let (exp_status, exp_auth) = if !auth_enabled || model_authed {
+                    (codes::ACCESS_DENIED, false)
+                } else {
+                    match action {
+                        AuthAction::RequestPassword(u) => {
+                            if model_user.is_some() {
+                                (codes::AUTH_OUT_OF_SEQUENCE, false)
+                            } else {
+                                model_user = Some(u);
+                                (codes::PASSWORD_REQUIRED, false)
+                            }
+                        }
+                        AuthAction::RequestPasswordBytes(_) => {
+                            if model_user.is_some() {
+                                (codes::AUTH_OUT_OF_SEQUENCE, false)
+                            } else {
+                                (codes::AUTH_REJECTED, false)
+                            }
+                        }
+                        AuthAction::ValidateAndRespond { password } => match model_user {
+                            None => (codes::AUTH_OUT_OF_SEQUENCE, false),
+                            Some(u) if u == cfg_user && password == cfg_pass => {
+                                model_authed = true;
+                                (codes::AUTH_ACCEPTED, true)
+                            }
+                            Some(_) => {
+                                model_user = None;
+                                (codes::AUTH_REJECTED, false)
+                            }
+                        },
+                        AuthAction::ValidateAndRespondBytes { .. } => match model_user {
+                            None => (codes::AUTH_OUT_OF_SEQUENCE, false),
+                            Some(_) => {
+                                model_user = None;
+                                (codes::AUTH_REJECTED, false)
+                            }
+                        },
+                        AuthAction::UnknownSubcommand => (codes::COMMAND_SYNTAX_ERROR, false),
+                    }
+                };
+
+                proptest::prop_assert_eq!(decision.response_metadata.status().as_u16(), exp_status);
+                proptest::prop_assert_eq!(decision.authenticated, exp_auth);
+                if let Some(next_state) = decision.next_state {
+                    state = next_state;
+                }
+            }
         }
     }
 }

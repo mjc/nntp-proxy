@@ -788,55 +788,55 @@ not-a-complete-yenc-body\r\n";
         }
     }
 
-    #[test]
-    fn article_first_line_rejects_garbage_before_message_id() {
-        for wire in [
-            b"220 0 garbage <a@b>\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
-            b"220 0  <a@b>\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
-        ] {
-            assert!(matches!(
-                Article::parse(wire, false),
-                Err(ParseError::InvalidMessageId(_))
-            ));
-        }
-    }
+    proptest::proptest! {
+        // Guards RFC 3977 §3.6/§3.2/§3.1 status-line bugs:
+        // - junk or inner `>` after `<message-id>` was silently truncated
+        // - bare `\r` or `\n` inside the status line was skipped over
+        // - garbage before `<message-id>` must fail with InvalidMessageId
+        #[test]
+        fn prop_article_first_line_enforces_message_id_delimiter_and_crlf(
+            id in "[a-zA-Z0-9.+_-]{1,12}@[a-zA-Z0-9.-]{1,12}",
+            suffix_kind in 0u8..5,
+            bare_ctrl in 0u8..3,
+            before_junk in proptest::prelude::any::<bool>(),
+        ) {
+            let mut line = b"220 0 ".to_vec();
+            if before_junk {
+                line.extend_from_slice(b"junk ");
+            }
+            line.extend_from_slice(b"<");
+            line.extend_from_slice(id.as_bytes());
+            if bare_ctrl == 1 {
+                line.push(b'\r');
+            } else if bare_ctrl == 2 {
+                line.push(b'\n');
+            }
+            line.push(b'>');
+            match suffix_kind {
+                0 => {}
+                1 => line.extend_from_slice(b" article follows"),
+                2 => line.extend_from_slice(b"junk"),
+                3 => line.extend_from_slice(b">"),
+                _ => line.extend_from_slice(b"\ttext"),
+            }
+            line.extend_from_slice(b"\r\nSubject: x\r\n\r\nbody\r\n");
 
-    #[test]
-    fn article_first_line_rejects_junk_after_message_id() {
-        for wire in [
-            b"220 0 <a@b>junk\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
-            b"220 0 <a@b>>\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
-            b"223 0 <a@b>\ttext\r\n".as_slice(),
-        ] {
-            assert!(
-                matches!(
-                    Article::parse(wire, false),
-                    Err(ParseError::InvalidMessageId(_))
-                ),
-                "accepted {wire:?}"
-            );
-        }
-
-        // Free-form response text after a separating space remains valid.
-        assert!(
-            Article::parse(
-                b"220 0 <a@b> article follows\r\nSubject: x\r\n\r\nbody\r\n",
-                false
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn article_first_line_rejects_bare_cr_or_lf() {
-        for wire in [
-            b"220 0 <a@b\r>msg\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
-            b"220 0 <a@b\n>msg\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
-        ] {
-            assert!(
-                matches!(Article::parse(wire, false), Err(ParseError::BufferTooShort)),
-                "accepted {wire:?}"
-            );
+            let result = Article::parse(&line, false);
+            if bare_ctrl != 0 {
+                proptest::prop_assert!(
+                    matches!(result, Err(ParseError::BufferTooShort)),
+                    "bare CR/LF accepted: {line:?} -> {result:?}"
+                );
+            } else if before_junk || suffix_kind >= 2 {
+                proptest::prop_assert!(
+                    matches!(result, Err(ParseError::InvalidMessageId(_))),
+                    "malformed message-id line accepted: {line:?} -> {result:?}"
+                );
+            } else {
+                let article = result.expect("valid article status line");
+                let expected = format!("<{id}>");
+                proptest::prop_assert_eq!(article.message_id.as_str(), expected.as_str());
+            }
         }
     }
 }

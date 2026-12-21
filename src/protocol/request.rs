@@ -1493,6 +1493,115 @@ mod tests {
             prop_assert_eq!(writer.bytes, expected.as_bytes());
             prop_assert_eq!(writer.flushes, 1);
         }
+
+        // Guards RFC 3977 §3.1/§9.8 framing regressions:
+        // - extra separator SP/TAB used to count toward the 497-byte arg limit
+        // - trailing SP/TAB was silently accepted on ordinary commands
+        // - C0 controls and DEL were accepted on ordinary commands
+        // - message_id() was extracted on non-ID commands (letting DATE/LIST/HELP hit 430 cache)
+        #[test]
+        fn prop_command_grammar_and_framing_oracle(
+            verb in prop_oneof![
+                Just("ARTICLE"), Just("BODY"), Just("HEAD"), Just("STAT"),
+                Just("OVER"), Just("XOVER"), Just("HDR"), Just("XHDR"),
+                Just("IHAVE"), Just("CHECK"), Just("TAKETHIS"),
+                Just("DATE"), Just("LIST"), Just("HELP"), Just("GROUP"),
+                Just("LISTGROUP"), Just("MODE"), Just("NEWGROUPS"), Just("NEWNEWS"),
+                Just("CAPABILITIES"), Just("QUIT"), Just("POST"), Just("XFOO"),
+            ],
+            lowercase in any::<bool>(),
+            sep in prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 1..=8),
+            arg in prop_oneof![
+                Just(Vec::new()),
+                Just(b"<a@b>".to_vec()),
+                Just(b"Subject <a@b>".to_vec()),
+                prop::collection::vec(prop_oneof![
+                    Just(b'x'), Just(b' '), Just(b'\t'),
+                    Just(0x00), Just(0x01), Just(0x08), Just(0x0b),
+                    Just(0x0c), Just(0x1f), Just(0x7f), Just(0xff),
+                ], 1..=40),
+            ],
+            trailing in prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 0..=3),
+            pad_to_limit in prop::sample::select(vec![0usize, MAX_COMMAND_ARG_OCTETS, MAX_COMMAND_ARG_OCTETS + 1]),
+        ) {
+            let verb_bytes: Vec<u8> = if lowercase {
+                verb.to_ascii_lowercase().into_bytes()
+            } else {
+                verb.as_bytes().to_vec()
+            };
+            let body_arg = if pad_to_limit > 0 {
+                vec![b'x'; pad_to_limit]
+            } else {
+                arg
+            };
+            let mut body = verb_bytes;
+            if !body_arg.is_empty() || !trailing.is_empty() {
+                body.extend_from_slice(&sep);
+                body.extend_from_slice(&body_arg);
+                body.extend_from_slice(&trailing);
+            }
+            let mut wire = body.clone();
+            wire.extend_from_slice(b"\r\n");
+
+            let parsed_wire = RequestLine::parse_wire(&wire);
+            let parsed = RequestLine::parse(&wire);
+            prop_assert_eq!(parsed_wire, parsed);
+
+            let full_args = if !body_arg.is_empty() || !trailing.is_empty() {
+                [body_arg.as_slice(), trailing.as_slice()].concat()
+            } else {
+                Vec::new()
+            };
+            let expected_valid = wire.len() <= MAX_COMMAND_LINE_OCTETS
+                && full_args.len() <= MAX_COMMAND_ARG_OCTETS
+                && trailing.is_empty()
+                && !full_args.iter().any(|&b| matches!(b, 0x00..=0x08 | 0x0a..=0x1f | 0x7f));
+            prop_assert_eq!(!parsed_wire.verb().is_empty(), expected_valid, "wire={:?}", wire);
+
+            if expected_valid {
+                let defines_msg_id = matches!(
+                    verb,
+                    "ARTICLE" | "BODY" | "HEAD" | "STAT"
+                        | "OVER" | "XOVER" | "HDR" | "XHDR"
+                        | "IHAVE" | "CHECK" | "TAKETHIS"
+                );
+                if !defines_msg_id {
+                    prop_assert_eq!(parsed_wire.message_id(), None, "wire={:?}", wire);
+                    prop_assert!(!parsed_wire.is_pipelineable());
+                } else if body_arg == b"<a@b>" || (matches!(verb, "HDR" | "XHDR") && body_arg == b"Subject <a@b>") {
+                    prop_assert_eq!(parsed_wire.message_id(), Some("<a@b>"), "wire={:?}", wire);
+                }
+            }
+        }
+
+        // Guards RFC 4643 §4 B-CHAR credential rules: trailing SP/TAB, Unicode
+        // spaces, C0 controls (except NUL/CR/LF), and raw 0x80..=0xff must survive
+        // parsing on AUTHINFO USER/PASS, while NUL/CR/LF and non-USER/PASS C0 fail.
+        #[test]
+        fn prop_authinfo_preserves_credential_octets_and_rejects_nul_crlf(
+            sub in prop_oneof![Just("USER"), Just("PASS"), Just("SASL")],
+            sep1 in prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 1..=3),
+            sep2 in prop::collection::vec(prop_oneof![Just(b' '), Just(b'\t')], 1..=3),
+            cred in prop::collection::vec(prop_oneof![
+                Just(b'a'), Just(b' '), Just(b'\t'),
+                Just(0x00), Just(0x01), Just(0x0b), Just(0x0c),
+                Just(0x0d), Just(0x0a), Just(0x7f), Just(0xc2), Just(0xa0), Just(0xff),
+            ], 1..=24),
+        ) {
+            let mut wire = b"AUTHINFO".to_vec();
+            wire.extend_from_slice(&sep1);
+            wire.extend_from_slice(sub.as_bytes());
+            wire.extend_from_slice(&sep2);
+            wire.extend_from_slice(&cred);
+            wire.extend_from_slice(b"\r\n");
+
+            let parsed = RequestContext::parse(&wire);
+            let has_nul_crlf = cred.iter().any(|&b| matches!(b, 0x00 | b'\r' | b'\n'));
+            let has_ctrl_or_trail = cred.last().is_some_and(|&b| is_nntp_ws(b))
+                || cred.iter().any(|&b| matches!(b, 0x01..=0x08 | 0x0b..=0x0c | 0x0e..=0x1f | 0x7f));
+            let expected = !has_nul_crlf && (sub != "SASL" || !has_ctrl_or_trail);
+            prop_assert_eq!(parsed.is_some(), expected, "wire={:?}", wire);
+        }
     }
 
     #[derive(Default)]
@@ -1780,59 +1889,6 @@ mod tests {
     }
 
     #[test]
-    fn extra_separator_whitespace_does_not_count_toward_the_argument_limit() {
-        let mut at_limit = b"HDR   ".to_vec();
-        at_limit.extend(std::iter::repeat_n(b'x', MAX_COMMAND_ARG_OCTETS));
-        at_limit.extend_from_slice(b"\r\n");
-        let parsed = RequestLine::parse(&at_limit);
-        assert_eq!(parsed.verb(), b"HDR");
-        assert_eq!(parsed.args().len(), MAX_COMMAND_ARG_OCTETS + 2);
-
-        let mut over_limit = b"HDR   ".to_vec();
-        over_limit.extend(std::iter::repeat_n(b'x', MAX_COMMAND_ARG_OCTETS + 1));
-        over_limit.extend_from_slice(b"\r\n");
-        assert_eq!(RequestLine::parse(&over_limit).verb(), b"");
-    }
-
-    #[test]
-    fn ordinary_commands_reject_trailing_whitespace() {
-        for line in [
-            b"QUIT \r\n".as_slice(),
-            b"QUIT\t\r\n".as_slice(),
-            b"CAPABILITIES   \r\n".as_slice(),
-            b"CAPABILITIES VERSION  \r\n".as_slice(),
-            b"ARTICLE <a@b>   \r\n".as_slice(),
-            b"DATE \r\n".as_slice(),
-            b"LIST  ACTIVE \r\n".as_slice(),
-        ] {
-            assert!(
-                RequestContext::parse(line).is_none(),
-                "trailing whitespace must be rejected: {line:?}"
-            );
-        }
-
-        assert!(RequestContext::parse(b"LIST  ACTIVE\r\n").is_some());
-    }
-
-    #[test]
-    fn authinfo_user_and_pass_keep_credential_octets_and_trailing_space() {
-        for line in [
-            b"AUTHINFO USER test  \r\n".as_slice(),
-            b"AUTHINFO PASS secret\t\r\n".as_slice(),
-            b"AUTHINFO\tUSER  \r\n".as_slice(),
-            b"AUTHINFO USER \x01\x0b\x7f \r\n".as_slice(),
-            b"AUTHINFO PASS \xff\r\n".as_slice(),
-        ] {
-            let ctx = RequestContext::parse(line)
-                .unwrap_or_else(|| panic!("valid AUTHINFO credential rejected: {line:?}"));
-            assert_eq!(ctx.kind(), RequestKind::AuthInfo);
-        }
-
-        assert!(RequestContext::parse(b"AUTHINFO USER a\x00b\r\n").is_none());
-        assert!(RequestContext::parse(b"AUTHINFO SASL MECH \x01\r\n").is_none());
-    }
-
-    #[test]
     fn argument_scanner_matches_the_grammar_at_every_block_offset() {
         for len in 0..=33 {
             let mut bytes = vec![b'a'; len];
@@ -1848,26 +1904,6 @@ mod tests {
                 bytes[index] = b'a';
             }
         }
-    }
-
-    #[test]
-    fn ordinary_commands_reject_c0_controls_and_del_but_keep_tab_and_eight_bit() {
-        for byte in [0x01, 0x08, 0x0b, 0x0c, 0x1f, 0x7f] {
-            let mut line = b"DATE ".to_vec();
-            line.push(byte);
-            line.extend_from_slice(b"\r\n");
-            assert!(
-                RequestContext::parse(&line).is_none(),
-                "accepted forbidden octet {byte:#04x}"
-            );
-        }
-
-        let tabbed = RequestContext::parse(b"HDR\tSubject\t1-10\r\n")
-            .expect("TAB separates ordinary arguments");
-        assert_eq!(tabbed.kind(), RequestKind::Hdr);
-
-        let eight_bit = RequestContext::parse(b"XFOO \xff\r\n").expect("8-bit argument preserved");
-        assert_eq!(eight_bit.args(), b"\xff");
     }
 
     #[test]

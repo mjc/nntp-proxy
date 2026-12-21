@@ -2488,70 +2488,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn merging_head_with_repeated_blank_lines_emits_single_separator() {
-        let mut head = cached_article_from_ingest_bytes(
-            b"221 0 <hb@example.com>\r\nSubject: H\r\n\r\n\r\n.\r\n",
-        );
-        let body = cached_article_from_ingest_bytes(b"222 0 <hb@example.com>\r\nBody\r\n.\r\n");
-
-        assert!(head.merge_compatible_sections(&body));
-        assert_eq!(
-            rendered(&head, RequestKind::Article, "<hb@example.com>"),
-            b"220 0 <hb@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n"
-        );
-    }
-
-    #[test]
-    fn merging_blank_only_head_emits_single_separator() {
-        let mut head = cached_article_from_ingest_bytes(b"221 0 <hb@example.com>\r\n\r\n\r\n.\r\n");
-        let body = cached_article_from_ingest_bytes(b"222 0 <hb@example.com>\r\nBody\r\n.\r\n");
-
-        assert!(head.merge_compatible_sections(&body));
-        assert_eq!(
-            rendered(&head, RequestKind::Article, "<hb@example.com>"),
-            b"220 0 <hb@example.com>\r\n\r\nBody\r\n.\r\n"
-        );
-    }
-
-    #[test]
-    fn merging_empty_sections_keeps_the_article_separator() {
-        let empty_head = crate::session::multiline_framing::empty_multiline_response_fixture(221);
-        let empty_body = crate::session::multiline_framing::empty_multiline_response_fixture(222);
-
-        let cases: &[(&[u8], &[u8], &[u8])] = &[
-            (
-                b"221 0 <e@example.com>\r\nSubject: H\r\n.\r\n",
-                &empty_body,
-                b"220 0 <e@example.com>\r\nSubject: H\r\n\r\n.\r\n",
+    proptest! {
+        // Guards cache framing & merge bugs:
+        // - empty 220 (or merged empty 221 + empty 222) dropped the mandatory \r\n separator
+        // - blank-only or repeated trailing blank lines in 221 HEAD leaked into merged 220 body
+        // - separator-less 220 cached headers as body instead of AvailabilityOnly
+        #[test]
+        fn prop_article_ingest_merge_and_render_roundtrips_cleanly(
+            headers in prop::collection::vec(
+                (prop_oneof![Just("Subject"), Just("From"), Just("X-Test")], "[a-zA-Z0-9 -]{1,16}"),
+                0..=3,
             ),
-            (
-                &empty_head,
-                b"222 0 <e@example.com>\r\nBody\r\n.\r\n",
-                b"220 0 <e@example.com>\r\n\r\nBody\r\n.\r\n",
+            trailing_blanks in 0usize..=3,
+            body_lines in prop::collection::vec(
+                prop_oneof![Just(String::new()), Just("..dot".to_string()), "[a-zA-Z0-9 ]{1,16}"],
+                0..=4,
             ),
-            (
-                &empty_head,
-                &empty_body,
-                b"220 0 <e@example.com>\r\n\r\n.\r\n",
-            ),
-        ];
+            head_first in any::<bool>(),
+        ) {
+            let msg_id = "<rt@example.com>";
+            let hdr_bytes: Vec<u8> = headers
+                .iter()
+                .flat_map(|(k, v)| format!("{k}: {v}\r\n").into_bytes())
+                .collect();
+            let body_bytes: Vec<u8> = body_lines
+                .iter()
+                .flat_map(|l| format!("{l}\r\n").into_bytes())
+                .collect();
 
-        for (head_bytes, body_bytes, expected_article) in cases {
-            let mut head = cached_article_from_ingest_bytes(head_bytes);
-            let body = cached_article_from_ingest_bytes(body_bytes);
+            let expected_article = [b"220 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, b"\r\n", &body_bytes, b".\r\n"].concat();
+            let expected_head = [b"221 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, b".\r\n"].concat();
+            let expected_body = [b"222 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &body_bytes, b".\r\n"].concat();
 
-            assert!(
-                head.merge_compatible_sections(&body),
-                "head={:?} body={:?}",
-                String::from_utf8_lossy(head_bytes),
-                String::from_utf8_lossy(body_bytes)
-            );
-            assert!(head.is_complete_article());
-            assert_eq!(
-                rendered(&head, RequestKind::Article, "<e@example.com>"),
-                *expected_article
-            );
+            // Direct 220 ingest + re-parse with Article::parse.
+            let direct = cached_article_from_ingest_bytes(&expected_article);
+            prop_assert!(direct.is_complete_article());
+            let out_article = rendered(&direct, RequestKind::Article, msg_id);
+            let out_head = rendered(&direct, RequestKind::Head, msg_id);
+            let out_body = rendered(&direct, RequestKind::Body, msg_id);
+            prop_assert_eq!(&out_article, &expected_article);
+            prop_assert_eq!(&out_head, &expected_head);
+            prop_assert_eq!(&out_body, &expected_body);
+            let parsed = crate::protocol::Article::parse(&out_article[..out_article.len() - 3], false)
+                .expect("rendered ARTICLE must re-parse cleanly");
+            prop_assert_eq!(parsed.body, Some(body_bytes.as_slice()));
+
+            // Merge 221 (with extra trailing blank lines) + 222 in either order.
+            let extra_blanks = b"\r\n".repeat(trailing_blanks);
+            let head_wire = [b"221 9 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, &extra_blanks, b".\r\n"].concat();
+            let body_wire = [b"222 4 ".as_slice(), msg_id.as_bytes(), b"\r\n", &body_bytes, b".\r\n"].concat();
+            let (mut first, second) = if head_first {
+                (cached_article_from_ingest_bytes(&head_wire), cached_article_from_ingest_bytes(&body_wire))
+            } else {
+                (cached_article_from_ingest_bytes(&body_wire), cached_article_from_ingest_bytes(&head_wire))
+            };
+            prop_assert!(first.merge_compatible_sections(&second));
+            prop_assert!(first.is_complete_article());
+            let merged_article = rendered(&first, RequestKind::Article, msg_id);
+            let merged_head = rendered(&first, RequestKind::Head, msg_id);
+            let merged_body = rendered(&first, RequestKind::Body, msg_id);
+            prop_assert_eq!(&merged_article, &expected_article);
+            prop_assert_eq!(&merged_head, &expected_head);
+            prop_assert_eq!(&merged_body, &expected_body);
+
+            // Separator-less 220 (no blank line) must become AvailabilityOnly.
+            let sep_less = [b"220 0 ".as_slice(), msg_id.as_bytes(), b"\r\n", &hdr_bytes, b".\r\n"].concat();
+            let malformed = cached_article_from_ingest_bytes(&sep_less);
+            prop_assert!(matches!(malformed.payload, CachedPayload::AvailabilityOnly));
+            prop_assert!(!malformed.is_complete_article());
         }
     }
 
