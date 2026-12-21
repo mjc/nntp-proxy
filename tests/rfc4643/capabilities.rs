@@ -21,6 +21,7 @@ fn assert_proxy_capabilities_are_synthetic(
     body: &str,
     routing_mode: RoutingMode,
     expect_authinfo: bool,
+    expect_over_hdr: bool,
 ) {
     assert_eq!(
         body.contains("AUTHINFO USER\r\n"),
@@ -40,7 +41,6 @@ fn assert_proxy_capabilities_are_synthetic(
     assert!(body.contains("VERSION 2\r\n"));
     let expect_reader = !matches!(routing_mode, RoutingMode::PerCommand);
     assert_eq!(body.contains("READER\r\n"), expect_reader, "{body:?}");
-    let expect_over_hdr = !matches!(routing_mode, RoutingMode::PerCommand);
     assert_eq!(body.contains("OVER\r\n"), expect_over_hdr, "{body:?}");
     assert_eq!(body.contains("HDR\r\n"), expect_over_hdr, "{body:?}");
 }
@@ -61,7 +61,7 @@ async fn test_capabilities_before_auth_advertises_authinfo_not_backend_extension
     .await?;
 
     let body = capabilities_body(&client.expect_multiline("CAPABILITIES", "101").await?);
-    assert_proxy_capabilities_are_synthetic(&body, RoutingMode::PerCommand, true);
+    assert_proxy_capabilities_are_synthetic(&body, RoutingMode::PerCommand, true, false);
 
     Ok(())
 }
@@ -84,7 +84,37 @@ async fn test_capabilities_after_auth_omits_authinfo() -> Result<()> {
     client.authenticate("alice", "wonderland").await?;
 
     let body = capabilities_body(&client.expect_multiline("CAPABILITIES", "101").await?);
-    assert_proxy_capabilities_are_synthetic(&body, RoutingMode::Stateful, false);
+    assert_proxy_capabilities_are_synthetic(&body, RoutingMode::Stateful, false, false);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_capabilities_in_stateful_advertises_over_and_hdr_when_backend_supports_them()
+-> Result<()> {
+    const BACKEND_WITH_OVER_HDR: &str =
+        "101 Backend capability list:\r\nVERSION 2\r\nSTARTTLS\r\nOVER\r\nHDR\r\n.\r\n";
+
+    let mut client = RfcTestClient::spawn_with_auth(
+        RoutingMode::Stateful,
+        "caps-backend",
+        "alice",
+        "wonderland",
+        |_port| {
+            MockNntpServer::new()
+                .with_name("CapsBackendWithOverHdr")
+                .on_command("CAPABILITIES", BACKEND_WITH_OVER_HDR)
+        },
+    )
+    .await?;
+
+    let pre_body = capabilities_body(&client.expect_multiline("CAPABILITIES", "101").await?);
+    assert_proxy_capabilities_are_synthetic(&pre_body, RoutingMode::Stateful, true, true);
+
+    client.authenticate("alice", "wonderland").await?;
+
+    let post_body = capabilities_body(&client.expect_multiline("CAPABILITIES", "101").await?);
+    assert_proxy_capabilities_are_synthetic(&post_body, RoutingMode::Stateful, false, true);
 
     Ok(())
 }

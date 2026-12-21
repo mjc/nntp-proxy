@@ -16,25 +16,36 @@ use nntp_proxy::RoutingMode;
 const BACKEND_CAPS_VARIANT: &str =
     "101 Backend CAPABILITIES\r\nVERSION 2\r\nSTARTTLS\r\nSASL PLAIN\r\nCOMPRESS GZIP\r\n.\r\n";
 
+const BACKEND_CAPS_WITH_OVER_HDR: &str =
+    "101 Backend CAPABILITIES\r\nVERSION 2\r\nSTARTTLS\r\nOVER\r\nHDR\r\n.\r\n";
+
+async fn spawn_caps_client_with_backend_caps(
+    mode: RoutingMode,
+    config_auth: bool,
+    backend_caps: &'static str,
+) -> Result<RfcTestClient> {
+    if config_auth {
+        RfcTestClient::spawn_with_auth(mode, "caps-backend", "alice", "wonderland", move |_port| {
+            MockNntpServer::new()
+                .with_name("CapsVariantBackend")
+                .on_command("CAPABILITIES", backend_caps)
+        })
+        .await
+    } else {
+        RfcTestClient::spawn(mode, "caps-backend", move |_port| {
+            MockNntpServer::new()
+                .with_name("CapsVariantBackend")
+                .on_command("CAPABILITIES", backend_caps)
+        })
+        .await
+    }
+}
+
 async fn spawn_caps_client_with_mode_and_config(
     mode: RoutingMode,
     config_auth: bool,
 ) -> Result<RfcTestClient> {
-    if config_auth {
-        RfcTestClient::spawn_with_auth(mode, "caps-backend", "alice", "wonderland", |_port| {
-            MockNntpServer::new()
-                .with_name("CapsVariantBackend")
-                .on_command("CAPABILITIES", BACKEND_CAPS_VARIANT)
-        })
-        .await
-    } else {
-        RfcTestClient::spawn(mode, "caps-backend", |_port| {
-            MockNntpServer::new()
-                .with_name("CapsVariantBackend")
-                .on_command("CAPABILITIES", BACKEND_CAPS_VARIANT)
-        })
-        .await
-    }
+    spawn_caps_client_with_backend_caps(mode, config_auth, BACKEND_CAPS_VARIANT).await
 }
 
 async fn spawn_authenticated_stateful_caps_client() -> Result<tokio::net::TcpStream> {
@@ -292,12 +303,6 @@ async fn test_stateful_capabilities_stays_ordered_before_later_backend_reply() -
     let caps_reader = read_line_with_timeout(&mut reader).await?;
     assert_eq!(caps_reader, "READER\r\n");
 
-    let caps_over = read_line_with_timeout(&mut reader).await?;
-    assert_eq!(caps_over, "OVER\r\n");
-
-    let caps_hdr = read_line_with_timeout(&mut reader).await?;
-    assert_eq!(caps_hdr, "HDR\r\n");
-
     let caps_terminator = read_line_with_timeout(&mut reader).await?;
     assert_eq!(
         caps_terminator, ".\r\n",
@@ -350,12 +355,6 @@ async fn test_stateful_capabilities_stays_ordered_between_backend_replies() -> R
 
     let caps_reader = read_line_with_timeout(&mut reader).await?;
     assert_eq!(caps_reader, "READER\r\n");
-
-    let caps_over = read_line_with_timeout(&mut reader).await?;
-    assert_eq!(caps_over, "OVER\r\n");
-
-    let caps_hdr = read_line_with_timeout(&mut reader).await?;
-    assert_eq!(caps_hdr, "HDR\r\n");
 
     let caps_terminator = read_line_with_timeout(&mut reader).await?;
     assert_eq!(
@@ -424,35 +423,99 @@ async fn test_capabilities_in_per_command_omits_reader_over_and_hdr_with_and_wit
 }
 
 #[tokio::test]
-async fn test_capabilities_in_hybrid_and_stateful_retain_over_and_hdr() -> Result<()> {
+async fn test_capabilities_in_hybrid_and_stateful_match_backend_over_and_hdr() -> Result<()> {
     for mode in [RoutingMode::Hybrid, RoutingMode::Stateful] {
         for auth in [false, true] {
-            let mut client = spawn_caps_client_with_mode_and_config(mode, auth).await?;
-            let pre = client.expect_multiline("CAPABILITIES", "101").await?;
-            assert!(pre.iter().any(|l| l.trim() == "READER"), "{mode:?} {pre:?}");
-            assert!(pre.iter().any(|l| l.trim() == "OVER"), "{mode:?} {pre:?}");
-            assert!(pre.iter().any(|l| l.trim() == "HDR"), "{mode:?} {pre:?}");
-            assert_eq!(
-                pre.iter().any(|l| l.trim() == "AUTHINFO USER"),
-                auth,
-                "{mode:?} auth={auth} {pre:?}"
-            );
+            for (backend_caps, expect_over_hdr) in [
+                (BACKEND_CAPS_VARIANT, false),
+                (BACKEND_CAPS_WITH_OVER_HDR, true),
+            ] {
+                let mut client =
+                    spawn_caps_client_with_backend_caps(mode, auth, backend_caps).await?;
+                let pre = client.expect_multiline("CAPABILITIES", "101").await?;
+                assert!(pre.iter().any(|l| l.trim() == "READER"), "{mode:?} {pre:?}");
+                assert_eq!(
+                    pre.iter().any(|l| l.trim() == "OVER"),
+                    expect_over_hdr,
+                    "{mode:?} {pre:?}"
+                );
+                assert_eq!(
+                    pre.iter().any(|l| l.trim() == "HDR"),
+                    expect_over_hdr,
+                    "{mode:?} {pre:?}"
+                );
+                assert_eq!(
+                    pre.iter().any(|l| l.trim() == "AUTHINFO USER"),
+                    auth,
+                    "{mode:?} auth={auth} {pre:?}"
+                );
 
-            if auth {
-                client.authenticate("alice", "wonderland").await?;
-                let post = client.expect_multiline("CAPABILITIES", "101").await?;
-                assert!(
-                    post.iter().any(|l| l.trim() == "READER"),
-                    "{mode:?} {post:?}"
-                );
-                assert!(post.iter().any(|l| l.trim() == "OVER"), "{mode:?} {post:?}");
-                assert!(post.iter().any(|l| l.trim() == "HDR"), "{mode:?} {post:?}");
-                assert!(
-                    !post.iter().any(|l| l.contains("AUTHINFO")),
-                    "{mode:?} {post:?}"
-                );
+                if auth {
+                    client.authenticate("alice", "wonderland").await?;
+                    let post = client.expect_multiline("CAPABILITIES", "101").await?;
+                    assert!(
+                        post.iter().any(|l| l.trim() == "READER"),
+                        "{mode:?} {post:?}"
+                    );
+                    assert_eq!(
+                        post.iter().any(|l| l.trim() == "OVER"),
+                        expect_over_hdr,
+                        "{mode:?} {post:?}"
+                    );
+                    assert_eq!(
+                        post.iter().any(|l| l.trim() == "HDR"),
+                        expect_over_hdr,
+                        "{mode:?} {post:?}"
+                    );
+                    assert!(
+                        !post.iter().any(|l| l.contains("AUTHINFO")),
+                        "{mode:?} {post:?}"
+                    );
+                }
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_capabilities_in_hybrid_intersects_multiple_backends() -> Result<()> {
+    let (port_a, _backend_a) = MockNntpServer::new()
+        .with_name("BackendAll")
+        .on_command(
+            "CAPABILITIES",
+            "101 Capability list:\r\nVERSION 2\r\nOVER\r\nHDR\r\n.\r\n",
+        )
+        .spawn_on_random_port()
+        .await?;
+    let (port_b, _backend_b) = MockNntpServer::new()
+        .with_name("BackendOverOnly")
+        .on_command(
+            "CAPABILITIES",
+            "101 Capability list:\r\nVERSION 2\r\nOVER\r\n.\r\n",
+        )
+        .spawn_on_random_port()
+        .await?;
+
+    let config =
+        crate::test_helpers::create_test_config(vec![(port_a, "backend-a"), (port_b, "backend-b")]);
+    let proxy_port = spawn_proxy_with_config(config, RoutingMode::Hybrid).await?;
+    let mut client = connect_and_read_greeting(proxy_port).await?;
+
+    client.write_all(b"CAPABILITIES\r\n").await?;
+    let mut reader = BufReader::new(client);
+    let mut lines = Vec::new();
+    loop {
+        let line = read_line_with_timeout(&mut reader).await?;
+        let is_end = line == ".\r\n";
+        lines.push(line);
+        if is_end {
+            break;
+        }
+    }
+
+    assert!(lines.iter().any(|l| l.trim() == "READER"), "{lines:?}");
+    assert!(lines.iter().any(|l| l.trim() == "OVER"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.trim() == "HDR"), "{lines:?}");
     Ok(())
 }

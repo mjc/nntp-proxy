@@ -1155,9 +1155,12 @@ async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_mod
                 assert_status(&hdr_503, 503, "PerCommand HDR");
             }
             RoutingMode::Hybrid | RoutingMode::Stateful => {
+                // This mock backend replies `200 OK` to CAPABILITIES, so optional
+                // OVER/HDR extensions must not be advertised even though the
+                // backend itself accepts OVER/HDR commands.
                 assert!(caps_after.contains("READER\r\n"));
-                assert!(caps_after.contains("OVER\r\n"));
-                assert!(caps_after.contains("HDR\r\n"));
+                assert!(!caps_after.contains("OVER\r\n"));
+                assert!(!caps_after.contains("HDR\r\n"));
                 cw.write_all(b"GROUP alt.test\r\n").await.unwrap();
                 let group_211 = reader
                     .read_response(&mut cr, RequestKind::Group)

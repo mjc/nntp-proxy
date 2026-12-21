@@ -3,6 +3,8 @@
 //! This module provides the `SessionLoopState` struct which encapsulates
 //! all mutable state needed during a session command loop.
 
+use std::collections::VecDeque;
+
 use crate::command::AuthenticationAccess;
 use crate::protocol::RequestKind;
 use crate::session::ClientAuthState;
@@ -84,8 +86,14 @@ pub struct SessionLoopState {
     pub auth_access: AuthenticationAccess,
     /// Forwarded backend replies and deferred local replies in client-visible order.
     backend_replies: BackendResponseOrder,
-    /// Deferred local `AUTHINFO` outcome waiting on queued `deferred_replies`.
-    pending_auth_publication: PendingAuthPublication,
+    /// Monotonic counter of deferred local replies enqueued in `backend_replies`.
+    deferred_local_enqueued: u64,
+    /// Monotonic counter of deferred local replies flushed to the client.
+    deferred_local_flushed: u64,
+    /// Lazily allocated FIFO queue of `(deferred_local_seq, outcome)` pairs for
+    /// deferred `AUTHINFO` replies only; empty `VecDeque::new()` never allocates,
+    /// and non-auth deferred replies only bump `deferred_local_enqueued`.
+    pending_auth_publications: VecDeque<(u64, PendingAuthPublication)>,
 }
 
 impl Default for SessionLoopState {
@@ -110,7 +118,9 @@ impl SessionLoopState {
             auth_username: ClientAuthState::anonymous(),
             auth_access: AuthenticationAccess::from_auth_enabled(auth_enabled),
             backend_replies: BackendResponseOrder::default(),
-            pending_auth_publication: PendingAuthPublication::None,
+            deferred_local_enqueued: 0,
+            deferred_local_flushed: 0,
+            pending_auth_publications: VecDeque::new(),
         }
     }
 
@@ -290,6 +300,23 @@ impl SessionLoopState {
     /// Queue a local reply until earlier backend output has been sent.
     pub fn push_deferred_reply(&mut self, reply: &'static [u8]) {
         self.backend_replies.push_deferred_reply(reply);
+        self.deferred_local_enqueued = self.deferred_local_enqueued.wrapping_add(1);
+    }
+
+    /// Queue a local `AUTHINFO` reply paired with its deferred publication outcome.
+    pub(in crate::session) fn push_deferred_auth_reply(
+        &mut self,
+        reply: &'static [u8],
+        next_state: Option<ClientAuthState>,
+        authenticated: bool,
+    ) {
+        let incoming = self.build_auth_publication(next_state, authenticated);
+        let seq = self.deferred_local_enqueued;
+        self.deferred_local_enqueued = seq.wrapping_add(1);
+        self.backend_replies.push_deferred_reply(reply);
+        if !matches!(incoming, PendingAuthPublication::None) {
+            self.pending_auth_publications.push_back((seq, incoming));
+        }
     }
 
     /// Whether deferred local replies remain queued.
@@ -322,21 +349,42 @@ impl SessionLoopState {
         self.backend_replies.take_ready_deferred_replies()
     }
 
-    /// Defer a local `AUTHINFO` outcome until its queued reply is written and flushed.
-    ///
-    /// Repeated deferred `AUTHINFO` commands can arrive while an earlier backend reply
-    /// is still in flight (for example, `DATE\r\nAUTHINFO USER alice\r\nAUTHINFO PASS x\r\n`).
-    /// Preserve an already-queued `AwaitingPassword` or `Authenticated` outcome instead of
-    /// panicking or letting a stale `Anonymous` transition overwrite it.
-    pub(in crate::session) fn defer_auth_publication(
-        &mut self,
+    /// Effective `ClientAuthState` after applying all queued local `AUTHINFO` outcomes.
+    #[must_use]
+    pub(in crate::session) fn effective_auth_state(&self) -> &ClientAuthState {
+        for (_, pending) in self.pending_auth_publications.iter().rev() {
+            match pending {
+                PendingAuthPublication::None
+                | PendingAuthPublication::Authenticated {
+                    next_state: None, ..
+                } => {}
+                PendingAuthPublication::StateTransition { next_state }
+                | PendingAuthPublication::Authenticated {
+                    next_state: Some(next_state),
+                    ..
+                } => return next_state,
+            }
+        }
+        &self.auth_username
+    }
+
+    /// Whether a queued local `AUTHINFO` outcome has already succeeded ahead of flushing.
+    #[must_use]
+    pub(in crate::session) fn effective_is_authenticated(&self) -> bool {
+        self.pending_auth_publications
+            .iter()
+            .any(|(_, pending)| matches!(pending, PendingAuthPublication::Authenticated { .. }))
+    }
+
+    fn build_auth_publication(
+        &self,
         next_state: Option<ClientAuthState>,
         authenticated: bool,
-    ) {
-        let incoming = if authenticated {
+    ) -> PendingAuthPublication {
+        if authenticated {
             let username = next_state
                 .as_ref()
-                .unwrap_or(&self.auth_username)
+                .unwrap_or_else(|| self.effective_auth_state())
                 .username()
                 .map(str::to_owned);
             PendingAuthPublication::Authenticated {
@@ -347,30 +395,49 @@ impl SessionLoopState {
             PendingAuthPublication::StateTransition { next_state }
         } else {
             PendingAuthPublication::None
-        };
-
-        if matches!(incoming, PendingAuthPublication::None) {
-            return;
-        }
-        let should_replace = match &self.pending_auth_publication {
-            PendingAuthPublication::None
-            | PendingAuthPublication::StateTransition {
-                next_state: ClientAuthState::Anonymous,
-            } => true,
-            PendingAuthPublication::StateTransition { .. } => {
-                matches!(incoming, PendingAuthPublication::Authenticated { .. })
-            }
-            PendingAuthPublication::Authenticated { .. } => false,
-        };
-        if should_replace {
-            self.pending_auth_publication = incoming;
         }
     }
 
-    /// Take any deferred `AUTHINFO` outcome once its queued reply has written and flushed.
+    /// Defer a local `AUTHINFO` outcome until its queued reply is written and flushed.
+    ///
+    /// Outcomes are kept in strict FIFO order so pipelined `AUTHINFO` commands
+    /// validate against the effective pending state and publish only as each reply flushes.
+    #[cfg(test)]
+    pub(in crate::session) fn defer_auth_publication(
+        &mut self,
+        next_state: Option<ClientAuthState>,
+        authenticated: bool,
+    ) {
+        let incoming = self.build_auth_publication(next_state, authenticated);
+        if matches!(incoming, PendingAuthPublication::None) {
+            return;
+        }
+        let seq = self.deferred_local_enqueued;
+        self.deferred_local_enqueued = seq.wrapping_add(1);
+        self.pending_auth_publications.push_back((seq, incoming));
+    }
+
+    /// Take the oldest deferred `AUTHINFO` outcome once its queued reply has written and flushed.
     #[must_use]
     pub(in crate::session) fn take_pending_auth_publication(&mut self) -> PendingAuthPublication {
-        std::mem::take(&mut self.pending_auth_publication)
+        if self.deferred_local_flushed == self.deferred_local_enqueued {
+            return PendingAuthPublication::None;
+        }
+        let seq = self.deferred_local_flushed;
+        self.deferred_local_flushed = seq.wrapping_add(1);
+        if self
+            .pending_auth_publications
+            .front()
+            .is_some_and(|(queued_seq, _)| *queued_seq == seq)
+        {
+            let (_, publication) = self
+                .pending_auth_publications
+                .pop_front()
+                .expect("checked front");
+            publication
+        } else {
+            PendingAuthPublication::None
+        }
     }
 }
 
@@ -721,37 +788,57 @@ mod tests {
     }
 
     #[test]
-    fn test_defer_auth_publication_preserves_pending_transitions_across_pipelined_commands() {
+    fn test_defer_auth_publication_preserves_fifo_order_and_effective_state() {
         let mut state = SessionLoopState::new(true);
         let alice = crate::types::Username::try_new("alice".to_string()).unwrap();
         let awaiting = ClientAuthState::AwaitingPassword(alice.clone());
         let authenticated = ClientAuthState::Authenticated(alice);
 
-        // Stale Anonymous after AwaitingPassword must not panic or overwrite AwaitingPassword.
+        assert_eq!(state.effective_auth_state(), &ClientAuthState::Anonymous);
+        assert!(!state.effective_is_authenticated());
+
+        // Pipelined USER then bad PASS: effective state reflects Anonymous immediately,
+        // while FIFO pops preserve the exact sequence.
         state.defer_auth_publication(Some(awaiting.clone()), false);
+        assert_eq!(state.effective_auth_state(), &awaiting);
+        assert!(!state.effective_is_authenticated());
+
         state.defer_auth_publication(Some(ClientAuthState::Anonymous), false);
+        assert_eq!(state.effective_auth_state(), &ClientAuthState::Anonymous);
+        assert!(!state.effective_is_authenticated());
+
         state.defer_auth_publication(None, false);
+        assert_eq!(state.effective_auth_state(), &ClientAuthState::Anonymous);
+
         assert_eq!(
             state.take_pending_auth_publication(),
             PendingAuthPublication::StateTransition {
                 next_state: awaiting.clone(),
             }
         );
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::StateTransition {
+                next_state: ClientAuthState::Anonymous,
+            }
+        );
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::None
+        );
 
-        // Anonymous followed by AwaitingPassword upgrades to AwaitingPassword.
-        state.defer_auth_publication(Some(ClientAuthState::Anonymous), false);
+        // Pipelined USER then valid PASS updates effective state and effective_is_authenticated,
+        // and Authenticated { next_state: None } inherits the effective pending username.
         state.defer_auth_publication(Some(awaiting.clone()), false);
+        state.defer_auth_publication(Some(authenticated.clone()), true);
+        assert_eq!(state.effective_auth_state(), &authenticated);
+        assert!(state.effective_is_authenticated());
         assert_eq!(
             state.take_pending_auth_publication(),
             PendingAuthPublication::StateTransition {
-                next_state: awaiting.clone(),
+                next_state: awaiting
             }
         );
-
-        // Authenticated overrides AwaitingPassword and cannot be downgraded by later calls.
-        state.defer_auth_publication(Some(awaiting), false);
-        state.defer_auth_publication(Some(authenticated.clone()), true);
-        state.defer_auth_publication(Some(ClientAuthState::Anonymous), false);
         assert_eq!(
             state.take_pending_auth_publication(),
             PendingAuthPublication::Authenticated {
@@ -759,6 +846,100 @@ mod tests {
                 username: Some("alice".to_string()),
             }
         );
+        assert!(!state.effective_is_authenticated());
+        assert_eq!(state.effective_auth_state(), &ClientAuthState::Anonymous);
+
+        state.defer_auth_publication(
+            Some(ClientAuthState::AwaitingPassword(
+                crate::types::Username::try_new("bob".to_string()).unwrap(),
+            )),
+            false,
+        );
+        state.defer_auth_publication(None, true);
+        assert!(state.effective_is_authenticated());
+        let _ = state.take_pending_auth_publication();
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::Authenticated {
+                next_state: None,
+                username: Some("bob".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn test_pipelined_auth_replies_stay_lockstep_with_non_auth_deferred_replies() {
+        let mut state = SessionLoopState::new(false);
+        let alice = crate::types::Username::try_new("alice".to_string()).unwrap();
+        let awaiting = ClientAuthState::AwaitingPassword(alice.clone());
+        let authenticated = ClientAuthState::Authenticated(alice);
+
+        state.mark_backend_request_sent(RequestKind::Date);
+        state.push_deferred_reply(b"101 Capability list:\r\n.\r\n");
+        assert!(state.pending_auth_publications.is_empty());
+        assert_eq!(state.pending_auth_publications.capacity(), 0);
+        state.push_deferred_auth_reply(
+            crate::protocol::AUTH_REQUIRED,
+            Some(awaiting.clone()),
+            false,
+        );
+        state.mark_backend_request_sent(RequestKind::Date);
+        state.push_deferred_auth_reply(
+            crate::protocol::AUTH_ACCEPTED,
+            Some(authenticated.clone()),
+            true,
+        );
+        state.push_deferred_auth_reply(crate::protocol::AUTH_ALREADY_AUTHENTICATED, None, false);
+
+        assert_eq!(state.effective_auth_state(), &authenticated);
+        assert!(state.effective_is_authenticated());
+
+        let first_writes = state.client_writes_for_backend_read(b"111 20260526101010\r\n");
+        let first_locals = first_writes
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w,
+                    crate::session::multiline_framing::OrderedClientWrite::Local(_)
+                )
+            })
+            .count();
+        assert_eq!(first_locals, 2);
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::None
+        );
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::StateTransition {
+                next_state: awaiting,
+            }
+        );
+        assert!(state.effective_is_authenticated());
+
+        let second_writes = state.client_writes_for_backend_read(b"111 20260526101011\r\n");
+        let second_locals = second_writes
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w,
+                    crate::session::multiline_framing::OrderedClientWrite::Local(_)
+                )
+            })
+            .count();
+        assert_eq!(second_locals, 2);
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::Authenticated {
+                next_state: Some(authenticated),
+                username: Some("alice".to_string()),
+            }
+        );
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::None
+        );
+        assert!(!state.effective_is_authenticated());
     }
 
     proptest::proptest! {

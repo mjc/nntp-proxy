@@ -21,7 +21,7 @@ use deadpool::managed;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{Notify, broadcast};
 use tracing::{debug, info, warn};
 
@@ -69,6 +69,21 @@ impl Drop for BackpressureWaitGuard {
     }
 }
 
+/// Cooldown after a transient `CAPABILITIES` probe failure before re-probing.
+const EXTENSION_CAPS_TRANSIENT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn extension_caps_now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed_ms = EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis();
+    // Add 1 so 0 remains the sentinel for "no cooldown active".
+    u64::try_from(elapsed_ms)
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
+}
+
 #[derive(Debug)]
 struct PoolResizeState {
     /// Current effective max pool size (mirrored atomically to avoid `pool.status()` locks)
@@ -81,6 +96,11 @@ struct PoolResizeState {
     backend_idle_timeout: std::time::Duration,
     /// Serializes rare pool resize/close transitions with `current_max_size` updates.
     lock: std::sync::Mutex<()>,
+    /// Lazily probed upstream `OVER`/`HDR` extension capabilities (encoded `ExtensionCaps`, `0` = unknown).
+    extension_caps: AtomicU8,
+    /// Monotonic millisecond deadline (offset from `extension_caps_now_ms`, `0` = ready)
+    /// suppressing repeated `CAPABILITIES` probes after transient failures.
+    extension_caps_retry_after_ms: AtomicU64,
 }
 
 impl PoolResizeState {
@@ -95,6 +115,8 @@ impl PoolResizeState {
             slot_tracker,
             backend_idle_timeout,
             lock: std::sync::Mutex::new(()),
+            extension_caps: AtomicU8::new(0),
+            extension_caps_retry_after_ms: AtomicU64::new(0),
         }
     }
 
@@ -1707,6 +1729,44 @@ impl DeadpoolConnectionProvider {
     #[must_use]
     pub fn health_check_metrics(&self) -> &HealthCheckMetrics {
         &self.health_check_metrics
+    }
+
+    /// Return cached upstream `OVER`/`HDR` capability flags if a definitive probe succeeded.
+    #[must_use]
+    pub(crate) fn cached_extension_caps(&self) -> Option<crate::session::backend::ExtensionCaps> {
+        crate::session::backend::ExtensionCaps::decode(
+            self.resize_state.extension_caps.load(Ordering::Acquire),
+        )
+    }
+
+    /// Store definitive upstream `OVER`/`HDR` capability flags for this backend pool.
+    pub(crate) fn cache_extension_caps(&self, caps: crate::session::backend::ExtensionCaps) {
+        self.resize_state
+            .extension_caps
+            .store(caps.encode(), Ordering::Release);
+        self.resize_state
+            .extension_caps_retry_after_ms
+            .store(0, Ordering::Release);
+    }
+
+    /// Suppress repeated `CAPABILITIES` probes temporarily after a transient failure.
+    pub(crate) fn record_extension_caps_transient_failure(&self) {
+        let cooldown_ms =
+            u64::try_from(EXTENSION_CAPS_TRANSIENT_COOLDOWN.as_millis()).unwrap_or(u64::MAX);
+        let retry_after = extension_caps_now_ms().saturating_add(cooldown_ms);
+        self.resize_state
+            .extension_caps_retry_after_ms
+            .store(retry_after, Ordering::Release);
+    }
+
+    /// Whether an uncached `CAPABILITIES` probe is currently allowed (not in transient cooldown).
+    #[must_use]
+    pub(crate) fn should_probe_extension_caps(&self) -> bool {
+        let retry_after = self
+            .resize_state
+            .extension_caps_retry_after_ms
+            .load(Ordering::Acquire);
+        retry_after == 0 || extension_caps_now_ms() >= retry_after
     }
 
     /// Gracefully shutdown the periodic health check task
@@ -5209,5 +5269,27 @@ mod tests {
                 server.abort();
             });
         }
+    }
+
+    #[test]
+    fn extension_caps_transient_cooldown_suppresses_immediate_reprobe() {
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        assert!(provider.cached_extension_caps().is_none());
+        assert!(provider.should_probe_extension_caps());
+
+        provider.record_extension_caps_transient_failure();
+        assert!(provider.cached_extension_caps().is_none());
+        assert!(!provider.should_probe_extension_caps());
+
+        let caps = crate::session::backend::ExtensionCaps {
+            over: true,
+            hdr: false,
+        };
+        provider.cache_extension_caps(caps);
+        assert_eq!(provider.cached_extension_caps(), Some(caps));
+        assert!(provider.should_probe_extension_caps());
     }
 }

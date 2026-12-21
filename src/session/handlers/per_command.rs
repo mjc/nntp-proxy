@@ -654,10 +654,75 @@ impl ClientSession {
         Ok(CommandResult::Continue)
     }
 
+    async fn resolve_hybrid_extension_caps(
+        &self,
+        router: &Arc<BackendSelector>,
+    ) -> crate::session::backend::ExtensionCaps {
+        use crate::session::backend::ExtensionCaps;
+
+        if router.backend_count().get() == 0 {
+            return ExtensionCaps::NONE;
+        }
+        let backend_ids = router.backend_count().backend_ids();
+
+        let mut acc = ExtensionCaps {
+            over: true,
+            hdr: true,
+        };
+        for backend_id in backend_ids {
+            let Some(provider) = router.backend_provider(backend_id) else {
+                return ExtensionCaps::NONE;
+            };
+            let caps = if let Some(cached) = provider.cached_extension_caps() {
+                cached
+            } else if !provider.should_probe_extension_caps() {
+                return ExtensionCaps::NONE;
+            } else {
+                let Ok(idle_conn) = provider.checkout_connection_guard().await else {
+                    provider.record_extension_caps_transient_failure();
+                    return ExtensionCaps::NONE;
+                };
+                let mut conn = idle_conn.activate();
+                let result = {
+                    let (mut backend_read, mut backend_write) = tokio::io::split(conn.stream_mut());
+                    crate::session::backend::probe_backend_extension_caps_on_stream(
+                        &mut backend_read,
+                        &mut backend_write,
+                        &self.buffer_pool,
+                        Some(provider),
+                    )
+                    .await
+                };
+                match result {
+                    Ok(caps) => {
+                        conn.mark_response_complete();
+                        conn.complete_success();
+                        caps
+                    }
+                    Err(error) => {
+                        provider.record_extension_caps_transient_failure();
+                        debug!(
+                            backend = backend_id.as_index(),
+                            error = %error,
+                            "Lazy CAPABILITIES probe failed; omitting optional extensions"
+                        );
+                        return ExtensionCaps::NONE;
+                    }
+                }
+            };
+            acc = acc.intersect(caps);
+            if acc == ExtensionCaps::NONE {
+                return ExtensionCaps::NONE;
+            }
+        }
+        acc
+    }
+
     async fn handle_capabilities_request(
         &self,
         request: &mut RequestContext,
         auth_access: AuthenticationAccess,
+        router: &Arc<BackendSelector>,
         client_writer: &mut crate::session::ClientWriter,
         backend_to_client_bytes: &mut BackendToClientBytes,
     ) -> std::result::Result<CommandResult, SessionError> {
@@ -665,9 +730,16 @@ impl ClientSession {
             "Client {} decision: InterceptCapabilities",
             self.client_addr
         );
-        let capabilities = crate::session::backend::capabilities_response(
-            self.mode_state.routing_mode(),
+        let routing_mode = self.mode_state.routing_mode();
+        let extensions = if matches!(routing_mode, crate::config::RoutingMode::Hybrid) {
+            self.resolve_hybrid_extension_caps(router).await
+        } else {
+            crate::session::backend::ExtensionCaps::NONE
+        };
+        let capabilities = crate::session::backend::capabilities_response_for_extensions(
+            routing_mode,
             !auth_access.can_access_backend(),
+            extensions,
         );
         let client_write = client_writer.get_mut();
         client_write.write_all(capabilities).await?;
@@ -811,6 +883,7 @@ impl ClientSession {
                 self.handle_capabilities_request(
                     request,
                     auth_access,
+                    router,
                     client_writer,
                     backend_to_client_bytes,
                 )

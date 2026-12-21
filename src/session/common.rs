@@ -70,6 +70,21 @@ pub(crate) fn decide_auth_command(
     auth_username: &ClientAuthState,
     auth_state: &crate::session::AuthState,
 ) -> Result<LocalAuthDecision> {
+    decide_auth_command_with_status(
+        auth_handler,
+        auth_action,
+        auth_username,
+        auth_state.is_authenticated(),
+    )
+}
+
+/// Evaluate one `AUTHINFO` command given an already-resolved authentication flag.
+pub(crate) fn decide_auth_command_with_status(
+    auth_handler: &AuthHandler,
+    auth_action: AuthAction<'_>,
+    auth_username: &ClientAuthState,
+    is_authenticated: bool,
+) -> Result<LocalAuthDecision> {
     // RFC 4643 §2.2: When authentication is unavailable (disabled), reject AUTHINFO with 502.
     if !auth_handler.is_enabled() {
         return Ok(LocalAuthDecision {
@@ -82,7 +97,7 @@ pub(crate) fn decide_auth_command(
 
     // RFC 4643 §2.2: Once a client has successfully authenticated, any subsequent
     // AUTHINFO command must be rejected with 502.
-    if auth_state.is_authenticated() {
+    if is_authenticated {
         use crate::protocol::AUTH_ALREADY_AUTHENTICATED;
         return Ok(LocalAuthDecision {
             response: AUTH_ALREADY_AUTHENTICATED,
