@@ -593,12 +593,28 @@ impl SetupRefusalGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn backoff_for_failures(&self, consecutive_failures: u32) -> Duration {
+    fn backoff_window_for_failures(&self, consecutive_failures: u32) -> (Duration, Duration) {
         let shift = consecutive_failures.saturating_sub(1).min(16);
         let multiplier = 1u32 << shift;
-        self.initial_backoff
+        let ceiling = self
+            .initial_backoff
             .saturating_mul(multiplier)
-            .min(self.max_backoff)
+            .min(self.max_backoff);
+        (ceiling / 2, ceiling)
+    }
+
+    fn backoff_for_failures(&self, consecutive_failures: u32) -> Duration {
+        let (min_delay, max_delay) = self.backoff_window_for_failures(consecutive_failures);
+        let min_ms = u64::try_from(min_delay.as_millis()).unwrap_or(u64::MAX);
+        let max_ms = u64::try_from(max_delay.as_millis()).unwrap_or(u64::MAX);
+        if max_ms <= min_ms {
+            return max_delay;
+        }
+        // Equal jitter ([ceiling/2, ceiling]) avoids thundering-herd retries
+        // across workers while keeping a minimum quiet period on refusing backends.
+        use rand::RngExt as _;
+        let mut rng = rand::rng();
+        Duration::from_millis(rng.random_range(min_ms..=max_ms))
     }
 
     #[cfg(test)]
@@ -4616,8 +4632,9 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_secs(30),
         ));
-        let expected = [1, 2, 4, 8, 16, 30, 30];
-        for secs in expected {
+        let expected_ceilings = [1, 2, 4, 8, 16, 30, 30];
+        for (idx, secs) in expected_ceilings.into_iter().enumerate() {
+            let now = tokio::time::Instant::now();
             let canary = gate.begin_setup("b").unwrap();
             let summary = SetupRefusalSummary::AuthenticationFailed {
                 response: "status 481".to_string(),
@@ -4627,17 +4644,39 @@ mod tests {
             } else {
                 gate.record_refusal(summary);
             }
+            let snap = gate.snapshot();
+            assert!(snap.active);
+            let delay = snap
+                .blocked_until
+                .expect("blocked_until set")
+                .duration_since(now);
+            let ceiling = Duration::from_secs(secs);
+            let floor = ceiling / 2;
+            assert!(
+                delay >= floor && delay <= ceiling,
+                "attempt {}: delay {delay:?} outside jitter window [{floor:?}, {ceiling:?}]",
+                idx + 1
+            );
             assert!(gate.begin_setup("b").is_err());
-            tokio::time::advance(
-                Duration::from_secs(secs).saturating_sub(Duration::from_millis(1)),
-            )
-            .await;
-            assert!(gate.begin_setup("b").is_err());
-            tokio::time::advance(Duration::from_millis(1)).await;
+            if !delay.is_zero() {
+                tokio::time::advance(delay.saturating_sub(Duration::from_millis(1))).await;
+                assert!(gate.begin_setup("b").is_err());
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
         }
         let canary = gate.begin_setup("b").unwrap().expect("canary admitted");
         canary.succeed();
         assert!(!gate.snapshot().active);
         assert!(gate.begin_setup("b").unwrap().is_none());
+
+        // Verify jitter produces spread across samples in [ceiling/2, ceiling].
+        let samples: std::collections::HashSet<Duration> =
+            (0..32).map(|_| gate.backoff_for_failures(1)).collect();
+        assert!(samples.len() > 1, "expected jittered backoff spread");
+        assert!(
+            samples
+                .iter()
+                .all(|d| *d >= Duration::from_millis(500) && *d <= Duration::from_secs(1))
+        );
     }
 }
