@@ -366,8 +366,6 @@ impl HybridArticleCache {
             .max_blocking_threads(16)
             .thread_name("foyer-disk-io")
             .enable_all();
-        #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-        crate::runtime::install_hotlap_tokio(&mut foyer_runtime_builder);
         let foyer_runtime = foyer_runtime_builder
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to create foyer runtime: {e}"))?;

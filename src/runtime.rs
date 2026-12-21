@@ -22,35 +22,6 @@ use std::time::Duration;
 
 pub(super) const TOKIO_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-static HOTLAP_TOKIO_RECORDER: std::sync::OnceLock<Option<hotlap_tokio::TaskStitchRecorder>> =
-    std::sync::OnceLock::new();
-
-#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-pub(crate) fn install_hotlap_tokio(builder: &mut tokio::runtime::Builder) {
-    if let Some(recorder) =
-        HOTLAP_TOKIO_RECORDER.get_or_init(|| match hotlap_tokio::TaskStitchRecorder::from_env() {
-            Ok(recorder) => recorder,
-            Err(error) => {
-                tracing::warn!(error = %error, "Failed to initialize hotlap-tokio recorder");
-                None
-            }
-        })
-    {
-        recorder.install(builder);
-    }
-}
-
-/// Flush any buffered `hotlap-tokio` stitch log entries before process exit.
-pub fn flush_hotlap_tokio() {
-    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get()
-        && let Err(error) = recorder.flush()
-    {
-        tracing::warn!(error = %error, "Failed to flush hotlap-tokio stitch log");
-    }
-}
-
 /// Runtime configuration
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -142,8 +113,6 @@ impl RuntimeConfig {
             tracing::info!("Starting NNTP proxy with single-threaded runtime");
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();
-            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-            install_hotlap_tokio(&mut builder);
             if let Some(blocking_affinity) = single_thread_blocking_affinity {
                 // Blocking-pool threads spawned after pinning in `block_on` inherit the
                 // single-CPU mask on Linux clone(); restore a mask that excludes the
@@ -166,8 +135,6 @@ impl RuntimeConfig {
                 .worker_threads(self.worker_threads)
                 .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
                 .enable_all();
-            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-            install_hotlap_tokio(&mut builder);
 
             if self.cpu_pinning.is_enabled() {
                 configure_worker_cpu_pinning(&mut builder, self.worker_threads);
@@ -188,8 +155,6 @@ impl RuntimeConfig {
             }
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();
-            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-            install_hotlap_tokio(&mut builder);
             builder.build()?
         } else {
             let num_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -204,8 +169,6 @@ impl RuntimeConfig {
                 .worker_threads(self.worker_threads)
                 .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
                 .enable_all();
-            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-            install_hotlap_tokio(&mut builder);
 
             if self.cpu_pinning.is_enabled() {
                 configure_worker_cpu_pinning(&mut builder, self.worker_threads);
@@ -2699,7 +2662,6 @@ pub(crate) mod tests {
             });
         }
     }
-
     #[tokio::test]
     async fn ingress_accept_loop_exits_on_fatal_accept_error() {
         use std::sync::Arc;
@@ -2732,10 +2694,5 @@ pub(crate) mod tests {
         .expect("fatal accept error must terminate accept loop promptly");
         assert!(result.is_err());
         assert_eq!(listener.poll_timestamps().len(), 1);
-    }
-
-    #[test]
-    fn flush_hotlap_tokio_is_callable_without_recorder() {
-        flush_hotlap_tokio();
     }
 }
