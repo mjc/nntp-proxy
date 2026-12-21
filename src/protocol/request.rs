@@ -12,6 +12,9 @@ use crate::types::{BackendId, MessageId};
 /// Maximum accepted length of an NNTP command line, including its terminator.
 pub const MAX_COMMAND_LINE_OCTETS: usize = 512;
 
+/// Maximum accepted length of command arguments per RFC 3977 §3.1.
+pub const MAX_COMMAND_ARG_OCTETS: usize = 497;
+
 /// Inline byte capacity for parsed command arguments.
 ///
 /// Typical NNTP message-IDs fit well within 128 bytes; unusually long
@@ -278,23 +281,6 @@ pub enum RequestCachePayloadKind {
     Stat,
 }
 
-/// Article number recorded in cache metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestCacheArticleNumber(u64);
-
-impl RequestCacheArticleNumber {
-    #[must_use]
-    pub(crate) const fn new(value: u64) -> Self {
-        Self(value)
-    }
-}
-
-impl From<u64> for RequestCacheArticleNumber {
-    fn from(value: u64) -> Self {
-        Self::new(value)
-    }
-}
-
 #[derive(Debug)]
 enum RequestCompletion {
     Local {
@@ -365,9 +351,17 @@ impl std::fmt::Debug for RequestLine<'_> {
 }
 
 impl<'a> RequestLine<'a> {
+    const fn empty() -> Self {
+        Self {
+            kind: RequestKind::Unknown,
+            verb: &[],
+            args: &[],
+            message_id: None,
+        }
+    }
+
     #[must_use]
-    pub(crate) fn parse(line: &'a [u8]) -> Self {
-        let bytes = trim_line_end(line);
+    fn parse_body(bytes: &'a [u8]) -> Self {
         let split = memchr::memchr2(b' ', b'\t', bytes).unwrap_or(bytes.len());
         let verb = &bytes[..split];
         let args = if split < bytes.len() {
@@ -375,6 +369,9 @@ impl<'a> RequestLine<'a> {
         } else {
             &[]
         };
+        if args.len() > MAX_COMMAND_ARG_OCTETS {
+            return Self::empty();
+        }
 
         Self {
             kind: classify_request_kind(verb, args),
@@ -382,6 +379,37 @@ impl<'a> RequestLine<'a> {
             args,
             message_id: find_message_id(args),
         }
+    }
+
+    /// Parse a single wire line already split at its first `\n`.
+    ///
+    /// Because the line reader guarantees no earlier `\n` exists, this validates
+    /// the trailing `\r\n` and scans only for embedded `\r` and `\0` once.
+    #[must_use]
+    pub(crate) fn parse_wire(line: &'a [u8]) -> Self {
+        let [bytes @ .., b'\r', b'\n'] = line else {
+            return Self::empty();
+        };
+        if line.len() > MAX_COMMAND_LINE_OCTETS || memchr::memchr2(b'\r', b'\0', bytes).is_some() {
+            return Self::empty();
+        }
+        Self::parse_body(bytes)
+    }
+
+    #[must_use]
+    pub(crate) fn parse(line: &'a [u8]) -> Self {
+        let bytes = trim_line_end(line);
+        let wire_len = if bytes.len() + 2 == line.len() {
+            line.len()
+        } else {
+            line.len().saturating_add(2)
+        };
+        if wire_len > MAX_COMMAND_LINE_OCTETS
+            || memchr::memchr3(b'\r', b'\n', b'\0', bytes).is_some()
+        {
+            return Self::empty();
+        }
+        Self::parse_body(bytes)
     }
 
     #[must_use]
@@ -463,7 +491,6 @@ pub struct RequestCacheEntryMetadata {
     tier: RequestCacheTier,
     timestamp: RequestCacheTimestampMillis,
     payload_kind: RequestCachePayloadKind,
-    article_number: Option<RequestCacheArticleNumber>,
 }
 
 impl RequestCacheEntryMetadata {
@@ -474,7 +501,6 @@ impl RequestCacheEntryMetadata {
         tier: RequestCacheTier,
         timestamp: RequestCacheTimestampMillis,
         payload_kind: RequestCachePayloadKind,
-        article_number: Option<RequestCacheArticleNumber>,
     ) -> Self {
         Self {
             status,
@@ -482,7 +508,6 @@ impl RequestCacheEntryMetadata {
             tier,
             timestamp,
             payload_kind,
-            article_number,
         }
     }
 
@@ -513,27 +538,26 @@ impl RequestCacheEntryMetadata {
     pub(crate) const fn payload_kind(self) -> RequestCachePayloadKind {
         self.payload_kind
     }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn article_number(self) -> Option<RequestCacheArticleNumber> {
-        self.article_number
-    }
 }
 
 impl RequestContext {
     /// Parse one complete client command line.
     ///
-    /// Returns `None` for an empty line or one exceeding
-    /// `MAX_COMMAND_LINE_OCTETS`. Command verbs are classified
-    /// case-insensitively; unrecognized verbs become [`RequestKind::Unknown`].
+    /// Returns `None` for an empty line, one with embedded CR/LF/NUL or invalid
+    /// trailing line endings, arguments exceeding `MAX_COMMAND_ARG_OCTETS`, or
+    /// a wire line exceeding `MAX_COMMAND_LINE_OCTETS` including CRLF. Command
+    /// verbs are classified case-insensitively; unrecognized verbs become
+    /// [`RequestKind::Unknown`].
     #[must_use]
     pub fn parse(line: &[u8]) -> Option<Self> {
-        if line.len() > MAX_COMMAND_LINE_OCTETS {
-            return None;
-        }
-
         let line = RequestLine::parse(line);
+        (!line.verb().is_empty()).then(|| Self::from_request_line(line))
+    }
+
+    /// Parse one wire command line already split at its first `\n`.
+    #[must_use]
+    pub(crate) fn parse_wire(line: &[u8]) -> Option<Self> {
+        let line = RequestLine::parse_wire(line);
         (!line.verb().is_empty()).then(|| Self::from_request_line(line))
     }
 
@@ -553,10 +577,6 @@ impl RequestContext {
     /// Returns `false` when `line` is empty or exceeds `MAX_COMMAND_LINE_OCTETS`.
     #[cfg(test)]
     pub(crate) fn reset_from_line(&mut self, line: &[u8]) -> bool {
-        if line.len() > MAX_COMMAND_LINE_OCTETS {
-            return false;
-        }
-
         let parsed = RequestLine::parse(line);
         if parsed.verb().is_empty() {
             return false;
@@ -698,16 +718,6 @@ impl RequestContext {
     pub(crate) const fn cache_payload_kind(&self) -> Option<RequestCachePayloadKind> {
         match self.cache_entry {
             Some(entry) => Some(entry.payload_kind()),
-            None => None,
-        }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn cache_article_number(&self) -> Option<RequestCacheArticleNumber> {
-        match self.cache_entry {
-            Some(entry) => entry.article_number(),
             None => None,
         }
     }
@@ -1055,11 +1065,15 @@ pub(crate) fn request_kind_has_response_body(kind: RequestKind, status: StatusCo
     ) || matches!(kind, RequestKind::Unknown) && status_implies_response_body(code)
 }
 
-fn trim_line_end(mut line: &[u8]) -> &[u8] {
-    while matches!(line.last(), Some(b'\r' | b'\n')) {
-        line = &line[..line.len() - 1];
+fn trim_line_end(line: &[u8]) -> &[u8] {
+    match line {
+        [body @ .., b'\r', b'\n'] => body,
+        _ => line,
     }
-    line
+}
+
+const fn is_nntp_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
 }
 
 const fn route_class(kind: RequestKind, has_message_id: bool) -> RequestRouteClass {
@@ -1086,6 +1100,7 @@ const fn route_class(kind: RequestKind, has_message_id: bool) -> RequestRouteCla
         | RequestKind::ListGroup
         | RequestKind::Last
         | RequestKind::Next
+        | RequestKind::Mode
         | RequestKind::Over
         | RequestKind::Xover
         | RequestKind::Hdr
@@ -1094,7 +1109,6 @@ const fn route_class(kind: RequestKind, has_message_id: bool) -> RequestRouteCla
         RequestKind::List
         | RequestKind::Date
         | RequestKind::Help
-        | RequestKind::Mode
         | RequestKind::NewGroups
         | RequestKind::NewNews => RequestRouteClass::Stateless,
     }
@@ -1113,11 +1127,11 @@ const fn classify_request_kind(verb: &[u8], args: &[u8]) -> RequestKind {
 
 const fn first_token_eq_ignore_ascii_case_const(bytes: &[u8], token: &[u8]) -> bool {
     let mut start = 0;
-    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+    while start < bytes.len() && is_nntp_ws(bytes[start]) {
         start += 1;
     }
     let mut end = start;
-    while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+    while end < bytes.len() && !is_nntp_ws(bytes[end]) {
         end += 1;
     }
     if end - start != token.len() {
@@ -1226,9 +1240,9 @@ const fn ascii_upper(byte: u8) -> u8 {
 }
 
 fn find_message_id(args: &[u8]) -> Option<(usize, usize)> {
-    let start = args.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    let start = args.iter().position(|byte| !is_nntp_ws(*byte))?;
     let mut end = args.len();
-    while end > start && args[end - 1].is_ascii_whitespace() {
+    while end > start && is_nntp_ws(args[end - 1]) {
         end -= 1;
     }
     MessageId::is_valid_bytes(&args[start..end]).then_some((start, end))
@@ -1240,6 +1254,7 @@ const fn status_implies_response_body(code: u16) -> bool {
         codes::HELP_TEXT
             | codes::CAPABILITY_LIST
             | codes::INFORMATION_FOLLOWS
+            | 218 // XINDEX (RFC 2980 §2.7)
             | codes::ARTICLE_FOLLOWS
             | codes::HEAD_FOLLOWS
             | codes::BODY_FOLLOWS
@@ -1491,7 +1506,6 @@ mod tests {
         assert_eq!(ctx.cache_entry_tier(), None);
         assert_eq!(ctx.cache_entry_timestamp(), None);
         assert_eq!(ctx.cache_payload_kind(), None);
-        assert_eq!(ctx.cache_article_number(), None);
         assert_eq!(ctx.backend_id(), None);
         assert_eq!(ctx.response_status(), None);
         assert_eq!(ctx.response_wire_len(), None);
@@ -1640,6 +1654,40 @@ mod tests {
 
         assert_eq!(line.len(), 520);
         assert!(RequestContext::parse(&line).is_none());
+
+        // Without CRLF, implicit CRLF pushes 511-byte line to 513 (> 512).
+        assert!(RequestContext::parse(&vec![b'A'; MAX_COMMAND_LINE_OCTETS - 1]).is_none());
+        assert!(RequestContext::parse(&vec![b'A'; MAX_COMMAND_LINE_OCTETS - 2]).is_some());
+
+        // Args cap is 497 octets per RFC 3977 §3.1.
+        let mut arg_ok = b"A ".to_vec();
+        arg_ok.extend(std::iter::repeat_n(b'x', MAX_COMMAND_ARG_OCTETS));
+        arg_ok.extend_from_slice(b"\r\n");
+        assert!(RequestContext::parse(&arg_ok).is_some());
+
+        let mut arg_too_long = b"A ".to_vec();
+        arg_too_long.extend(std::iter::repeat_n(b'x', MAX_COMMAND_ARG_OCTETS + 1));
+        arg_too_long.extend_from_slice(b"\r\n");
+        assert!(RequestContext::parse(&arg_too_long).is_none());
+    }
+
+    #[test]
+    fn request_context_parse_rejects_embedded_control_and_invalid_endings() {
+        for invalid in [
+            b"LIST\n".as_slice(),
+            b"LIST\r".as_slice(),
+            b"LIST\r\r\n".as_slice(),
+            b"LIST\r\n\r\n".as_slice(),
+            b"LIST\x00\r\n".as_slice(),
+            b"ARTICLE\r<a@b>\r\n".as_slice(),
+            b"ARTICLE\n<a@b>\r\n".as_slice(),
+            b"AUTHINFO USER a\x00b\r\n".as_slice(),
+        ] {
+            assert!(
+                RequestContext::parse(invalid).is_none(),
+                "expected invalid request to be rejected: {invalid:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1780,7 +1828,6 @@ mod tests {
         let tier = RequestCacheTier::new(2);
         let timestamp = RequestCacheTimestampMillis::new(123_456);
         let payload_kind = RequestCachePayloadKind::Missing;
-        let article_number = Some(RequestCacheArticleNumber::new(42));
 
         ctx.record_cache_entry_metadata(RequestCacheEntryMetadata::new(
             status,
@@ -1788,7 +1835,6 @@ mod tests {
             tier,
             timestamp,
             payload_kind,
-            article_number,
         ));
 
         assert_eq!(
@@ -1799,7 +1845,6 @@ mod tests {
                 tier,
                 timestamp,
                 payload_kind,
-                article_number
             ))
         );
         assert_eq!(ctx.cache_entry_status(), Some(status));
@@ -1807,7 +1852,6 @@ mod tests {
         assert_eq!(ctx.cache_entry_tier(), Some(tier));
         assert_eq!(ctx.cache_entry_timestamp(), Some(timestamp));
         assert_eq!(ctx.cache_payload_kind(), Some(payload_kind));
-        assert_eq!(ctx.cache_article_number(), article_number);
         assert_eq!(ctx.response_status(), None);
         assert_eq!(wire(&ctx), b"ARTICLE <a@b>\r\n");
     }
@@ -1822,7 +1866,6 @@ mod tests {
             RequestCacheTier::new(0),
             RequestCacheTimestampMillis::new(1),
             RequestCachePayloadKind::AvailabilityOnly,
-            None,
         ));
 
         assert!(!ctx.cache_records_backend_has_article(BackendId::from_index(0)));
@@ -1953,7 +1996,7 @@ mod tests {
             ("BODY 123\r\n", RequestRouteClass::Stateful),
             ("GROUP alt.test\r\n", RequestRouteClass::Stateful),
             ("LIST\r\n", RequestRouteClass::Stateless),
-            ("MODE READER\r\n", RequestRouteClass::Stateless),
+            ("MODE READER\r\n", RequestRouteClass::Stateful),
             ("QUIT\r\n", RequestRouteClass::Local),
             ("AUTHINFO PASS secret\r\n", RequestRouteClass::Local),
             ("POST\r\n", RequestRouteClass::Reject),
@@ -1982,6 +2025,7 @@ mod tests {
         assert!(!group.has_response_body(StatusCode::new(211)));
         assert!(listgroup.has_response_body(StatusCode::new(211)));
         assert!(!request_context(b"ARTICLE <x@y>\r\n").has_response_body(StatusCode::new(430)));
+        assert!(unknown.has_response_body(StatusCode::new(218)));
         assert!(unknown.has_response_body(StatusCode::new(282)));
         assert!(unknown.has_response_body(StatusCode::new(288)));
         assert!(!unknown.has_response_body(StatusCode::new(281)));
@@ -2094,7 +2138,6 @@ mod tests {
             RequestCacheTier::new(1),
             RequestCacheTimestampMillis::new(42),
             RequestCachePayloadKind::Article,
-            Some(RequestCacheArticleNumber::new(7)),
         ));
         ctx.record_backend_response(
             BackendId::from_index(0),

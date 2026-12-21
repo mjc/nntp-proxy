@@ -3,7 +3,7 @@
 //! Provides named constants for all standard NNTP response codes,
 //! organized by category (informational, success, continuation, error).
 
-// 1xx - Informational (RFC 3977 §3.2.1.1)
+// 1xx - Informative message (RFC 3977 §3.2.1)
 
 /// Help text follows (RFC 3977 §7.2)
 pub const HELP_TEXT: u16 = 100;
@@ -12,7 +12,7 @@ pub const CAPABILITY_LIST: u16 = 101;
 /// Server date and time (RFC 3977 §7.1)
 pub const SERVER_DATE: u16 = 111;
 
-// 2xx - Success (RFC 3977 §3.2.1.2)
+// 2xx - Command completed OK (RFC 3977 §3.2.1)
 
 /// Server ready, posting allowed (RFC 3977 §5.1.1)
 pub const POSTING_ALLOWED: u16 = 200;
@@ -45,18 +45,18 @@ pub const AUTH_ACCEPTED: u16 = 281;
 /// Compression active (RFC 8054 §2.2)
 pub const COMPRESSION_ACTIVE: u16 = 206;
 
-// 3xx - Continuation (RFC 3977 §3.2.1.3)
+// 3xx - Command OK so far; send the rest of it (RFC 3977 §3.2.1)
 
-/// Send article to be transferred (RFC 3977 §6.3.1)
+/// Send article to be transferred (RFC 3977 §6.3.2)
 pub const SEND_ARTICLE_TRANSFER: u16 = 335;
-/// Send article to be posted (RFC 3977 §6.3.2)
+/// Send article to be posted (RFC 3977 §6.3.1)
 pub const SEND_ARTICLE_POST: u16 = 340;
 /// Password required (RFC 4643 §2.3)
 pub const PASSWORD_REQUIRED: u16 = 381;
 /// SASL continue (RFC 4643 §2.4)
 pub const SASL_CONTINUE: u16 = 383;
 
-// 4xx - Temporary errors (RFC 3977 §3.2.1.4)
+// 4xx - Command was syntactically correct but failed for some reason (RFC 3977 §3.2.1)
 
 /// Service temporarily unavailable (RFC 3977 §3.2.1)
 pub const SERVICE_UNAVAILABLE: u16 = 400;
@@ -68,9 +68,9 @@ pub const NO_SUCH_GROUP: u16 = 411;
 pub const NO_GROUP_SELECTED: u16 = 412;
 /// No current article selected (RFC 3977 §6.2.4)
 pub const NO_CURRENT_ARTICLE: u16 = 420;
-/// No next article (RFC 3977 §6.3.1)
+/// No next article (RFC 3977 §6.1.4)
 pub const NO_NEXT_ARTICLE: u16 = 421;
-/// No previous article (RFC 3977 §6.3.2)
+/// No previous article (RFC 3977 §6.1.3)
 pub const NO_PREV_ARTICLE: u16 = 422;
 /// No article with that number (RFC 3977 §6.2.1)
 pub const NO_SUCH_ARTICLE_NUMBER: u16 = 423;
@@ -85,7 +85,7 @@ pub const AUTH_OUT_OF_SEQUENCE: u16 = 482;
 /// Encryption required (RFC 4643 §2.3)
 pub const ENCRYPTION_REQUIRED: u16 = 483;
 
-// 5xx - Permanent errors (RFC 3977 §3.2.1.5)
+// 5xx - Command unknown, unsupported, unavailable, or syntax error (RFC 3977 §3.2.1)
 
 /// Command not recognized (RFC 3977 §3.2.1)
 pub const COMMAND_NOT_RECOGNIZED: u16 = 500;

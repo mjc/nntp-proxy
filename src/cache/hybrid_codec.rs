@@ -7,8 +7,10 @@
 //! # Wire Format
 //!
 //! ```text
-//! V9: [magic:u32][status:u16][availability-epoch:u64][missing:u64]
-//!     [negative-timestamps:u64 * MAX_BACKENDS][timestamp:u64][tier:u8][payload-kind:u8]...
+//! V10: [magic:u32][status:u16][availability-epoch:u64][missing:u64]
+//!      [negative-timestamps:u64 * MAX_BACKENDS][timestamp:u64][tier:u8][payload-kind:u8]...
+//! V6-V9 also stored an 8-byte backend-local article number after `payload-kind`
+//! for STAT/ARTICLE/HEAD/BODY entries (skipped on decode).
 //! V6/V7 omit the per-backend timestamp array and use the entry timestamp for
 //! negative-availability expiration.
 //! ```
@@ -20,7 +22,7 @@ use std::mem::size_of;
 
 use super::AvailabilitySlot;
 use super::article::parse_payload;
-use super::article::{CachedArticleNumber, CachedPayload, parse_framed_chunked_payload};
+use super::article::{CachedPayload, parse_framed_chunked_payload};
 use super::availability::ArticleAvailability;
 use super::ttl;
 
@@ -28,13 +30,13 @@ const DISK_ENTRY_MAGIC_V6: u32 = 0x4e50_4336; // "NPC6"
 const DISK_ENTRY_MAGIC_V7: u32 = 0x4e50_4337; // "NPC7"
 const DISK_ENTRY_MAGIC_V8: u32 = 0x4e50_4338; // "NPC8"
 const DISK_ENTRY_MAGIC_V9: u32 = 0x4e50_4339; // "NPC9"
+const DISK_ENTRY_MAGIC_V10: u32 = 0x4e50_4341; // "NPCA"
 const PAYLOAD_MISSING: u8 = 0;
 const PAYLOAD_AVAILABILITY_ONLY: u8 = 1;
 const PAYLOAD_ARTICLE: u8 = 2;
 const PAYLOAD_HEAD: u8 = 3;
 const PAYLOAD_BODY: u8 = 4;
 const PAYLOAD_STAT: u8 = 5;
-const NO_ARTICLE_NUMBER: u64 = u64::MAX;
 const DISK_ENTRY_FIXED_SIZE: usize = size_of::<u32>()
     + size_of::<u16>()
     + size_of::<u64>()
@@ -163,7 +165,7 @@ pub struct DiskCachedArticle {
 impl Code for DiskCachedArticle {
     fn encode(&self, writer: &mut impl Write) -> foyer::Result<()> {
         writer
-            .write_all(&DISK_ENTRY_MAGIC_V9.to_le_bytes())
+            .write_all(&DISK_ENTRY_MAGIC_V10.to_le_bytes())
             .map_err(foyer::Error::io_error)?;
         writer
             .write_all(&self.status_code.as_u16().to_le_bytes())
@@ -199,6 +201,7 @@ impl Code for DiskCachedArticle {
             && magic != DISK_ENTRY_MAGIC_V7
             && magic != DISK_ENTRY_MAGIC_V8
             && magic != DISK_ENTRY_MAGIC_V9
+            && magic != DISK_ENTRY_MAGIC_V10
         {
             return Err(foyer::Error::io_error(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -224,6 +227,7 @@ impl Code for DiskCachedArticle {
         let availability_epoch = if magic == DISK_ENTRY_MAGIC_V7
             || magic == DISK_ENTRY_MAGIC_V8
             || magic == DISK_ENTRY_MAGIC_V9
+            || magic == DISK_ENTRY_MAGIC_V10
         {
             let mut epoch_bytes = [0u8; 8];
             reader
@@ -242,20 +246,22 @@ impl Code for DiskCachedArticle {
             .map_err(foyer::Error::io_error)?;
 
         let missing_bits = availability_bits_from_wire(u64::from_le_bytes(missing_bytes))?;
-        let mut negative_timestamps =
-            if magic == DISK_ENTRY_MAGIC_V8 || magic == DISK_ENTRY_MAGIC_V9 {
-                let mut timestamps = [ttl::CacheTimestampMillis::new(0); super::MAX_BACKENDS];
-                for timestamp in &mut timestamps {
-                    let mut bytes = [0u8; 8];
-                    reader
-                        .read_exact(&mut bytes)
-                        .map_err(foyer::Error::io_error)?;
-                    *timestamp = ttl::CacheTimestampMillis::new(u64::from_le_bytes(bytes));
-                }
-                timestamps
-            } else {
-                [ttl::CacheTimestampMillis::new(0); super::MAX_BACKENDS]
-            };
+        let has_negative_timestamps = magic == DISK_ENTRY_MAGIC_V8
+            || magic == DISK_ENTRY_MAGIC_V9
+            || magic == DISK_ENTRY_MAGIC_V10;
+        let mut negative_timestamps = if has_negative_timestamps {
+            let mut timestamps = [ttl::CacheTimestampMillis::new(0); super::MAX_BACKENDS];
+            for timestamp in &mut timestamps {
+                let mut bytes = [0u8; 8];
+                reader
+                    .read_exact(&mut bytes)
+                    .map_err(foyer::Error::io_error)?;
+                *timestamp = ttl::CacheTimestampMillis::new(u64::from_le_bytes(bytes));
+            }
+            timestamps
+        } else {
+            [ttl::CacheTimestampMillis::new(0); super::MAX_BACKENDS]
+        };
 
         // Read timestamp
         let mut timestamp_bytes = [0u8; 8];
@@ -263,7 +269,7 @@ impl Code for DiskCachedArticle {
             .read_exact(&mut timestamp_bytes)
             .map_err(foyer::Error::io_error)?;
         let timestamp = ttl::CacheTimestampMillis::new(u64::from_le_bytes(timestamp_bytes));
-        if magic != DISK_ENTRY_MAGIC_V8 && magic != DISK_ENTRY_MAGIC_V9 {
+        if !has_negative_timestamps {
             negative_timestamps = [timestamp; super::MAX_BACKENDS];
         }
 
@@ -274,7 +280,10 @@ impl Code for DiskCachedArticle {
             .map_err(foyer::Error::io_error)?;
         let tier = ttl::CacheTier::new(tier_byte[0]);
 
-        let payload = decode_payload(reader, magic != DISK_ENTRY_MAGIC_V9)?;
+        let normalize_legacy_sections =
+            magic != DISK_ENTRY_MAGIC_V9 && magic != DISK_ENTRY_MAGIC_V10;
+        let has_legacy_article_number = magic != DISK_ENTRY_MAGIC_V10;
+        let payload = decode_payload(reader, normalize_legacy_sections, has_legacy_article_number)?;
 
         Ok(Self {
             status_code,
@@ -318,42 +327,26 @@ fn encode_payload(writer: &mut impl Write, payload: &CachedPayload) -> foyer::Re
         CachedPayload::AvailabilityOnly => writer
             .write_all(&[PAYLOAD_AVAILABILITY_ONLY])
             .map_err(foyer::Error::io_error),
-        CachedPayload::Stat { article_number } => {
-            writer
-                .write_all(&[PAYLOAD_STAT])
-                .map_err(foyer::Error::io_error)?;
-            write_article_number(writer, *article_number)
-        }
-        CachedPayload::Article {
-            article_number,
-            headers,
-            body,
-        } => {
+        CachedPayload::Stat => writer
+            .write_all(&[PAYLOAD_STAT])
+            .map_err(foyer::Error::io_error),
+        CachedPayload::Article { headers, body } => {
             writer
                 .write_all(&[PAYLOAD_ARTICLE])
                 .map_err(foyer::Error::io_error)?;
-            write_article_number(writer, *article_number)?;
             write_section(writer, headers)?;
             write_section(writer, body)
         }
-        CachedPayload::Head {
-            article_number,
-            headers,
-        } => {
+        CachedPayload::Head { headers } => {
             writer
                 .write_all(&[PAYLOAD_HEAD])
                 .map_err(foyer::Error::io_error)?;
-            write_article_number(writer, *article_number)?;
             write_section(writer, headers)
         }
-        CachedPayload::Body {
-            article_number,
-            body,
-        } => {
+        CachedPayload::Body { body } => {
             writer
                 .write_all(&[PAYLOAD_BODY])
                 .map_err(foyer::Error::io_error)?;
-            write_article_number(writer, *article_number)?;
             write_section(writer, body)
         }
     }
@@ -362,6 +355,7 @@ fn encode_payload(writer: &mut impl Write, payload: &CachedPayload) -> foyer::Re
 fn decode_payload(
     reader: &mut impl Read,
     normalize_legacy_sections: bool,
+    has_legacy_article_number: bool,
 ) -> foyer::Result<CachedPayload> {
     let mut kind = [0u8; 1];
     reader
@@ -370,34 +364,33 @@ fn decode_payload(
     match kind[0] {
         PAYLOAD_MISSING => Ok(CachedPayload::Missing),
         PAYLOAD_AVAILABILITY_ONLY => Ok(CachedPayload::AvailabilityOnly),
-        PAYLOAD_STAT => Ok(CachedPayload::Stat {
-            article_number: read_article_number(reader)?,
-        }),
+        PAYLOAD_STAT => {
+            if has_legacy_article_number {
+                skip_legacy_article_number(reader)?;
+            }
+            Ok(CachedPayload::Stat)
+        }
         PAYLOAD_ARTICLE => {
-            let article_number = read_article_number(reader)?;
+            if has_legacy_article_number {
+                skip_legacy_article_number(reader)?;
+            }
             let headers = normalize_section(read_section(reader)?, normalize_legacy_sections);
             let body = normalize_section(read_section(reader)?, normalize_legacy_sections);
-            Ok(CachedPayload::Article {
-                article_number,
-                headers,
-                body,
-            })
+            Ok(CachedPayload::Article { headers, body })
         }
         PAYLOAD_HEAD => {
-            let article_number = read_article_number(reader)?;
+            if has_legacy_article_number {
+                skip_legacy_article_number(reader)?;
+            }
             let headers = normalize_section(read_section(reader)?, normalize_legacy_sections);
-            Ok(CachedPayload::Head {
-                article_number,
-                headers,
-            })
+            Ok(CachedPayload::Head { headers })
         }
         PAYLOAD_BODY => {
-            let article_number = read_article_number(reader)?;
+            if has_legacy_article_number {
+                skip_legacy_article_number(reader)?;
+            }
             let body = normalize_section(read_section(reader)?, normalize_legacy_sections);
-            Ok(CachedPayload::Body {
-                article_number,
-                body,
-            })
+            Ok(CachedPayload::Body { body })
         }
         other => Err(foyer::Error::io_error(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -413,26 +406,11 @@ fn normalize_section(mut data: Vec<u8>, legacy: bool) -> std::sync::Arc<[u8]> {
     std::sync::Arc::from(data.into_boxed_slice())
 }
 
-fn write_article_number(
-    writer: &mut impl Write,
-    article_number: Option<CachedArticleNumber>,
-) -> foyer::Result<()> {
-    writer
-        .write_all(
-            &article_number
-                .map_or(NO_ARTICLE_NUMBER, CachedArticleNumber::get)
-                .to_le_bytes(),
-        )
-        .map_err(foyer::Error::io_error)
-}
-
-fn read_article_number(reader: &mut impl Read) -> foyer::Result<Option<CachedArticleNumber>> {
+fn skip_legacy_article_number(reader: &mut impl Read) -> foyer::Result<()> {
     let mut bytes = [0u8; 8];
     reader
         .read_exact(&mut bytes)
-        .map_err(foyer::Error::io_error)?;
-    let raw = u64::from_le_bytes(bytes);
-    Ok((raw != NO_ARTICLE_NUMBER).then(|| CachedArticleNumber::new(raw)))
+        .map_err(foyer::Error::io_error)
 }
 
 fn write_section(writer: &mut impl Write, data: &[u8]) -> foyer::Result<()> {
@@ -465,11 +443,10 @@ fn read_section(reader: &mut impl Read) -> foyer::Result<Vec<u8>> {
 
 fn encoded_payload_size(payload: &CachedPayload) -> usize {
     match payload {
-        CachedPayload::Missing | CachedPayload::AvailabilityOnly => 1,
-        CachedPayload::Stat { .. } => 1 + 8,
-        CachedPayload::Article { headers, body, .. } => 1 + 8 + 4 + headers.len() + 4 + body.len(),
-        CachedPayload::Head { headers, .. } => 1 + 8 + 4 + headers.len(),
-        CachedPayload::Body { body, .. } => 1 + 8 + 4 + body.len(),
+        CachedPayload::Missing | CachedPayload::AvailabilityOnly | CachedPayload::Stat => 1,
+        CachedPayload::Article { headers, body } => 1 + 4 + headers.len() + 4 + body.len(),
+        CachedPayload::Head { headers } => 1 + 4 + headers.len(),
+        CachedPayload::Body { body } => 1 + 4 + body.len(),
     }
 }
 
@@ -571,9 +548,7 @@ impl DiskCachedArticle {
             negative_timestamps: [ttl::CacheTimestampMillis::new(0); super::MAX_BACKENDS],
             timestamp: ttl::CacheTimestampMillis::now(),
             tier,
-            payload: CachedPayload::Stat {
-                article_number: None,
-            },
+            payload: CachedPayload::Stat,
         }
     }
 
@@ -677,34 +652,13 @@ impl DiskCachedArticle {
 
     pub(crate) fn merge_compatible_sections(&mut self, other: &Self) -> bool {
         let merged = match (&self.payload, &other.payload) {
-            (
-                CachedPayload::Head {
-                    article_number: left_number,
-                    headers,
-                },
-                CachedPayload::Body {
-                    article_number: right_number,
-                    body,
-                },
-            ) => Some(CachedPayload::Article {
-                article_number: retained_article_number(*left_number, *right_number),
-                headers: headers.clone(),
-                body: body.clone(),
-            }),
-            (
-                CachedPayload::Body {
-                    article_number: left_number,
-                    body,
-                },
-                CachedPayload::Head {
-                    article_number: right_number,
-                    headers,
-                },
-            ) => Some(CachedPayload::Article {
-                article_number: retained_article_number(*left_number, *right_number),
-                headers: headers.clone(),
-                body: body.clone(),
-            }),
+            (CachedPayload::Head { headers }, CachedPayload::Body { body })
+            | (CachedPayload::Body { body }, CachedPayload::Head { headers }) => {
+                Some(CachedPayload::Article {
+                    headers: super::article::normalized_merged_headers(headers),
+                    body: std::sync::Arc::clone(body),
+                })
+            }
             _ => None,
         };
 
@@ -792,9 +746,7 @@ impl DiskCachedArticle {
             CachedPayload::Missing | CachedPayload::AvailabilityOnly
         ) {
             self.status_code = CacheableStatusCode::Stat;
-            self.payload = CachedPayload::Stat {
-                article_number: None,
-            };
+            self.payload = CachedPayload::Stat;
             self.tier = tier;
         }
         self.timestamp = ttl::CacheTimestampMillis::now();
@@ -809,7 +761,7 @@ impl DiskCachedArticle {
         if self.status_code.as_u16() != 220 {
             return false;
         }
-        let CachedPayload::Article { headers, body, .. } = &self.payload else {
+        let CachedPayload::Article { headers, body } = &self.payload else {
             return false;
         };
         !headers.is_empty() || !body.is_empty()
@@ -837,19 +789,6 @@ impl DiskCachedArticle {
     #[cfg(test)]
     pub(crate) const fn tier(&self) -> ttl::CacheTier {
         self.tier
-    }
-}
-
-/// Article numbers are backend-local. Keep one only when the sections agree
-/// or one side has no number. A disagreement still merges the bytes.
-fn retained_article_number(
-    left: Option<CachedArticleNumber>,
-    right: Option<CachedArticleNumber>,
-) -> Option<CachedArticleNumber> {
-    match (left, right) {
-        (Some(left_number), Some(right_number)) if left_number == right_number => Some(left_number),
-        (Some(number), None) | (None, Some(number)) => Some(number),
-        _ => None,
     }
 }
 
@@ -1293,15 +1232,9 @@ mod tests {
             b"220 0 <test@example.com>\r\nSubject: Test\r\n\r\nBody\r\n.\r\n",
         )
         .expect("valid status code");
-        if let CachedPayload::Article {
-            article_number,
-            headers,
-            body,
-        } = &mut entry.payload
-        {
+        if let CachedPayload::Article { headers, body } = &mut entry.payload {
             *headers = std::sync::Arc::from(b"Subject: Test".as_slice());
             *body = std::sync::Arc::from(b"Body".as_slice());
-            assert_eq!(*article_number, Some(CachedArticleNumber::new(0)));
         } else {
             panic!("expected article payload");
         }
@@ -1309,10 +1242,13 @@ mod tests {
         let mut encoded = Vec::new();
         entry.encode(&mut encoded).unwrap();
         encoded[..4].copy_from_slice(&DISK_ENTRY_MAGIC_V8.to_le_bytes());
+        // V8/V9 stored an 8-byte article number right after the payload-kind byte.
+        let kind_pos = DISK_ENTRY_FIXED_SIZE;
+        encoded.splice(kind_pos + 1..kind_pos + 1, 7u64.to_le_bytes());
 
         let decoded = DiskCachedArticle::decode(&mut encoded.as_slice()).unwrap();
         match decoded.payload {
-            CachedPayload::Article { headers, body, .. } => {
+            CachedPayload::Article { headers, body } => {
                 assert_eq!(headers.as_ref(), b"Subject: Test\r\n");
                 assert_eq!(body.as_ref(), b"Body\r\n");
             }
@@ -1336,12 +1272,56 @@ mod tests {
             let mut encoded = Vec::new();
             entry.encode(&mut encoded).unwrap();
             encoded[..4].copy_from_slice(&DISK_ENTRY_MAGIC_V8.to_le_bytes());
+            let kind_pos = DISK_ENTRY_FIXED_SIZE;
+            encoded.splice(kind_pos + 1..kind_pos + 1, u64::MAX.to_le_bytes());
 
             let decoded = DiskCachedArticle::decode(&mut encoded.as_slice()).unwrap();
             assert_eq!(
                 render_response(&decoded, request_kind, "<test@example.com>").unwrap(),
                 expected,
                 "{request_kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_v9_entries_by_skipping_legacy_article_number() {
+        let cases: &[(RequestKind, &[u8], &[u8])] = &[
+            (
+                RequestKind::Article,
+                b"220 7 <v9@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n",
+                b"220 0 <v9@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n",
+            ),
+            (
+                RequestKind::Head,
+                b"221 7 <v9@example.com>\r\nSubject: H\r\n.\r\n",
+                b"221 0 <v9@example.com>\r\nSubject: H\r\n.\r\n",
+            ),
+            (
+                RequestKind::Body,
+                b"222 7 <v9@example.com>\r\nBody\r\n.\r\n",
+                b"222 0 <v9@example.com>\r\nBody\r\n.\r\n",
+            ),
+            (
+                RequestKind::Stat,
+                b"223 7 <v9@example.com>\r\n",
+                b"223 0 <v9@example.com>\r\n",
+            ),
+        ];
+
+        for &(kind, wire, expected) in cases {
+            let entry = disk_cached_article_from_ingest_bytes(wire).expect("valid v9 entry");
+            let mut encoded = Vec::new();
+            entry.encode(&mut encoded).unwrap();
+            encoded[..4].copy_from_slice(&DISK_ENTRY_MAGIC_V9.to_le_bytes());
+            let kind_pos = DISK_ENTRY_FIXED_SIZE;
+            encoded.splice(kind_pos + 1..kind_pos + 1, 7u64.to_le_bytes());
+
+            let decoded = DiskCachedArticle::decode(&mut encoded.as_slice()).unwrap();
+            assert_eq!(
+                render_response(&decoded, kind, "<v9@example.com>").unwrap(),
+                expected,
+                "{kind:?}"
             );
         }
     }
@@ -1359,7 +1339,7 @@ mod tests {
         block_on(response.write_to(&mut rendered)).unwrap();
         assert_eq!(
             rendered,
-            b"221 7 <test@example.com>\r\nSubject: Test\r\n.\r\n"
+            b"221 0 <test@example.com>\r\nSubject: Test\r\n.\r\n"
         );
     }
 
@@ -1756,14 +1736,37 @@ mod tests {
     }
 
     #[test]
-    fn one_article_number_is_kept_when_the_other_section_has_none() {
+    fn merging_head_with_trailing_blank_line_emits_single_separator() {
+        let head_bytes = b"221 0 <hb@example.com>\r\nSubject: H\r\n\r\n.\r\n";
+        let body_bytes = b"222 0 <hb@example.com>\r\nBody\r\n.\r\n";
+        let expected_article = b"220 0 <hb@example.com>\r\nSubject: H\r\n\r\nBody\r\n.\r\n";
+
+        let mut head = disk_cached_article_from_ingest_bytes(head_bytes).unwrap();
+        let body = disk_cached_article_from_ingest_bytes(body_bytes).unwrap();
+        assert!(head.merge_compatible_sections(&body));
+        assert_eq!(
+            render_response(&head, RequestKind::Article, "<hb@example.com>").as_deref(),
+            Some(expected_article.as_slice())
+        );
+
+        let mut body_first = disk_cached_article_from_ingest_bytes(body_bytes).unwrap();
+        let head_second = disk_cached_article_from_ingest_bytes(head_bytes).unwrap();
+        assert!(body_first.merge_compatible_sections(&head_second));
+        assert_eq!(
+            render_response(&body_first, RequestKind::Article, "<hb@example.com>").as_deref(),
+            Some(expected_article.as_slice())
+        );
+    }
+
+    #[test]
+    fn merged_sections_always_render_article_number_zero() {
         let mut head = disk_cached_article_from_ingest_bytes(b"221 <id>\r\nH: V\r\n.\r\n").unwrap();
         let body = disk_cached_article_from_ingest_bytes(b"222 7 <id>\r\nB\r\n.\r\n").unwrap();
 
         assert!(head.merge_compatible_sections(&body));
         assert_eq!(
             render_response(&head, RequestKind::Article, "<id>").as_deref(),
-            Some(b"220 7 <id>\r\nH: V\r\n\r\nB\r\n.\r\n".as_slice())
+            Some(b"220 0 <id>\r\nH: V\r\n\r\nB\r\n.\r\n".as_slice())
         );
     }
 

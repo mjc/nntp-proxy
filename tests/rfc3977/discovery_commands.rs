@@ -61,7 +61,7 @@ async fn test_newnews_returns_multiline_in_hybrid_without_stateful_switch() -> R
 }
 
 #[tokio::test]
-async fn test_mode_reader_is_forwarded_statelessly_and_session_continues() -> Result<()> {
+async fn test_mode_reader_is_rejected_in_per_command_and_session_continues() -> Result<()> {
     let mut client = RfcTestClient::spawn(
         RoutingMode::PerCommand,
         "discovery-backend",
@@ -69,7 +69,7 @@ async fn test_mode_reader_is_forwarded_statelessly_and_session_continues() -> Re
     )
     .await?;
 
-    client.expect_status("MODE READER", "200").await?;
+    client.expect_status("MODE READER", "503").await?;
     client.expect_status("DATE", "111").await?;
 
     Ok(())

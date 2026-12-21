@@ -60,6 +60,9 @@ pub(crate) struct LocalAuthDecision {
     pub(crate) authenticated: bool,
 }
 
+/// Response returned for `AUTHINFO` when client authentication is disabled (RFC 4643 §2.2).
+const AUTH_NOT_SUPPORTED: &[u8] = b"502 Authentication not supported\r\n";
+
 /// Evaluate one `AUTHINFO` command against the session's auth state without performing I/O.
 pub(crate) fn decide_auth_command(
     auth_handler: &AuthHandler,
@@ -67,6 +70,16 @@ pub(crate) fn decide_auth_command(
     auth_username: &ClientAuthState,
     auth_state: &crate::session::AuthState,
 ) -> Result<LocalAuthDecision> {
+    // RFC 4643 §2.2: When authentication is unavailable (disabled), reject AUTHINFO with 502.
+    if !auth_handler.is_enabled() {
+        return Ok(LocalAuthDecision {
+            response: AUTH_NOT_SUPPORTED,
+            response_metadata: local_response_metadata(codes::ACCESS_DENIED, AUTH_NOT_SUPPORTED),
+            next_state: None,
+            authenticated: false,
+        });
+    }
+
     // RFC 4643 §2.2: Once a client has successfully authenticated, any subsequent
     // AUTHINFO command must be rejected with 502.
     if auth_state.is_authenticated() {
@@ -265,6 +278,79 @@ pub fn on_authentication_success(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decide_auth_command_rejects_authinfo_when_disabled() {
+        let handler = AuthHandler::new(None, None).unwrap();
+        let auth_state = crate::session::AuthState::new();
+        let current = ClientAuthState::anonymous();
+
+        for action in [
+            AuthAction::RequestPassword("alice"),
+            AuthAction::ValidateAndRespond { password: "secret" },
+            AuthAction::UnknownSubcommand,
+        ] {
+            let decision = decide_auth_command(&handler, action, &current, &auth_state).unwrap();
+            assert_eq!(decision.response, AUTH_NOT_SUPPORTED);
+            assert_eq!(
+                decision.response_metadata.status(),
+                StatusCode::new(codes::ACCESS_DENIED)
+            );
+            assert_eq!(decision.next_state, None);
+            assert!(!decision.authenticated);
+        }
+    }
+
+    #[test]
+    fn decide_auth_command_enforces_sequence_and_clears_username_on_reject() {
+        let handler =
+            AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap();
+        let auth_state = crate::session::AuthState::new();
+        let anon = ClientAuthState::anonymous();
+
+        let user_decision = decide_auth_command(
+            &handler,
+            AuthAction::RequestPassword("alice"),
+            &anon,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(user_decision.response, crate::protocol::AUTH_REQUIRED);
+        assert!(!user_decision.authenticated);
+        let awaiting = user_decision.next_state.unwrap();
+
+        let dup_user = decide_auth_command(
+            &handler,
+            AuthAction::RequestPassword("bob"),
+            &awaiting,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(dup_user.response, crate::protocol::AUTH_OUT_OF_SEQUENCE);
+        assert_eq!(dup_user.next_state, Some(awaiting.clone()));
+        assert!(!dup_user.authenticated);
+
+        let bad_pass = decide_auth_command(
+            &handler,
+            AuthAction::ValidateAndRespond { password: "wrong" },
+            &awaiting,
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(bad_pass.response, crate::protocol::AUTH_FAILED);
+        assert_eq!(bad_pass.next_state, Some(ClientAuthState::Anonymous));
+        assert!(!bad_pass.authenticated);
+
+        let retry_pass = decide_auth_command(
+            &handler,
+            AuthAction::ValidateAndRespond { password: "secret" },
+            bad_pass.next_state.as_ref().unwrap(),
+            &auth_state,
+        )
+        .unwrap();
+        assert_eq!(retry_pass.response, crate::protocol::AUTH_OUT_OF_SEQUENCE);
+        assert!(!retry_pass.authenticated);
+    }
 
     #[test]
     fn test_auth_result_equality() {
@@ -596,6 +682,18 @@ where
         *ctx.routing_mode,
     );
     match plan {
+        CommandPlan::Reject(rejection)
+            if matches!(
+                request.kind(),
+                crate::protocol::RequestKind::StartTls | crate::protocol::RequestKind::Capabilities
+            ) =>
+        {
+            let wire = rejection.as_bytes();
+            client_write.write_all(wire).await?;
+            Ok(AuthHandlerResult::Rejected {
+                bytes_written: wire.len() as u64,
+            })
+        }
         CommandPlan::Forward
         | CommandPlan::RequireAuth
         | CommandPlan::SwitchToStateful(_)

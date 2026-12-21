@@ -771,7 +771,7 @@ proptest! {
         sep2 in ws_sep_strategy(),
         sep3 in ws_sep_strategy(),
         trail in opt_ws_strategy(),
-        line_end in prop_oneof![Just("\r\n"), Just("\n"), Just("")],
+        line_end in prop_oneof![Just("\r\n"), Just("")],
         case_mask in any::<u64>(),
         mode in routing_mode_strategy(),
         use_terminator in any::<bool>(),
@@ -863,7 +863,7 @@ proptest! {
     fn prop_authinfo_missing_username_maps_to_non_fatal_501_without_state_mutation(
         sep in ws_sep_strategy(),
         trail in opt_ws_strategy(),
-        line_end in prop_oneof![Just("\r\n"), Just("\n"), Just("")],
+        line_end in prop_oneof![Just("\r\n"), Just("")],
         case_mask in any::<u64>(),
         mode in routing_mode_strategy(),
         access in auth_access_strategy(),
@@ -935,9 +935,10 @@ proptest! {
         );
         let req = RequestContext::parse(line.as_bytes()).unwrap();
         let plan = CommandHandler::classify_request(&req, access, mode);
+        let expected_username = format!("{username}{trail}");
         prop_assert!(
-            matches!(plan, CommandPlan::InterceptAuth(AuthAction::RequestPassword(u)) if u == username),
-            "expected RequestPassword({username:?}), got {plan:?} for {line:?}"
+            matches!(plan, CommandPlan::InterceptAuth(AuthAction::RequestPassword(u)) if u == expected_username),
+            "expected RequestPassword({expected_username:?}), got {plan:?} for {line:?}"
         );
 
         let typed_user = Username::try_new(username.clone()).unwrap();
@@ -1088,13 +1089,14 @@ async fn test_session_authinfo_missing_user_xfeature_and_capabilities_across_mod
             .unwrap();
         assert_status(&err_480, 480, &format!("unauthenticated LIST in {mode:?}"));
 
-        // Capabilities before auth includes AUTHINFO USER PASS, excludes unsupported transport/posting.
+        // Capabilities before auth includes AUTHINFO USER, excludes unsupported transport/posting.
         cw.write_all(b"CAPABILITIES\r\n").await.unwrap();
         let caps_before = reader
             .read_response(&mut cr, RequestKind::Capabilities)
             .await
             .unwrap();
-        assert!(caps_before.contains("AUTHINFO USER PASS\r\n"));
+        assert!(caps_before.contains("AUTHINFO USER\r\n"));
+        assert!(!caps_before.contains("AUTHINFO USER PASS"));
         assert!(!caps_before.contains("COMPRESS"));
         assert!(!caps_before.contains("STARTTLS"));
         assert!(!caps_before.contains("POST"));

@@ -66,10 +66,11 @@ impl<'a> Headers<'a> {
             let line_end = Self::find_line_end(data, pos)?;
             let line = &data[pos..line_end];
 
-            // Skip empty lines (shouldn't happen but be lenient)
+            // Reject empty lines (a blank line terminates headers, not a header field)
             if line.is_empty() {
-                pos = line_end + 2; // Skip CRLF
-                continue;
+                return Err(ParseError::InvalidHeader(
+                    "Empty line in header block".to_string(),
+                ));
             }
 
             // Check for folded header (starts with space/tab)
@@ -130,9 +131,6 @@ impl<'a> Headers<'a> {
             if data[i] == b'\r' {
                 // Check for \n following \r
                 if i + 1 < data.len() && data[i + 1] == b'\n' {
-                    return Ok(i);
-                } else if i + 1 >= data.len() {
-                    // CR at end of buffer - might be incomplete
                     return Ok(i);
                 }
                 return Err(ParseError::InvalidHeader(
@@ -375,5 +373,26 @@ mod tests {
         let headers = Headers::parse(raw).unwrap();
 
         assert!(matches!(headers.unfolded_bytes(), Cow::Borrowed(bytes) if bytes == raw));
+    }
+
+    #[test]
+    fn headers_reject_empty_line_in_header_block() {
+        for raw in [
+            b"Subject: Test\r\n\r\nFrom: user@example.com\r\n".as_slice(),
+            b"\r\n".as_slice(),
+        ] {
+            assert!(matches!(
+                Headers::parse(raw),
+                Err(ParseError::InvalidHeader(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn headers_reject_bare_trailing_cr() {
+        assert!(matches!(
+            Headers::parse(b"Subject: Test\r"),
+            Err(ParseError::InvalidHeader(_))
+        ));
     }
 }

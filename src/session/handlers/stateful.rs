@@ -272,7 +272,7 @@ impl StatefulCommandReader {
 
     fn parse_buffered_line(&mut self, len: usize) -> StatefulClientLine {
         self.accumulation = LineAccumulation::Buffering { len: 0 };
-        match RequestContext::parse(&self.line_buf[..len]) {
+        match RequestContext::parse_wire(&self.line_buf[..len]) {
             Some(request) => StatefulClientLine::Ready(request),
             None => StatefulClientLine::Invalid { wire_len: len },
         }
@@ -348,8 +348,10 @@ impl StatefulCommandReader {
                         self.accumulation = LineAccumulation::Buffering { len: 0 };
                         StatefulClientLine::Oversized { wire_len: len }
                     }
-                    LineAccumulation::Buffering { len: 0 } => StatefulClientLine::Eof,
-                    LineAccumulation::Buffering { len } => self.parse_buffered_line(len),
+                    LineAccumulation::Buffering { .. } => {
+                        self.accumulation = LineAccumulation::Buffering { len: 0 };
+                        StatefulClientLine::Eof
+                    }
                 });
             }
 
@@ -404,8 +406,10 @@ fn classify_authenticated_stateful_action(
             AuthenticatedStatefulAction::Local(LocalStatefulAction::InterceptCapabilities)
         }
         CommandPlan::Reject(response)
-            if matches!(request.kind(), RequestKind::Post | RequestKind::Ihave)
-                || request.route_class() == RequestRouteClass::Reject =>
+            if matches!(
+                request.kind(),
+                RequestKind::Post | RequestKind::Ihave | RequestKind::Capabilities
+            ) || request.route_class() == RequestRouteClass::Reject =>
         {
             AuthenticatedStatefulAction::Local(LocalStatefulAction::Reject(response))
         }
@@ -565,6 +569,17 @@ impl ClientSession {
                             Ok(NextStatefulCommand::Quit)
                         }
                     }
+                } else if request.kind() == RequestKind::Quit {
+                    self.record_user_bytes_transferred(request.request_wire_len().as_u64(), 0);
+                    let _ = self
+                        .deliver_local_stateful_reply(
+                            crate::protocol::CONNECTION_CLOSING,
+                            client_write,
+                            state,
+                        )
+                        .await?;
+                    *quit_state = QuitState::Requested;
+                    Ok(NextStatefulCommand::Quit)
                 } else {
                     self.handle_unauthenticated_stateful_request(&request, client_write, state)
                         .await?;
@@ -729,7 +744,9 @@ impl ClientSession {
                 self.commit_auth_decision(state, decision.next_state, decision.authenticated);
             }
             LocalReplyDelivery::Deferred => {
-                state.defer_auth_publication(decision.next_state, decision.authenticated);
+                if decision.next_state.is_some() || decision.authenticated {
+                    state.defer_auth_publication(decision.next_state, decision.authenticated);
+                }
             }
         }
 
@@ -2449,11 +2466,11 @@ mod tests {
         let (backend_read, backend_write) = tokio::io::split(proxy_backend_end);
 
         let expected = [
-            crate::protocol::AUTH_OUT_OF_SEQUENCE,
-            crate::protocol::AUTH_UNKNOWN_SUBCOMMAND,
-            crate::protocol::AUTH_REQUIRED,
-            crate::protocol::AUTH_ACCEPTED,
-            crate::protocol::AUTH_ALREADY_AUTHENTICATED,
+            b"502 Authentication not supported\r\n".as_slice(),
+            b"502 Authentication not supported\r\n".as_slice(),
+            b"502 Authentication not supported\r\n".as_slice(),
+            b"502 Authentication not supported\r\n".as_slice(),
+            b"502 Authentication not supported\r\n".as_slice(),
         ]
         .concat();
 
@@ -2499,7 +2516,7 @@ mod tests {
         assert_eq!(backend.await.unwrap(), 0);
         assert_eq!(result.client_to_backend.as_u64(), 0);
         assert_eq!(result.backend_to_client.as_u64(), 0);
-        assert_eq!(session.username(), Some("test"));
+        assert_eq!(session.username(), None);
 
         let snapshot = metrics.snapshot(None);
         assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), 0);
@@ -2559,9 +2576,9 @@ mod tests {
 
         let expected = [
             b"111 20260526101010\r\n".as_slice(),
-            crate::protocol::AUTH_REQUIRED,
-            crate::protocol::AUTH_ACCEPTED,
-            crate::protocol::AUTH_ALREADY_AUTHENTICATED,
+            b"502 Authentication not supported\r\n".as_slice(),
+            b"502 Authentication not supported\r\n".as_slice(),
+            b"502 Authentication not supported\r\n".as_slice(),
             crate::session::backend::capabilities_without_authinfo_response(),
         ]
         .concat();
@@ -2610,7 +2627,7 @@ mod tests {
             result.backend_to_client.as_u64(),
             b"111 20260526101010\r\n".len() as u64
         );
-        assert_eq!(session.username(), Some("test"));
+        assert_eq!(session.username(), None);
 
         let snapshot = metrics.snapshot(None);
         assert_eq!(
@@ -2732,6 +2749,40 @@ mod tests {
         };
         assert_eq!(request.kind(), crate::protocol::RequestKind::Help);
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stateful_command_reader_rejects_malformed_framing_and_unterminated_eof() {
+        let (mut client, proxy_client) = tokio::io::duplex(2048);
+        client
+            .write_all(b"DATE\nDATE\rFOO\r\nDATE\0\r\nHELP\r\nDATE")
+            .await
+            .unwrap();
+        drop(client);
+
+        let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
+        let mut command_reader = super::StatefulCommandReader::new();
+
+        for expected in ["bare LF", "embedded CR", "embedded NUL"] {
+            assert!(
+                matches!(
+                    command_reader.read_next(&mut reader).await.unwrap(),
+                    super::StatefulClientLine::Invalid { .. }
+                ),
+                "expected invalid line for {expected}"
+            );
+        }
+
+        let line = command_reader.read_next(&mut reader).await.unwrap();
+        let super::StatefulClientLine::Ready(request) = line else {
+            panic!("expected HELP request after malformed lines");
+        };
+        assert_eq!(request.kind(), crate::protocol::RequestKind::Help);
+
+        assert!(matches!(
+            command_reader.read_next(&mut reader).await.unwrap(),
+            super::StatefulClientLine::Eof
+        ));
     }
 
     #[tokio::test]
@@ -3102,7 +3153,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unauthenticated_quit_not_forwarded_retires_backend_on_backend_eof() {
+    async fn unauthenticated_quit_replies_205_and_retires_client_without_forwarding() {
+        use tokio::io::AsyncReadExt;
+
         let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
         let buffer_pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 4);
         let auth_handler =
@@ -3119,7 +3172,7 @@ mod tests {
         let state = SessionLoopState::new(true);
 
         let (mut client_end, proxy_client_end) = tokio::io::duplex(4096);
-        let (backend_end, proxy_backend_end) = tokio::io::duplex(4096);
+        let (mut backend_end, proxy_backend_end) = tokio::io::duplex(4096);
 
         let (proxy_client_read, proxy_client_write) = tokio::io::split(proxy_client_end);
         let client_reader = BufReader::new(proxy_client_read);
@@ -3146,22 +3199,27 @@ mod tests {
             client_reader.read_line(&mut reply),
         )
         .await
-        .expect("timed out reading auth rejection")
+        .expect("timed out reading local QUIT reply")
         .unwrap();
-        assert_eq!(reply, "480 Authentication required\r\n");
-
-        // Backend closes unexpectedly without ever receiving a forwarded QUIT.
-        drop(backend_end);
+        assert_eq!(reply, "205 Connection closing\r\n");
 
         let result = tokio::time::timeout(std::time::Duration::from_secs(1), proxy)
             .await
-            .expect("stateful proxy did not exit on backend EOF")
+            .expect("stateful proxy did not exit on unauthenticated QUIT")
             .expect("stateful proxy task panicked")
             .expect("stateful proxy failed");
 
         assert_eq!(
             result.disposition(),
-            super::StatefulExitDisposition::RetireBackend
+            super::StatefulExitDisposition::RetireClient
+        );
+        let mut forwarded = [0u8; 64];
+        let forwarded_len = backend_end.read(&mut forwarded).await.unwrap();
+        assert_eq!(
+            forwarded_len,
+            0,
+            "unauthenticated QUIT must not be forwarded to backend: {:?}",
+            &forwarded[..forwarded_len]
         );
         drop(client_reader);
     }
@@ -3252,7 +3310,9 @@ mod tests {
 
         let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
         let buffer_pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 4);
-        let auth_handler = Arc::new(AuthHandler::new(None, None).unwrap());
+        let auth_handler = Arc::new(
+            AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap(),
+        );
         let metrics = MetricsCollector::new(1);
         let connection_stats = crate::metrics::ConnectionStatsAggregator::new();
         let session = Arc::new(
@@ -3370,7 +3430,21 @@ mod tests {
     async fn deferred_authinfo_pass_does_not_publish_auth_on_client_write_failure() {
         use tokio::io::AsyncReadExt;
 
-        let session = Arc::new(test_session());
+        let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let buffer_pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 4);
+        let auth_handler = Arc::new(
+            AuthHandler::new(Some("alice".to_string()), Some("secret".to_string())).unwrap(),
+        );
+        let metrics = MetricsCollector::new(1);
+        let session = Arc::new(
+            ClientSession::builder(
+                ClientAddress::from(addr),
+                buffer_pool,
+                auth_handler,
+                metrics,
+            )
+            .build(),
+        );
         let backend_id = BackendId::from_index(0);
         let state = SessionLoopState::new(false);
 

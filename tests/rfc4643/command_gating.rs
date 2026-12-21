@@ -87,11 +87,11 @@ async fn test_unsupported_commands_are_gated_before_policy_rejection() -> Result
         let mut client = spawn_auth_gating_client(mode).await?;
 
         client.expect_status("POST", "480").await?;
-        client.expect_status("STARTTLS", "480").await?;
+        client.expect_status("STARTTLS", "502").await?;
 
         client.authenticate(USERNAME, PASSWORD).await?;
         client.expect_status("POST", "440").await?;
-        client.expect_status("STARTTLS", "503").await?;
+        client.expect_status("STARTTLS", "502").await?;
     }
 
     Ok(())

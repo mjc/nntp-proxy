@@ -146,6 +146,11 @@ impl AuthHandler {
     /// Handle an auth command - writes response to client and returns (`bytes_written`, `auth_success`)
     /// This is the ONE place where auth interception happens.
     ///
+    /// Callers must enforce session-level RFC 4643 §2.2 guards before calling this method:
+    /// reject with `502` when client auth is disabled or when `auth_state.is_authenticated()`
+    /// is already `true` (or use `crate::session::common::decide_auth_command`, which applies
+    /// both checks).
+    ///
     /// # Errors
     /// Returns any I/O error from writing the NNTP auth response to the client.
     pub async fn handle_auth_command<W>(

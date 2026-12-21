@@ -323,16 +323,17 @@ impl SessionLoopState {
     }
 
     /// Defer a local `AUTHINFO` outcome until its queued reply is written and flushed.
+    ///
+    /// Repeated deferred `AUTHINFO` commands can arrive while an earlier backend reply
+    /// is still in flight (for example, `DATE\r\nAUTHINFO USER alice\r\nAUTHINFO PASS x\r\n`).
+    /// Preserve an already-queued `AwaitingPassword` or `Authenticated` outcome instead of
+    /// panicking or letting a stale `Anonymous` transition overwrite it.
     pub(in crate::session) fn defer_auth_publication(
         &mut self,
         next_state: Option<ClientAuthState>,
         authenticated: bool,
     ) {
-        debug_assert!(
-            matches!(self.pending_auth_publication, PendingAuthPublication::None),
-            "cannot queue a second deferred auth transition while one is pending"
-        );
-        self.pending_auth_publication = if authenticated {
+        let incoming = if authenticated {
             let username = next_state
                 .as_ref()
                 .unwrap_or(&self.auth_username)
@@ -347,6 +348,23 @@ impl SessionLoopState {
         } else {
             PendingAuthPublication::None
         };
+
+        if matches!(incoming, PendingAuthPublication::None) {
+            return;
+        }
+        let should_replace = match &self.pending_auth_publication {
+            PendingAuthPublication::None
+            | PendingAuthPublication::StateTransition {
+                next_state: ClientAuthState::Anonymous,
+            } => true,
+            PendingAuthPublication::StateTransition { .. } => {
+                matches!(incoming, PendingAuthPublication::Authenticated { .. })
+            }
+            PendingAuthPublication::Authenticated { .. } => false,
+        };
+        if should_replace {
+            self.pending_auth_publication = incoming;
+        }
     }
 
     /// Take any deferred `AUTHINFO` outcome once its queued reply has written and flushed.
@@ -699,6 +717,47 @@ mod tests {
         assert_eq!(
             state.take_pending_auth_publication(),
             PendingAuthPublication::None
+        );
+    }
+
+    #[test]
+    fn test_defer_auth_publication_preserves_pending_transitions_across_pipelined_commands() {
+        let mut state = SessionLoopState::new(true);
+        let alice = crate::types::Username::try_new("alice".to_string()).unwrap();
+        let awaiting = ClientAuthState::AwaitingPassword(alice.clone());
+        let authenticated = ClientAuthState::Authenticated(alice);
+
+        // Stale Anonymous after AwaitingPassword must not panic or overwrite AwaitingPassword.
+        state.defer_auth_publication(Some(awaiting.clone()), false);
+        state.defer_auth_publication(Some(ClientAuthState::Anonymous), false);
+        state.defer_auth_publication(None, false);
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::StateTransition {
+                next_state: awaiting.clone(),
+            }
+        );
+
+        // Anonymous followed by AwaitingPassword upgrades to AwaitingPassword.
+        state.defer_auth_publication(Some(ClientAuthState::Anonymous), false);
+        state.defer_auth_publication(Some(awaiting.clone()), false);
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::StateTransition {
+                next_state: awaiting.clone(),
+            }
+        );
+
+        // Authenticated overrides AwaitingPassword and cannot be downgraded by later calls.
+        state.defer_auth_publication(Some(awaiting), false);
+        state.defer_auth_publication(Some(authenticated.clone()), true);
+        state.defer_auth_publication(Some(ClientAuthState::Anonymous), false);
+        assert_eq!(
+            state.take_pending_auth_publication(),
+            PendingAuthPublication::Authenticated {
+                next_state: Some(authenticated),
+                username: Some("alice".to_string()),
+            }
         );
     }
 

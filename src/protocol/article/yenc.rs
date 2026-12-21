@@ -4,7 +4,6 @@
 //! Decodes wire dot stuffing and yEnc escapes in a single pass.
 
 use super::ParseError;
-use std::io::{BufRead, BufReader};
 
 /// Decode a wire yEnc data line, removing one leading stuffed dot.
 #[inline]
@@ -84,16 +83,20 @@ struct YencFooter {
 impl YencFooter {
     /// Parse from line bytes
     #[inline]
-    fn parse(line: &[u8], is_multipart: bool) -> Self {
+    fn parse(line: &[u8], is_multipart: bool) -> Result<Self, ParseError> {
         let line_str = String::from_utf8_lossy(line);
 
         let size = extract_param(&line_str, "size").and_then(|s| s.parse().ok());
 
         let crc_param = if is_multipart { "pcrc32" } else { "crc32" };
-        let crc32 =
-            extract_param(&line_str, crc_param).and_then(|s| u32::from_str_radix(s, 16).ok());
+        let crc32 = extract_param(&line_str, crc_param)
+            .map(|s| {
+                u32::from_str_radix(s, 16)
+                    .map_err(|_| ParseError::InvalidYenc(format!("Invalid {crc_param} value: {s}")))
+            })
+            .transpose()?;
 
-        Self { size, crc32 }
+        Ok(Self { size, crc32 })
     }
 
     /// Validate CRC32 checksum if provided
@@ -133,36 +136,34 @@ impl YencLine {
     }
 }
 
-/// Iterator adapter for reading lines from `BufReader`
+/// Zero-allocation line iterator over an in-memory yEnc body slice.
 struct YencLines<'a> {
-    reader: &'a mut BufReader<&'a [u8]>,
-    line_buf: Vec<u8>,
+    rest: &'a [u8],
 }
 
 impl<'a> YencLines<'a> {
     #[inline]
-    const fn new(reader: &'a mut BufReader<&'a [u8]>) -> Self {
-        Self {
-            reader,
-            line_buf: Vec::new(),
-        }
+    const fn new(body: &'a [u8]) -> Self {
+        Self { rest: body }
     }
 }
 
-impl Iterator for YencLines<'_> {
-    type Item = Result<Vec<u8>, ParseError>;
+impl<'a> Iterator for YencLines<'a> {
+    type Item = Result<&'a [u8], ParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.line_buf.clear();
-        match self
-            .reader
-            .read_until(b'\n', &mut self.line_buf)
-            .map_err(|e| ParseError::InvalidYenc(format!("Failed to read yenc: {e}")))
-        {
-            Ok(0) => None,
-            Ok(_) => Some(Ok(self.line_buf.clone())),
-            Err(e) => Some(Err(e)),
+        if self.rest.is_empty() {
+            return None;
         }
+        let end = memchr::memchr(b'\n', self.rest).map_or(self.rest.len(), |pos| pos + 1);
+        let (line, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        if !matches!(line, [.., b'\r', b'\n']) {
+            return Some(Err(ParseError::InvalidYenc(
+                "yEnc line must end with CRLF".to_string(),
+            )));
+        }
+        Some(Ok(line))
     }
 }
 
@@ -181,17 +182,20 @@ impl Iterator for YencLines<'_> {
 /// Returns `ParseError` when the body is missing required yEnc structure, has
 /// invalid footer/header metadata, or fails checksum/size validation.
 pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
-    let mut reader = BufReader::new(body);
-    let mut lines = YencLines::new(&mut reader);
+    let mut lines = YencLines::new(body);
 
-    let header = lines
-        .by_ref()
-        .find_map(|line| {
-            line.ok()
-                .filter(|l| l.starts_with(b"=ybegin "))
-                .and_then(|l| YencHeader::parse(&l).ok())
-        })
-        .ok_or_else(|| ParseError::InvalidYenc("Missing =ybegin header".to_string()))?;
+    let mut header = None;
+    for line in lines.by_ref() {
+        let line = line?;
+        if matches!(line, [b'=', b'y', b'b', b'e', b'g', b'i', b'n', b' ', ..]) {
+            header = YencHeader::parse(line).ok();
+            if header.is_some() {
+                break;
+            }
+        }
+    }
+    let header =
+        header.ok_or_else(|| ParseError::InvalidYenc("Missing =ybegin header".to_string()))?;
 
     let mut expected_size = if header.is_multipart {
         None
@@ -203,9 +207,9 @@ pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
     let mut footer = None;
     for line in lines {
         let line = line?;
-        match YencLine::classify(&line) {
+        match YencLine::classify(line) {
             YencLine::Part if header.is_multipart && expected_size.is_none() => {
-                expected_size = Some(parse_part_size(&line, header.expected_size)?);
+                expected_size = Some(parse_part_size(line, header.expected_size)?);
             }
             YencLine::Part => {
                 return Err(ParseError::InvalidYenc(
@@ -213,7 +217,7 @@ pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
                 ));
             }
             YencLine::End => {
-                footer = Some(YencFooter::parse(&line, header.is_multipart));
+                footer = Some(YencFooter::parse(line, header.is_multipart)?);
                 break;
             }
             YencLine::Data => {
@@ -221,7 +225,7 @@ pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
                     return Err(ParseError::InvalidYenc("Missing =ypart header".to_string()));
                 }
                 decoded_size = decoded_size
-                    .checked_add(decode_and_checksum(&line, &mut checksum))
+                    .checked_add(decode_and_checksum(line, &mut checksum))
                     .ok_or_else(|| ParseError::InvalidYenc("Decoded size overflow".to_string()))?;
             }
         }
@@ -241,39 +245,52 @@ pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Decode a yenc data line and update checksum
+/// Decode a yenc data line directly into a stack buffer and update checksum without heap allocations.
 #[inline]
 fn decode_and_checksum(line: &[u8], checksum: &mut crc32fast::Hasher) -> usize {
-    let decoded = line
+    let input = line
         .strip_suffix(b"\r\n")
         .or_else(|| line.strip_suffix(b"\n"))
-        .unwrap_or(line)
-        .pipe(decode_yenc_line);
-
-    checksum.update(&decoded);
-    decoded.len()
+        .unwrap_or(line);
+    let input = if input.get(..2) == Some(b"..") {
+        &input[1..]
+    } else {
+        input
+    };
+    let mut bytes = input.iter().copied();
+    let mut chunk = [0u8; 512];
+    let mut chunk_len = 0usize;
+    let mut total = 0usize;
+    while let Some(byte) = bytes.next() {
+        let encoded = match byte {
+            b'\r' | b'\n' | 0 => continue,
+            b'=' => match bytes.next() {
+                Some(escaped) => escaped.wrapping_sub(64),
+                None => break,
+            },
+            byte => byte,
+        };
+        chunk[chunk_len] = encoded.wrapping_sub(42);
+        chunk_len += 1;
+        if chunk_len == chunk.len() {
+            checksum.update(&chunk);
+            total += chunk_len;
+            chunk_len = 0;
+        }
+    }
+    if chunk_len > 0 {
+        checksum.update(&chunk[..chunk_len]);
+        total += chunk_len;
+    }
+    total
 }
 
 /// Extract a parameter value from a yenc metadata line
 #[inline]
 fn extract_param<'a>(line: &'a str, param: &str) -> Option<&'a str> {
-    let prefix = format!("{param}=");
     line.split_whitespace()
-        .find_map(|word| word.strip_prefix(&prefix))
+        .find_map(|word| word.strip_prefix(param)?.strip_prefix('='))
 }
-
-/// Pipe combinator for method chaining
-trait Pipe: Sized {
-    #[inline]
-    fn pipe<F, R>(self, f: F) -> R
-    where
-        F: FnOnce(Self) -> R,
-    {
-        f(self)
-    }
-}
-
-impl<T> Pipe for T {}
 
 #[cfg(test)]
 mod tests {
@@ -577,5 +594,38 @@ mod tests {
             validate_yenc_structure(data),
             Err(ParseError::InvalidYenc(_))
         ));
+    }
+
+    #[test]
+    fn yenc_rejects_malformed_crc_parameters() {
+        let single_part =
+            b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop\r\n=yend size=6 crc32=ZZZZ\r\n";
+        assert!(matches!(
+            validate_yenc_structure(single_part),
+            Err(ParseError::InvalidYenc(_))
+        ));
+
+        let multipart = b"=ybegin part=1 total=2 line=128 size=12 name=sample.bin\r\n=ypart begin=1 end=6\r\nklmnop\r\n=yend size=6 part=1 pcrc32=ZZZZ\r\n";
+        assert!(matches!(
+            validate_yenc_structure(multipart),
+            Err(ParseError::InvalidYenc(_))
+        ));
+
+        let without_crc = b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop\r\n=yend size=6\r\n";
+        assert!(validate_yenc_structure(without_crc).is_ok());
+    }
+
+    #[test]
+    fn yenc_rejects_bare_lf_line_endings() {
+        for data in [
+            b"=ybegin line=128 size=6 name=sample.bin\nklmnop\r\n=yend size=6\r\n".as_slice(),
+            b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop\n=yend size=6\r\n".as_slice(),
+            b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop\r\n=yend size=6\n".as_slice(),
+        ] {
+            assert!(matches!(
+                validate_yenc_structure(data),
+                Err(ParseError::InvalidYenc(_))
+            ));
+        }
     }
 }

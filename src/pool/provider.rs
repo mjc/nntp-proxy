@@ -2778,11 +2778,18 @@ mod tests {
         let mut reader = tokio::io::BufReader::new(read);
         write.write_all(b"200 Ready\r\n").await.unwrap();
         let mut line = String::new();
-        tokio::select! {
-            read = reader.read_line(&mut line) => {
-                assert!(read.expect("auth command read") > 0, "backend closed before AUTHINFO");
+        reader.read_line(&mut line).await.unwrap();
+        if line.trim() == "MODE READER" {
+            write.write_all(b"200 Posting allowed\r\n").await.unwrap();
+            line.clear();
+        }
+        if line.is_empty() {
+            tokio::select! {
+                read = reader.read_line(&mut line) => {
+                    assert!(read.expect("auth command read") > 0, "backend closed before AUTHINFO");
+                }
+                _ = &mut task => panic!("checkout finished before AUTHINFO USER"),
             }
-            _ = &mut task => panic!("checkout finished before AUTHINFO USER"),
         }
         assert_eq!(
             line.trim(),
@@ -4594,7 +4601,11 @@ mod tests {
         pass_reply: &'static [u8],
         keep_open: bool,
     ) {
-        let user = read_auth_line_until_cr(&mut stream).await;
+        let mut user = read_auth_line_until_cr(&mut stream).await;
+        if user == "MODE READER\r\n" {
+            stream.write_all(b"200 Posting allowed\r\n").await.unwrap();
+            user = read_auth_line_until_cr(&mut stream).await;
+        }
         assert_eq!(user, "AUTHINFO USER u\r\n", "unexpected cmd: {user}");
         stream.write_all(b"381 Enter password\r\n").await.unwrap();
         let pass = read_auth_line_until_cr(&mut stream).await;
@@ -4663,7 +4674,11 @@ mod tests {
                             .await;
                         }
                         1 => {
-                            let user = read_auth_line_until_cr(&mut stream).await;
+                            let mut user = read_auth_line_until_cr(&mut stream).await;
+                            if user == "MODE READER\r\n" {
+                                stream.write_all(b"200 Posting allowed\r\n").await.unwrap();
+                                user = read_auth_line_until_cr(&mut stream).await;
+                            }
                             assert_eq!(user, "AUTHINFO USER u\r\n");
                             stream.write_all(b"381 Enter password\r\n").await.unwrap();
                             let pass = read_auth_line_until_cr(&mut stream).await;
@@ -4863,7 +4878,11 @@ mod tests {
                             .await;
                         }
                         1 => {
-                            let user = read_auth_line_until_cr(&mut stream).await;
+                            let mut user = read_auth_line_until_cr(&mut stream).await;
+                            if user == "MODE READER\r\n" {
+                                stream.write_all(b"200 Posting allowed\r\n").await.unwrap();
+                                user = read_auth_line_until_cr(&mut stream).await;
+                            }
                             assert_eq!(user, "AUTHINFO USER u\r\n");
                             stream.write_all(b"381 Enter password\r\n").await.unwrap();
                             let _pass = read_auth_line_until_cr(&mut stream).await;

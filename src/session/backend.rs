@@ -516,8 +516,7 @@ mod tests {
 
             let has_line = |cap: &str| lines.contains(&cap);
             proptest::prop_assert!(has_line("VERSION 2"));
-            proptest::prop_assert!(has_line("READER"));
-            proptest::prop_assert_eq!(has_line("AUTHINFO USER PASS"), auth_enabled);
+            proptest::prop_assert_eq!(has_line("AUTHINFO USER"), auth_enabled);
 
             let over_req = RequestContext::parse(b"OVER 1-10\r\n").unwrap();
             let hdr_req = RequestContext::parse(b"HDR Subject 1-10\r\n").unwrap();
@@ -534,18 +533,21 @@ mod tests {
 
             match mode {
                 RoutingMode::PerCommand => {
+                    proptest::prop_assert!(!has_line("READER"));
                     proptest::prop_assert!(!has_line("OVER"));
                     proptest::prop_assert!(!has_line("HDR"));
                     proptest::prop_assert!(matches!(over_plan, CommandPlan::Reject(_)));
                     proptest::prop_assert!(matches!(hdr_plan, CommandPlan::Reject(_)));
                 }
                 RoutingMode::Hybrid => {
+                    proptest::prop_assert!(has_line("READER"));
                     proptest::prop_assert!(has_line("OVER"));
                     proptest::prop_assert!(has_line("HDR"));
                     proptest::prop_assert!(matches!(over_plan, CommandPlan::SwitchToStateful(_)));
                     proptest::prop_assert!(matches!(hdr_plan, CommandPlan::SwitchToStateful(_)));
                 }
                 RoutingMode::Stateful => {
+                    proptest::prop_assert!(has_line("READER"));
                     proptest::prop_assert!(has_line("OVER"));
                     proptest::prop_assert!(has_line("HDR"));
                     proptest::prop_assert_eq!(

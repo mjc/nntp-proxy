@@ -266,10 +266,10 @@ async fn test_retry_tier_transient_exhaustion_returns_reply_and_keeps_session_op
     let (status, body) =
         send_article_read_multiline_response(&mut client, "<transient@example.com>").await?;
     assert!(
-        status.starts_with("503"),
-        "transient tier exhaustion should return a command reply, got: {status}"
+        status.starts_with("403"),
+        "transient tier exhaustion should return 403, got: {status}"
     );
-    assert!(body.is_empty(), "503 response should not have a body");
+    assert!(body.is_empty(), "403 response should not have a body");
 
     let date = send_command_read_line(&mut client, "DATE").await?;
     assert!(
@@ -324,12 +324,12 @@ async fn test_ordered_retry_transient_exhaustion_returns_in_order_replies() -> R
     let second = read_line_from_stream(&mut client, "second ordered transient ARTICLE").await?;
 
     assert!(
-        first.starts_with("503"),
-        "first ordered transient exhaustion should return 503, got: {first}"
+        first.starts_with("403"),
+        "first ordered transient exhaustion should return 403, got: {first}"
     );
     assert!(
-        second.starts_with("503"),
-        "second ordered transient exhaustion should return 503, got: {second}"
+        second.starts_with("403"),
+        "second ordered transient exhaustion should return 403, got: {second}"
     );
 
     let date = send_command_read_line(&mut client, "DATE").await?;

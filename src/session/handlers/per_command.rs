@@ -3306,7 +3306,7 @@ mod tests {
             crate::protocol::StatusCode::parse(l1.as_bytes())
                 .unwrap()
                 .as_u16(),
-            crate::protocol::codes::FEATURE_NOT_SUPPORTED
+            crate::protocol::codes::INTERNAL_FAULT
         );
         assert_eq!(
             crate::protocol::StatusCode::parse(l2.as_bytes())
@@ -3711,7 +3711,7 @@ mod tests {
         let mut reader = BufReader::new(cr);
         let expected = [
             (222, "ok0\r\n"),
-            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, ""),
+            (crate::protocol::codes::INTERNAL_FAULT, ""),
             (222, "ok2\r\n"),
             (222, "ok3\r\n"),
             (222, "ok4\r\n"),
@@ -3873,7 +3873,7 @@ mod tests {
         let expected = [
             (222, "b0-ok0\r\n"),
             (222, "b1-hit1\r\n"),
-            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, ""),
+            (crate::protocol::codes::INTERNAL_FAULT, ""),
             (222, "b0-ok3\r\n"),
             (222, "b0-ok4\r\n"),
         ];
@@ -4115,7 +4115,7 @@ mod tests {
         assert_eq!((c0, b0.as_str()), (222, "ok0\r\n"));
         assert_eq!(
             (c1, b1.as_str()),
-            (crate::protocol::codes::FEATURE_NOT_SUPPORTED, "")
+            (crate::protocol::codes::INTERNAL_FAULT, "")
         );
     }
 
@@ -4759,7 +4759,7 @@ mod tests {
                         assert!(
                             matches!(
                                 code,
-                                222 | 430 | crate::protocol::codes::FEATURE_NOT_SUPPORTED
+                                222 | 430 | crate::protocol::codes::INTERNAL_FAULT
                             ),
                             "item {idx} leaked unexpected status {code} (items={items:?}, has_peer={has_peer})"
                         );
@@ -4784,7 +4784,7 @@ mod tests {
                                     } else {
                                         assert_eq!(
                                             code,
-                                            crate::protocol::codes::FEATURE_NOT_SUPPORTED,
+                                            crate::protocol::codes::INTERNAL_FAULT,
                                             "refusal without hitting peer must reply 503"
                                         );
                                     }
@@ -4807,7 +4807,7 @@ mod tests {
                                 assert_eq!(code, 222);
                                 assert_eq!(body, "b2-backup\r\n");
                             } else {
-                                assert_eq!(code, crate::protocol::codes::FEATURE_NOT_SUPPORTED);
+                                assert_eq!(code, crate::protocol::codes::INTERNAL_FAULT);
                             }
                         }
                     }

@@ -330,8 +330,8 @@ async fn test_auth_and_reject_response_flushing() -> Result<()> {
 
     let auth_response = String::from_utf8_lossy(&buffer[..n]);
     assert!(
-        auth_response.contains("381"),
-        "Expected password request, got: {auth_response}"
+        auth_response.contains("502"),
+        "Expected auth not supported response when auth disabled, got: {auth_response}"
     );
 
     // Test command rejection (if any commands are rejected)

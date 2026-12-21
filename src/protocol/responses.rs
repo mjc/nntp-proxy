@@ -61,8 +61,8 @@ pub const GOODBYE: &[u8] = b"205 Goodbye\r\n";
 /// servers that do not permit posting MUST return 440.
 pub const POSTING_NOT_PERMITTED: &[u8] = b"440 Posting not permitted\r\n";
 
-/// Backend error response (503)
-pub const BACKEND_ERROR: &[u8] = b"503 Backend error\r\n";
+/// Backend error response (403)
+pub const BACKEND_ERROR: &[u8] = b"403 Backend error\r\n";
 
 /// Backend server unavailable response (400)
 pub const BACKEND_UNAVAILABLE: &[u8] = b"400 Backend server unavailable\r\n";
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn test_error_constants() {
         assert!(POSTING_NOT_PERMITTED.starts_with(b"440"));
-        assert!(BACKEND_ERROR.starts_with(b"503"));
+        assert!(matches!(BACKEND_ERROR, [b'4', b'0', b'3', ..]));
         assert!(BACKEND_UNAVAILABLE.starts_with(b"400"));
     }
 

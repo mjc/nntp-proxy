@@ -204,8 +204,19 @@ impl ArticleLayout {
 
         let content = match status.as_u16() {
             220 => {
-                let separator_pos = find_blank_line(framed, content_start)?;
-                let headers_range = ArticleFrameRange::new(content_start..separator_pos)?;
+                let (headers_range, body_start) =
+                    if matches!(framed.get(content_start..), Some([b'\r', b'\n', ..])) {
+                        (
+                            ArticleFrameRange::new(content_start..content_start)?,
+                            content_start + crate::protocol::CRLF.len(),
+                        )
+                    } else {
+                        let separator_pos = find_blank_line(framed, content_start)?;
+                        (
+                            ArticleFrameRange::new(content_start..separator_pos)?,
+                            separator_pos + 4,
+                        )
+                    };
                 if validation_source == ValidationSource::FramedResponse
                     && framed[headers_range.range()].contains(&b'\0')
                 {
@@ -214,7 +225,7 @@ impl ArticleLayout {
                     ));
                 }
                 let header_transformation = Headers::validate(&framed[headers_range.range()])?;
-                let body_range = ArticleFrameRange::new(separator_pos + 4..content_end)?;
+                let body_range = ArticleFrameRange::new(body_start..content_end)?;
                 if validation_source == ValidationSource::FramedResponse
                     && framed[body_range.range()].contains(&b'\0')
                 {
@@ -227,7 +238,9 @@ impl ArticleLayout {
                 }
             }
             221 => {
-                if find_blank_line(framed, content_start).is_ok() {
+                if matches!(framed.get(content_start..), Some([b'\r', b'\n', ..]))
+                    || find_blank_line(framed, content_start).is_ok()
+                {
                     return Err(ParseError::UnexpectedBody);
                 }
                 let headers_range = ArticleFrameRange::new(content_start..content_end)?;
@@ -456,10 +469,13 @@ fn parse_first_line_layout(line: &[u8]) -> Result<(ArticleFrameRange, Option<u64
         .ok()
         .and_then(|s| s.parse::<u64>().ok());
 
-    // Find message-id (starts with '<')
-    let msg_id_start = memchr::memchr(b'<', &line[second_space..])
-        .map(|pos| second_space + pos)
-        .ok_or_else(|| ParseError::InvalidMessageId("No '<' found".to_string()))?;
+    // Message-ID must start immediately after the article number separator.
+    let msg_id_start = second_space + 1;
+    if line.get(msg_id_start) != Some(&b'<') {
+        return Err(ParseError::InvalidMessageId(
+            "Expected '<' immediately after article number".to_string(),
+        ));
+    }
 
     // Find end of message-id (ends with '>')
     let msg_id_end = memchr::memchr(b'>', &line[msg_id_start..])
@@ -744,5 +760,54 @@ not-a-complete-yenc-body\r\n";
 
         let bare_lf = b"222 0 <bare@example.com>\r\nbody\nnext\r\n";
         assert!(Article::parse(bare_lf, false).is_ok());
+    }
+
+    #[test]
+    fn article_220_accepts_empty_headers() {
+        for (wire, expected_body) in [
+            (
+                b"220 0 <empty-hdr@example.com>\r\n\r\nbody\r\n".as_slice(),
+                b"body\r\n".as_slice(),
+            ),
+            (
+                b"220 0 <empty-hdr@example.com>\r\n\r\npara1\r\n\r\npara2\r\n".as_slice(),
+                b"para1\r\n\r\npara2\r\n".as_slice(),
+            ),
+            (
+                b"220 0 <empty-hdr@example.com>\r\n\r\n".as_slice(),
+                b"".as_slice(),
+            ),
+        ] {
+            let article = Article::parse(wire, false).unwrap();
+            let headers = article.headers.unwrap();
+            assert_eq!(headers.as_bytes(), b"");
+            assert_eq!(headers.get("Subject"), None);
+            assert_eq!(headers.iter().next(), None);
+            assert_eq!(headers.unfolded_bytes().as_ref(), b"");
+            assert_eq!(article.body, Some(expected_body));
+        }
+    }
+
+    #[test]
+    fn head_221_rejects_leading_blank_line() {
+        for wire in [
+            b"221 0 <lead@example.com>\r\n\r\n".as_slice(),
+            b"221 0 <lead@example.com>\r\n\r\nbody\r\n".as_slice(),
+        ] {
+            assert_eq!(Article::parse(wire, false), Err(ParseError::UnexpectedBody));
+        }
+    }
+
+    #[test]
+    fn article_first_line_rejects_garbage_before_message_id() {
+        for wire in [
+            b"220 0 garbage <a@b>\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
+            b"220 0  <a@b>\r\nSubject: x\r\n\r\nbody\r\n".as_slice(),
+        ] {
+            assert!(matches!(
+                Article::parse(wire, false),
+                Err(ParseError::InvalidMessageId(_))
+            ));
+        }
     }
 }

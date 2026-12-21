@@ -115,10 +115,14 @@ impl ClientAuthState {
                 Self::Authenticated(username),
                 AuthReducerResult::AlreadyAuthenticated,
             ),
-            (Self::Anonymous, ClientAuthEvent::User(username))
-            | (Self::AwaitingPassword(_), ClientAuthEvent::User(username)) => (
+            (Self::Anonymous, ClientAuthEvent::User(username)) => (
                 Self::AwaitingPassword(username),
                 AuthReducerResult::PasswordRequired,
+            ),
+            // RFC 4643 §2.3.1/§2.3.2: repeated AUTHINFO USER while awaiting a password is out of sequence.
+            (Self::AwaitingPassword(existing), ClientAuthEvent::User(_)) => (
+                Self::AwaitingPassword(existing),
+                AuthReducerResult::OutOfSequence,
             ),
             (Self::Anonymous, ClientAuthEvent::Password { .. }) => {
                 (Self::Anonymous, AuthReducerResult::OutOfSequence)
@@ -128,10 +132,11 @@ impl ClientAuthState {
             {
                 (Self::Authenticated(username), AuthReducerResult::Accepted)
             }
-            (Self::AwaitingPassword(username), ClientAuthEvent::Password { .. }) => (
-                Self::AwaitingPassword(username),
-                AuthReducerResult::Rejected,
-            ),
+            // RFC 4643 §2.3.2: discard the pending username on failed AUTHINFO PASS so a
+            // subsequent AUTHINFO PASS without a new AUTHINFO USER returns 482.
+            (Self::AwaitingPassword(_), ClientAuthEvent::Password { .. }) => {
+                (Self::Anonymous, AuthReducerResult::Rejected)
+            }
             (state, ClientAuthEvent::Unknown) => (state, AuthReducerResult::Unknown),
         };
         AuthDecision { next_state, result }
@@ -463,14 +468,29 @@ mod tests {
         assert_eq!(state, ClientAuthState::Anonymous);
         assert_eq!(result, AuthReducerResult::OutOfSequence);
 
+        let bob = Username::try_new("bob".to_owned()).unwrap();
+        let (state, result) = ClientAuthState::AwaitingPassword(alice.clone())
+            .reduce(ClientAuthEvent::User(bob.clone()), false);
+        assert_eq!(state, ClientAuthState::AwaitingPassword(alice.clone()));
+        assert_eq!(result, AuthReducerResult::OutOfSequence);
+
         let (state, result) = ClientAuthState::AwaitingPassword(alice.clone()).reduce(
             ClientAuthEvent::Password {
                 bytes: b"wrong".to_vec(),
             },
             false,
         );
-        assert_eq!(state, ClientAuthState::AwaitingPassword(alice.clone()));
+        assert_eq!(state, ClientAuthState::Anonymous);
         assert_eq!(result, AuthReducerResult::Rejected);
+
+        let (state, result) = state.reduce(
+            ClientAuthEvent::Password {
+                bytes: b"secret".to_vec(),
+            },
+            true,
+        );
+        assert_eq!(state, ClientAuthState::Anonymous);
+        assert_eq!(result, AuthReducerResult::OutOfSequence);
 
         let (state, result) = ClientAuthState::AwaitingPassword(alice.clone()).reduce(
             ClientAuthEvent::Password {
@@ -481,10 +501,8 @@ mod tests {
         assert_eq!(state, ClientAuthState::Authenticated(alice.clone()));
         assert_eq!(result, AuthReducerResult::Accepted);
 
-        let (state, result) = ClientAuthState::Authenticated(alice.clone()).reduce(
-            ClientAuthEvent::User(Username::try_new("bob".to_owned()).unwrap()),
-            false,
-        );
+        let (state, result) =
+            ClientAuthState::Authenticated(alice.clone()).reduce(ClientAuthEvent::User(bob), false);
         assert_eq!(state, ClientAuthState::Authenticated(alice));
         assert_eq!(result, AuthReducerResult::AlreadyAuthenticated);
     }

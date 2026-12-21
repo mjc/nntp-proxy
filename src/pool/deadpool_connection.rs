@@ -1056,6 +1056,13 @@ enum CompressionSupport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompressionProbeOutcome {
+    Supported,
+    PermanentlyUnsupported,
+    TemporarilyUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompressionMode {
     Disabled,
     Auto,
@@ -1106,9 +1113,10 @@ pub struct TcpManagerOptions {
     pub compress: Option<bool>,
     /// Compression level (0-9). None = fast (level 1).
     pub compress_level: Option<u32>,
-    /// Send MODE READER to the backend after authentication.
+    /// Send MODE READER to the backend before authentication.
     ///
     /// RFC 3977 §5.3: MODE READER switches a transit server to reading mode.
+    /// RFC 4643 §2.2: clients MUST NOT send MODE READER after AUTHINFO.
     /// Defaults to `true` — required for reader-capable backends.
     pub send_mode_reader: bool,
     /// Cooldown duration between canary dials after a `482` capacity refusal.
@@ -1162,7 +1170,7 @@ pub struct TcpManager {
     pub(crate) send_buffer_size: usize,
     compression: CompressionPolicy,
     compression_support: Arc<OnceCell<CompressionSupport>>,
-    /// Whether to send MODE READER after authentication (RFC 3977 §5.3)
+    /// Whether to send MODE READER before authentication (RFC 3977 §5.3, RFC 4643 §2.2)
     pub(crate) send_mode_reader: bool,
     pub(crate) slot_tracker: Arc<PoolSlotTracker>,
     pub(crate) address_balancer: Arc<AddressBalancer>,
@@ -1537,9 +1545,10 @@ impl TcpManager {
         Ok(())
     }
 
-    /// Send MODE READER to the backend after authentication.
+    /// Send MODE READER to the backend before authentication.
     ///
     /// RFC 3977 §5.3: MODE READER switches the server into reader mode.
+    /// RFC 4643 §2.2: MODE READER must be sent before AUTHINFO.
     /// Valid responses are 200 (posting allowed) or 201 (posting not permitted).
     /// Any other response indicates the service is unavailable for reading.
     async fn negotiate_mode_reader(
@@ -1584,6 +1593,11 @@ impl TcpManager {
         stream: &mut ConnectionStream,
         buffer: &mut [u8],
     ) -> Result<bool, ConnectionError> {
+        enum InitAbort {
+            Error(ConnectionError),
+            RetryLater,
+        }
+
         if matches!(self.compression.mode, CompressionMode::Disabled) {
             return Ok(false);
         }
@@ -1592,28 +1606,42 @@ impl TcpManager {
             return self
                 .probe_compression_with_timeout(stream, buffer)
                 .await
-                .map(|support| matches!(support, CompressionSupport::Supported));
+                .map(|outcome| outcome == CompressionProbeOutcome::Supported);
         }
 
         let mut negotiated = None;
-        let support = *self
+        let support = match self
             .compression_support
             .get_or_try_init(|| async {
-                let support = self.probe_compression_with_timeout(stream, buffer).await?;
-                negotiated = Some(support);
-                Ok::<_, ConnectionError>(support)
+                let outcome = self
+                    .probe_compression_with_timeout(stream, buffer)
+                    .await
+                    .map_err(InitAbort::Error)?;
+                negotiated = Some(outcome);
+                match outcome {
+                    CompressionProbeOutcome::Supported => Ok(CompressionSupport::Supported),
+                    CompressionProbeOutcome::PermanentlyUnsupported => {
+                        Ok(CompressionSupport::Unsupported)
+                    }
+                    CompressionProbeOutcome::TemporarilyUnavailable => Err(InitAbort::RetryLater),
+                }
             })
-            .await?;
+            .await
+        {
+            Ok(support) => *support,
+            Err(InitAbort::RetryLater) => return Ok(false),
+            Err(InitAbort::Error(err)) => return Err(err),
+        };
 
-        if let Some(support) = negotiated {
-            return Ok(support == CompressionSupport::Supported);
+        if let Some(outcome) = negotiated {
+            return Ok(outcome == CompressionProbeOutcome::Supported);
         }
         match support {
             CompressionSupport::Unsupported => Ok(false),
             CompressionSupport::Supported => self
                 .probe_compression_with_timeout(stream, buffer)
                 .await
-                .map(|support| support == CompressionSupport::Supported),
+                .map(|outcome| outcome == CompressionProbeOutcome::Supported),
         }
     }
 
@@ -1621,7 +1649,7 @@ impl TcpManager {
         &self,
         stream: &mut ConnectionStream,
         buffer: &mut [u8],
-    ) -> Result<CompressionSupport, ConnectionError> {
+    ) -> Result<CompressionProbeOutcome, ConnectionError> {
         tokio::time::timeout(
             crate::constants::timeout::CONNECTION,
             self.probe_compression(stream, buffer),
@@ -1639,7 +1667,7 @@ impl TcpManager {
         &self,
         stream: &mut ConnectionStream,
         buffer: &mut [u8],
-    ) -> Result<CompressionSupport, ConnectionError> {
+    ) -> Result<CompressionProbeOutcome, ConnectionError> {
         stream.write_all(crate::protocol::COMPRESS_DEFLATE).await?;
         stream.flush().await?;
 
@@ -1656,7 +1684,7 @@ impl TcpManager {
                 status = 206_u16,
                 "COMPRESS DEFLATE negotiated successfully"
             );
-            return Ok(CompressionSupport::Supported);
+            return Ok(CompressionProbeOutcome::Supported);
         }
 
         if matches!(self.compression.mode, CompressionMode::Required) {
@@ -1666,15 +1694,31 @@ impl TcpManager {
             });
         }
 
-        // Auto mode: compression not supported, continue without it
+        // Only cache permanent rejection codes (500-503); temporary 4xx (such as
+        // 403) or unrecognized replies keep this connection uncompressed without
+        // poisoning OnceCell so future connections can retry.
+        if status
+            .as_ref()
+            .is_some_and(|code| matches!(code.as_u16(), 500..=503))
+        {
+            tracing::debug!(
+                backend = %self.name,
+                host = %self.host,
+                port = self.port,
+                status = status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                "COMPRESS DEFLATE not supported, continuing without compression"
+            );
+            return Ok(CompressionProbeOutcome::PermanentlyUnsupported);
+        }
+
         tracing::debug!(
             backend = %self.name,
             host = %self.host,
             port = self.port,
             status = status.as_ref().map(crate::protocol::StatusCode::as_u16),
-            "COMPRESS DEFLATE not supported, continuing without compression"
+            "COMPRESS DEFLATE temporarily unavailable, continuing without compression"
         );
-        Ok(CompressionSupport::Unsupported)
+        Ok(CompressionProbeOutcome::TemporarilyUnavailable)
     }
 
     /// Perform AUTHINFO USER/PASS handshake if credentials are configured.
@@ -1795,11 +1839,13 @@ impl managed::Manager for TcpManager {
             let mut buffer = [0u8; 4096];
 
             self.consume_greeting(&mut stream, &mut buffer).await?;
-            self.negotiate_auth(&mut stream, &mut buffer).await?;
 
+            // RFC 4643 §2.2: clients MUST NOT send MODE READER after AUTHINFO.
             if self.send_mode_reader {
                 self.negotiate_mode_reader(&mut stream, &mut buffer).await?;
             }
+
+            self.negotiate_auth(&mut stream, &mut buffer).await?;
 
             if self.negotiate_compression(&mut stream, &mut buffer).await? {
                 let level = self.compression.level;
@@ -2463,6 +2509,67 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn auto_compression_does_not_cache_temporary_403_rejection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let compress_commands = Arc::new(AtomicUsize::new(0));
+        let server_commands = compress_commands.clone();
+
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut command = [0u8; 18];
+                stream.read_exact(&mut command).await.unwrap();
+                assert_eq!(&command, crate::protocol::COMPRESS_DEFLATE);
+                server_commands.fetch_add(1, Ordering::SeqCst);
+                let reply = if attempt == 0 {
+                    b"403 Temporary failure\r\n".as_slice()
+                } else {
+                    b"206 Compression active\r\n".as_slice()
+                };
+                stream.write_all(reply).await.unwrap();
+            }
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "RetryTemporaryCompression".to_string(),
+            TcpManagerOptions {
+                compress: None,
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let tcp1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream1 = ConnectionStream::plain(tcp1);
+        let mut buffer = [0u8; 64];
+        let enabled1 = manager
+            .negotiate_compression(&mut stream1, &mut buffer)
+            .await
+            .expect("403 should fall back uncompressed in auto mode");
+        assert!(!enabled1);
+        assert!(
+            manager.compression_support.get().is_none(),
+            "temporary 403 must not permanently cache Unsupported"
+        );
+
+        let tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream2 = ConnectionStream::plain(tcp2);
+        let enabled2 = manager
+            .negotiate_compression(&mut stream2, &mut buffer)
+            .await
+            .expect("subsequent connection should retry and accept 206");
+        assert!(enabled2);
+        assert_eq!(compress_commands.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            manager.compression_support.get().copied(),
+            Some(CompressionSupport::Supported)
+        );
+    }
+
     #[derive(Debug, Clone)]
     enum AddrBalanceOp {
         SelectAddr,
@@ -2731,12 +2838,15 @@ mod tests {
             let _ = s1.read(&mut buf).await;
             s1.write_all(b"481 auth rejected\r\n").await.unwrap();
 
-            // Connection 2: sends greeting, waits for AUTHINFO USER, signals caller, then stalls.
+            // Connection 2: sends greeting, accepts MODE READER, waits for AUTHINFO USER, signals caller, then stalls.
             if let Ok((mut s2, _)) = listener_a.accept().await {
                 let _ = s2.write_all(b"200 ready\r\n").await;
                 let mut req = [0u8; 64];
                 if s2.read(&mut req).await.is_ok_and(|n| n > 0) {
-                    let _ = auth_seen_tx.send(());
+                    let _ = s2.write_all(b"200 mode reader\r\n").await;
+                    if s2.read(&mut req).await.is_ok_and(|n| n > 0) {
+                        let _ = auth_seen_tx.send(());
+                    }
                 }
                 std::future::pending::<()>().await;
             }
@@ -3182,20 +3292,6 @@ mod tests {
                 let (s, _) = listener.accept().await.unwrap();
                 let mut reader = tokio::io::BufReader::new(s);
                 reader.get_mut().write_all(b"200 Ready\r\n").await.unwrap();
-                let user_cmd = read_crlf_line(&mut reader).await;
-                assert_eq!(user_cmd, format!("AUTHINFO USER {user_owned}\r\n"));
-                reader
-                    .get_mut()
-                    .write_all(b"381 Password required\r\n")
-                    .await
-                    .unwrap();
-                let pass_cmd = read_crlf_line(&mut reader).await;
-                assert_eq!(pass_cmd, format!("AUTHINFO PASS {pass_owned}\r\n"));
-                reader
-                    .get_mut()
-                    .write_all(b"281 Authentication accepted\r\n")
-                    .await
-                    .unwrap();
                 let mode_cmd = read_crlf_line(&mut reader).await;
                 assert_eq!(mode_cmd, "MODE READER\r\n");
                 reader
@@ -3203,14 +3299,36 @@ mod tests {
                     .write_all(mode_reader_reply.as_bytes())
                     .await
                     .unwrap();
-                if let Some(compress_reply) = compress_reply {
-                    let compress_cmd = read_crlf_line(&mut reader).await;
-                    assert_eq!(compress_cmd, "COMPRESS DEFLATE\r\n");
+                if mode_reader_reply.len() >= 3
+                    && matches!(
+                        crate::protocol::StatusCode::parse(mode_reader_reply.as_bytes())
+                            .map(|c| c.as_u16()),
+                        Some(200 | 201)
+                    )
+                {
+                    let user_cmd = read_crlf_line(&mut reader).await;
+                    assert_eq!(user_cmd, format!("AUTHINFO USER {user_owned}\r\n"));
                     reader
                         .get_mut()
-                        .write_all(compress_reply.as_bytes())
+                        .write_all(b"381 Password required\r\n")
                         .await
                         .unwrap();
+                    let pass_cmd = read_crlf_line(&mut reader).await;
+                    assert_eq!(pass_cmd, format!("AUTHINFO PASS {pass_owned}\r\n"));
+                    reader
+                        .get_mut()
+                        .write_all(b"281 Authentication accepted\r\n")
+                        .await
+                        .unwrap();
+                    if let Some(compress_reply) = compress_reply {
+                        let compress_cmd = read_crlf_line(&mut reader).await;
+                        assert_eq!(compress_cmd, "COMPRESS DEFLATE\r\n");
+                        reader
+                            .get_mut()
+                            .write_all(compress_reply.as_bytes())
+                            .await
+                            .unwrap();
+                    }
                 }
             });
 

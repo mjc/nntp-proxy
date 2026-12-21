@@ -23,9 +23,13 @@ fn assert_proxy_capabilities_are_synthetic(
     expect_authinfo: bool,
 ) {
     assert_eq!(
-        body.contains("AUTHINFO USER PASS\r\n"),
+        body.contains("AUTHINFO USER\r\n"),
         expect_authinfo,
         "Unexpected AUTHINFO advertisement in CAPABILITIES body: {body:?}"
+    );
+    assert!(
+        !body.contains("AUTHINFO USER PASS"),
+        "PASS is not a valid RFC 4643 §3.4 capability variant: {body:?}"
     );
     assert!(
         !body.contains("STARTTLS\r\n")
@@ -34,7 +38,8 @@ fn assert_proxy_capabilities_are_synthetic(
         "Proxy CAPABILITIES should not leak backend-only extensions, got: {body:?}"
     );
     assert!(body.contains("VERSION 2\r\n"));
-    assert!(body.contains("READER\r\n"));
+    let expect_reader = !matches!(routing_mode, RoutingMode::PerCommand);
+    assert_eq!(body.contains("READER\r\n"), expect_reader, "{body:?}");
     let expect_over_hdr = !matches!(routing_mode, RoutingMode::PerCommand);
     assert_eq!(body.contains("OVER\r\n"), expect_over_hdr, "{body:?}");
     assert_eq!(body.contains("HDR\r\n"), expect_over_hdr, "{body:?}");

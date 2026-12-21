@@ -273,8 +273,12 @@ async fn test_head_precheck_first_response_wins() -> Result<()> {
         "Response took too long: {elapsed:?}"
     );
     assert!(
-        response.starts_with("221 1"),
-        "Expected the fast backend response, got: {response}"
+        response.starts_with("221 0"),
+        "Expected the fast backend response with article number 0, got: {response}"
+    );
+    assert!(
+        response.contains("Subject: Fast"),
+        "Expected fast backend headers, got: {response}"
     );
     timeout(Duration::from_secs(1), slow_head_seen).await?;
 

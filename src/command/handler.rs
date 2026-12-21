@@ -246,6 +246,14 @@ const STATEFUL_REJECT: RejectResponse = RejectResponse::new(
     StatusCode::new(codes::FEATURE_NOT_SUPPORTED),
     "503 Feature not supported in stateless proxy mode\r\n",
 );
+const COMMAND_SYNTAX_REJECT: RejectResponse = RejectResponse::new(
+    StatusCode::new(codes::COMMAND_SYNTAX_ERROR),
+    "501 Command syntax error\r\n",
+);
+const STARTTLS_REJECT: RejectResponse = RejectResponse::new(
+    StatusCode::new(codes::ACCESS_DENIED),
+    "502 STARTTLS not supported\r\n",
+);
 const TRANSPORT_REJECT: RejectResponse = RejectResponse::new(
     StatusCode::new(codes::FEATURE_NOT_SUPPORTED),
     "503 Transport-changing command not supported\r\n",
@@ -330,7 +338,14 @@ impl CommandHandler {
     ) -> CommandPlan<'_> {
         match request.kind() {
             RequestKind::AuthInfo => CommandPlan::InterceptAuth(classify_auth(request.args())),
-            RequestKind::Capabilities => CommandPlan::InterceptCapabilities,
+            RequestKind::Capabilities => {
+                if valid_capabilities_args(request.args()) {
+                    CommandPlan::InterceptCapabilities
+                } else {
+                    CommandPlan::Reject(COMMAND_SYNTAX_REJECT)
+                }
+            }
+            RequestKind::StartTls => CommandPlan::Reject(STARTTLS_REJECT),
             RequestKind::Quit => CommandPlan::Forward,
             _ => match request.route_class() {
                 RequestRouteClass::ArticleByMessageId | RequestRouteClass::Stateless => {
@@ -388,7 +403,8 @@ fn rejection_for(request: &RequestContext) -> RejectResponse {
     match request.kind() {
         RequestKind::Post => POST_REJECT,
         RequestKind::Ihave => TRANSIT_REJECT,
-        RequestKind::Compress | RequestKind::StartTls => TRANSPORT_REJECT,
+        RequestKind::Compress => TRANSPORT_REJECT,
+        RequestKind::StartTls => STARTTLS_REJECT,
         _ => match request.route_class() {
             RequestRouteClass::Stateful => STATEFUL_REJECT,
             _ => TRANSIT_REJECT,
@@ -396,32 +412,58 @@ fn rejection_for(request: &RequestContext) -> RejectResponse {
     }
 }
 
-fn strip_authinfo_arg<'a>(args: &'a [u8], subcommand: &[u8]) -> Option<&'a str> {
-    let args = trim_ascii(args);
-    let split = args
-        .iter()
-        .position(u8::is_ascii_whitespace)
-        .unwrap_or(args.len());
-    let head = &args[..split];
-    let tail = trim_ascii(args.get(split..).unwrap_or_default());
-
-    head.eq_ignore_ascii_case(subcommand)
-        .then(|| std::str::from_utf8(tail).ok())
-        .flatten()
-        .map(str::trim)
-        .filter(|arg| !arg.is_empty())
+fn is_nntp_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
 }
 
-fn trim_ascii(bytes: &[u8]) -> &[u8] {
+fn trim_leading_ws(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
+        .position(|byte| !is_nntp_ws(*byte))
         .unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+fn trim_ws(bytes: &[u8]) -> &[u8] {
+    let bytes = trim_leading_ws(bytes);
     let end = bytes
         .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-        .map_or(start, |index| index + 1);
-    &bytes[start..end]
+        .rposition(|byte| !is_nntp_ws(*byte))
+        .map_or(0, |index| index + 1);
+    &bytes[..end]
+}
+
+fn valid_capabilities_args(args: &[u8]) -> bool {
+    let keyword = trim_ws(args);
+    if keyword.is_empty() {
+        return true;
+    }
+    keyword.len() >= 3
+        && keyword[0].is_ascii_alphabetic()
+        && keyword[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+fn strip_authinfo_arg<'a>(args: &'a [u8], subcommand: &[u8]) -> Option<&'a str> {
+    let args = trim_leading_ws(args);
+    let split = args
+        .iter()
+        .position(|byte| is_nntp_ws(*byte))
+        .unwrap_or(args.len());
+    let head = &args[..split];
+    if !head.eq_ignore_ascii_case(subcommand) {
+        return None;
+    }
+    let tail = trim_leading_ws(args.get(split..).unwrap_or_default());
+    if tail.is_empty()
+        || tail
+            .iter()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | b'\x0b' | b'\x0c'))
+    {
+        return None;
+    }
+    std::str::from_utf8(tail).ok()
 }
 
 #[cfg(test)]
@@ -460,12 +502,12 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_unicode_and_vertical_tab_only_args_map_to_unknown_subcommand() {
+    fn test_auth_control_char_args_map_to_unknown_subcommand_and_nbsp_preserved() {
         for cmd in [
-            "AUTHINFO USER \u{00A0}\r\n",
             "AUTHINFO USER \x0b\r\n",
-            "AUTHINFO PASS \u{00A0}\r\n",
+            "AUTHINFO USER \x0c\r\n",
             "AUTHINFO PASS \x0b\r\n",
+            "AUTHINFO PASS \x0c\r\n",
         ] {
             let action = classify(cmd);
             assert!(
@@ -473,9 +515,19 @@ mod tests {
                     action,
                     CommandAction::InterceptAuth(AuthAction::UnknownSubcommand)
                 ),
-                "whitespace-only auth arg must map to UnknownSubcommand for {cmd:?}, got {action:?}"
+                "control-char auth arg must map to UnknownSubcommand for {cmd:?}, got {action:?}"
             );
         }
+        assert!(matches!(
+            classify("AUTHINFO USER \u{00A0}\r\n"),
+            CommandAction::InterceptAuth(AuthAction::RequestPassword("\u{00A0}"))
+        ));
+        assert!(matches!(
+            classify("AUTHINFO PASS \u{00A0}\r\n"),
+            CommandAction::InterceptAuth(AuthAction::ValidateAndRespond {
+                password: "\u{00A0}"
+            })
+        ));
     }
 
     #[test]
@@ -604,6 +656,51 @@ mod tests {
             classify("Capabilities"),
             CommandAction::InterceptCapabilities,
         );
+        assert_eq!(
+            classify("CAPABILITIES VERSION"),
+            CommandAction::InterceptCapabilities,
+        );
+        assert_eq!(
+            classify("CAPABILITIES X-CUSTOM.2"),
+            CommandAction::InterceptCapabilities,
+        );
+        for invalid in [
+            "CAPABILITIES AB",
+            "CAPABILITIES 2FOO",
+            "CAPABILITIES FOO BAR",
+            "CAPABILITIES FOO_BAR",
+        ] {
+            assert_eq!(
+                classify(invalid),
+                CommandAction::Reject(COMMAND_SYNTAX_REJECT),
+                "invalid CAPABILITIES keyword must return 501 for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn starttls_returns_502_before_auth_in_any_routing_mode() {
+        let request = RequestContext::parse(b"STARTTLS\r\n").expect("valid command");
+        for auth_access in [
+            AuthenticationAccess::Required,
+            AuthenticationAccess::Authenticated,
+            AuthenticationAccess::Unrestricted,
+        ] {
+            for routing_mode in [
+                crate::config::RoutingMode::PerCommand,
+                crate::config::RoutingMode::Hybrid,
+                crate::config::RoutingMode::Stateful,
+            ] {
+                let plan = CommandHandler::classify_request(&request, auth_access, routing_mode);
+                let CommandPlan::Reject(response) = plan else {
+                    panic!(
+                        "STARTTLS must be rejected in {auth_access:?}/{routing_mode:?}: {plan:?}"
+                    );
+                };
+                assert_eq!(response.status().as_u16(), codes::ACCESS_DENIED);
+                assert_eq!(response.as_str(), "502 STARTTLS not supported\r\n");
+            }
+        }
     }
 
     #[test]
@@ -707,11 +804,11 @@ mod tests {
         let action = classify("LIST  ");
         assert_eq!(action, CommandAction::Forward);
 
-        // Auth command with trailing whitespace
+        // Auth command preserves trailing SP/TAB per RFC 4643 §3.1.
         let action = classify("AUTHINFO USER test  ");
         assert!(matches!(
             action,
-            CommandAction::InterceptAuth(AuthAction::RequestPassword(username)) if username == "test"
+            CommandAction::InterceptAuth(AuthAction::RequestPassword(username)) if username == "test  "
         ));
     }
 
@@ -759,9 +856,9 @@ mod tests {
         let action = classify("ARTICLE <msg@test.com>\r\n");
         assert_eq!(action, CommandAction::Forward);
 
-        // Command with just LF
+        // Command with bare LF is rejected per RFC 3977 §3.1.
         let action = classify("LIST\n");
-        assert_eq!(action, CommandAction::Forward);
+        assert_eq!(action, CommandAction::Reject(STATEFUL_REJECT));
     }
 
     #[test]

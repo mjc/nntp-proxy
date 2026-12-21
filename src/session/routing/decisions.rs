@@ -226,8 +226,8 @@ mod tests {
             );
             assert_eq!(
                 decide_command_routing("STARTTLS", false, true, mode),
-                CommandRoutingDecision::RequireAuth,
-                "STARTTLS should be auth-gated before command policy is revealed in {mode:?}"
+                CommandRoutingDecision::Reject,
+                "STARTTLS must reject with 502 before auth in {mode:?}"
             );
         }
 

@@ -29,10 +29,9 @@ pub use article::{Article, ArticleView, HeaderIter, Headers, ParseError, YencVal
 
 // Re-export response types and utilities
 pub(crate) use request::{
-    MAX_COMMAND_LINE_OCTETS, RequestCacheArticleNumber, RequestCacheAvailability,
-    RequestCacheEntryMetadata, RequestCachePayloadKind, RequestCacheStatus, RequestCacheTier,
-    RequestCacheTimestampMillis, RequestLine, RequestResponseMetadata,
-    request_kind_has_response_body,
+    MAX_COMMAND_LINE_OCTETS, RequestCacheAvailability, RequestCacheEntryMetadata,
+    RequestCachePayloadKind, RequestCacheStatus, RequestCacheTier, RequestCacheTimestampMillis,
+    RequestLine, RequestResponseMetadata, request_kind_has_response_body,
 };
 pub use request::{
     RequestContext, RequestKind, RequestRouteClass, RequestWireLen, ResponseWireLen,

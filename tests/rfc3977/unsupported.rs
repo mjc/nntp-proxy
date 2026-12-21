@@ -98,11 +98,11 @@ async fn test_takethis_rejected_with_503_and_session_continues_in_stateful_mode(
 }
 
 #[tokio::test]
-async fn test_starttls_rejected_with_503_and_session_continues_in_per_command_mode() -> Result<()> {
-    assert_command_rejected_but_session_continues(RoutingMode::PerCommand, "STARTTLS", "503").await
+async fn test_starttls_rejected_with_502_and_session_continues_in_per_command_mode() -> Result<()> {
+    assert_command_rejected_but_session_continues(RoutingMode::PerCommand, "STARTTLS", "502").await
 }
 
 #[tokio::test]
-async fn test_starttls_rejected_with_503_and_session_continues_in_stateful_mode() -> Result<()> {
-    assert_command_rejected_but_session_continues(RoutingMode::Stateful, "STARTTLS", "503").await
+async fn test_starttls_rejected_with_502_and_session_continues_in_stateful_mode() -> Result<()> {
+    assert_command_rejected_but_session_continues(RoutingMode::Stateful, "STARTTLS", "502").await
 }

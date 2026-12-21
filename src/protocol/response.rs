@@ -153,8 +153,12 @@ impl StatusCode {
         code >= 400 && code < 600 && code != crate::protocol::codes::NO_SUCH_ARTICLE_ID
     }
 
-    /// Response codes meaning the backend will not accept further commands on
-    /// this connection, so it must be retired instead of returned to the pool.
+    /// Response codes that conservatively retire the backend connection instead
+    /// of returning it to the pool.
+    ///
+    /// Per RFC 3977 §3.2.1, only `400` (`SERVICE_UNAVAILABLE`) mandates closing
+    /// the connection; `480..=483` and `502` are also treated as session-fatal
+    /// here so auth or policy errors never return a tainted connection to the pool.
     #[inline]
     #[must_use]
     pub const fn is_session_fatal(self) -> bool {
@@ -194,6 +198,15 @@ impl StatusCode {
         // Validate all three are digits (0-9)
         if d0 > 9 || d1 > 9 || d2 > 9 {
             return None;
+        }
+
+        // Per RFC 3977 §3.2, a 3-digit status code must be followed by SP or CRLF.
+        if data.len() >= 4 {
+            match data[3] {
+                b' ' => {}
+                b'\r' if data.len() == 4 || data[4] == b'\n' => {}
+                _ => return None,
+            }
         }
 
         // Combine into u16: d0*100 + d1*10 + d2
@@ -258,6 +271,10 @@ mod tests {
         assert_eq!(StatusCode::parse(b"2X0 Error\r\n"), None);
         assert_eq!(StatusCode::parse(b"000 Invalid\r\n"), None);
         assert_eq!(StatusCode::parse(b"999 Invalid\r\n"), None);
+        assert_eq!(StatusCode::parse(b"200X\r\n"), None);
+        assert_eq!(StatusCode::parse(b"200\r"), Some(StatusCode::new(200)));
+        assert_eq!(StatusCode::parse(b"200\r\n"), Some(StatusCode::new(200)));
+        assert_eq!(StatusCode::parse(b"200\rX"), None);
     }
 
     #[test]

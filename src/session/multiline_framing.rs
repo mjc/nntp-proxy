@@ -71,13 +71,13 @@ pub(crate) const CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE: &[u8] =
     b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nOVER\r\nHDR\r\n.\r\n";
 
 pub(crate) const CAPABILITIES_WITH_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER PASS\r\nOVER\r\nHDR\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER\r\nOVER\r\nHDR\r\n.\r\n";
 
 pub(crate) const PER_COMMAND_CAPABILITIES_WITHOUT_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\n.\r\n";
 
 pub(crate) const PER_COMMAND_CAPABILITIES_WITH_AUTHINFO_RESPONSE: &[u8] =
-    b"101 Capability list:\r\nVERSION 2\r\nREADER\r\nAUTHINFO USER PASS\r\n.\r\n";
+    b"101 Capability list:\r\nVERSION 2\r\nAUTHINFO USER\r\n.\r\n";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct BodyTransferTiming {
@@ -686,24 +686,29 @@ where
     };
 
     if max_count >= 2 && !conn.is_borrowed_stateful() {
-        if status_line_len(&buffer[..buffer.initialized()]).is_none()
-            && !did_socket_read
-            && buffer.initialized() < buffer.read_limit()
-        {
-            let n = read_with_status_deadline(
-                conn.stream_mut(),
-                &mut buffer,
-                &mut deadline,
-                StatusReadMode::Append,
-            )
-            .await?;
-            did_socket_read = true;
-            if n == 0 {
-                anyhow::bail!("Backend connection closed unexpectedly");
+        let mut initial_scan = None;
+        if !did_socket_read && buffer.initialized() < buffer.read_limit() {
+            let scan = scan_status_line(&buffer[..buffer.initialized()]);
+            if scan == StatusLineScan::Incomplete {
+                let n = read_with_status_deadline(
+                    conn.stream_mut(),
+                    &mut buffer,
+                    &mut deadline,
+                    StatusReadMode::Append,
+                )
+                .await?;
+                did_socket_read = true;
+                if n == 0 {
+                    anyhow::bail!("Backend connection closed unexpectedly");
+                }
+            } else {
+                initial_scan = Some(scan);
             }
         }
 
-        if let Some(status_line_end) = status_line_len(&buffer[..buffer.initialized()]) {
+        let status_scan =
+            initial_scan.unwrap_or_else(|| scan_status_line(&buffer[..buffer.initialized()]));
+        if let StatusLineScan::Complete(status_line_end) = status_scan {
             let parsed = parse_response_status(&buffer[..buffer.initialized()]);
             if let Some(status_code) = parsed.status_code
                 && status_code.is_success()
@@ -1645,8 +1650,14 @@ impl ResponseFrame {
         request: &crate::protocol::RequestContext,
         chunk: &[u8],
     ) -> Result<Self, ResponseReadError> {
-        let Some(status_line_end) = status_line_len(chunk) else {
-            return Err(ResponseReadError::Incomplete);
+        let status_line_end = match scan_status_line(chunk) {
+            StatusLineScan::Complete(end) => end,
+            StatusLineScan::BareLf => {
+                return Err(ResponseReadError::Invalid(smallvec::smallvec![
+                    ResponseWarning::InvalidResponse
+                ]));
+            }
+            StatusLineScan::Incomplete => return Err(ResponseReadError::Incomplete),
         };
         let parsed = parse_response_status(chunk);
         let Some(status) = parsed.status_code else {
@@ -2192,9 +2203,7 @@ impl ClassifiedResponse {
             }) => (*status, *status_line_end),
             Ok(ResponseFrame::PreframedMultiline { .. }) | Err(_) => return,
         };
-        if status_line_end.get() > crate::constants::buffer::COMMAND
-            || !has_valid_status_line_separator(&self.buffer[..status_line_end.get()])
-        {
+        if status_line_end.get() > crate::constants::buffer::COMMAND {
             self.frame = Err(ResponseReadError::Invalid(smallvec::smallvec![
                 ResponseWarning::InvalidResponse
             ]));
@@ -3442,10 +3451,9 @@ impl PendingRequestFrame {
                 self.status_line
                     .extend_from_slice(&chunk[offset.get()..end.get()]);
                 self.reply_bytes = self.status_line.len() as u64;
-                let has_valid_separator =
-                    has_valid_status_line_separator(self.status_line.as_slice());
+                let has_crlf = matches!(self.status_line.as_slice(), [.., b'\r', b'\n']);
                 let Some(status) = crate::protocol::StatusCode::parse(self.status_line.as_slice())
-                    .filter(|_| has_valid_separator)
+                    .filter(|_| has_crlf)
                 else {
                     return Some(FramedResponseForRequest {
                         response: BackendChunkRange::new(offset, end),
@@ -3521,22 +3529,12 @@ impl PendingRequestFrame {
     }
 }
 
-fn has_valid_status_line_separator(status_line: &[u8]) -> bool {
-    matches!(
-        status_line.get(3..),
-        Some([b' ' | b'\t', ..] | [b'\r', b'\n'] | [b'\n'])
-    )
-}
-
 fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usize>> {
     let after_code = status_line.get(3..)?;
-    match after_code.first() {
-        Some(b' ' | b'\t') => {}
-        _ => return None,
+    if after_code.first() != Some(&b' ') {
+        return None;
     }
-    let ws_len = after_code
-        .iter()
-        .position(|byte| *byte != b' ' && *byte != b'\t')?;
+    let ws_len = after_code.iter().position(|byte| *byte != b' ')?;
     let num_start = 3 + ws_len;
     let num_len = status_line[num_start..]
         .iter()
@@ -3546,14 +3544,28 @@ fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usiz
         return None;
     }
     let num_end = num_start + num_len;
-    match status_line.get(num_end) {
-        Some(b' ' | b'\t' | b'\r' | b'\n') => {}
-        _ => return None,
+    if status_line.get(num_end) != Some(&b' ') {
+        return None;
     }
     if &status_line[num_start..num_end] == b"0" {
         return None;
     }
     Some(num_start..num_end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusLineScan {
+    Complete(usize),
+    BareLf,
+    Incomplete,
+}
+
+fn scan_status_line(bytes: &[u8]) -> StatusLineScan {
+    match memchr::memchr(b'\n', bytes) {
+        Some(pos) if pos > 0 && bytes[pos - 1] == b'\r' => StatusLineScan::Complete(pos + 1),
+        Some(_) => StatusLineScan::BareLf,
+        None => StatusLineScan::Incomplete,
+    }
 }
 
 fn plausible_status_prefix(bytes: &[u8]) -> bool {
@@ -3563,14 +3575,29 @@ fn plausible_status_prefix(bytes: &[u8]) -> bool {
     if !matches!(bytes[0], b'1'..=b'5') {
         return false;
     }
-    match status_line_len(bytes) {
-        Some(end) => crate::protocol::StatusCode::parse(&bytes[..end]).is_some(),
-        None => bytes.iter().take(3).all(u8::is_ascii_digit),
+    match scan_status_line(bytes) {
+        StatusLineScan::Complete(end) => {
+            crate::protocol::StatusCode::parse(&bytes[..end]).is_some()
+        }
+        StatusLineScan::BareLf => false,
+        StatusLineScan::Incomplete => {
+            if !bytes.iter().take(3).all(u8::is_ascii_digit) {
+                return false;
+            }
+            match bytes.get(3) {
+                None | Some(b' ') => true,
+                Some(b'\r') => bytes.len() == 4,
+                Some(_) => false,
+            }
+        }
     }
 }
 
 fn status_line_len(bytes: &[u8]) -> Option<usize> {
-    memchr::memchr(b'\n', bytes).map(|pos| pos + 1)
+    match scan_status_line(bytes) {
+        StatusLineScan::Complete(end) => Some(end),
+        StatusLineScan::BareLf | StatusLineScan::Incomplete => None,
+    }
 }
 
 fn isolated_multiline_error(err: FramingError) -> anyhow::Error {
@@ -3651,6 +3678,15 @@ pub(crate) fn captured_article_payload_sections(
 #[must_use]
 pub(crate) fn captured_multiline_payload_body(payload: &[u8]) -> Option<&[u8]> {
     complete_multiline_payload_body(payload)
+}
+
+/// Strip one trailing blank line from captured `221 HEAD` headers so merging
+/// with `222 BODY` emits exactly one header/body separator CRLF.
+#[must_use]
+pub(crate) fn trim_captured_head_trailing_blank_line(headers: &[u8]) -> &[u8] {
+    headers
+        .strip_suffix(b"\r\n\r\n")
+        .map_or(headers, |trimmed| &headers[..trimmed.len() + 2])
 }
 
 /// Find the position of the NNTP multiline terminator in data
@@ -5937,10 +5973,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             Ok(initial_slice) => {
                 let parsed_header = status_line_len(initial_slice).and_then(|status_line_end| {
                     let status_code = parse_response_status(initial_slice).status_code?;
-                    if borrowed_stateful
-                        && (status_line_end > crate::constants::buffer::COMMAND
-                            || !has_valid_status_line_separator(&initial_slice[..status_line_end]))
-                    {
+                    if borrowed_stateful && status_line_end > crate::constants::buffer::COMMAND {
                         return None;
                     }
                     if !status_code.is_success() || !request.has_response_body(status_code) {
@@ -10822,6 +10855,72 @@ mod tests {
                 consumed: ChunkConsumed(chunk.len()),
             }))
         );
+
+        for invalid_suffix in [
+            b"220garbage\r\n.\r\n".as_slice(),
+            b"200\tOK\r\n.\r\n".as_slice(),
+            b"220 OK\n.\r\n".as_slice(),
+            b"220garbage".as_slice(),
+        ] {
+            let mut framer = MultilineFramer::default();
+            let mut chunk = b"220 article\r\npayload\r\n.\r\n".to_vec();
+            chunk.extend_from_slice(invalid_suffix);
+            let expected = if matches!(invalid_suffix, b"220garbage\r\n.\r\n" | b"200\tOK\r\n.\r\n")
+            {
+                Ok(ChunkProgress::Complete(CompleteChunk {
+                    consumed: ChunkConsumed(chunk.len()),
+                }))
+            } else {
+                Ok(ChunkProgress::Incomplete)
+            };
+            assert_eq!(
+                framer.split_chunk(&chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix),
+                expected,
+                "suffix={:?}",
+                String::from_utf8_lossy(invalid_suffix)
+            );
+        }
+    }
+
+    #[test]
+    fn trim_captured_head_trailing_blank_line_strips_single_separator() {
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"Subject: hi\r\n\r\n"),
+            b"Subject: hi\r\n"
+        );
+        assert_eq!(
+            trim_captured_head_trailing_blank_line(b"Subject: hi\r\n"),
+            b"Subject: hi\r\n"
+        );
+        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n"), b"\r\n");
+        assert_eq!(trim_captured_head_trailing_blank_line(b"\r\n\r\n"), b"\r\n");
+        assert_eq!(trim_captured_head_trailing_blank_line(b""), b"");
+    }
+
+    #[test]
+    fn borrowed_nonzero_article_number_span_requires_ascii_space_delimiters() {
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220 42 <a@b>\r\n"),
+            Some(4..6)
+        );
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220  42 <a@b>\r\n"),
+            Some(5..7)
+        );
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220\t42 <a@b>\r\n"),
+            None
+        );
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220 42\t<a@b>\r\n"),
+            None
+        );
+        assert_eq!(borrowed_nonzero_article_number_span(b"220 123\r\n"), None);
+        assert_eq!(borrowed_nonzero_article_number_span(b"220 123\n"), None);
+        assert_eq!(
+            borrowed_nonzero_article_number_span(b"220 0 <a@b>\r\n"),
+            None
+        );
     }
 
     #[test]
@@ -11075,6 +11174,16 @@ mod tests {
         let _ = bare_cr.client_writes_for_backend_read(b"111\rgarbage\r\n");
         assert!(bare_cr.has_malformed_reply());
 
+        let mut tab_separator = BackendResponseOrder::default();
+        tab_separator.push_request(crate::protocol::RequestKind::Date);
+        let _ = tab_separator.client_writes_for_backend_read(b"111\t20260520120000\r\n");
+        assert!(tab_separator.has_malformed_reply());
+
+        let mut bare_lf = BackendResponseOrder::default();
+        bare_lf.push_request(crate::protocol::RequestKind::Date);
+        let _ = bare_lf.client_writes_for_backend_read(b"111 20260520120000\n");
+        assert!(bare_lf.has_malformed_reply());
+
         let mut unsolicited = BackendResponseOrder::default();
         let _ = unsolicited.client_writes_for_backend_read(b"400 unexpected\r\n");
         assert!(unsolicited.has_malformed_reply());
@@ -11085,13 +11194,25 @@ mod tests {
         let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 4);
         let request = crate::protocol::RequestContext::parse(b"DATE\r\n").expect("valid request");
 
-        let mut invalid = std::io::Cursor::new(b"111\rgarbage\r\n".as_slice());
-        let mut response =
-            ClassifiedResponse::read_for_test(&mut invalid, &request, pool.acquire())
-                .await
-                .expect("classified response");
-        response.finalize_borrowed_stateful(&request);
-        assert_eq!(response.status_code(), None);
+        for wire in [
+            b"111\rgarbage\r\n".as_slice(),
+            b"111\t20260520120000\r\n".as_slice(),
+            b"111 20260520120000\n".as_slice(),
+            b"111\n".as_slice(),
+        ] {
+            let mut invalid = std::io::Cursor::new(wire);
+            let mut response =
+                ClassifiedResponse::read_for_test(&mut invalid, &request, pool.acquire())
+                    .await
+                    .expect("classified response");
+            response.finalize_borrowed_stateful(&request);
+            assert_eq!(
+                response.status_code(),
+                None,
+                "wire={:?}",
+                String::from_utf8_lossy(wire)
+            );
+        }
 
         let mut valid = std::io::Cursor::new(b"111 20260520120000\r\n".as_slice());
         let mut response = ClassifiedResponse::read_for_test(&mut valid, &request, pool.acquire())
