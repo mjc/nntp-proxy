@@ -125,6 +125,10 @@ impl PoolSlotTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn notify_one(&self) {
+        self.notify.notify_one();
+    }
+
     pub(crate) fn notify_waiters(&self) {
         self.notify.notify_waiters();
     }
@@ -244,7 +248,7 @@ impl Drop for CheckoutLease {
             state.checked_out_leases = state.checked_out_leases.saturating_sub(1);
             state.notify_revision = state.notify_revision.wrapping_add(1);
         }
-        self.0.notify_waiters();
+        self.0.notify_one();
         self.0.idle.notify_one();
     }
 }
@@ -289,7 +293,7 @@ impl Drop for LiveConnectionRelease {
             }
             state.notify_revision = state.notify_revision.wrapping_add(1);
         }
-        self.tracker.notify_waiters();
+        self.tracker.notify_one();
     }
 }
 
@@ -709,7 +713,7 @@ impl Drop for InSetupGuard {
                 state.in_setup = state.in_setup.saturating_sub(1);
                 state.notify_revision = state.notify_revision.wrapping_add(1);
             }
-            self.tracker.notify_waiters();
+            self.tracker.notify_one();
         }
     }
 }
