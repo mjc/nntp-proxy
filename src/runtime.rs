@@ -214,28 +214,56 @@ impl Default for RuntimeConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn log_pin_result(
+    core: usize,
+    result: Result<(), rustix::io::Errno>,
+    failure_reported: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+
+    match result {
+        Ok(()) => {
+            tracing::debug!(core, "Pinned thread to CPU core");
+        }
+        Err(e) => {
+            if !failure_reported.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    core,
+                    error = %e,
+                    "Failed to pin thread to CPU core, continuing without pinning (suppressing further pinning warnings)"
+                );
+            } else {
+                tracing::debug!(
+                    core,
+                    error = %e,
+                    "Failed to pin thread to CPU core, continuing without pinning"
+                );
+            }
+        }
+    }
+}
+
 /// Pin the current thread to one CPU core for more stable scheduler locality.
 ///
-/// This is a best-effort operation - failures are logged but not fatal.
+/// This is a best-effort operation - the first failure warns once and later
+/// per-thread details are emitted at debug level.
 ///
 /// # Arguments
 /// * `core` - CPU core ID to pin the current thread to
 #[cfg(target_os = "linux")]
 pub(super) fn pin_current_thread_to_cpu(core: usize) {
     use rustix::thread::{gettid, sched_setaffinity};
+    use std::sync::atomic::AtomicBool;
+
+    static PIN_FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
 
     let cpu_set = build_single_cpu_affinity_set(core);
-
-    match sched_setaffinity(Some(gettid()), &cpu_set) {
-        Ok(()) => {
-            tracing::info!("Successfully pinned thread to CPU core {core}");
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Failed to pin thread to CPU core {core}: {e}, continuing without pinning"
-            );
-        }
-    }
+    log_pin_result(
+        core,
+        sched_setaffinity(Some(gettid()), &cpu_set),
+        &PIN_FAILURE_REPORTED,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1313,11 +1341,10 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
                     };
 
                     match result {
-                        // Normal completion or client disconnect — no action needed
-                        Ok(()) | Err(crate::session::SessionError::ClientDisconnect(_)) => {}
-                        Err(crate::session::SessionError::Backend(e)) => {
-                            error!("Error handling client {}: {:?}", addr, e);
-                        }
+                        // Normal completion, client disconnect, or backend error already logged by lifecycle.
+                        Ok(())
+                        | Err(crate::session::SessionError::ClientDisconnect(_))
+                        | Err(crate::session::SessionError::Backend(_)) => {}
                     }
                 };
 
@@ -2694,5 +2721,50 @@ pub(crate) mod tests {
         .expect("fatal accept error must terminate accept loop promptly");
         assert!(result.is_err());
         assert_eq!(listener.poll_timestamps().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_log_pin_result_warns_once_and_demotes_subsequent_events_to_debug() {
+        use std::sync::atomic::AtomicBool;
+
+        let failure_reported = AtomicBool::new(false);
+        let warn_buffer = crate::tui::LogBuffer::new();
+        let warn_subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(crate::tui::LogMakeWriter::new(warn_buffer.clone()))
+            .finish();
+
+        tracing::subscriber::with_default(warn_subscriber, || {
+            log_pin_result(0, Ok(()), &failure_reported);
+            log_pin_result(1, Err(rustix::io::Errno::PERM), &failure_reported);
+            log_pin_result(2, Err(rustix::io::Errno::PERM), &failure_reported);
+        });
+
+        let info_entries = warn_buffer.all_lines();
+        assert_eq!(
+            info_entries.len(),
+            1,
+            "expected only the first pinning failure at info/warn level: {info_entries:?}"
+        );
+        assert!(info_entries[0].contains("core=1"), "{}", info_entries[0]);
+
+        let debug_buffer = crate::tui::LogBuffer::new();
+        let debug_subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(crate::tui::LogMakeWriter::new(debug_buffer.clone()))
+            .finish();
+
+        tracing::subscriber::with_default(debug_subscriber, || {
+            log_pin_result(3, Ok(()), &failure_reported);
+            log_pin_result(4, Err(rustix::io::Errno::PERM), &failure_reported);
+        });
+
+        let debug_entries = debug_buffer.all_lines();
+        assert_eq!(debug_entries.len(), 2);
+        assert!(debug_entries[0].contains("core=3"), "{}", debug_entries[0]);
+        assert!(debug_entries[1].contains("core=4"), "{}", debug_entries[1]);
     }
 }

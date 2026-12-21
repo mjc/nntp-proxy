@@ -21,6 +21,8 @@ Accepted client sockets go through `src/network.rs` and get:
   - `TCP_USER_TIMEOUT=30s`
   - `IP_TOS=0x08` (`IPTOS_THROUGHPUT`)
 
+`SO_LINGER` is intentionally left unset on accepted client sockets: on Linux, setting a linger timeout causes `close()` to block synchronously up to that timeout when unacknowledged data remains, stalling Tokio worker threads. `TCP_USER_TIMEOUT` handles dead peers asynchronously instead.
+
 Linux-specific options are best-effort. The proxy logs a debug message if the OS rejects them, but it does not fail startup or the client connection.
 
 ### Pooled backend connections
