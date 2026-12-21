@@ -28,6 +28,7 @@ pub(crate) use connection_guard::salvage_with_health_check;
 pub use connection_trait::{ConnectionProvider, PoolStatus};
 pub use health_check::{HealthCheckError, HealthCheckMetrics};
 pub use prewarming::prewarm_pools;
+pub(crate) use provider::BackpressureWaitGuard;
 pub use provider::DeadpoolConnectionProvider;
 pub use stateful_loan::CheckoutPolicy;
 pub(crate) use stateful_loan::{

@@ -50,7 +50,23 @@ impl From<bool> for StatMissingPolicy {
 #[derive(Debug, Default)]
 struct CheckoutWaiters {
     count: AtomicUsize,
+    backpressure_count: AtomicUsize,
     notify: Notify,
+}
+
+/// Marks a task waiting on router backpressure so retained batch leases yield
+/// back to the pool even while no direct pool checkout is blocked.
+#[derive(Debug)]
+pub(crate) struct BackpressureWaitGuard {
+    waiters: Arc<CheckoutWaiters>,
+}
+
+impl Drop for BackpressureWaitGuard {
+    fn drop(&mut self) {
+        self.waiters
+            .backpressure_count
+            .fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug)]
@@ -1345,6 +1361,27 @@ impl DeadpoolConnectionProvider {
     #[must_use]
     pub(crate) fn has_checkout_waiters(&self) -> bool {
         self.checkout_waiters.count.load(Ordering::SeqCst) > 0
+    }
+
+    #[must_use]
+    pub(crate) fn has_lease_waiters(&self) -> bool {
+        self.has_checkout_waiters()
+            || self
+                .checkout_waiters
+                .backpressure_count
+                .load(Ordering::SeqCst)
+                > 0
+    }
+
+    #[must_use]
+    pub(crate) fn enter_backpressure_wait(&self) -> BackpressureWaitGuard {
+        self.checkout_waiters
+            .backpressure_count
+            .fetch_add(1, Ordering::SeqCst);
+        self.checkout_waiters.notify.notify_waiters();
+        BackpressureWaitGuard {
+            waiters: Arc::clone(&self.checkout_waiters),
+        }
     }
 
     pub(crate) fn idle_lease_release_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -3525,6 +3562,58 @@ mod tests {
         drop(held1);
         let (s1_task, _s2) = accept_task.await.unwrap();
         s1_task.abort();
+    }
+
+    #[tokio::test]
+    async fn backpressure_wait_guard_wakes_idle_lease_without_checkout_waiters() {
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .max_connections(1)
+            .build()
+            .unwrap();
+
+        let lease_woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let lease_waker = Waker::from(Arc::clone(&lease_woken));
+        let mut lease_cx = Context::from_waker(&lease_waker);
+        let mut release_notified = Box::pin(provider.idle_lease_release_notified());
+        assert!(matches!(
+            release_notified.as_mut().poll(&mut lease_cx),
+            Poll::Pending
+        ));
+        assert!(!provider.has_checkout_waiters());
+        assert!(!provider.has_lease_waiters());
+
+        let guard = provider.enter_backpressure_wait();
+        assert!(
+            !provider.has_checkout_waiters(),
+            "backpressure waiters must stay distinct from pool checkout waiters"
+        );
+        assert!(
+            provider.has_lease_waiters(),
+            "backpressure waiters must trigger retained lease release"
+        );
+        assert!(
+            lease_woken.0.load(Ordering::SeqCst),
+            "entering backpressure wait must notify retained idle leases"
+        );
+        assert!(matches!(
+            release_notified.as_mut().poll(&mut lease_cx),
+            Poll::Ready(())
+        ));
+
+        drop(guard);
+        assert!(!provider.has_lease_waiters());
     }
 
     #[tokio::test]

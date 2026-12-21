@@ -205,10 +205,10 @@ impl BatchBackendConnection {
         &mut self.conn
     }
 
-    fn has_checkout_waiters(&self) -> bool {
+    fn has_lease_waiters(&self) -> bool {
         self.conn
             .as_ref()
-            .is_some_and(BackendLease::has_checkout_waiters)
+            .is_some_and(BackendLease::has_lease_waiters)
     }
 
     fn set_reuse(&mut self, reuse: super::BatchLeaseReuse) {
@@ -905,23 +905,30 @@ impl ClientSession {
         };
 
         if Self::queued_complete_command_line(client_reader) {
-            if lease.has_checkout_waiters() {
+            if lease.has_lease_waiters() {
                 backend_connection.complete_success();
+                tokio::task::yield_now().await;
             }
             return true;
         }
 
         if !client_reader.buffer().is_empty() {
+            let yield_to_waiters = lease.has_lease_waiters();
             backend_connection.complete_success();
+            if yield_to_waiters {
+                tokio::task::yield_now().await;
+            }
             return true;
         }
 
         match Self::refill_available_client_bytes(client_reader) {
             Ok(true) => {
-                if !Self::queued_complete_command_line(client_reader)
-                    || backend_connection.has_checkout_waiters()
-                {
+                let has_waiters = backend_connection.has_lease_waiters();
+                if !Self::queued_complete_command_line(client_reader) || has_waiters {
                     backend_connection.complete_success();
+                    if has_waiters {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 return true;
             }
@@ -945,7 +952,7 @@ impl ClientSession {
             let waiter_notified = lease.idle_lease_release_notified();
             tokio::pin!(waiter_notified);
             waiter_notified.as_mut().enable();
-            if lease.has_checkout_waiters() {
+            if lease.has_lease_waiters() {
                 true
             } else {
                 idle_timer.arm_if_needed();
@@ -965,19 +972,28 @@ impl ClientSession {
         };
 
         if release {
+            let yield_to_waiters = backend_connection.has_lease_waiters();
             backend_connection.complete_success();
+            if yield_to_waiters {
+                tokio::task::yield_now().await;
+            }
             return true;
         }
 
         match Self::refill_available_client_bytes(client_reader) {
             Ok(true) if Self::queued_complete_command_line(client_reader) => {
-                if backend_connection.has_checkout_waiters() {
+                if backend_connection.has_lease_waiters() {
                     backend_connection.complete_success();
+                    tokio::task::yield_now().await;
                 }
                 true
             }
             Ok(_) => {
+                let yield_to_waiters = backend_connection.has_lease_waiters();
                 backend_connection.complete_success();
+                if yield_to_waiters {
+                    tokio::task::yield_now().await;
+                }
                 true
             }
             Err(io_err) => {
@@ -1290,7 +1306,6 @@ impl ClientSession {
 
     async fn load_cached_availability_and_route_article_window_requests<'a>(
         &self,
-        router: &Arc<BackendSelector>,
         batch: &mut crate::session::handlers::pipeline::RequestBatch,
         target: SingleBackendArticleWindow<'a>,
     ) -> Result<ArticleWindowRouting<'a>, SessionError> {
@@ -1307,13 +1322,12 @@ impl ClientSession {
                 requests.push(ArticleWindowRequest::KnownMissing);
                 continue;
             };
+            // Attach pending guards only once requests are actually written
+            // upstream so pool checkout waiters do not inflate backend load.
             requests.push(ArticleWindowRequest::SendUpstream {
                 backend,
                 availability,
-                guard: Some(BackendSelector::guard_for_manual_backend(
-                    router.clone(),
-                    target.backend_id,
-                )),
+                guard: None,
                 sent: false,
             });
         }
@@ -1456,7 +1470,7 @@ impl ClientSession {
             backend_connection,
         } = params;
         let routing = self
-            .load_cached_availability_and_route_article_window_requests(router, batch, target)
+            .load_cached_availability_and_route_article_window_requests(batch, target)
             .await?;
         let routed = match routing {
             ArticleWindowRouting::AllKnownMissing => {
@@ -1474,7 +1488,13 @@ impl ClientSession {
         };
 
         let sent = match self
-            .transition_routed_article_window_to_sent(routed, state, batch, backend_connection)
+            .transition_routed_article_window_to_sent(
+                router,
+                routed,
+                state,
+                batch,
+                backend_connection,
+            )
             .await
         {
             ArticleWindowSend::Sent(sent) => sent,
@@ -1496,8 +1516,28 @@ impl ClientSession {
         Ok(ArticleWindowExecution::ForwardedAllResponses)
     }
 
+    fn attach_guards_for_sent_window_requests(
+        router: &Arc<BackendSelector>,
+        backend_id: crate::types::BackendId,
+        requests: &mut [ArticleWindowRequest],
+    ) {
+        for request in requests {
+            if let ArticleWindowRequest::SendUpstream {
+                sent: true, guard, ..
+            } = request
+                && guard.is_none()
+            {
+                *guard = Some(BackendSelector::guard_for_manual_backend(
+                    Arc::clone(router),
+                    backend_id,
+                ));
+            }
+        }
+    }
+
     async fn transition_routed_article_window_to_sent(
         &self,
+        router: &Arc<BackendSelector>,
         routed: RoutedArticleWindow<'_>,
         state: &mut PerCommandLoopState,
         batch: &crate::session::handlers::pipeline::RequestBatch,
@@ -1542,6 +1582,7 @@ impl ClientSession {
                 return ArticleWindowSend::RetryAllSequentially;
             }
         };
+        Self::attach_guards_for_sent_window_requests(router, target.backend_id, &mut requests);
         Self::record_article_window_request_bytes(state, batch);
         ArticleWindowSend::Sent(SentArticleWindow {
             backend_id: target.backend_id,
@@ -1720,9 +1761,12 @@ impl ClientSession {
         let mut splice_cursor: Option<
             crate::session::multiline_framing::SplicedBackendCursor,
         > = None;
+        const ARTICLE_WINDOW_COOP_YIELD_BYTES: u64 = 512 * 1024;
         let mut has_unflushed_known_missing = false;
+        let mut bytes_forwarded_since_yield: u64 = 0;
         let mut i = 0;
         while i < requests.len() {
+            let bytes_before_step = params.state.backend_to_client_bytes.as_u64();
             let (step, was_upstream) = match &requests[i] {
                 ArticleWindowRequest::KnownMissing => {
                     if in_flight == 0
@@ -1819,8 +1863,16 @@ impl ClientSession {
                                 .await;
                         }
                         self.metrics.record_command(backend_id);
-                        if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
+                        if let ArticleWindowRequest::SendUpstream { sent, guard, .. } =
+                            &mut requests[i]
+                        {
                             *sent = true;
+                            if guard.is_none() {
+                                *guard = Some(BackendSelector::guard_for_manual_backend(
+                                    Arc::clone(params.router),
+                                    backend_id,
+                                ));
+                            }
                         }
                         in_flight += 1;
                     }
@@ -2191,8 +2243,25 @@ impl ClientSession {
                         .await;
                 }
                 in_flight = refill_result.expect("handled Err above");
+                Self::attach_guards_for_sent_window_requests(
+                    params.router,
+                    backend_id,
+                    &mut requests[i + step..],
+                );
             }
+            bytes_forwarded_since_yield = bytes_forwarded_since_yield.saturating_add(
+                params
+                    .state
+                    .backend_to_client_bytes
+                    .as_u64()
+                    .saturating_sub(bytes_before_step),
+            );
             i += step;
+            if i < requests.len() && bytes_forwarded_since_yield >= ARTICLE_WINDOW_COOP_YIELD_BYTES
+            {
+                bytes_forwarded_since_yield = 0;
+                tokio::task::yield_now().await;
+            }
         }
         #[cfg(target_os = "linux")]
         let cursor_dirty = if let Some(cursor) = splice_cursor.take() {
@@ -3946,6 +4015,378 @@ mod tests {
             (c1, b1.as_str()),
             (crate::protocol::codes::FEATURE_NOT_SUPPORTED, "")
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retained_lease_yields_to_waiting_client_on_current_thread_runtime() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        let c1_in_flight = Arc::new(tokio::sync::Notify::new());
+        let c2_waiting = Arc::new(tokio::sync::Notify::new());
+        let served_order = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+
+        let c1_in_flight_server = Arc::clone(&c1_in_flight);
+        let c2_waiting_server = Arc::clone(&c2_waiting);
+        let served_order_server = Arc::clone(&served_order);
+        let backend_task = tokio::spawn(async move {
+            let mut gated_first = false;
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                    continue;
+                }
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    let upper = trimmed.to_ascii_uppercase();
+                    if upper == "COMPRESS DEFLATE" {
+                        if write_half
+                            .write_all(b"500 Not supported\r\n")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if upper.get(..4) == Some("MODE") {
+                        if write_half
+                            .write_all(b"200 Posting allowed\r\n")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if upper == "QUIT" {
+                        let _ = write_half.write_all(b"205 Bye\r\n").await;
+                        break;
+                    } else if let Some(msg_id) = trimmed.split_whitespace().nth(1) {
+                        let client_tag = if msg_id.get(..4) == Some("<c1-") {
+                            1
+                        } else {
+                            2
+                        };
+                        served_order_server.lock().unwrap().push(client_tag);
+                        if !gated_first && client_tag == 1 {
+                            gated_first = true;
+                            c1_in_flight_server.notify_one();
+                            c2_waiting_server.notified().await;
+                        }
+                        let resp = format!("222 0 {msg_id} body\r\nok-{client_tag}\r\n.\r\n");
+                        if write_half.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    } else if write_half.write_all(b"200 OK\r\n").await.is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", backend_port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .release();
+
+        let mut router = crate::router::BackendSelector::with_strategy(
+            crate::config::BackendSelectionStrategy::WeightedRoundRobin,
+        );
+        router.add_backend_with_slot(
+            crate::types::ServerName::try_new("b0".to_string()).unwrap(),
+            provider.clone(),
+            0,
+            crate::cache::AvailabilitySlot::new(0).unwrap(),
+        );
+        let router = Arc::new(router);
+        let buffer_pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 16);
+        let auth = Arc::new(crate::auth::AuthHandler::new(None, None).unwrap());
+        let metrics = crate::metrics::MetricsCollector::new(1);
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_port = client_listener.local_addr().unwrap().port();
+
+        let c1_stream = tokio::net::TcpStream::connect(("127.0.0.1", client_port))
+            .await
+            .unwrap();
+        let (p1_stream, _) = client_listener.accept().await.unwrap();
+        let c2_stream = tokio::net::TcpStream::connect(("127.0.0.1", client_port))
+            .await
+            .unwrap();
+        let (p2_stream, _) = client_listener.accept().await.unwrap();
+
+        let mut s1 = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:41031".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            buffer_pool.clone(),
+            Arc::clone(&auth),
+            metrics.clone(),
+        )
+        .with_router(Arc::clone(&router))
+        .with_routing_mode(crate::config::RoutingMode::PerCommand)
+        .build();
+        let mut s2 = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:41032".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            buffer_pool,
+            auth,
+            metrics,
+        )
+        .with_router(Arc::clone(&router))
+        .with_routing_mode(crate::config::RoutingMode::PerCommand)
+        .build();
+
+        let s1_task = tokio::spawn(async move { s1.handle_per_command_routing(p1_stream).await });
+        let s2_task = tokio::spawn(async move { s2.handle_per_command_routing(p2_stream).await });
+
+        let (c1_read, mut c1_write) = c1_stream.into_split();
+        let (c2_read, mut c2_write) = c2_stream.into_split();
+
+        // Queue two full 32-command batches for client 1 up front so client 1 always
+        // has complete buffered commands ready when batch 1 finishes.
+        let mut c1_cmds = String::new();
+        for idx in 0..64 {
+            c1_cmds.push_str(&format!("BODY <c1-{idx}@example.com>\r\n"));
+        }
+        c1_cmds.push_str("QUIT\r\n");
+        c1_write.write_all(c1_cmds.as_bytes()).await.unwrap();
+
+        c1_in_flight.notified().await;
+
+        let mut c2_cmds = String::new();
+        for idx in 0..4 {
+            c2_cmds.push_str(&format!("BODY <c2-{idx}@example.com>\r\n"));
+        }
+        c2_cmds.push_str("QUIT\r\n");
+        c2_write.write_all(c2_cmds.as_bytes()).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !provider.has_checkout_waiters() {
+                provider.idle_lease_release_notified().await;
+            }
+        })
+        .await
+        .expect("client 2 must block waiting for the single backend slot");
+
+        c2_waiting.notify_one();
+
+        let c1_reader = tokio::spawn(async move {
+            let mut reader = BufReader::new(c1_read);
+            for _ in 0..64 {
+                let (code, body) = read_nntp_response(&mut reader).await;
+                assert_eq!((code, body.as_str()), (222, "ok-1\r\n"));
+            }
+            let (quit_code, _) = read_nntp_response(&mut reader).await;
+            assert_eq!(quit_code, 205);
+        });
+        let c2_reader = tokio::spawn(async move {
+            let mut reader = BufReader::new(c2_read);
+            for _ in 0..4 {
+                let (code, body) = read_nntp_response(&mut reader).await;
+                assert_eq!((code, body.as_str()), (222, "ok-2\r\n"));
+            }
+            let (quit_code, _) = read_nntp_response(&mut reader).await;
+            assert_eq!(quit_code, 205);
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            c1_reader.await.unwrap();
+            c2_reader.await.unwrap();
+            s1_task.await.unwrap().unwrap();
+            s2_task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("both pipelined clients must complete without starvation");
+
+        let order = served_order.lock().unwrap().clone();
+        let first_c2 = order
+            .iter()
+            .position(|&tag| tag == 2)
+            .expect("client 2 must have been served");
+        let last_c1 = order
+            .iter()
+            .rposition(|&tag| tag == 1)
+            .expect("client 1 must have been served");
+        assert!(
+            first_c2 < last_c1,
+            "client 1 must yield its retained lease after batch 1 instead of monopolizing all batches (first_c2={first_c2}, last_c1={last_c1})"
+        );
+
+        backend_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_backend_article_window_attaches_guards_only_for_sent_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        let window_received = Arc::new(tokio::sync::Notify::new());
+        let release_replies = Arc::new(tokio::sync::Notify::new());
+
+        let window_received_server = Arc::clone(&window_received);
+        let release_replies_server = Arc::clone(&release_replies);
+        let backend_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            write_half.write_all(b"200 Ready\r\n").await.unwrap();
+
+            let mut queued_ids = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                let upper = trimmed.to_ascii_uppercase();
+                if upper == "COMPRESS DEFLATE" {
+                    write_half
+                        .write_all(b"500 Not supported\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.get(..4) == Some("MODE") {
+                    write_half
+                        .write_all(b"200 Posting allowed\r\n")
+                        .await
+                        .unwrap();
+                } else if let Some(msg_id) = trimmed.split_whitespace().nth(1) {
+                    queued_ids.push(msg_id.to_owned());
+                    if queued_ids.len() == super::MAX_UPSTREAM_ARTICLE_WINDOW {
+                        window_received_server.notify_one();
+                        release_replies_server.notified().await;
+                        for id in queued_ids.drain(..) {
+                            let resp = format!("222 0 {id} body\r\nok\r\n.\r\n");
+                            write_half.write_all(resp.as_bytes()).await.unwrap();
+                        }
+                    } else if queued_ids.len() > super::MAX_UPSTREAM_ARTICLE_WINDOW
+                        || queued_ids.iter().any(|id| id == "<g-23@example.com>")
+                    {
+                        for id in queued_ids.drain(..) {
+                            let resp = format!("222 0 {id} body\r\nok\r\n.\r\n");
+                            write_half.write_all(resp.as_bytes()).await.unwrap();
+                        }
+                    }
+                } else {
+                    write_half.write_all(b"200 OK\r\n").await.unwrap();
+                }
+                line.clear();
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", backend_port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let held_conn = provider.checkout_connection_guard().await.unwrap();
+
+        let mut router = crate::router::BackendSelector::with_strategy(
+            crate::config::BackendSelectionStrategy::WeightedRoundRobin,
+        );
+        let backend_id = router.add_backend_with_slot(
+            crate::types::ServerName::try_new("b0".to_string()).unwrap(),
+            provider.clone(),
+            0,
+            crate::cache::AvailabilitySlot::new(0).unwrap(),
+        );
+        let router = Arc::new(router);
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_stream = tokio::net::TcpStream::connect(client_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (proxy_side, _) = client_listener.accept().await.unwrap();
+        let (_pr, pw) = proxy_side.into_split();
+        let (cr, _cw) = client_stream.into_split();
+        let mut client_writer = crate::session::ClientWriter::new(pw);
+
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:41033".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 8),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .build();
+
+        let mut batch = crate::session::handlers::pipeline::RequestBatch::new();
+        for idx in 0..24 {
+            let cmd = format!("BODY <g-{idx}@example.com>\r\n");
+            batch.push_for_test(RequestContext::parse(cmd.as_bytes()).unwrap());
+        }
+
+        let router_task = Arc::clone(&router);
+        let provider_task = provider.clone();
+        let window_task = tokio::spawn(async move {
+            let target = super::SingleBackendArticleWindow {
+                backend_id,
+                availability_slot: crate::cache::AvailabilitySlot::new(0).unwrap(),
+                provider: &provider_task,
+            };
+            let mut state = super::PerCommandLoopState::new(
+                super::AuthenticationAccess::from_auth_enabled(false),
+            );
+            let mut backend_connection = super::BatchBackendConnection::default();
+            session
+                .forward_single_backend_article_window(
+                    target,
+                    super::PipelineCommandParams {
+                        router: &router_task,
+                        client_writer: &mut client_writer,
+                        state: &mut state,
+                        batch: &mut batch,
+                        backend_connection: &mut backend_connection,
+                    },
+                )
+                .await
+                .unwrap();
+            backend_connection.complete_success();
+            drop(client_writer);
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !provider.has_checkout_waiters() {
+                provider.idle_lease_release_notified().await;
+            }
+        })
+        .await
+        .expect("window task must wait for the held backend connection");
+
+        assert_eq!(
+            router.backend_load(backend_id).unwrap().get(),
+            0,
+            "checkout waiter must not inflate pending load before sending upstream requests"
+        );
+
+        held_conn.release();
+
+        tokio::time::timeout(Duration::from_secs(2), window_received.notified())
+            .await
+            .expect("backend must receive initial pipelined window");
+
+        assert_eq!(
+            router.backend_load(backend_id).unwrap().get(),
+            super::MAX_UPSTREAM_ARTICLE_WINDOW,
+            "pending load must reflect only sent in-flight window requests"
+        );
+
+        release_replies.notify_one();
+
+        let mut reader = BufReader::new(cr);
+        for _ in 0..24 {
+            let (code, body) = read_nntp_response(&mut reader).await;
+            assert_eq!((code, body.as_str()), (222, "ok\r\n"));
+        }
+
+        window_task.await.unwrap();
+        assert_eq!(router.backend_load(backend_id).unwrap().get(), 0);
+        backend_task.abort();
     }
 
     mod prop_window_refusal_tests {
