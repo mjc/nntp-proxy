@@ -5571,6 +5571,57 @@ pub(crate) async fn forward_spliced_passthrough_response<'a, 'pool>(
     forward_spliced_with_policy(params, crate::stream::write_idle::WritePolicy::Dedicated).await
 }
 
+/// Minimum trailing bytes needed after a candidate `\r\n.\r\n` terminator for
+/// [`plausible_status_prefix`] to decide without seeing further bytes in `p2`.
+#[cfg(target_os = "linux")]
+const PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD: usize = 3;
+
+#[cfg(target_os = "linux")]
+fn scan_spliced_body_tiles(
+    pipe: &mut crate::stream::SplicePipePair,
+    framer: &mut MultilineFramer,
+) -> std::io::Result<(usize, bool)> {
+    let mut body_to_send = 0usize;
+    let mut complete = false;
+    while !complete {
+        if pipe.next_scan_chunk()?.is_empty() {
+            break;
+        }
+        let chunk = pipe.current_scan_chunk();
+        let chunk_len = chunk.len();
+        match framer
+            .split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
+            .expect("pending bytes policy cannot reject trailing bytes")
+        {
+            ChunkProgress::Complete(CompleteChunk { consumed }) => {
+                let suffix_len = chunk_len - consumed.0;
+                if suffix_len < PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD && pipe.has_unscanned_p2_bytes() {
+                    // Retain the candidate terminator plus its short trailing suffix so
+                    // refilling from `p2` lets `split_chunk` validate or demote it
+                    // (including overlapping `\r\n.\r\n` cases) with full lookahead.
+                    let keep_from = consumed.0.saturating_sub(TERMINATOR.len());
+                    if keep_from > 0 {
+                        framer.update(&chunk[..keep_from]);
+                        body_to_send += keep_from;
+                        pipe.consume_scan_bytes(keep_from);
+                    }
+                    let unread = chunk_len - keep_from;
+                    pipe.fill_scan_buf_if_short(unread + PLAUSIBLE_STATUS_PREFIX_LOOKAHEAD)?;
+                    continue;
+                }
+                body_to_send += consumed.0;
+                pipe.consume_scan_bytes(consumed.0);
+                complete = true;
+            }
+            ChunkProgress::Incomplete => {
+                body_to_send += chunk_len;
+                pipe.consume_scan_bytes(chunk_len);
+            }
+        }
+    }
+    Ok((body_to_send, complete))
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
     params: SplicedForwardRequest<'a, 'pool>,
@@ -5737,58 +5788,17 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                     None
                 };
                 framer.update(&initial_slice[..status_line_end]);
-                let body_chunk = &initial_slice[status_line_end..];
-                let first_chunk_len = initial_slice.len();
-                let (mut body_to_send, mut complete) = match framer
-                    .split_chunk(body_chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
-                    .expect("pending bytes policy cannot reject trailing bytes")
-                {
-                    ChunkProgress::Complete(CompleteChunk { consumed }) => {
-                        cursor.pipe.consume_scan_bytes(status_line_end + consumed.0);
-                        (consumed.0, true)
-                    }
-                    ChunkProgress::Incomplete => {
-                        let len = body_chunk.len();
-                        cursor.pipe.consume_scan_bytes(first_chunk_len);
-                        (len, false)
-                    }
-                };
+                cursor.pipe.consume_scan_bytes(status_line_end);
 
-                let mut scan_err = None;
-                while !complete {
-                    match cursor.pipe.next_scan_chunk() {
-                        Ok([]) => break,
-                        Ok(chunk) => match framer
-                            .split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
-                            .expect("pending bytes policy cannot reject trailing bytes")
-                        {
-                            ChunkProgress::Complete(CompleteChunk { consumed }) => {
-                                body_to_send += consumed.0;
-                                cursor.pipe.consume_scan_bytes(consumed.0);
-                                complete = true;
-                            }
-                            ChunkProgress::Incomplete => {
-                                let len = chunk.len();
-                                body_to_send += len;
-                                cursor.pipe.consume_scan_bytes(len);
-                            }
-                        },
-                        Err(err) => {
-                            scan_err = Some(err);
-                            break;
-                        }
-                    }
-                }
-
-                match scan_err {
-                    Some(err) => InitialSpliceScan::IoError(err),
-                    None => InitialSpliceScan::Forward {
+                match scan_spliced_body_tiles(&mut cursor.pipe, &mut framer) {
+                    Ok((body_to_send, complete)) => InitialSpliceScan::Forward {
                         status_code,
                         status_line_end,
                         rewritten_status,
                         body_to_send,
                         complete,
                     },
+                    Err(err) => InitialSpliceScan::IoError(err),
                 }
             } else {
                 InitialSpliceScan::Fallback
@@ -6011,42 +6021,12 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
         // Scan newly spliced bytes in L2-resident tiles from `p2`, stopping as
         // soon as the response terminates so trailing pipelined bytes remain in
         // `p2`/scan cache for the next response without re-copying.
-        let next_step = {
-            let mut body_to_send = 0usize;
-            let mut complete = false;
-            let mut scan_err = None;
-            loop {
-                match cursor.pipe.next_scan_chunk() {
-                    Ok([]) => break,
-                    Ok(chunk) => match framer
-                        .split_chunk(chunk, PackedPendingBytesPolicy::AllowIfStatusPrefix)
-                        .expect("pending bytes policy cannot reject trailing bytes")
-                    {
-                        ChunkProgress::Complete(CompleteChunk { consumed }) => {
-                            body_to_send += consumed.0;
-                            cursor.pipe.consume_scan_bytes(consumed.0);
-                            complete = true;
-                            break;
-                        }
-                        ChunkProgress::Incomplete => {
-                            let len = chunk.len();
-                            body_to_send += len;
-                            cursor.pipe.consume_scan_bytes(len);
-                        }
-                    },
-                    Err(err) => {
-                        scan_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            match scan_err {
-                Some(err) => Err(err),
-                None if body_to_send == 0 => Err(std::io::Error::other(
-                    "splice pipe scan returned 0 bytes for non-empty pipe",
-                )),
-                None => Ok((body_to_send, complete)),
-            }
+        let next_step = match scan_spliced_body_tiles(&mut cursor.pipe, &mut framer) {
+            Ok((0, _)) => Err(std::io::Error::other(
+                "splice pipe scan returned 0 bytes for non-empty pipe",
+            )),
+            Ok(step) => Ok(step),
+            Err(err) => Err(err),
         };
 
         pending_send = match next_step {
@@ -13096,6 +13076,254 @@ mod tests {
             conn.complete_success();
 
             reader_task.await.unwrap();
+            server_task.await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_demotes_unescaped_dot_at_scan_tile_boundary() {
+            const TILE_BYTES: usize = 64 * 1024;
+            let status = b"222 body\r\n";
+
+            // Case 1: unescaped `\r\n.\r\n` ends at exact 64 KiB tile boundary (0-byte suffix
+            // in tile 0), followed in `p2` by non-status payload bytes.
+            let mut exact_boundary = Vec::with_capacity(TILE_BYTES + 32);
+            exact_boundary.extend_from_slice(status);
+            exact_boundary.resize(TILE_BYTES - b"\r\n.\r\n".len(), b'x');
+            exact_boundary.extend_from_slice(b"\r\n.\r\nnot-a-status\r\n.\r\n");
+
+            // Case 2: unescaped `\r\n.\r\n` ends 2 bytes before the 64 KiB tile boundary,
+            // with `"22"` inside tile 0 (plausible alone) and `"x-not-status\r\n.\r\n"` in `p2`.
+            let mut split_prefix = Vec::with_capacity(TILE_BYTES + 32);
+            split_prefix.extend_from_slice(status);
+            split_prefix.resize(TILE_BYTES - b"\r\n.\r\n22".len(), b'y');
+            split_prefix.extend_from_slice(b"\r\n.\r\n22x-not-status\r\n.\r\n");
+
+            for expected in [exact_boundary, split_prefix] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+                let wire = expected.clone();
+
+                let server_task = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (r, mut w) = stream.into_split();
+                    w.write_all(b"200 Ready\r\n").await.unwrap();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let trimmed = line.trim();
+                        if trimmed.eq_ignore_ascii_case("COMPRESS DEFLATE") {
+                            w.write_all(b"500 Not supported\r\n").await.unwrap();
+                        } else if trimmed.eq_ignore_ascii_case("MODE READER") {
+                            w.write_all(b"200 Posting allowed\r\n").await.unwrap();
+                        } else if trimmed.eq_ignore_ascii_case("BODY <tile@test>") {
+                            w.write_all(&wire).await.unwrap();
+                            w.flush().await.unwrap();
+                            let _ = written_tx.send(());
+                            // Keep connection open until the client finishes reading.
+                            let mut eof_buf = [0u8; 1];
+                            let _ = reader.read(&mut eof_buf).await;
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let mut conn = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let request = RequestContext::parse(b"BODY <tile@test>\r\n").unwrap();
+                request.send_to(conn.stream_mut()).await.unwrap();
+                written_rx.await.unwrap();
+
+                let (client_proxy, mut client_peer) = loopback_pair().await;
+                let pool = BufferPool::new(BufferSize::try_new(1024 * 1024).unwrap(), 2);
+                let Some(pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                if pipe.capacity() < expected.len() {
+                    return;
+                }
+                let cursor = SplicedBackendCursor::new(pipe);
+
+                let expected_copy = expected.clone();
+                let reader_task = tokio::spawn(async move {
+                    let mut got = vec![0u8; expected_copy.len()];
+                    client_peer.read_exact(&mut got).await.unwrap();
+                    assert_eq!(got, expected_copy);
+                });
+
+                let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client_proxy,
+                    request: &request,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor,
+                    sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
+                })
+                .await
+                .unwrap_or_else(|_| panic!("tile-boundary demotion splice must succeed"));
+
+                let SplicedForwardOutcome::Forwarded {
+                    conn,
+                    cursor,
+                    bytes_written,
+                    ..
+                } = outcome
+                else {
+                    panic!("expected Forwarded outcome");
+                };
+                assert_eq!(bytes_written, expected.len() as u64);
+                assert!(cursor.is_empty());
+                cursor.release_or_drop(&pool);
+                conn.complete_success();
+
+                reader_task.await.unwrap();
+                drop(provider);
+                server_task.await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn spliced_passthrough_preserves_pipelined_response_starting_at_scan_tile_boundary() {
+            const TILE_BYTES: usize = 64 * 1024;
+            let status = b"222 body\r\n";
+
+            // First response ends at the exact 64 KiB scan tile boundary, immediately followed
+            // by a second pipelined 222 response in the same `p1` splice load.
+            let mut resp1 = Vec::with_capacity(TILE_BYTES);
+            resp1.extend_from_slice(status);
+            resp1.resize(TILE_BYTES - b"\r\n.\r\n".len(), b'z');
+            resp1.extend_from_slice(b"\r\n.\r\n");
+            assert_eq!(resp1.len(), TILE_BYTES);
+
+            let resp2 = b"222 0 <next@test> body\r\nnext payload\r\n.\r\n".to_vec();
+            let mut wire = Vec::with_capacity(resp1.len() + resp2.len());
+            wire.extend_from_slice(&resp1);
+            wire.extend_from_slice(&resp2);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+
+            let server_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                w.write_all(b"200 Ready\r\n").await.unwrap();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    if trimmed.eq_ignore_ascii_case("COMPRESS DEFLATE") {
+                        w.write_all(b"500 Not supported\r\n").await.unwrap();
+                    } else if trimmed.eq_ignore_ascii_case("MODE READER") {
+                        w.write_all(b"200 Posting allowed\r\n").await.unwrap();
+                    } else if trimmed.eq_ignore_ascii_case("BODY <tile1@test>") {
+                        w.write_all(&wire).await.unwrap();
+                        w.flush().await.unwrap();
+                        let _ = written_tx.send(());
+                        let mut eof_buf = [0u8; 1];
+                        let _ = reader.read(&mut eof_buf).await;
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            let req1 = RequestContext::parse(b"BODY <tile1@test>\r\n").unwrap();
+            let req2 = RequestContext::parse(b"BODY <tile2@test>\r\n").unwrap();
+            req1.send_to(conn.stream_mut()).await.unwrap();
+            written_rx.await.unwrap();
+
+            let (client_proxy, mut client_peer) = loopback_pair().await;
+            let pool = BufferPool::new(BufferSize::try_new(1024 * 1024).unwrap(), 2);
+            let Some(pipe) = pool.acquire_splice_pipe() else {
+                return;
+            };
+            if pipe.capacity() < resp1.len() + resp2.len() {
+                return;
+            }
+            let cursor = SplicedBackendCursor::new(pipe);
+
+            let exp1 = resp1.clone();
+            let exp2 = resp2.clone();
+            let reader_task = tokio::spawn(async move {
+                let mut got1 = vec![0u8; exp1.len()];
+                client_peer.read_exact(&mut got1).await.unwrap();
+                assert_eq!(got1, exp1);
+                let mut got2 = vec![0u8; exp2.len()];
+                client_peer.read_exact(&mut got2).await.unwrap();
+                assert_eq!(got2, exp2);
+            });
+
+            let outcome1 = forward_spliced_passthrough_response(SplicedForwardRequest {
+                conn,
+                client_tcp: &client_proxy,
+                request: &req1,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                cursor,
+                sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
+            })
+            .await
+            .unwrap_or_else(|_| panic!("first tile-boundary pipelined splice must succeed"));
+            let SplicedForwardOutcome::Forwarded {
+                conn,
+                cursor,
+                bytes_written,
+                ..
+            } = outcome1
+            else {
+                panic!("expected Forwarded for resp1");
+            };
+            assert_eq!(bytes_written, resp1.len() as u64);
+
+            let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
+                conn,
+                client_tcp: &client_proxy,
+                request: &req2,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                cursor,
+                sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
+            })
+            .await
+            .unwrap_or_else(|_| panic!("second tile-boundary pipelined splice must succeed"));
+            let SplicedForwardOutcome::Forwarded {
+                conn,
+                cursor,
+                bytes_written,
+                ..
+            } = outcome2
+            else {
+                panic!("expected Forwarded for resp2");
+            };
+            assert_eq!(bytes_written, resp2.len() as u64);
+            assert!(cursor.is_empty());
+            cursor.release_or_drop(&pool);
+            conn.complete_success();
+
+            reader_task.await.unwrap();
+            drop(provider);
             server_task.await.unwrap();
         }
 
