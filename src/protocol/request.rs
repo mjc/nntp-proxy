@@ -1251,13 +1251,15 @@ const fn ascii_upper(byte: u8) -> u8 {
 }
 
 const fn is_forbidden_argument_octet(byte: u8) -> bool {
-    matches!(byte, 0x00..=0x08 | 0x0a..=0x1f | 0x7f)
+    // Non-short-circuit comparisons let LLVM vectorize the block scanner.
+    ((byte < b' ') & (byte != b'\t')) | (byte == 0x7f)
 }
 
 // Fixed-width comparisons allow the compiler to check ordinary arguments
 // in parallel. Overlap the last block to avoid a second scalar pass.
 #[inline]
 fn has_forbidden_octet(bytes: &[u8]) -> bool {
+    #[inline]
     fn invalid(block: &[u8; 8]) -> bool {
         block
             .iter()
@@ -1840,7 +1842,7 @@ mod tests {
                     bytes[index] = byte;
                     assert_eq!(
                         has_forbidden_octet(&bytes),
-                        is_forbidden_argument_octet(byte)
+                        matches!(byte, 0x00..=0x08 | 0x0a..=0x1f | 0x7f)
                     );
                 }
                 bytes[index] = b'a';

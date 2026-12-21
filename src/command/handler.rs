@@ -466,14 +466,30 @@ impl CommandHandler {
 }
 
 fn classify_auth(args: &[u8]) -> AuthAction<'_> {
-    match strip_authinfo_arg(args, b"USER") {
-        Some(Ok(username)) => AuthAction::RequestPassword(username),
-        Some(Err(username)) => AuthAction::RequestPasswordBytes(username),
-        None => match strip_authinfo_arg(args, b"PASS") {
-            Some(Ok(password)) => AuthAction::ValidateAndRespond { password },
-            Some(Err(password)) => AuthAction::ValidateAndRespondBytes { password },
-            None => AuthAction::UnknownSubcommand,
-        },
+    let Some((subcommand, rest)) = trim_leading_ws(args).split_first_chunk::<4>() else {
+        return AuthAction::UnknownSubcommand;
+    };
+    if !rest.first().is_some_and(|&byte| is_nntp_ws(byte)) {
+        return AuthAction::UnknownSubcommand;
+    }
+    // The request parser has excluded NUL, CR and LF. Preserve the remaining
+    // credential exactly, including non-UTF-8 bytes and trailing whitespace.
+    let value = trim_leading_ws(rest);
+    if value.is_empty() {
+        return AuthAction::UnknownSubcommand;
+    }
+    if subcommand.eq_ignore_ascii_case(b"USER") {
+        match std::str::from_utf8(value) {
+            Ok(username) => AuthAction::RequestPassword(username),
+            Err(_) => AuthAction::RequestPasswordBytes(value),
+        }
+    } else if subcommand.eq_ignore_ascii_case(b"PASS") {
+        match std::str::from_utf8(value) {
+            Ok(password) => AuthAction::ValidateAndRespond { password },
+            Err(_) => AuthAction::ValidateAndRespondBytes { password: value },
+        }
+    } else {
+        AuthAction::UnknownSubcommand
     }
 }
 
@@ -570,29 +586,6 @@ fn valid_capabilities_args(args: &[u8]) -> bool {
         && keyword[1..]
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-}
-
-/// Extract an `AUTHINFO` argument without altering its bytes.
-///
-/// Returns `None` when the subcommand does not match or the argument is
-/// missing, `Ok` for a UTF-8 argument, and `Err` for a non-UTF-8 argument that
-/// is otherwise syntactically valid (`B-CHAR`, RFC 4643 §4). Trailing and
-/// Unicode spaces are part of the credential and are preserved exactly.
-fn strip_authinfo_arg<'a>(args: &'a [u8], subcommand: &[u8]) -> Option<Result<&'a str, &'a [u8]>> {
-    let args = trim_leading_ws(args);
-    let split = args
-        .iter()
-        .position(|byte| is_nntp_ws(*byte))
-        .unwrap_or(args.len());
-    let head = &args[..split];
-    if !head.eq_ignore_ascii_case(subcommand) {
-        return None;
-    }
-    let tail = trim_leading_ws(args.get(split..).unwrap_or_default());
-    if tail.is_empty() || memchr::memchr3(0, b'\r', b'\n', tail).is_some() {
-        return None;
-    }
-    Some(std::str::from_utf8(tail).map_err(|_| tail))
 }
 
 #[cfg(test)]
