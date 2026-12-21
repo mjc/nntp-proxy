@@ -274,9 +274,13 @@ where
             if let Some(provider) = provider {
                 provider.record_extension_caps_transient_failure();
             }
-            return Err(anyhow::anyhow!(
-                "backend timed out writing CAPABILITIES probe"
-            ));
+            return Err(
+                anyhow::Error::new(crate::session::multiline_framing::StatusLineTimeout {
+                    buffered_bytes: 0,
+                    timeout: crate::constants::timeout::BACKEND_READ,
+                })
+                .context("backend timed out writing CAPABILITIES probe"),
+            );
         }
     };
 

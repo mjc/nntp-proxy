@@ -150,9 +150,10 @@ fn classify_capabilities_status_line(
         anyhow::bail!("unexpected trailing bytes after non-101 CAPABILITIES reply");
     }
     match status.as_u16() {
-        code if status.is_session_fatal() => {
-            anyhow::bail!("backend returned session-fatal {code} during CAPABILITIES")
-        }
+        _ if status.is_session_fatal() => Err(anyhow::Error::new(
+            crate::session::session_error::SessionFatalStatusError { status },
+        )
+        .context("CAPABILITIES probe rejected")),
         500 | 501 | 503 => Ok(BackendCapabilitiesProbeOutcome::Definitive {
             over: false,
             hdr: false,
@@ -194,7 +195,13 @@ where
     loop {
         let n = await_with_deadline(deadline, read_buf.read_from(backend_read))
             .await
-            .map_err(|_| anyhow::anyhow!("backend timed out replying to CAPABILITIES probe"))?
+            .map_err(|_| {
+                anyhow::Error::new(StatusLineTimeout {
+                    buffered_bytes: acc.len(),
+                    timeout: crate::constants::timeout::BACKEND_READ,
+                })
+                .context("backend timed out replying to CAPABILITIES probe")
+            })?
             .context("failed reading backend CAPABILITIES reply")?;
         if n == 0 {
             anyhow::bail!("backend closed connection during CAPABILITIES probe");
@@ -575,14 +582,15 @@ pub(crate) fn take_queued_input_or_acquire_empty(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StatusLineTimeout {
     pub(crate) buffered_bytes: usize,
+    pub(crate) timeout: std::time::Duration,
 }
 
 impl std::fmt::Display for StatusLineTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Backend timed out reading status line ({} bytes buffered)",
-            self.buffered_bytes
+            "Backend timed out reading status line after {:?} ({} bytes buffered)",
+            self.timeout, self.buffered_bytes
         )
     }
 }
@@ -597,6 +605,7 @@ impl std::error::Error for StatusLineTimeout {}
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StatusLineDeadline {
     deadline: Option<tokio::time::Instant>,
+    timeout: Option<std::time::Duration>,
     outer_deadline_is_limit: bool,
 }
 
@@ -605,14 +614,15 @@ impl StatusLineDeadline {
     pub(crate) const fn default_backend_read() -> Self {
         Self {
             deadline: None,
+            timeout: None,
             outer_deadline_is_limit: false,
         }
     }
 
     /// Pin a deadline at `min(now + BACKEND_READ, outer_deadline)`.
     pub(crate) fn from_now_within(outer_deadline: Option<tokio::time::Instant>) -> Self {
-        let backend_deadline =
-            tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+        let now = tokio::time::Instant::now();
+        let backend_deadline = now + crate::constants::timeout::BACKEND_READ;
         let outer_deadline_is_limit = outer_deadline.is_some_and(|outer| outer <= backend_deadline);
         let deadline = match outer_deadline {
             Some(outer) => backend_deadline.min(outer),
@@ -620,15 +630,27 @@ impl StatusLineDeadline {
         };
         Self {
             deadline: Some(deadline),
+            timeout: Some(deadline.saturating_duration_since(now)),
             outer_deadline_is_limit,
         }
     }
 
     /// Return the pinned deadline, arming it to `now + BACKEND_READ` on first use.
     pub(crate) fn resolve(&mut self) -> tokio::time::Instant {
-        *self.deadline.get_or_insert_with(|| {
-            tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ
-        })
+        if let Some(deadline) = self.deadline {
+            return deadline;
+        }
+        let now = tokio::time::Instant::now();
+        let deadline = now + crate::constants::timeout::BACKEND_READ;
+        self.deadline = Some(deadline);
+        self.timeout = Some(crate::constants::timeout::BACKEND_READ);
+        deadline
+    }
+
+    /// Return the clamped timeout duration associated with this deadline.
+    pub(crate) fn effective_timeout(&self) -> std::time::Duration {
+        self.timeout
+            .unwrap_or(crate::constants::timeout::BACKEND_READ)
     }
 
     pub(crate) const fn as_mut_option(&mut self) -> &mut Option<tokio::time::Instant> {
@@ -654,9 +676,9 @@ async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
     deadline: &mut Option<tokio::time::Instant>,
     mode: StatusReadMode,
 ) -> anyhow::Result<usize> {
-    let deadline = *deadline.get_or_insert_with(|| {
-        tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ
-    });
+    let started = tokio::time::Instant::now();
+    let deadline =
+        *deadline.get_or_insert_with(|| started + crate::constants::timeout::BACKEND_READ);
     let read = match mode {
         StatusReadMode::Initial => await_with_deadline(deadline, buffer.read_from(conn)).await,
         StatusReadMode::Append => await_with_deadline(deadline, buffer.read_more(conn)).await,
@@ -665,16 +687,35 @@ async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
         Ok(result) => Ok(result?),
         Err(_) => Err(anyhow::Error::new(StatusLineTimeout {
             buffered_bytes: buffer.initialized(),
+            timeout: deadline.saturating_duration_since(started),
         })),
     }
 }
 
-/// Extract any partial backend response bytes preserved on a status-line read failure.
-pub(crate) fn status_line_bytes_read(err: &anyhow::Error) -> u64 {
+/// Find a typed [`StatusLineTimeout`] anywhere in an `anyhow::Error` chain,
+/// including when nested inside a `std::io::Error` payload.
+pub(crate) fn find_status_line_timeout(err: &anyhow::Error) -> Option<StatusLineTimeout> {
     for cause in err.chain() {
         if let Some(timeout) = cause.downcast_ref::<StatusLineTimeout>() {
-            return timeout.buffered_bytes as u64;
+            return Some(*timeout);
         }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && let Some(timeout) = io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<StatusLineTimeout>())
+        {
+            return Some(*timeout);
+        }
+    }
+    None
+}
+
+/// Extract any partial backend response bytes preserved on a status-line read failure.
+pub(crate) fn status_line_bytes_read(err: &anyhow::Error) -> u64 {
+    if let Some(timeout) = find_status_line_timeout(err) {
+        return timeout.buffered_bytes as u64;
+    }
+    for cause in err.chain() {
         if let Some(read_err) =
             cause.downcast_ref::<crate::session::response_transfer::StatusLineReadError>()
         {
@@ -5601,14 +5642,15 @@ impl SplicedBackendCursor {
             return Ok(self.pipe.buffered());
         }
         let deadline = status_deadline.resolve();
+        let timeout = status_deadline.effective_timeout();
         match await_with_deadline(deadline, self.pipe.splice_from_tcp(backend_tcp, max_len)).await {
             Ok(result) => result,
             Err(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!(
-                    "Backend timed out reading spliced status line after {:?}",
-                    crate::constants::timeout::BACKEND_READ
-                ),
+                StatusLineTimeout {
+                    buffered_bytes: self.pipe.buffered(),
+                    timeout,
+                },
             )),
         }
     }
@@ -6381,10 +6423,18 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                     }
                     let buffered = cursor.pipe.buffered() as u64;
                     cursor.release_or_drop(pool);
+                    let err = if let Some(timeout) = error
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<StatusLineTimeout>())
+                    {
+                        anyhow::Error::new(*timeout)
+                            .context("failed to splice initial backend bytes")
+                    } else {
+                        anyhow::Error::from(error).context("failed to splice initial backend bytes")
+                    };
                     return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                         conn: Some(conn),
-                        error: anyhow::Error::from(error)
-                            .context("failed to splice initial backend bytes"),
+                        error: err,
                         progress: crate::session::response_transfer::TransferProgress::new(
                             crate::session::response_transfer::BackendBytesRead::new(buffered),
                             crate::session::response_transfer::ClientBytesWritten::new(0),
@@ -7038,9 +7088,14 @@ async fn fallback_from_tls_initial<'pool>(
                 Ok(n) => n,
                 Err(err) => {
                     let bytes_read = status_line_bytes_read(&err);
+                    let error = if err.is::<StatusLineTimeout>() {
+                        err
+                    } else {
+                        err.context("Failed to read TLS initial fallback bytes")
+                    };
                     return Err(Box::new(TlsForwardError::BeforeClientDelivery {
                         conn: Some(conn),
-                        error: err.context("Failed to read TLS initial fallback bytes"),
+                        error,
                         progress: crate::session::response_transfer::TransferProgress::new(
                             crate::session::response_transfer::BackendBytesRead::new(bytes_read),
                             crate::session::response_transfer::ClientBytesWritten::new(0),
@@ -7423,15 +7478,18 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                 .expect("verified uncompressed TLS stream");
             if progress.status_code.is_none() {
                 let deadline = status_deadline.resolve();
+                let timeout = status_deadline.effective_timeout();
                 match tokio::time::timeout_at(deadline, tls.next_wire_batch(pool)).await {
                     Ok(res) => res,
                     Err(_) => {
                         return Err(Box::new(TlsForwardError::BeforeClientDelivery {
                             conn: Some(conn),
-                            error: anyhow::anyhow!(
-                                "Backend timed out reading TLS status line after {:?}",
-                                crate::constants::timeout::BACKEND_READ
-                            ),
+                            error: anyhow::Error::new(StatusLineTimeout {
+                                buffered_bytes: usize::try_from(progress.bytes_received)
+                                    .unwrap_or(usize::MAX),
+                                timeout,
+                            })
+                            .context("Backend timed out reading TLS status line"),
                             progress: crate::session::response_transfer::TransferProgress::new(
                                 crate::session::response_transfer::BackendBytesRead::new(
                                     progress.bytes_received,
@@ -7650,14 +7708,19 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                         .expect("verified uncompressed TLS stream");
                     if progress.status_code.is_none() {
                         let deadline = status_deadline.resolve();
+                        let timeout = status_deadline.effective_timeout();
                         match tokio::time::timeout_at(deadline, tls.flush_tx()).await {
                             Ok(res) => res,
                             Err(_) => {
                                 return Err(Box::new(TlsForwardError::BeforeClientDelivery {
                                     conn: Some(conn),
-                                    error: anyhow::anyhow!(
-                                        "Backend timed out flushing TLS control record before status line after {:?}",
-                                        crate::constants::timeout::BACKEND_READ
+                                    error: anyhow::Error::new(StatusLineTimeout {
+                                        buffered_bytes: usize::try_from(progress.bytes_received)
+                                            .unwrap_or(usize::MAX),
+                                        timeout,
+                                    })
+                                    .context(
+                                        "Backend timed out flushing TLS control record before status line",
                                     ),
                                     progress:
                                         crate::session::response_transfer::TransferProgress::new(
@@ -11521,19 +11584,23 @@ mod tests {
             );
         }
 
-        // Session-fatal replies must error so callers retire the connection.
-        for reply in [
-            b"400 Bye\r\n".as_slice(),
-            b"480 Authentication required\r\n".as_slice(),
-            b"502 Permission denied\r\n".as_slice(),
+        // Session-fatal replies must error with typed StatusCode so callers retire the connection.
+        for (reply, expected_code) in [
+            (b"400 Bye\r\n".as_slice(), 400),
+            (b"480 Authentication required\r\n".as_slice(), 480),
+            (b"502 Permission denied\r\n".as_slice(), 502),
         ] {
             let mut stream = ChunkedCapsReader::new(vec![reply]);
-            assert!(
-                read_backend_capabilities_reply(&mut stream, &pool)
-                    .await
-                    .is_err(),
-                "expected error for session-fatal reply {reply:?}"
-            );
+            let err = read_backend_capabilities_reply(&mut stream, &pool)
+                .await
+                .expect_err("expected error for session-fatal reply");
+            let fatal = err
+                .chain()
+                .find_map(|cause| {
+                    cause.downcast_ref::<crate::session::session_error::SessionFatalStatusError>()
+                })
+                .expect("expected SessionFatalStatusError in error chain");
+            assert_eq!(fatal.status.as_u16(), expected_code);
         }
 
         // Trailing packed bytes must be rejected.
@@ -11551,6 +11618,24 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_line_deadline_captures_clamped_timeout() {
+        let clamped = std::time::Duration::from_millis(750);
+        let mut deadline =
+            StatusLineDeadline::from_now_within(Some(tokio::time::Instant::now() + clamped));
+        assert!(deadline.is_limited_by_outer_deadline());
+        assert_eq!(deadline.effective_timeout(), clamped);
+        let _ = deadline.resolve();
+        assert_eq!(deadline.effective_timeout(), clamped);
+
+        let err = StatusLineTimeout {
+            buffered_bytes: 14,
+            timeout: deadline.effective_timeout(),
+        };
+        assert!(err.to_string().contains("750ms"));
+        assert!(err.to_string().contains("14 bytes buffered"));
     }
 
     #[test]

@@ -35,6 +35,49 @@ pub fn is_connection_error_kind(kind: ErrorKind) -> bool {
     CONNECTION_ERROR_KINDS.contains(&kind)
 }
 
+/// Stage where connection establishment or recycling hit its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupTimeoutStage {
+    /// Creating a new backend connection (TCP/TLS/greeting/auth/compress).
+    Create,
+    /// Recycling an existing idle pooled connection.
+    Recycle,
+    /// Probing `COMPRESS DEFLATE` support.
+    CompressionProbe,
+}
+
+impl std::fmt::Display for SetupTimeoutStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Create => f.write_str("connection setup"),
+            Self::Recycle => f.write_str("connection recycle"),
+            Self::CompressionProbe => f.write_str("COMPRESS DEFLATE negotiation"),
+        }
+    }
+}
+
+/// Setup step that received a service-unavailable or rejecting reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupRefusalStage {
+    Greeting,
+    ModeReader,
+    AuthUser,
+    AuthPass,
+    Compression,
+}
+
+impl std::fmt::Display for SetupRefusalStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Greeting => f.write_str("greeting"),
+            Self::ModeReader => f.write_str("MODE READER"),
+            Self::AuthUser => f.write_str("AUTHINFO USER"),
+            Self::AuthPass => f.write_str("AUTHINFO PASS"),
+            Self::Compression => f.write_str("COMPRESS DEFLATE"),
+        }
+    }
+}
+
 /// Errors that can occur during connection management
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -47,6 +90,26 @@ pub enum ConnectionError {
 
     #[error("Invalid greeting from backend '{backend}': {greeting}")]
     InvalidGreeting { backend: String, greeting: String },
+
+    #[error("Backend '{backend}' service unavailable during {stage}: {response}")]
+    ServiceUnavailable {
+        backend: String,
+        stage: SetupRefusalStage,
+        response: String,
+    },
+
+    #[error("Backend '{backend}' rejected {stage}: {response}")]
+    SetupRejected {
+        backend: String,
+        stage: SetupRefusalStage,
+        response: String,
+    },
+
+    #[error("Backend '{backend}' {stage} timed out")]
+    SetupTimeout {
+        backend: String,
+        stage: SetupTimeoutStage,
+    },
 
     #[error("Connection pool exhausted for backend '{backend}' (max size: {max_size})")]
     PoolExhausted { backend: String, max_size: usize },
@@ -117,13 +180,21 @@ impl ConnectionError {
     #[must_use]
     pub fn same_backend_retry(&self) -> SameBackendRetry {
         match self {
-            Self::IoError(err) if err.kind() == ErrorKind::ConnectionRefused => {
+            Self::IoError(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::TimedOut
+                ) =>
+            {
                 SameBackendRetry::Skip
             }
             Self::IoError(_) => SameBackendRetry::RetryOnce,
             Self::AuthenticationFailed { .. }
             | Self::ConnectionLimitExceeded { .. }
             | Self::InvalidGreeting { .. }
+            | Self::ServiceUnavailable { .. }
+            | Self::SetupRejected { .. }
+            | Self::SetupTimeout { .. }
             | Self::PoolExhausted { .. }
             | Self::PoolClosed { .. }
             | Self::TlsHandshake { .. }
@@ -330,6 +401,28 @@ mod tests {
                 backend: "b".to_string(),
                 greeting: "502 unavailable".to_string(),
             },
+            ConnectionError::ServiceUnavailable {
+                backend: "b".to_string(),
+                stage: SetupRefusalStage::Greeting,
+                response: "status 502".to_string(),
+            },
+            ConnectionError::SetupRejected {
+                backend: "b".to_string(),
+                stage: SetupRefusalStage::ModeReader,
+                response: "status 480".to_string(),
+            },
+            ConnectionError::SetupTimeout {
+                backend: "b".to_string(),
+                stage: SetupTimeoutStage::Create,
+            },
+            ConnectionError::SetupTimeout {
+                backend: "b".to_string(),
+                stage: SetupTimeoutStage::Recycle,
+            },
+            ConnectionError::SetupTimeout {
+                backend: "b".to_string(),
+                stage: SetupTimeoutStage::CompressionProbe,
+            },
             ConnectionError::CompressionRequired {
                 backend: "b".to_string(),
                 response: "500 unsupported".to_string(),
@@ -342,6 +435,7 @@ mod tests {
                 address: "news.invalid:119".to_string(),
             },
             ConnectionError::IoError(std::io::Error::from(ErrorKind::ConnectionRefused)),
+            ConnectionError::IoError(std::io::Error::from(ErrorKind::TimedOut)),
         ];
         for err in &non_retryable {
             assert_eq!(
@@ -355,7 +449,6 @@ mod tests {
             ConnectionError::IoError(std::io::Error::from(ErrorKind::ConnectionReset)),
             ConnectionError::IoError(std::io::Error::from(ErrorKind::UnexpectedEof)),
             ConnectionError::IoError(std::io::Error::from(ErrorKind::BrokenPipe)),
-            ConnectionError::IoError(std::io::Error::from(ErrorKind::TimedOut)),
         ];
         for err in &retryable {
             assert_eq!(

@@ -202,14 +202,25 @@ impl std::fmt::Display for PrecheckExchangeTimeout {
 
 impl std::error::Error for PrecheckExchangeTimeout {}
 
+#[derive(Debug)]
+struct PrecheckMalformedStatusError;
+
+impl std::fmt::Display for PrecheckMalformedStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("adaptive precheck received malformed status line")
+    }
+}
+
+impl std::error::Error for PrecheckMalformedStatusError {}
+
 fn is_precheck_timeout(err: &crate::session::SessionError) -> bool {
     matches!(
         err,
         crate::session::SessionError::Backend(inner)
-            if inner.downcast_ref::<PrecheckExchangeTimeout>().is_some()
+            if crate::session::multiline_framing::find_status_line_timeout(inner).is_some()
                 || inner
-                    .downcast_ref::<crate::session::multiline_framing::StatusLineTimeout>()
-                    .is_some()
+                    .chain()
+                    .any(|cause| cause.downcast_ref::<PrecheckExchangeTimeout>().is_some())
     )
 }
 
@@ -230,14 +241,18 @@ async fn query_backend(
     );
 
     // Retry once on transient backend error (fresh connection on second attempt),
-    // but do not double the stall when the post-checkout precheck exchange timed out.
+    // but do not retry timeouts, refusals, or non-retryable setup/I/O failures.
     let query_result = match execute_backend_query(deps, provider, &backend, request).await {
         Ok(result) => result,
-        Err(first_error) if is_precheck_timeout(&first_error) => {
+        Err(first_error)
+            if is_precheck_timeout(&first_error)
+                || first_error.same_backend_retry()
+                    == crate::connection_error::SameBackendRetry::Skip =>
+        {
             tracing::warn!(
                 backend = backend_id.as_index(),
                 error = ?first_error,
-                "Adaptive precheck exchange timed out"
+                "Adaptive precheck backend error is not retryable"
             );
             QueryAttemptResult::Error
         }
@@ -375,8 +390,8 @@ async fn execute_checked_out_backend_query(
         );
         exchange.log_warnings("adaptive-precheck");
         exchange.fail_backend();
-        return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
-            "adaptive precheck received malformed status line"
+        return Err(crate::session::SessionError::Backend(anyhow::Error::new(
+            PrecheckMalformedStatusError,
         )));
     };
     let single_line_payload = exchange
@@ -424,10 +439,12 @@ async fn execute_checked_out_backend_query(
             response,
         );
         exchange.into_connection_after_failure().fail_backend();
-        return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
-            "adaptive precheck received session-fatal or continuation status {}",
-            status_code.as_u16()
-        )));
+        return Err(crate::session::SessionError::Backend(
+            anyhow::Error::new(crate::session::session_error::SessionFatalStatusError {
+                status: status_code,
+            })
+            .context("adaptive precheck rejected"),
+        ));
     }
 
     let result = classify_precheck_result(
@@ -2597,5 +2614,28 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn is_precheck_timeout_walks_error_chain() {
+        let wrapped = crate::session::SessionError::Backend(
+            anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                crate::session::multiline_framing::StatusLineTimeout {
+                    buffered_bytes: 3,
+                    timeout: Duration::from_secs(2),
+                },
+            ))
+            .context("failed to splice initial backend bytes"),
+        );
+        assert!(is_precheck_timeout(&wrapped));
+        assert_eq!(
+            wrapped.same_backend_retry(),
+            crate::connection_error::SameBackendRetry::Skip
+        );
+
+        let malformed =
+            crate::session::SessionError::Backend(anyhow::Error::new(PrecheckMalformedStatusError));
+        assert!(!is_precheck_timeout(&malformed));
     }
 }

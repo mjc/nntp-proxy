@@ -450,6 +450,248 @@ impl Drop for CapacityCanaryGuard {
     }
 }
 
+/// Default initial backoff after an auth, greeting, or non-capacity setup refusal.
+const DEFAULT_SETUP_REFUSAL_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+/// Upper bound on exponential backoff for repeated setup refusals.
+const DEFAULT_SETUP_REFUSAL_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone)]
+enum SetupRefusalSummary {
+    AuthenticationFailed {
+        response: String,
+    },
+    PasswordRequired,
+    UnexpectedAuthResponse {
+        response: String,
+    },
+    InvalidGreeting {
+        greeting: String,
+    },
+    ServiceUnavailable {
+        stage: crate::connection_error::SetupRefusalStage,
+        response: String,
+    },
+    SetupRejected {
+        stage: crate::connection_error::SetupRefusalStage,
+        response: String,
+    },
+    CompressionRequired {
+        response: String,
+    },
+}
+
+impl SetupRefusalSummary {
+    fn from_error(err: &ConnectionError) -> Option<Self> {
+        match err {
+            ConnectionError::AuthenticationFailed { response, .. } => {
+                Some(Self::AuthenticationFailed {
+                    response: response.clone(),
+                })
+            }
+            ConnectionError::PasswordRequired { .. } => Some(Self::PasswordRequired),
+            ConnectionError::UnexpectedAuthResponse { response, .. } => {
+                Some(Self::UnexpectedAuthResponse {
+                    response: response.clone(),
+                })
+            }
+            ConnectionError::InvalidGreeting { greeting, .. } => Some(Self::InvalidGreeting {
+                greeting: greeting.clone(),
+            }),
+            ConnectionError::ServiceUnavailable {
+                stage, response, ..
+            } => Some(Self::ServiceUnavailable {
+                stage: *stage,
+                response: response.clone(),
+            }),
+            ConnectionError::SetupRejected {
+                stage, response, ..
+            } => Some(Self::SetupRejected {
+                stage: *stage,
+                response: response.clone(),
+            }),
+            ConnectionError::CompressionRequired { response, .. } => {
+                Some(Self::CompressionRequired {
+                    response: response.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn to_error(&self, backend: &str) -> ConnectionError {
+        match self {
+            Self::AuthenticationFailed { response } => ConnectionError::AuthenticationFailed {
+                backend: backend.to_string(),
+                response: response.clone(),
+            },
+            Self::PasswordRequired => ConnectionError::PasswordRequired {
+                backend: backend.to_string(),
+            },
+            Self::UnexpectedAuthResponse { response } => ConnectionError::UnexpectedAuthResponse {
+                backend: backend.to_string(),
+                response: response.clone(),
+            },
+            Self::InvalidGreeting { greeting } => ConnectionError::InvalidGreeting {
+                backend: backend.to_string(),
+                greeting: greeting.clone(),
+            },
+            Self::ServiceUnavailable { stage, response } => ConnectionError::ServiceUnavailable {
+                backend: backend.to_string(),
+                stage: *stage,
+                response: response.clone(),
+            },
+            Self::SetupRejected { stage, response } => ConnectionError::SetupRejected {
+                backend: backend.to_string(),
+                stage: *stage,
+                response: response.clone(),
+            },
+            Self::CompressionRequired { response } => ConnectionError::CompressionRequired {
+                backend: backend.to_string(),
+                response: response.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SetupRefusalState {
+    blocked_until: Option<tokio::time::Instant>,
+    consecutive_failures: u32,
+    canary_in_flight: bool,
+    last_summary: Option<SetupRefusalSummary>,
+}
+
+/// Applies bounded exponential backoff after auth, greeting, or non-capacity
+/// setup refusals so misconfigured credentials or refusing backends do not
+/// trigger per-request redial storms.
+#[derive(Debug)]
+pub(crate) struct SetupRefusalGate {
+    active: AtomicBool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    state: Mutex<SetupRefusalState>,
+}
+
+impl SetupRefusalGate {
+    pub(crate) fn new(initial_backoff: Duration, max_backoff: Duration) -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            initial_backoff,
+            max_backoff,
+            state: Mutex::new(SetupRefusalState {
+                blocked_until: None,
+                consecutive_failures: 0,
+                canary_in_flight: false,
+                last_summary: None,
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SetupRefusalState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn backoff_for_failures(&self, consecutive_failures: u32) -> Duration {
+        let shift = consecutive_failures.saturating_sub(1).min(16);
+        let multiplier = 1u32 << shift;
+        self.initial_backoff
+            .saturating_mul(multiplier)
+            .min(self.max_backoff)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> CapacityGateSnapshot {
+        if !self.active.load(Ordering::Acquire) {
+            return CapacityGateSnapshot {
+                active: false,
+                blocked_until: None,
+                canary_in_flight: false,
+            };
+        }
+        let state = self.lock_state();
+        CapacityGateSnapshot {
+            active: self.active.load(Ordering::Acquire),
+            blocked_until: state.blocked_until,
+            canary_in_flight: state.canary_in_flight,
+        }
+    }
+
+    fn begin_setup(
+        self: &Arc<Self>,
+        backend: &str,
+    ) -> Result<Option<SetupRefusalCanaryGuard>, ConnectionError> {
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let now = tokio::time::Instant::now();
+        let mut state = self.lock_state();
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if state.canary_in_flight || state.blocked_until.is_some_and(|until| now < until) {
+            let err = state.last_summary.as_ref().map_or_else(
+                || ConnectionError::ServiceUnavailable {
+                    backend: backend.to_string(),
+                    stage: crate::connection_error::SetupRefusalStage::Greeting,
+                    response: "setup refusal backoff active".to_string(),
+                },
+                |summary| summary.to_error(backend),
+            );
+            return Err(err);
+        }
+        state.canary_in_flight = true;
+        Ok(Some(SetupRefusalCanaryGuard {
+            gate: Arc::clone(self),
+            armed: true,
+        }))
+    }
+
+    fn record_refusal(&self, summary: SetupRefusalSummary) {
+        let now = tokio::time::Instant::now();
+        let mut state = self.lock_state();
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let delay = self.backoff_for_failures(state.consecutive_failures);
+        state.blocked_until = Some(now + delay);
+        state.canary_in_flight = false;
+        state.last_summary = Some(summary);
+        self.active.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+struct SetupRefusalCanaryGuard {
+    gate: Arc<SetupRefusalGate>,
+    armed: bool,
+}
+
+impl SetupRefusalCanaryGuard {
+    fn succeed(mut self) {
+        self.armed = false;
+        let mut state = self.gate.lock_state();
+        state.blocked_until = None;
+        state.consecutive_failures = 0;
+        state.canary_in_flight = false;
+        state.last_summary = None;
+        self.gate.active.store(false, Ordering::Release);
+    }
+
+    fn fail_refusal(mut self, summary: SetupRefusalSummary) {
+        self.armed = false;
+        self.gate.record_refusal(summary);
+    }
+}
+
+impl Drop for SetupRefusalCanaryGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.gate.lock_state();
+            state.canary_in_flight = false;
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AddrLoad {
     pub(crate) live: usize,
@@ -711,7 +953,7 @@ pub(crate) struct InSetupGuard {
 }
 
 impl InSetupGuard {
-    fn try_into_live(mut self, addr: Option<AddrSetupGuard>) -> Option<LiveConnectionGuard> {
+    fn try_into_live(mut self, addr: Option<AddrLiveGuard>) -> Option<LiveConnectionGuard> {
         {
             let mut state = self.tracker.lock_state();
             if state.live + state.in_setup
@@ -723,13 +965,12 @@ impl InSetupGuard {
             state.live += 1;
             state.in_setup = state.in_setup.saturating_sub(1);
         }
-        let addr_live = addr.map(AddrSetupGuard::into_live);
         let now_nanos = ReadyBackendConnection::offset_nanos_at(
             tokio::time::Instant::now(),
             self.tracker.epoch,
         );
         Some(LiveConnectionGuard(Arc::new(LiveConnectionRelease {
-            _addr: addr_live,
+            _addr: addr,
             tracker: Arc::clone(&self.tracker),
             last_exchange_nanos: AtomicU64::new(now_nanos),
             retired: AtomicBool::new(false),
@@ -1207,6 +1448,7 @@ pub struct TcpManager {
     pub(crate) slot_tracker: Arc<PoolSlotTracker>,
     pub(crate) address_balancer: Arc<AddressBalancer>,
     pub(crate) capacity_gate: Arc<CapacityLimitGate>,
+    pub(crate) refusal_gate: Arc<SetupRefusalGate>,
 }
 
 impl std::fmt::Debug for TcpManager {
@@ -1227,6 +1469,7 @@ impl std::fmt::Debug for TcpManager {
             .field("slot_tracker", &self.slot_tracker)
             .field("address_balancer", &self.address_balancer)
             .field("capacity_gate", &self.capacity_gate)
+            .field("refusal_gate", &self.refusal_gate)
             .finish()
     }
 }
@@ -1334,6 +1577,10 @@ impl TcpManager {
             slot_tracker: Arc::new(PoolSlotTracker::new(usize::MAX)),
             address_balancer: Arc::new(AddressBalancer::new(DEFAULT_ADDR_COOLDOWN)),
             capacity_gate: Arc::new(CapacityLimitGate::new(options.capacity_limit_cooldown)),
+            refusal_gate: Arc::new(SetupRefusalGate::new(
+                DEFAULT_SETUP_REFUSAL_INITIAL_BACKOFF,
+                DEFAULT_SETUP_REFUSAL_MAX_BACKOFF,
+            )),
         })
     }
 
@@ -1558,6 +1805,112 @@ impl TcpManager {
         )
     }
 
+    fn is_capacity_limit_reply_text(reply: &str) -> bool {
+        let lower = reply.to_ascii_lowercase();
+        if lower.contains("out of sequence") {
+            return false;
+        }
+        const CAPACITY_PHRASES: &[&str] = &[
+            "too many connections",
+            "connection limit",
+            "connections limit",
+            "max connections",
+            "maximum connections",
+            "maximum number of connections",
+            "simultaneous connections",
+            "connections exceeded",
+            "limit exceeded",
+            "too many clients",
+            "max users",
+            "too many users",
+            "connection cap",
+            "sessions exceeded",
+            "too many sessions",
+        ];
+        CAPACITY_PHRASES.iter().any(|phrase| lower.contains(phrase))
+    }
+
+    fn classify_setup_refusal(
+        &self,
+        stage: crate::connection_error::SetupRefusalStage,
+        status: Option<crate::protocol::StatusCode>,
+        reply: &str,
+        fallback: &str,
+    ) -> ConnectionError {
+        let code = status.map(crate::protocol::StatusCode::into_inner);
+        let summary = Self::redacted_status_summary(status, fallback);
+        if matches!(
+            code,
+            Some(
+                crate::protocol::codes::SERVICE_UNAVAILABLE
+                    | crate::protocol::codes::ACCESS_DENIED
+                    | crate::protocol::codes::AUTH_OUT_OF_SEQUENCE
+            )
+        ) && Self::is_capacity_limit_reply_text(reply)
+        {
+            return ConnectionError::ConnectionLimitExceeded {
+                backend: self.name.clone(),
+                response: summary,
+            };
+        }
+        if code == Some(crate::protocol::codes::ACCESS_DENIED) {
+            return ConnectionError::ServiceUnavailable {
+                backend: self.name.clone(),
+                stage,
+                response: summary,
+            };
+        }
+        match stage {
+            crate::connection_error::SetupRefusalStage::Greeting => {
+                ConnectionError::InvalidGreeting {
+                    backend: self.name.clone(),
+                    greeting: summary,
+                }
+            }
+            crate::connection_error::SetupRefusalStage::ModeReader
+            | crate::connection_error::SetupRefusalStage::Compression => {
+                ConnectionError::SetupRejected {
+                    backend: self.name.clone(),
+                    stage,
+                    response: summary,
+                }
+            }
+            crate::connection_error::SetupRefusalStage::AuthUser => match code {
+                Some(crate::protocol::codes::AUTH_REJECTED) => {
+                    ConnectionError::AuthenticationFailed {
+                        backend: self.name.clone(),
+                        response: summary,
+                    }
+                }
+                Some(
+                    crate::protocol::codes::AUTH_REQUIRED
+                    | crate::protocol::codes::AUTH_OUT_OF_SEQUENCE,
+                ) => ConnectionError::SetupRejected {
+                    backend: self.name.clone(),
+                    stage,
+                    response: summary,
+                },
+                _ => ConnectionError::UnexpectedAuthResponse {
+                    backend: self.name.clone(),
+                    response: summary,
+                },
+            },
+            crate::connection_error::SetupRefusalStage::AuthPass => match code {
+                Some(crate::protocol::codes::AUTH_OUT_OF_SEQUENCE) => {
+                    ConnectionError::SetupRejected {
+                        backend: self.name.clone(),
+                        stage,
+                        response: summary,
+                    }
+                }
+                _ => ConnectionError::AuthenticationFailed {
+                    backend: self.name.clone(),
+                    response: summary,
+                },
+            },
+        }
+    }
+
     /// Read one single-line setup reply using the same backend reply framing
     /// facade as normal commands.
     ///
@@ -1572,6 +1925,7 @@ impl TcpManager {
         stream: &mut ConnectionStream,
         request: &RequestContext,
         buffer: &mut [u8],
+        stage: crate::connection_error::SetupRefusalStage,
     ) -> Result<String, ConnectionError> {
         let reply =
             match crate::session::backend::read_single_line_reply(stream, request, buffer).await {
@@ -1603,9 +1957,16 @@ impl TcpManager {
         if crate::protocol::StatusCode::parse(reply.as_bytes())
             .is_some_and(|status| status.as_u16() == crate::protocol::codes::SERVICE_UNAVAILABLE)
         {
-            return Err(ConnectionError::InvalidGreeting {
+            if Self::is_capacity_limit_reply_text(&reply) {
+                return Err(ConnectionError::ConnectionLimitExceeded {
+                    backend: self.name.clone(),
+                    response: "status 400".to_string(),
+                });
+            }
+            return Err(ConnectionError::ServiceUnavailable {
                 backend: self.name.clone(),
-                greeting: "status 400".to_string(),
+                stage,
+                response: "status 400".to_string(),
             });
         }
 
@@ -1620,15 +1981,22 @@ impl TcpManager {
     ) -> Result<(), ConnectionError> {
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
         let greeting = self
-            .read_backend_setup_reply(stream, &request, buffer)
+            .read_backend_setup_reply(
+                stream,
+                &request,
+                buffer,
+                crate::connection_error::SetupRefusalStage::Greeting,
+            )
             .await?;
         let status = crate::protocol::StatusCode::parse(greeting.as_bytes());
 
         if !status.as_ref().is_some_and(|code| code.is_greeting()) {
-            return Err(ConnectionError::InvalidGreeting {
-                backend: self.name.clone(),
-                greeting: Self::redacted_status_summary(status, "unrecognized backend setup reply"),
-            });
+            return Err(self.classify_setup_refusal(
+                crate::connection_error::SetupRefusalStage::Greeting,
+                status,
+                &greeting,
+                "unrecognized backend setup reply",
+            ));
         }
 
         Ok(())
@@ -1651,7 +2019,12 @@ impl TcpManager {
 
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
         let response = self
-            .read_backend_setup_reply(stream, &request, buffer)
+            .read_backend_setup_reply(
+                stream,
+                &request,
+                buffer,
+                crate::connection_error::SetupRefusalStage::ModeReader,
+            )
             .await?;
         let status = crate::protocol::StatusCode::parse(response.as_bytes());
 
@@ -1680,10 +2053,12 @@ impl TcpManager {
             return Ok(());
         }
 
-        Err(ConnectionError::InvalidGreeting {
-            backend: self.name.clone(),
-            greeting: Self::redacted_status_summary(status, "unrecognized backend setup reply"),
-        })
+        Err(self.classify_setup_refusal(
+            crate::connection_error::SetupRefusalStage::ModeReader,
+            status,
+            &response,
+            "unrecognized backend setup reply",
+        ))
     }
 
     /// Negotiate COMPRESS DEFLATE (RFC 8054) with the backend server.
@@ -1757,11 +2132,9 @@ impl TcpManager {
             self.probe_compression(stream, buffer),
         )
         .await
-        .map_err(|_| {
-            ConnectionError::IoError(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out negotiating COMPRESS DEFLATE",
-            ))
+        .map_err(|_| ConnectionError::SetupTimeout {
+            backend: self.name.clone(),
+            stage: crate::connection_error::SetupTimeoutStage::CompressionProbe,
         })?
     }
 
@@ -1775,7 +2148,12 @@ impl TcpManager {
 
         let request = RequestContext::from_verb_args(b"COMPRESS", b"DEFLATE");
         let response = self
-            .read_backend_setup_reply(stream, &request, buffer)
+            .read_backend_setup_reply(
+                stream,
+                &request,
+                buffer,
+                crate::connection_error::SetupRefusalStage::Compression,
+            )
             .await?;
         let status = crate::protocol::StatusCode::parse(response.as_bytes());
 
@@ -1838,7 +2216,12 @@ impl TcpManager {
         authinfo_user(username).write_wire_to(stream).await?;
         let user_request = authinfo_user(username);
         let response = self
-            .read_backend_setup_reply(stream, &user_request, buffer)
+            .read_backend_setup_reply(
+                stream,
+                &user_request,
+                buffer,
+                crate::connection_error::SetupRefusalStage::AuthUser,
+            )
             .await?;
 
         let user_status = crate::protocol::StatusCode::parse(response.as_bytes());
@@ -1862,43 +2245,40 @@ impl TcpManager {
             authinfo_pass(password).write_wire_to(stream).await?;
             let pass_request = authinfo_pass(password);
             let response = self
-                .read_backend_setup_reply(stream, &pass_request, buffer)
+                .read_backend_setup_reply(
+                    stream,
+                    &pass_request,
+                    buffer,
+                    crate::connection_error::SetupRefusalStage::AuthPass,
+                )
                 .await?;
 
             let pass_status = crate::protocol::StatusCode::parse(response.as_bytes());
             if !pass_status.is_some_and(|code| code.is_auth_accepted()) {
-                // Some backends use 482 for connection-limit style auth setup failures.
-                if pass_status.is_some_and(|c| c.as_u16() == 482) {
+                let err = self.classify_setup_refusal(
+                    crate::connection_error::SetupRefusalStage::AuthPass,
+                    pass_status,
+                    &response,
+                    "unrecognized backend auth reply",
+                );
+                if matches!(err, ConnectionError::ConnectionLimitExceeded { .. }) {
                     tracing::error!(
                         backend = %self.name,
                         host = %self.host,
                         port = self.port,
-                        status = 482_u16,
+                        status = pass_status.as_ref().map(crate::protocol::StatusCode::as_u16),
                         "Backend connection limit exceeded"
                     );
-                    return Err(ConnectionError::ConnectionLimitExceeded {
-                        backend: self.name.clone(),
-                        response: Self::redacted_status_summary(
-                            pass_status,
-                            "unrecognized backend auth reply",
-                        ),
-                    });
+                } else {
+                    tracing::error!(
+                        backend = %self.name,
+                        host = %self.host,
+                        port = self.port,
+                        status = pass_status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                        "Authentication failed for backend"
+                    );
                 }
-
-                tracing::error!(
-                    backend = %self.name,
-                    host = %self.host,
-                    port = self.port,
-                    status = pass_status.as_ref().map(crate::protocol::StatusCode::as_u16),
-                    "Authentication failed for backend"
-                );
-                return Err(ConnectionError::AuthenticationFailed {
-                    backend: self.name.clone(),
-                    response: Self::redacted_status_summary(
-                        pass_status,
-                        "unrecognized backend auth reply",
-                    ),
-                });
+                return Err(err);
             }
             tracing::debug!(
                 backend = %self.name,
@@ -1908,20 +2288,30 @@ impl TcpManager {
                 "Successfully authenticated to backend"
             );
         } else if !user_status.is_some_and(|code| code.is_auth_accepted()) {
-            tracing::error!(
-                backend = %self.name,
-                host = %self.host,
-                port = self.port,
-                status = user_status.as_ref().map(crate::protocol::StatusCode::as_u16),
-                "Unexpected authentication response from backend"
+            let err = self.classify_setup_refusal(
+                crate::connection_error::SetupRefusalStage::AuthUser,
+                user_status,
+                &response,
+                "unrecognized backend auth reply",
             );
-            return Err(ConnectionError::UnexpectedAuthResponse {
-                backend: self.name.clone(),
-                response: Self::redacted_status_summary(
-                    user_status,
-                    "unrecognized backend auth reply",
-                ),
-            });
+            if matches!(err, ConnectionError::ConnectionLimitExceeded { .. }) {
+                tracing::error!(
+                    backend = %self.name,
+                    host = %self.host,
+                    port = self.port,
+                    status = user_status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                    "Backend connection limit exceeded"
+                );
+            } else {
+                tracing::error!(
+                    backend = %self.name,
+                    host = %self.host,
+                    port = self.port,
+                    status = user_status.as_ref().map(crate::protocol::StatusCode::as_u16),
+                    "Unexpected authentication response from backend"
+                );
+            }
+            return Err(err);
         }
 
         Ok(())
@@ -1944,48 +2334,31 @@ impl managed::Manager for TcpManager {
             });
         };
         let canary_guard = self.capacity_gate.begin_setup(&self.name)?;
+        let refusal_canary_guard = self.refusal_gate.begin_setup(&self.name)?;
         let mut active_addr: Option<SocketAddr> = None;
         let setup_fut = async {
             let (mut stream, addr_guard) = self.create_optimized_stream(&mut active_addr).await?;
+            // TCP+TLS succeeded, so this IP is reachable; disarm setup cooldown
+            // before protocol/auth/capacity negotiation so refusals never cool a healthy IP.
+            let addr_live = addr_guard.into_live();
+            active_addr = None;
             let mut buffer = [0u8; 4096];
 
-            if let Err(err) = self.consume_greeting(&mut stream, &mut buffer).await {
-                addr_guard.fail();
-                return Err(err);
-            }
+            self.consume_greeting(&mut stream, &mut buffer).await?;
 
             // RFC 4643 §2.2: clients MUST NOT send MODE READER after AUTHINFO.
-            if self.send_mode_reader
-                && let Err(err) = self.negotiate_mode_reader(&mut stream, &mut buffer).await
-            {
-                addr_guard.fail();
-                return Err(err);
+            if self.send_mode_reader {
+                self.negotiate_mode_reader(&mut stream, &mut buffer).await?;
             }
 
-            if let Err(err) = self.negotiate_auth(&mut stream, &mut buffer).await {
-                addr_guard.fail();
-                return Err(err);
+            self.negotiate_auth(&mut stream, &mut buffer).await?;
+
+            if self.negotiate_compression(&mut stream, &mut buffer).await? {
+                let level = self.compression.level;
+                stream = stream.into_compressed(level)?;
             }
 
-            match self.negotiate_compression(&mut stream, &mut buffer).await {
-                Ok(true) => {
-                    let level = self.compression.level;
-                    stream = match stream.into_compressed(level) {
-                        Ok(compressed) => compressed,
-                        Err(err) => {
-                            addr_guard.fail();
-                            return Err(ConnectionError::IoError(err));
-                        }
-                    };
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    addr_guard.fail();
-                    return Err(err);
-                }
-            }
-
-            let Some(live_guard) = setup_guard.try_into_live(Some(addr_guard)) else {
+            let Some(live_guard) = setup_guard.try_into_live(Some(addr_live)) else {
                 return Err(ConnectionError::PoolExhausted {
                     backend: self.name.clone(),
                     max_size: self.slot_tracker.effective_max_size(),
@@ -2000,10 +2373,10 @@ impl managed::Manager for TcpManager {
                 if let Some(addr) = active_addr {
                     self.address_balancer.cool_addr(addr, tokio::time::Instant::now());
                 }
-                Err(ConnectionError::IoError(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("Backend '{}' connection setup timed out", self.name),
-                )))
+                Err(ConnectionError::SetupTimeout {
+                    backend: self.name.clone(),
+                    stage: crate::connection_error::SetupTimeoutStage::Create,
+                })
             }
         };
 
@@ -2011,6 +2384,9 @@ impl managed::Manager for TcpManager {
             Ok(_) => {
                 if let Some(canary) = canary_guard {
                     canary.succeed();
+                }
+                if let Some(refusal_canary) = refusal_canary_guard {
+                    refusal_canary.succeed();
                 }
             }
             Err(ConnectionError::ConnectionLimitExceeded { response, .. }) => {
@@ -2020,7 +2396,15 @@ impl managed::Manager for TcpManager {
                     self.capacity_gate.record_limit_exceeded(response.clone());
                 }
             }
-            Err(_) => {}
+            Err(err) => {
+                if let Some(summary) = SetupRefusalSummary::from_error(err) {
+                    if let Some(refusal_canary) = refusal_canary_guard {
+                        refusal_canary.fail_refusal(summary);
+                    } else {
+                        self.refusal_gate.record_refusal(summary);
+                    }
+                }
+            }
         }
 
         setup_result
@@ -2126,9 +2510,13 @@ mod tests {
         let result = tokio::time::timeout(crate::constants::timeout::CONNECTION * 2, &mut create)
             .await
             .expect("backend setup did not enforce its deadline");
-        assert!(
-            matches!(result, Err(ConnectionError::IoError(error)) if error.kind() == std::io::ErrorKind::TimedOut)
-        );
+        assert!(matches!(
+            result,
+            Err(ConnectionError::SetupTimeout {
+                stage: crate::connection_error::SetupTimeoutStage::Create,
+                ..
+            })
+        ));
         drop(socket);
     }
 
@@ -2571,7 +2959,12 @@ mod tests {
         let mut buffer = vec![0u8; buffer_len];
         let request = RequestContext::from_verb_args(b"MODE", b"READER");
         let result = manager
-            .read_backend_setup_reply(&mut stream, &request, &mut buffer)
+            .read_backend_setup_reply(
+                &mut stream,
+                &request,
+                &mut buffer,
+                crate::connection_error::SetupRefusalStage::Greeting,
+            )
             .await;
         drop(stream);
         server.await.unwrap();
@@ -2703,7 +3096,10 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(ConnectionError::InvalidGreeting { .. })
+            Err(ConnectionError::SetupRejected {
+                stage: crate::connection_error::SetupRefusalStage::ModeReader,
+                ..
+            })
         ));
         assert_eq!(commands, ["MODE READER\r\n"]);
     }
@@ -2714,7 +3110,10 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(ConnectionError::InvalidGreeting { .. })
+            Err(ConnectionError::ServiceUnavailable {
+                stage: crate::connection_error::SetupRefusalStage::ModeReader,
+                ..
+            })
         ));
     }
 
@@ -2748,7 +3147,13 @@ mod tests {
 
         let result = deadpool::managed::Manager::create(&manager).await;
         let err = result.expect_err("400 during COMPRESS must fail setup instead of pooling");
-        assert!(matches!(err, ConnectionError::InvalidGreeting { .. }));
+        assert!(matches!(
+            err,
+            ConnectionError::ServiceUnavailable {
+                stage: crate::connection_error::SetupRefusalStage::Compression,
+                ..
+            }
+        ));
         server.await.unwrap();
     }
 
@@ -2801,7 +3206,10 @@ mod tests {
             .expect_err("480 after AUTHINFO USER must fail, not ask for a password");
         assert!(matches!(
             err,
-            ConnectionError::UnexpectedAuthResponse { .. }
+            ConnectionError::SetupRejected {
+                stage: crate::connection_error::SetupRefusalStage::AuthUser,
+                ..
+            }
         ));
         drop(stream);
         server.await.unwrap();
@@ -3330,7 +3738,7 @@ mod tests {
         assert_eq!(manager.address_balancer.addr_load(addr_b).in_flight, 0);
 
         // Phase 3: Advance past Phase 1 cooldown, cancel real Manager::create() after AUTHINFO USER,
-        // and confirm cancellation releases in_flight without cooling the address.
+        // and confirm cancellation drops live/in_flight cleanly without cooling a reachable IP.
         tokio::time::pause();
         tokio::time::advance(DEFAULT_ADDR_COOLDOWN + Duration::from_secs(1)).await;
         // Let the loopback server observe AUTHINFO before the setup timer can expire.
@@ -3353,12 +3761,13 @@ mod tests {
             }
         }
         assert_eq!(manager.address_balancer.addr_load(addr_a).in_flight, 0);
+        assert_eq!(manager.address_balancer.addr_load(addr_a).live, 0);
         assert!(
             !manager
                 .address_balancer
                 .addr_load(addr_a)
                 .is_cooling_at(phase3_start),
-            "cancelling Manager::create after AUTHINFO USER must not cool the address"
+            "cancelling Manager::create after TCP succeeded must not cool a reachable IP"
         );
 
         drop(live_b);
@@ -3589,10 +3998,7 @@ mod tests {
         )
         .await
         .expect_err("481 on USER must fail");
-        assert!(matches!(
-            err,
-            ConnectionError::UnexpectedAuthResponse { .. }
-        ));
+        assert!(matches!(err, ConnectionError::AuthenticationFailed { .. }));
         assert!(!format!("{err} | {err:?}").contains(hostile_user));
         assert!(!format!("{err} | {err:?}").contains(hostile_pass));
         assert!(err.to_string().contains("481"));
@@ -4004,8 +4410,14 @@ mod tests {
                 let res = deadpool::managed::Manager::create(&manager).await;
                 match scenario {
                     0 | 1 => {
-                        let err = res.expect_err("non-200/201 greeting must fail");
-                        assert!(matches!(err, ConnectionError::InvalidGreeting { .. }));
+                        let err = res.expect_err("502/400 greeting must fail");
+                        assert!(matches!(
+                            err,
+                            ConnectionError::ServiceUnavailable {
+                                stage: crate::connection_error::SetupRefusalStage::Greeting,
+                                ..
+                            }
+                        ));
                         assert!(!manager.capacity_gate.snapshot().active);
                         let rendered = format!("{err} | {err:?}");
                         assert!(!rendered.contains(&user));
@@ -4064,7 +4476,11 @@ mod tests {
 
         // Target shrinks while setup_b is still in flight.
         assert_eq!(tracker.set_target_max_size(1), 1);
-        assert!(setup_b.try_into_live(Some(addr_guard)).is_none());
+        assert!(
+            setup_b
+                .try_into_live(Some(addr_guard.into_live()))
+                .is_none()
+        );
 
         let (live, in_setup, _, _, effective) = tracker.snapshot();
         assert_eq!((live, in_setup, effective), (1, 0, 1));
@@ -4072,5 +4488,156 @@ mod tests {
         assert_eq!(load.in_flight, 0);
         assert_eq!(load.live, 0);
         assert!(load.cooldown_until.is_none());
+    }
+
+    #[tokio::test]
+    async fn auth_pass_out_of_sequence_482_is_not_capacity_limit_and_does_not_cool_ip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"200 Ready\r\n").await.unwrap();
+            let (r, mut w) = socket.into_split();
+            let mut reader = tokio::io::BufReader::new(r);
+            let mut line = String::new();
+            while tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                .await
+                .unwrap_or(0)
+                > 0
+            {
+                let upper = line.trim().to_ascii_uppercase();
+                let reply = if upper.contains("AUTHINFO USER") {
+                    b"381 Password required\r\n".as_slice()
+                } else if upper.contains("AUTHINFO PASS") {
+                    b"482 Authentication commands issued out of sequence\r\n".as_slice()
+                } else {
+                    b"200 OK\r\n".as_slice()
+                };
+                if w.write_all(reply).await.is_err() {
+                    break;
+                }
+                line.clear();
+            }
+        });
+
+        let manager = TcpManager::new(
+            addr.ip().to_string(),
+            addr.port(),
+            "oos-482".to_string(),
+            TcpManagerOptions {
+                username: Some("u".to_string()),
+                password: Some("p".to_string()),
+                send_mode_reader: false,
+                compress: Some(false),
+                ..TcpManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let err = deadpool::managed::Manager::create(&manager)
+            .await
+            .expect_err("out-of-sequence 482 must fail setup");
+        assert!(matches!(
+            err,
+            ConnectionError::SetupRejected {
+                stage: crate::connection_error::SetupRefusalStage::AuthPass,
+                ..
+            }
+        ));
+        assert!(!manager.capacity_gate.snapshot().active);
+        assert!(manager.refusal_gate.snapshot().active);
+        let load = manager.address_balancer.addr_load(addr);
+        assert_eq!(load.in_flight, 0);
+        assert_eq!(load.live, 0);
+        assert!(
+            load.cooldown_until.is_none(),
+            "reachable IP must not enter cooldown on auth/protocol refusal"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn capacity_text_on_400_and_502_classifies_as_limit_exceeded_without_leaking_credentials()
+    {
+        let secret = "super-secret-pass-42";
+        for (reply, expected_code) in [
+            (format!("400 Too many connections for {secret}\r\n"), "400"),
+            (
+                format!("502 Connection limit exceeded for {secret}\r\n"),
+                "502",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let reply_bytes = reply.into_bytes();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.write_all(&reply_bytes).await;
+            });
+
+            let manager = TcpManager::new(
+                addr.ip().to_string(),
+                addr.port(),
+                "cap-text".to_string(),
+                TcpManagerOptions {
+                    send_mode_reader: false,
+                    compress: Some(false),
+                    ..TcpManagerOptions::default()
+                },
+            )
+            .unwrap();
+
+            let err = deadpool::managed::Manager::create(&manager)
+                .await
+                .expect_err("capacity refusal must fail setup");
+            assert!(matches!(
+                err,
+                ConnectionError::ConnectionLimitExceeded { .. }
+            ));
+            let rendered = format!("{err} | {err:?}");
+            assert!(rendered.contains(expected_code));
+            assert!(!rendered.contains(secret));
+            assert!(manager.capacity_gate.snapshot().active);
+            assert!(!manager.refusal_gate.snapshot().active);
+            assert!(
+                manager
+                    .address_balancer
+                    .addr_load(addr)
+                    .cooldown_until
+                    .is_none()
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn setup_refusal_gate_exponential_backoff_caps_and_resets_on_success() {
+        let gate = Arc::new(SetupRefusalGate::new(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        ));
+        let expected = [1, 2, 4, 8, 16, 30, 30];
+        for secs in expected {
+            let canary = gate.begin_setup("b").unwrap();
+            let summary = SetupRefusalSummary::AuthenticationFailed {
+                response: "status 481".to_string(),
+            };
+            if let Some(c) = canary {
+                c.fail_refusal(summary);
+            } else {
+                gate.record_refusal(summary);
+            }
+            assert!(gate.begin_setup("b").is_err());
+            tokio::time::advance(
+                Duration::from_secs(secs).saturating_sub(Duration::from_millis(1)),
+            )
+            .await;
+            assert!(gate.begin_setup("b").is_err());
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        let canary = gate.begin_setup("b").unwrap().expect("canary admitted");
+        canary.succeed();
+        assert!(!gate.snapshot().active);
+        assert!(gate.begin_setup("b").unwrap().is_none());
     }
 }

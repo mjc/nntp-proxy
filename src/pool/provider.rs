@@ -1021,12 +1021,18 @@ impl DeadpoolConnectionProvider {
                                 max_size: self.pool.status().max_size,
                             }
                         }
-                        deadpool::managed::PoolError::Timeout(
-                            managed::TimeoutType::Create | managed::TimeoutType::Recycle,
-                        ) => ConnectionError::IoError(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("Backend '{}' connection setup timed out", self.name),
-                        )),
+                        deadpool::managed::PoolError::Timeout(managed::TimeoutType::Create) => {
+                            ConnectionError::SetupTimeout {
+                                backend: self.name.to_string(),
+                                stage: crate::connection_error::SetupTimeoutStage::Create,
+                            }
+                        }
+                        deadpool::managed::PoolError::Timeout(managed::TimeoutType::Recycle) => {
+                            ConnectionError::SetupTimeout {
+                                backend: self.name.to_string(),
+                                stage: crate::connection_error::SetupTimeoutStage::Recycle,
+                            }
+                        }
                         deadpool::managed::PoolError::Closed => ConnectionError::PoolClosed {
                             backend: self.name.to_string(),
                         },
@@ -1100,12 +1106,18 @@ impl DeadpoolConnectionProvider {
                         max_size: self.max_size(),
                     }
                 }
-                deadpool::managed::PoolError::Timeout(
-                    managed::TimeoutType::Create | managed::TimeoutType::Recycle,
-                ) => ConnectionError::IoError(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("Backend '{}' connection setup timed out", self.name),
-                )),
+                deadpool::managed::PoolError::Timeout(managed::TimeoutType::Create) => {
+                    ConnectionError::SetupTimeout {
+                        backend: self.name.to_string(),
+                        stage: crate::connection_error::SetupTimeoutStage::Create,
+                    }
+                }
+                deadpool::managed::PoolError::Timeout(managed::TimeoutType::Recycle) => {
+                    ConnectionError::SetupTimeout {
+                        backend: self.name.to_string(),
+                        stage: crate::connection_error::SetupTimeoutStage::Recycle,
+                    }
+                }
                 deadpool::managed::PoolError::Closed => ConnectionError::PoolClosed {
                     backend: self.name.to_string(),
                 },
@@ -1178,12 +1190,18 @@ impl DeadpoolConnectionProvider {
                         max_size: self.max_size(),
                     }
                 }
-                deadpool::managed::PoolError::Timeout(
-                    managed::TimeoutType::Create | managed::TimeoutType::Recycle,
-                ) => ConnectionError::IoError(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("Backend '{}' connection setup timed out", self.name),
-                )),
+                deadpool::managed::PoolError::Timeout(managed::TimeoutType::Create) => {
+                    ConnectionError::SetupTimeout {
+                        backend: self.name.to_string(),
+                        stage: crate::connection_error::SetupTimeoutStage::Create,
+                    }
+                }
+                deadpool::managed::PoolError::Timeout(managed::TimeoutType::Recycle) => {
+                    ConnectionError::SetupTimeout {
+                        backend: self.name.to_string(),
+                        stage: crate::connection_error::SetupTimeoutStage::Recycle,
+                    }
+                }
                 deadpool::managed::PoolError::Closed => ConnectionError::PoolClosed {
                     backend: self.name.to_string(),
                 },
@@ -2055,9 +2073,10 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(crate::connection_error::ConnectionError::IoError(error))
-                    if error.kind() == std::io::ErrorKind::TimedOut
-                        && error.to_string().contains("connection setup timed out")
+                Err(crate::connection_error::ConnectionError::SetupTimeout {
+                    stage: crate::connection_error::SetupTimeoutStage::Create,
+                    ..
+                })
             ),
             "setup did not surface its deadline: {}",
             match result {
@@ -2272,9 +2291,10 @@ mod tests {
         );
         let started_setup = matches!(
             &second,
-            Err(crate::connection_error::ConnectionError::IoError(error))
-                if error.kind() == std::io::ErrorKind::TimedOut
-                    && error.to_string().contains("connection setup timed out")
+            Err(crate::connection_error::ConnectionError::SetupTimeout {
+                stage: crate::connection_error::SetupTimeoutStage::Create,
+                ..
+            })
         );
         assert!(
             waited_for_the_slot || started_setup,
@@ -5066,37 +5086,52 @@ mod tests {
             .build()
             .unwrap();
 
-        // 481 auth failure must NOT trigger capacity gate; consecutive attempts both dial.
-        for _ in 0..2 {
-            let err = provider.get_pooled_connection().await.unwrap_err();
-            assert!(matches!(
-                err,
-                crate::connection_error::ConnectionError::AuthenticationFailed { .. }
-            ));
-        }
-        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        // First 481 auth failure must NOT trigger capacity gate; it activates
+        // the separate setup refusal backoff gate so the second attempt skips redial.
+        let err = provider.get_pooled_connection().await.unwrap_err();
+        assert!(matches!(
+            err,
+            crate::connection_error::ConnectionError::AuthenticationFailed { .. }
+        ));
+        let err = provider.get_pooled_connection().await.unwrap_err();
+        assert!(matches!(
+            err,
+            crate::connection_error::ConnectionError::AuthenticationFailed { .. }
+        ));
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
         assert!(!provider.pool.manager().capacity_gate.snapshot().active);
+        assert!(provider.pool.manager().refusal_gate.snapshot().active);
 
-        // Now trigger 482, advance past cooldown, then return 481 on the canary:
-        // gate must not extend cooldown and allows immediate next retry.
+        // Advance past initial refusal backoff (1s) so the next attempt dials and hits 482.
+        advance_capacity_clock(std::time::Duration::from_millis(1001)).await;
         mode.store(1, Ordering::SeqCst);
         let err = provider.get_pooled_connection().await.unwrap_err();
         assert!(matches!(
             err,
             crate::connection_error::ConnectionError::ConnectionLimitExceeded { .. }
         ));
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
         advance_capacity_clock(cooldown + std::time::Duration::from_millis(1)).await;
 
+        // Canary returns 481: capacity gate must not extend cooldown.
         mode.store(0, Ordering::SeqCst);
         let err = provider.get_pooled_connection().await.unwrap_err();
         assert!(matches!(
             err,
             crate::connection_error::ConnectionError::AuthenticationFailed { .. }
         ));
+        assert_eq!(accept_count.load(Ordering::SeqCst), 3);
 
+        // Refusal backoff blocks an immediate redial without extending capacity cooldown.
+        advance_capacity_clock(
+            std::time::Duration::from_secs(2) + std::time::Duration::from_millis(1),
+        )
+        .await;
         mode.store(2, Ordering::SeqCst);
         let conn = provider.get_pooled_connection().await.unwrap();
-        assert_eq!(accept_count.load(Ordering::SeqCst), 5);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 4);
+        assert!(!provider.pool.manager().capacity_gate.snapshot().active);
+        assert!(!provider.pool.manager().refusal_gate.snapshot().active);
         drop(conn);
 
         provider.shutdown();
