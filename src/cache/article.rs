@@ -1194,10 +1194,12 @@ impl ArticleCache {
         buffer: super::FramedChunkedResponse,
         slot: AvailabilitySlot,
         tier: ttl::CacheTier,
-    ) -> CachedArticle {
+    ) -> Option<CachedArticle> {
         let new_entry_template = CachedArticle::from_framed_chunked_with_tier(buffer, tier);
-        self.upsert_cached_entry_for_slot_returning(message_id, new_entry_template, slot)
-            .await
+        let entry = self
+            .upsert_cached_entry_for_slot_returning(message_id, new_entry_template, slot)
+            .await;
+        (!entry.is_expired(self.ttl_millis)).then_some(entry)
     }
 
     /// Parse an unframed response for cache compatibility tests.
@@ -1344,12 +1346,13 @@ impl ArticleCache {
         message_id: MessageId<'_>,
         slot: AvailabilitySlot,
         tier: ttl::CacheTier,
-    ) -> CachedArticle {
+    ) -> Option<CachedArticle> {
         let key: Arc<str> = message_id.without_brackets().into();
         let new_entry_template = CachedArticle::stat(tier);
         let ttl_millis = self.ttl_millis;
 
-        self.cache
+        let entry = self
+            .cache
             .entry(key)
             .and_upsert_with(move |maybe_entry| {
                 std::future::ready(Self::merge_backend_stat_entry(
@@ -1360,7 +1363,8 @@ impl ArticleCache {
                 ))
             })
             .await
-            .into_value()
+            .into_value();
+        (!entry.is_expired(self.ttl_millis)).then_some(entry)
     }
 
     /// Record that a backend returned 430 for this article - ATOMIC OPERATION

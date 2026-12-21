@@ -584,6 +584,7 @@ impl HybridArticleCache {
         };
         self.upsert_entry_for_slot(key, entry, slot, tier, UpsertReturnMode::ReturnStored)
             .await
+            .filter(|stored| !stored.is_expired(self.ttl_millis))
     }
 
     /// Parse an unframed response for cache compatibility tests.
@@ -784,6 +785,7 @@ impl HybridArticleCache {
     ) -> Option<DiskCachedArticle> {
         self.record_stat_for_slot_with_mode(message_id, slot, tier, UpsertReturnMode::ReturnStored)
             .await
+            .filter(|stored| !stored.is_expired(self.ttl_millis))
     }
 
     async fn record_stat_for_slot_with_mode(

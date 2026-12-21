@@ -898,7 +898,7 @@ impl UnifiedCache {
     ) -> Option<CachedArticle> {
         match &self.kind {
             UnifiedCacheKind::Availability(_) => None,
-            UnifiedCacheKind::Memory(cache) => Some(
+            UnifiedCacheKind::Memory(cache) => {
                 cache
                     .upsert_framed_ingest_for_slot_returning(
                         message_id,
@@ -906,8 +906,8 @@ impl UnifiedCache {
                         cache.availability_slot(backend),
                         tier,
                     )
-                    .await,
-            ),
+                    .await
+            }
             UnifiedCacheKind::Hybrid(cache) => cache
                 .upsert_framed_ingest_for_slot_returning(
                     message_id,
@@ -1061,15 +1061,15 @@ impl UnifiedCache {
     ) -> Option<CachedArticle> {
         match &self.kind {
             UnifiedCacheKind::Availability(_) => None,
-            UnifiedCacheKind::Memory(cache) => Some(
+            UnifiedCacheKind::Memory(cache) => {
                 cache
                     .record_stat_for_slot_returning(
                         message_id,
                         cache.availability_slot(backend),
                         tier,
                     )
-                    .await,
-            ),
+                    .await
+            }
             UnifiedCacheKind::Hybrid(cache) => cache
                 .record_stat_for_slot_returning(message_id, cache.availability_slot(backend), tier)
                 .await
