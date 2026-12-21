@@ -58,7 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- Compared to `v0.6.0` (`b01f3323`, `nntpbench@85d37534`, `n=5` interleaved pairs, `per-command`, `least-loaded`, `pipeline_depth=32`, `article_bytes=786432`):
+- Compared to `v0.6.0` (`b01f3323` -> `3e23c790`, `nntpbench@85d37534`, `n=5` interleaved pairs, `per-command`, `least-loaded`, `pipeline_depth=32`, `article_bytes=786432`; percentages computed from unrounded medians):
   - **AMD Ryzen 5 8600G (Zen 4, Linux `7.3.9`, `target-cpu=native` AVX-512BW)**:
     - Plain TCP: `1/1/1` (`10 GiB`) `4,889.1 -> 10,132.0 MiB/s` (**`+107.2%`**, total CPU `1.75 -> 0.80s`, **`-54.3%`**); `4/16/16` (`20 GiB`) `19,843.4 -> 30,652.4 MiB/s` (**`+54.5%`**, CPU `3.43 -> 2.08s`, **`-39.4%`**); `4/16/64` (`20 GiB`) `19,351.9 -> 26,416.9 MiB/s` (**`+36.5%`**, CPU `3.61 -> 2.41s`, **`-33.2%`**); `8/32/32` (`50 GiB`) `16,029.1 -> 32,415.9 MiB/s` (**`+102.2%`**, CPU `19.09 -> 6.94s`, **`-63.6%`**).
     - TLS (known regression vs `v0.6.0`'s buffered `tokio-rustls` path — `forward_tls_passthrough_response` writes each decrypted record with a separate syscall, lowering `usr` CPU while raising `sys` CPU): `4/16/16` (`10 GiB`) `6,696.0 -> 6,141.7 MiB/s` (**`-8.3%`**, `usr 2.41 -> 1.99s`, `sys 3.15 -> 3.58s`, total `5.52 -> 5.58s`); `1/1/1` (`10 GiB`) `2,977.2 -> 2,034.5 MiB/s` (**`-31.7%`**, `usr 1.43 -> 1.26s`, `sys 1.67 -> 2.65s`, total `3.10 -> 3.92s`).
