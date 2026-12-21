@@ -175,6 +175,68 @@ fn configure_pipe_size(fd: &OwnedFd, target_pipe_size: usize) -> io::Result<()> 
 /// pipelined bytes belonging to subsequent responses.
 const SPLICE_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Page-aligned 4 KiB block backing `SplicePipePair::scan_buf`.
+///
+/// Guarantees `(ptr as usize) % 4096 == 0` so `read(p2, ...)` never lands in a
+/// CPU ERMS `rep movsb` 4K-aliasing offset window (`mod 4096 in 1..=31` on Zen 3).
+#[repr(C, align(4096))]
+struct AlignedScanPage([u8; 4096]);
+
+impl std::fmt::Debug for AlignedScanPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AlignedScanPage(..)")
+    }
+}
+
+/// Owned page-aligned byte buffer for scanning splice pipe `p2`.
+#[derive(Debug)]
+struct AlignedScanBuf {
+    pages: Box<[AlignedScanPage]>,
+    len: usize,
+}
+
+impl AlignedScanBuf {
+    fn new(len: usize) -> Self {
+        const PAGE: usize = 4096;
+        let page_count = len.div_ceil(PAGE);
+        let pages = (0..page_count)
+            .map(|_| AlignedScanPage([0u8; PAGE]))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { pages, len }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `AlignedScanPage` is `#[repr(C, align(4096))]` wrapping `[u8; 4096]`
+        // with no padding, and `self.len <= self.pages.len() * 4096`.
+        unsafe { std::slice::from_raw_parts(self.pages.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `AlignedScanPage` is `#[repr(C, align(4096))]` wrapping `[u8; 4096]`
+        // with no padding, and `self.len <= self.pages.len() * 4096`.
+        unsafe { std::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+impl std::ops::Deref for AlignedScanBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for AlignedScanBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
 /// Paired kernel pipes (`p1` for zero-copy socket transfer, `p2` for `tee` inspection).
 ///
 /// `p1` holds unread backend bytes waiting to be spliced to the client.
@@ -190,7 +252,7 @@ pub(crate) struct SplicePipePair {
     capacity: usize,
     p1_buffered: usize,
     p2_buffered: usize,
-    scan_buf: Box<[u8]>,
+    scan_buf: AlignedScanBuf,
     scan_pos: usize,
     scan_end: usize,
     scanned_in_p1: usize,
@@ -253,7 +315,7 @@ impl SplicePipePair {
             capacity,
             p1_buffered: 0,
             p2_buffered: 0,
-            scan_buf: vec![0u8; capacity.min(SPLICE_SCAN_CHUNK_BYTES)].into_boxed_slice(),
+            scan_buf: AlignedScanBuf::new(capacity.min(SPLICE_SCAN_CHUNK_BYTES)),
             scan_pos: 0,
             scan_end: 0,
             scanned_in_p1: 0,
@@ -1496,6 +1558,21 @@ mod tests {
                 assert_eq!(received, expected);
                 assert!(pipe.is_empty());
             });
+        }
+    }
+
+    #[test]
+    fn aligned_scan_buf_is_page_aligned_and_preserves_length() {
+        for len in [1, 4095, 4096, 4097, 64 * 1024] {
+            let mut buf = AlignedScanBuf::new(len);
+            assert_eq!(buf.len(), len);
+            assert_eq!((buf.as_ptr() as usize) % 4096, 0, "len={len}");
+            buf[0] = 0xAB;
+            buf[len - 1] = 0xCD;
+            assert_eq!(buf[len - 1], 0xCD);
+            if len > 1 {
+                assert_eq!(buf[0], 0xAB);
+            }
         }
     }
 }

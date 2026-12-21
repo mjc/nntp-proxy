@@ -1005,7 +1005,10 @@ where
                         initial_progress.in_window(WindowOffset::new(status_line_end), filled)
                     }
                     ChunkProgress::Incomplete => {
-                        if !did_socket_read && let Some(permit) = buffer.retained_append_permit() {
+                        if !did_socket_read
+                            && !buffer.should_flush_retained_instead_of_compacting()
+                            && let Some(permit) = buffer.retained_append_permit()
+                        {
                             retained_append_attempted = true;
                             let appended = match permit.read(conn.stream_mut()).await? {
                                 crate::pool::AppendOutcome::Data(appended) => appended,
@@ -1017,6 +1020,9 @@ where
                                 .split_appended(appended, PackedPendingBytesPolicy::Allow)
                                 .expect("pending bytes policy cannot reject trailing bytes")
                         } else {
+                            if buffer.should_flush_retained_instead_of_compacting() {
+                                retained_append_attempted = true;
+                            }
                             ResponseWindow::Incomplete(IncompleteResponseWindow {
                                 response: 0..filled,
                             })
@@ -3236,6 +3242,14 @@ impl<'a> StreamingResponse<'a> {
             ResponseWindow::Complete(_) => return Ok(()),
             ResponseWindow::Incomplete(_) => {}
         };
+        if self
+            .cursor
+            .io_buffer
+            .should_flush_retained_instead_of_compacting()
+        {
+            self.retained_append_attempted = true;
+            return Ok(());
+        }
         let Some(permit) = self.cursor.io_buffer.retained_append_permit() else {
             return Ok(());
         };
@@ -4292,7 +4306,6 @@ mod vector_scanner {
     #[cfg(any(
         test,
         feature = "framing-bench",
-        target_arch = "aarch64",
         all(
             target_arch = "x86_64",
             target_feature = "avx2",
@@ -4327,7 +4340,6 @@ mod vector_scanner {
     #[cfg(any(
         test,
         feature = "framing-bench",
-        target_arch = "aarch64",
         all(
             target_arch = "x86_64",
             target_feature = "avx2",
@@ -4352,6 +4364,60 @@ mod vector_scanner {
         if possible { first_match(block) } else { None }
     }
 
+    /// Scan 128-byte windows on AArch64 by loading each 16-byte chunk once,
+    /// OR-folding eight `b'\r'` comparison masks, and stepping by 124 bytes so
+    /// any 5-byte terminator crossing a step boundary stays intact in the next
+    /// window or the `TERMINATOR_FINDER` tail.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub(super) fn find_folded_neon(data: &[u8]) -> Option<usize> {
+        use std::arch::aarch64::{
+            vandq_u8, vceqq_u8, vdupq_n_u8, vextq_u8, vld1q_u8, vmaxvq_u32, vorrq_u8,
+            vreinterpretq_u32_u8,
+        };
+
+        const WINDOW: usize = 128;
+        const STEP: usize = 124;
+
+        let mut remaining = data;
+        // SAFETY: NEON is baseline on AArch64.
+        let cr = unsafe { vdupq_n_u8(b'\r') };
+
+        while remaining.len() >= WINDOW {
+            let ptr = remaining.as_ptr();
+            // SAFETY: `remaining.len() >= WINDOW` (128 bytes), so loads at
+            // offsets 0, 16, 32, 48, 64, 80, 96, and 112 stay in bounds.
+            let candidate = unsafe {
+                let c0 = vceqq_u8(vld1q_u8(ptr), cr);
+                let c1 = vceqq_u8(vld1q_u8(ptr.add(16)), cr);
+                let c2 = vceqq_u8(vld1q_u8(ptr.add(32)), cr);
+                let c3 = vceqq_u8(vld1q_u8(ptr.add(48)), cr);
+                let c4 = vceqq_u8(vld1q_u8(ptr.add(64)), cr);
+                let c5 = vceqq_u8(vld1q_u8(ptr.add(80)), cr);
+                let c6 = vceqq_u8(vld1q_u8(ptr.add(96)), cr);
+                let c7 = vceqq_u8(vld1q_u8(ptr.add(112)), cr);
+
+                let f0 = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+                let f1 = vorrq_u8(vorrq_u8(c4, c5), vorrq_u8(c6, c7));
+                let folded = vorrq_u8(f0, f1);
+                let shifted = vextq_u8::<3>(folded, folded);
+                vmaxvq_u32(vreinterpretq_u32_u8(vandq_u8(folded, shifted)))
+            };
+
+            if candidate != 0
+                && let Some(lane) = first_match(&remaining[..WINDOW])
+            {
+                return Some(data.len() - remaining.len() + lane);
+            }
+
+            remaining = &remaining[STEP..];
+        }
+
+        TERMINATOR_FINDER
+            .find(remaining)
+            .map(|start| data.len() - remaining.len() + start)
+    }
+
     #[cfg(any(
         target_arch = "aarch64",
         all(target_arch = "x86_64", target_feature = "avx2")
@@ -4360,7 +4426,7 @@ mod vector_scanner {
     pub(super) fn find(data: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "aarch64")]
         {
-            find_or::<128, 0, b'\r'>(data, exact_pair_match::<128, 0, b'\r'>)
+            find_folded_neon(data)
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
         {
@@ -4974,6 +5040,11 @@ pub(super) mod scanner_experiment {
             ))]
             assert_eq!(
                 super::super::vector_scanner::find_folded_avx2(data),
+                TERMINATOR_FINDER.find(data)
+            );
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(
+                super::super::vector_scanner::find_folded_neon(data),
                 TERMINATOR_FINDER.find(data)
             );
         }

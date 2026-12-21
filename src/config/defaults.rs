@@ -109,18 +109,40 @@ pub const fn queue_backpressure_all_busy_sleep_ms() -> u64 {
     1
 }
 
-/// Default socket receive buffer size
+/// Default socket receive buffer size.
+///
+/// On macOS, cap at 1 MiB (matching `buffer_pool_size`) rather than requesting 16 MiB
+/// (above `kern.ipc.maxsockbuf = 8 MiB`) or leaving `0` (auto-tunes to 4 MiB per socket
+/// and thrashes Apple Silicon's L2/SLC cache under concurrent connections).
 #[inline]
 #[must_use]
 pub const fn socket_recv_buffer_size() -> usize {
-    crate::constants::socket::HIGH_THROUGHPUT_RECV_BUFFER
+    #[cfg(target_os = "macos")]
+    {
+        crate::constants::buffer::POOL
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::constants::socket::HIGH_THROUGHPUT_RECV_BUFFER
+    }
 }
 
-/// Default socket send buffer size
+/// Default socket send buffer size.
+///
+/// On macOS, cap at 1 MiB (matching `buffer_pool_size`) to prevent TCP auto-tuning
+/// from bloating per-socket buffers to 4 MiB while still fitting ~811 KiB articles
+/// in a single `sendto` call.
 #[inline]
 #[must_use]
 pub const fn socket_send_buffer_size() -> usize {
-    crate::constants::socket::HIGH_THROUGHPUT_SEND_BUFFER
+    #[cfg(target_os = "macos")]
+    {
+        crate::constants::buffer::POOL
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::constants::socket::HIGH_THROUGHPUT_SEND_BUFFER
+    }
 }
 
 /// Default size of each pooled I/O buffer
