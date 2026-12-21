@@ -207,10 +207,9 @@ Compare matched captures with `hotlap analyze hotlap-runs/before diff hotlap-run
 
 In `scripts/bench-release-cache-miss-e2e.sh`, `PROFILE_MEASURED=1`, `PROFILE_UPSTREAM=1`, and `PROFILE_MEASURED_HEAP=1` record Hot Lap runs under `$WORK_DIR/hotlap/`. `PROFILE_EVENT` (default `cpu-clock`), `PROFILE_FREQ` (default `997`), and `PROFILE_CALL_GRAPH` (default `dwarf`) control CPU captures.
 
-#### Tokio task hooks (`hotlap-tokio` / `tokio-console`)
+#### Tokio task hooks (`hotlap-tokio`)
 
-- Enable `tokio-console` (`--features tokio-console` with `RUSTFLAGS="--cfg tokio_unstable"` and `NNTP_PROXY_TOKIO_CONSOLE=1`) for `tokio-console` or `hotlap async --async-backend tokio-console [--with-os-threads]` (requires `hotlap` built from `mjc/hotlap` commit `42db562e` or newer).
-- Enable `hotlap-tokio` (`--features hotlap-tokio` with `RUSTFLAGS="--cfg tokio_unstable"` and `HOTLAP_STITCH_LOG=/path/to/stitch.jsonl`) to record `(os_tid, start_ns, end_ns, task_id, label)` poll intervals across the proxy, sharded worker, control, and foyer disk I/O runtimes. On macOS, Hot Lap stitches these into `xctrace` stacks (`stacks.stitched.folded`); Linux `perf` stitching is not yet implemented in Hot Lap.
+- Enable `hotlap-tokio` (`--features hotlap-tokio` with `RUSTFLAGS="--cfg tokio_unstable"` and `HOTLAP_STITCH_LOG=/path/to/stitch.hstl`) to record `(os_tid, start_ticks, end_ticks, task_id, label)` poll intervals in HSTL v2 binary format across the proxy, sharded worker, control, and foyer disk I/O runtimes without `console-subscriber` gRPC overhead. Set `HOTLAP_STITCH_MODE=summary` for zero-disk per-task histogram summaries. On macOS, Hot Lap stitches these into `xctrace` stacks (`stacks.stitched.folded`); Linux `perf` stitching is not yet implemented in Hot Lap.
 
 Do not treat old README benchmark values as current project guarantees.
 

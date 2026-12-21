@@ -44,7 +44,6 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { version = "1.54", features = ["net", "rt-multi-thread", "io-util", "time", "macros", "signal"] }
-console-subscriber = { version = "0.5", optional = true }
 hotlap-tokio = { version = "0.1.0", git = "https://github.com/mjc/hotlap", rev = "be395464c0c1e8cc6c28d364b575d8adc406df6d", optional = true }
 futures = "0.3"  # Future combinators for join_all
 clap = { version = "4.6", features = ["derive", "env", "std", "help"] }
@@ -108,7 +107,6 @@ gungraun = "0.20"  # Callgrind instruction/branch/cache benchmarking
 [features]
 default = []
 framing-bench = ["dep:yenc"]
-tokio-console = ["dep:console-subscriber", "tokio/tracing"]  # Runtime/task instrumentation for tokio-console; build with RUSTFLAGS="--cfg tokio_unstable"
 hotlap-tokio = ["dep:hotlap-tokio"]  # Optional Tokio poll interval hooks for Hot Lap task stitching; build with RUSTFLAGS="--cfg tokio_unstable"
 
 [lints.rust]

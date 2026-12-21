@@ -68,8 +68,6 @@ PROFILE_MEASURED_HEAP=${PROFILE_MEASURED_HEAP:-0}
 PROFILE_EVENT=${PROFILE_EVENT:-cpu-clock}
 PROFILE_FREQ=${PROFILE_FREQ:-997}
 PROFILE_CALL_GRAPH=${PROFILE_CALL_GRAPH:-dwarf}
-TOKIO_CONSOLE=${TOKIO_CONSOLE:-0}
-TOKIO_CONSOLE_PROCESS=${TOKIO_CONSOLE_PROCESS:-measured}
 SHARDED_MEASURED_INSTANCES=${SHARDED_MEASURED_INSTANCES:-1}
 DIRECT_UPSTREAM=${DIRECT_UPSTREAM:-0}
 PROXY_CLI_MODE=${PROXY_CLI_MODE:-current}
@@ -517,21 +515,13 @@ compute_shard_quota() {
 
 build_proxy_binary() {
     local build_rustflags="${RUSTFLAGS:-}"
-    local -a build_features=()
-
-    if [ "$TOKIO_CONSOLE" = "1" ]; then
-        build_features=(--features tokio-console)
-        if [[ " $build_rustflags " != *" --cfg tokio_unstable "* ]]; then
-            build_rustflags="${build_rustflags:+$build_rustflags }--cfg tokio_unstable"
-        fi
-    fi
 
     echo "Building $CARGO_PROFILE binary"
     if [ "$SKIP_BUILDS" = "0" ]; then
         if [ "$CARGO_PROFILE" = "release" ]; then
-            RUSTFLAGS="$build_rustflags" cargo build --release --bin nntp-proxy "${build_features[@]}"
+            RUSTFLAGS="$build_rustflags" cargo build --release --bin nntp-proxy
         else
-            RUSTFLAGS="$build_rustflags" cargo build --profile "$CARGO_PROFILE" --bin nntp-proxy "${build_features[@]}"
+            RUSTFLAGS="$build_rustflags" cargo build --profile "$CARGO_PROFILE" --bin nntp-proxy
         fi
     fi
 
@@ -694,9 +684,6 @@ start_measured_shards() {
             "$shard_port" \
             "$config_path"
 
-        if [ "$TOKIO_CONSOLE" = "1" ] && [ "$TOKIO_CONSOLE_PROCESS" = "measured" ]; then
-            measured_env+=(NNTP_PROXY_TOKIO_CONSOLE=1)
-        fi
         proxy_cmd=("$BIN" --config "$config_path")
         if [ "$PROXY_CLI_MODE" != "legacy" ]; then
             proxy_cmd+=(--ui headless)
