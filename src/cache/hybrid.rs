@@ -51,12 +51,14 @@ use foyer::{
     BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
     HybridCachePolicy, LruConfig, PsyncIoEngineConfig, RecoverMode, Source, Spawner,
 };
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, info, warn};
 
 use super::availability::ArticleAvailability;
@@ -132,6 +134,103 @@ impl Default for HybridCacheConfig {
     }
 }
 
+const KEYED_MUTATION_LOCK_SHARDS: usize = 16;
+
+#[derive(Clone, Copy)]
+enum UpsertReturnMode {
+    Discard,
+    ReturnStored,
+}
+
+type KeyedLockShard = std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>;
+
+/// Per-key async mutation locks with automatic entry cleanup on drop.
+///
+/// The sync shard mutexes only protect map lookup/insert/remove and are never
+/// held across `.await`, so unrelated keys never stall behind another key's
+/// foyer psync disk I/O.
+struct KeyedMutationLocks {
+    shards: Box<[KeyedLockShard; KEYED_MUTATION_LOCK_SHARDS]>,
+}
+
+impl KeyedMutationLocks {
+    fn new() -> Self {
+        Self {
+            shards: Box::new(std::array::from_fn(|_| {
+                std::sync::Mutex::new(HashMap::new())
+            })),
+        }
+    }
+
+    fn shard_index(key: &str) -> usize {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish() as usize % KEYED_MUTATION_LOCK_SHARDS
+    }
+
+    async fn lock(&self, key: &str) -> KeyMutationGuard<'_> {
+        let shard_index = Self::shard_index(key);
+        let lock = {
+            let mut entries = self.shards[shard_index]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = entries.get(key) {
+                Arc::clone(existing)
+            } else {
+                let created = Arc::new(Mutex::new(()));
+                entries.insert(key.to_owned(), Arc::clone(&created));
+                created
+            }
+        };
+        let slot = KeyMutationSlot {
+            locks: self,
+            shard_index,
+            key: key.to_owned(),
+            lock: Arc::clone(&lock),
+        };
+        // Local `slot` outlives this future/guard so `_guard` drops before `_slot`.
+        let guard = lock.lock_owned().await;
+        KeyMutationGuard {
+            _guard: guard,
+            _slot: slot,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+}
+
+struct KeyMutationSlot<'a> {
+    locks: &'a KeyedMutationLocks,
+    shard_index: usize,
+    key: String,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Drop for KeyMutationSlot<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.locks.shards[self.shard_index]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = entries.get(&self.key)
+            && Arc::ptr_eq(existing, &self.lock)
+            && Arc::strong_count(existing) == 2
+        {
+            entries.remove(&self.key);
+        }
+    }
+}
+
+struct KeyMutationGuard<'a> {
+    _guard: OwnedMutexGuard<()>,
+    _slot: KeyMutationSlot<'a>,
+}
+
 /// Hybrid article cache with memory and disk tiers
 ///
 /// Uses foyer's `HybridCache` for automatic memory→disk spillover.
@@ -153,7 +252,7 @@ pub struct HybridArticleCache {
     ttl_millis: ttl::CacheTtlMillis,
     availability_epoch: u64,
     layout: AvailabilityLayout,
-    mutation_locks: Vec<Mutex<()>>,
+    mutation_locks: KeyedMutationLocks,
 }
 
 impl std::fmt::Debug for HybridArticleCache {
@@ -342,14 +441,8 @@ impl HybridArticleCache {
             ttl_millis,
             availability_epoch: availability_layout.availability_epoch(),
             layout: availability_layout,
-            mutation_locks: (0..16).map(|_| Mutex::new(())).collect(),
+            mutation_locks: KeyedMutationLocks::new(),
         })
-    }
-
-    fn mutation_lock(&self, key: &str) -> &Mutex<()> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
-        &self.mutation_locks[hasher.finish() as usize % self.mutation_locks.len()]
     }
 
     async fn get_fresh_entry_for_mutation(&self, key: &str) -> Option<DiskCachedArticle> {
@@ -464,13 +557,33 @@ impl HybridArticleCache {
         tier: super::ttl::CacheTier,
     ) {
         let key = message_id.without_brackets().to_string();
-        let _mutation_guard = self.mutation_lock(&key).lock().await;
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let buffer_len = buffer.len();
         let Some(entry) = DiskCachedArticle::from_framed_chunked_with_tier(buffer, tier) else {
             warn!(msg_id = %key, buffer_len, "Cannot cache: invalid framed status code");
             return;
         };
-        self.upsert_entry_for_slot(key, entry, slot, tier).await;
+        let _ = self
+            .upsert_entry_for_slot(key, entry, slot, tier, UpsertReturnMode::Discard)
+            .await;
+    }
+
+    pub(crate) async fn upsert_framed_ingest_for_slot_returning(
+        &self,
+        message_id: MessageId<'_>,
+        buffer: super::FramedChunkedResponse,
+        slot: AvailabilitySlot,
+        tier: super::ttl::CacheTier,
+    ) -> Option<DiskCachedArticle> {
+        let key = message_id.without_brackets().to_string();
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
+        let buffer_len = buffer.len();
+        let Some(entry) = DiskCachedArticle::from_framed_chunked_with_tier(buffer, tier) else {
+            warn!(msg_id = %key, buffer_len, "Cannot cache: invalid framed status code");
+            return None;
+        };
+        self.upsert_entry_for_slot(key, entry, slot, tier, UpsertReturnMode::ReturnStored)
+            .await
     }
 
     /// Parse an unframed response for cache compatibility tests.
@@ -500,13 +613,15 @@ impl HybridArticleCache {
     ) {
         let buffer = buffer.into();
         let key = message_id.without_brackets().to_string();
-        let _mutation_guard = self.mutation_lock(&key).lock().await;
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let buffer_len = buffer.len();
         let Some(entry) = DiskCachedArticle::from_unframed_ingest_for_test(buffer, tier) else {
             warn!(msg_id = %key, buffer_len, "Cannot cache: invalid status code");
             return;
         };
-        self.upsert_entry_for_slot(key, entry, slot, tier).await;
+        let _ = self
+            .upsert_entry_for_slot(key, entry, slot, tier, UpsertReturnMode::Discard)
+            .await;
     }
 
     async fn upsert_entry_for_slot(
@@ -515,7 +630,8 @@ impl HybridArticleCache {
         mut entry: DiskCachedArticle,
         slot: AvailabilitySlot,
         tier: super::ttl::CacheTier,
-    ) {
+        return_mode: UpsertReturnMode,
+    ) -> Option<DiskCachedArticle> {
         entry.set_availability_epoch(self.availability_epoch);
         let entry_len = entry.payload_len();
 
@@ -527,13 +643,15 @@ impl HybridArticleCache {
             existing_availability = Some(existing.availability());
             existing_negative_timestamps = Some(existing.negative_timestamps());
             if existing.availability().is_missing_slot(slot) {
-                return;
+                return matches!(return_mode, UpsertReturnMode::ReturnStored).then_some(existing);
             }
             let mut merged = existing;
             if merged.merge_compatible_sections(&entry) {
                 merged.set_availability_epoch(self.availability_epoch);
+                let stored =
+                    matches!(return_mode, UpsertReturnMode::ReturnStored).then(|| merged.clone());
                 self.cache.insert(key, merged);
-                return;
+                return stored;
             }
             let existing = merged;
             let existing_len = existing.payload_len();
@@ -553,7 +671,7 @@ impl HybridArticleCache {
                     new_bytes = entry_len.get(),
                     "Hybrid cache upsert: preserved existing entry"
                 );
-                return;
+                return matches!(return_mode, UpsertReturnMode::ReturnStored).then_some(existing);
             }
         }
 
@@ -564,8 +682,10 @@ impl HybridArticleCache {
             entry.set_negative_timestamps(timestamps);
         }
         entry.set_availability_epoch(self.availability_epoch);
+        let stored = matches!(return_mode, UpsertReturnMode::ReturnStored).then(|| entry.clone());
         self.cache.insert(key.clone(), entry);
         debug!(msg_id = %key, stored_bytes = entry_len.get(), tier = tier.get(), "Hybrid cache upsert");
+        stored
     }
 
     /// Record that a backend host returned an authoritative 430.
@@ -578,7 +698,7 @@ impl HybridArticleCache {
         self.recent_missing
             .record_missing(key_str, slot, self.ttl_millis);
         let key = key_str.to_string();
-        let _mutation_guard = self.mutation_lock(&key).lock().await;
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
 
         // Get existing entry or create a typed missing entry.
         let mut entry = if let Some(existing) = self.get_fresh_entry_for_mutation(&key).await {
@@ -629,7 +749,7 @@ impl HybridArticleCache {
         };
 
         let key = message_id.without_brackets().to_string();
-        let _mutation_guard = self.mutation_lock(&key).lock().await;
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let mut entry = if let Some(existing) = self.get_fresh_entry_for_mutation(&key).await {
             if existing.availability().is_missing_slot(slot) {
                 return;
@@ -651,11 +771,33 @@ impl HybridArticleCache {
         slot: AvailabilitySlot,
         tier: super::ttl::CacheTier,
     ) {
+        let _ = self
+            .record_stat_for_slot_with_mode(message_id, slot, tier, UpsertReturnMode::Discard)
+            .await;
+    }
+
+    pub(crate) async fn record_stat_for_slot_returning(
+        &self,
+        message_id: MessageId<'_>,
+        slot: AvailabilitySlot,
+        tier: super::ttl::CacheTier,
+    ) -> Option<DiskCachedArticle> {
+        self.record_stat_for_slot_with_mode(message_id, slot, tier, UpsertReturnMode::ReturnStored)
+            .await
+    }
+
+    async fn record_stat_for_slot_with_mode(
+        &self,
+        message_id: MessageId<'_>,
+        slot: AvailabilitySlot,
+        tier: super::ttl::CacheTier,
+        return_mode: UpsertReturnMode,
+    ) -> Option<DiskCachedArticle> {
         let key = message_id.without_brackets().to_string();
-        let _mutation_guard = self.mutation_lock(&key).lock().await;
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let mut entry = if let Some(existing) = self.get_fresh_entry_for_mutation(&key).await {
             if existing.availability().is_missing_slot(slot) {
-                return;
+                return matches!(return_mode, UpsertReturnMode::ReturnStored).then_some(existing);
             }
             let mut updated = existing;
             updated.record_backend_stat(tier);
@@ -665,7 +807,9 @@ impl HybridArticleCache {
         };
         entry.set_availability_epoch(self.availability_epoch);
 
+        let stored = matches!(return_mode, UpsertReturnMode::ReturnStored).then(|| entry.clone());
         self.cache.insert(key, entry);
+        stored
     }
 
     /// Get cache statistics
@@ -796,7 +940,7 @@ impl HybridArticleCache {
             availability_epoch: AvailabilityLayout::synthetic(crate::cache::MAX_BACKENDS)
                 .availability_epoch(),
             layout: AvailabilityLayout::synthetic(crate::cache::MAX_BACKENDS),
-            mutation_locks: (0..16).map(|_| Mutex::new(())).collect(),
+            mutation_locks: KeyedMutationLocks::new(),
         })
     }
 
@@ -851,7 +995,7 @@ impl HybridArticleCache {
             ttl_millis,
             availability_epoch: availability_layout.availability_epoch(),
             layout: availability_layout,
-            mutation_locks: (0..16).map(|_| Mutex::new(())).collect(),
+            mutation_locks: KeyedMutationLocks::new(),
         })
     }
 }
@@ -1438,6 +1582,54 @@ mod tests {
         assert!(populated_display.entry_count >= 1);
         assert!(populated_display.size_bytes > 0);
         assert!(populated_display.size_bytes < capacity);
+
+        cache.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keyed_mutation_locks_do_not_stall_same_shard_keys_and_clean_up() {
+        let cache = HybridArticleCache::new_memory_only(1024 * 1024)
+            .await
+            .unwrap();
+
+        let key_a = "key-a@example.com";
+        let target_shard = KeyedMutationLocks::shard_index(key_a);
+        let key_b = (0..1000)
+            .map(|i| format!("key-b-{i}@example.com"))
+            .find(|candidate| KeyedMutationLocks::shard_index(candidate) == target_shard)
+            .expect("find colliding key on same shard");
+
+        // Hold the per-key mutation lock for key_a (simulating slow foyer disk I/O).
+        let guard_a = cache.mutation_locks.lock(key_a).await;
+        assert_eq!(cache.mutation_locks.len(), 1);
+
+        let msg_b_str = format!("<{key_b}>");
+        let msg_b = MessageId::from_borrowed(&msg_b_str).unwrap();
+        let slot0 = AvailabilitySlot::new(0).unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            cache.record_availability_missing(msg_b, slot0),
+        )
+        .await
+        .expect("unrelated key sharing a shard must not stall behind key_a");
+
+        // Dropping a cancelled waiter on key_a must not leak its map entry either.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), cache.mutation_locks.lock(key_a))
+                .await
+                .is_err()
+        );
+
+        drop(guard_a);
+        assert_eq!(
+            cache.mutation_locks.len(),
+            0,
+            "per-key lock map entries must be cleaned up when holders drop"
+        );
+
+        let msg_b = MessageId::from_borrowed(&msg_b_str).unwrap();
+        let entry = cache.get(&msg_b).await.expect("key_b missing fact stored");
+        assert!(!entry.should_try_slot(slot0));
 
         cache.close().await.unwrap();
     }
