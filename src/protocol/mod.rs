@@ -14,6 +14,7 @@ use tokio::net::TcpStream;
 use tracing::debug;
 
 mod article;
+pub(crate) mod byte_scan;
 pub mod codes;
 mod commands;
 mod request;

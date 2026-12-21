@@ -445,11 +445,11 @@ fn parse_status_code(buf: &[u8]) -> Result<u16, ParseError> {
 /// Parse first line to extract the message-ID range and optional article number.
 fn parse_first_line_layout(line: &[u8]) -> Result<(ArticleFrameRange, Option<u64>), ParseError> {
     // Format: "220 <number> <message-id> ..." or "220 0 <message-id> ..."
-    let first_space = memchr::memchr(b' ', line)
+    let first_space = crate::protocol::byte_scan::find_byte(b' ', line)
         .ok_or_else(|| ParseError::InvalidMessageId("No space after status code".to_string()))?;
 
     // Find second space (after article number)
-    let second_space = memchr::memchr(b' ', &line[first_space + 1..])
+    let second_space = crate::protocol::byte_scan::find_byte(b' ', &line[first_space + 1..])
         .map(|pos| first_space + 1 + pos)
         .ok_or_else(|| ParseError::InvalidMessageId("No article number".to_string()))?;
 
@@ -468,7 +468,7 @@ fn parse_first_line_layout(line: &[u8]) -> Result<(ArticleFrameRange, Option<u64
     }
 
     // Find end of message-id (ends with '>')
-    let msg_id_end = memchr::memchr(b'>', &line[msg_id_start..])
+    let msg_id_end = crate::protocol::byte_scan::find_byte(b'>', &line[msg_id_start..])
         .map(|pos| msg_id_start + pos + 1)
         .ok_or_else(|| ParseError::InvalidMessageId("No '>' found".to_string()))?;
 

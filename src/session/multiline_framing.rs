@@ -3571,7 +3571,7 @@ impl PendingRequestFrame {
         let offset_bytes = &chunk[offset.get()..];
         match &mut self.state {
             PendingRequestFrameState::AwaitingStatusLine => {
-                let Some(pos) = memchr::memchr(b'\n', offset_bytes) else {
+                let Some(pos) = crate::protocol::byte_scan::find_lf(offset_bytes) else {
                     if self.status_line.len() + offset_bytes.len()
                         > crate::constants::buffer::COMMAND
                     {
@@ -3644,9 +3644,14 @@ impl PendingRequestFrame {
                 }
             }
             PendingRequestFrameState::DiscardingOverlongStatusLine => {
-                memchr::memchr(b'\n', offset_bytes).map(|pos| FramedResponseForRequest {
-                    response: BackendChunkRange::new(offset, offset.after(ChunkConsumed(pos + 1))),
-                    validity: ReplyFramingValidity::Malformed,
+                crate::protocol::byte_scan::find_lf(offset_bytes).map(|pos| {
+                    FramedResponseForRequest {
+                        response: BackendChunkRange::new(
+                            offset,
+                            offset.after(ChunkConsumed(pos + 1)),
+                        ),
+                        validity: ReplyFramingValidity::Malformed,
+                    }
                 })
             }
             PendingRequestFrameState::ReadingMultiline { status, framer } => {
@@ -3715,7 +3720,7 @@ fn valid_status_line(line: &[u8]) -> bool {
 
 fn scan_status_line(bytes: &[u8]) -> StatusLineScan {
     let limit = bytes.len().min(crate::constants::buffer::COMMAND);
-    match memchr::memchr(b'\n', &bytes[..limit]) {
+    match crate::protocol::byte_scan::find_lf(&bytes[..limit]) {
         Some(pos) if valid_status_line(&bytes[..=pos]) => StatusLineScan::Complete(pos + 1),
         Some(_) => StatusLineScan::Invalid,
         None if limit == crate::constants::buffer::COMMAND => StatusLineScan::Invalid,

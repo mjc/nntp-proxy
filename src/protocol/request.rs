@@ -366,6 +366,11 @@ impl<'a> RequestLine<'a> {
     #[must_use]
     fn parse_body(bytes: &'a [u8]) -> Self {
         let split = memchr::memchr2(b' ', b'\t', bytes).unwrap_or(bytes.len());
+        Self::from_body_and_split(bytes, split)
+    }
+
+    #[must_use]
+    fn from_body_and_split(bytes: &'a [u8], split: usize) -> Self {
         let verb = &bytes[..split];
         let args = if split < bytes.len() {
             &bytes[split + 1..]
@@ -399,7 +404,11 @@ impl<'a> RequestLine<'a> {
         }
     }
 
-    /// Parse a line from the command reader, requiring its final CRLF.
+    /// Parse a single wire line already split at its first `\n`, requiring its final CRLF.
+    ///
+    /// Because the line reader guarantees no earlier `\n` exists, this validates
+    /// the trailing `\r\n`, rejects embedded `\r`/`\0`, and finds the verb
+    /// separator in one pass.
     #[must_use]
     pub(crate) fn parse_wire(line: &'a [u8]) -> Self {
         let [bytes @ .., b'\r', b'\n'] = line else {
@@ -408,7 +417,10 @@ impl<'a> RequestLine<'a> {
         if line.len() > MAX_COMMAND_LINE_OCTETS {
             return Self::empty();
         }
-        Self::parse_body(bytes)
+        let Some(split) = super::byte_scan::scan_command_line(bytes) else {
+            return Self::empty();
+        };
+        Self::from_body_and_split(bytes, split)
     }
 
     #[must_use]
