@@ -671,6 +671,7 @@ impl ClientSession {
         router: &Arc<BackendSelector>,
     ) -> crate::session::backend::ExtensionCaps {
         use crate::session::backend::ExtensionCaps;
+        use futures::{StreamExt, stream::FuturesUnordered};
 
         if router.backend_count().get() == 0 {
             return ExtensionCaps::NONE;
@@ -681,47 +682,84 @@ impl ClientSession {
             over: true,
             hdr: true,
         };
+        let mut to_probe = Vec::new();
         for backend_id in backend_ids {
             let Some(provider) = router.backend_provider(backend_id) else {
                 return ExtensionCaps::NONE;
             };
-            let caps = if let Some(cached) = provider.cached_extension_caps() {
-                cached
+            if let Some(cached) = provider.cached_extension_caps() {
+                acc = acc.intersect(cached);
+                if acc == ExtensionCaps::NONE {
+                    return ExtensionCaps::NONE;
+                }
             } else if !provider.should_probe_extension_caps() {
                 return ExtensionCaps::NONE;
             } else {
-                let Ok(idle_conn) = provider.checkout_connection_guard().await else {
+                to_probe.push((backend_id, provider));
+            }
+        }
+        if to_probe.is_empty() {
+            return acc;
+        }
+
+        let probe_request = RequestContext::from_verb_args(b"CAPABILITIES", b"");
+        let mut pending = FuturesUnordered::new();
+        for (backend_id, provider) in to_probe {
+            let buffer_pool = &self.buffer_pool;
+            let metrics = &self.metrics;
+            let probe_request = &probe_request;
+            pending.push(async move {
+                let Ok(idle_conn) = provider
+                    .checkout_connection_guard_for_request_with_wait_timeout(
+                        probe_request,
+                        crate::constants::timeout::PROBE_POOL_WAIT,
+                    )
+                    .await
+                else {
                     provider.record_extension_caps_transient_failure();
                     return ExtensionCaps::NONE;
                 };
                 let mut conn = idle_conn.activate();
-                let result = {
+                let result = tokio::time::timeout(crate::constants::timeout::PRECHECK_QUERY, async {
                     let (mut backend_read, mut backend_write) = tokio::io::split(conn.stream_mut());
                     crate::session::backend::probe_backend_extension_caps_on_stream_with_metrics(
                         &mut backend_read,
                         &mut backend_write,
-                        &self.buffer_pool,
+                        buffer_pool,
                         Some(provider),
-                        Some((&self.metrics, backend_id)),
+                        Some((metrics, backend_id)),
                     )
                     .await
-                };
+                })
+                .await;
                 match result {
-                    Ok(caps) => {
+                    Ok(Ok(caps)) => {
                         conn.mark_response_complete();
                         conn.complete_success();
                         caps
                     }
-                    Err(error) => {
+                    Ok(Err(error)) => {
                         debug!(
                             backend = backend_id.as_index(),
                             error = %error,
                             "Lazy CAPABILITIES probe failed; omitting optional extensions"
                         );
-                        return ExtensionCaps::NONE;
+                        ExtensionCaps::NONE
+                    }
+                    Err(_) => {
+                        provider.record_extension_caps_transient_failure();
+                        debug!(
+                            backend = backend_id.as_index(),
+                            timeout = ?crate::constants::timeout::PRECHECK_QUERY,
+                            "Lazy CAPABILITIES probe timed out; omitting optional extensions"
+                        );
+                        ExtensionCaps::NONE
                     }
                 }
-            };
+            });
+        }
+
+        while let Some(caps) = pending.next().await {
             acc = acc.intersect(caps);
             if acc == ExtensionCaps::NONE {
                 return ExtensionCaps::NONE;
@@ -4991,5 +5029,77 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_hybrid_extension_caps_probes_concurrently_with_bounded_wait() {
+        let mut selector = crate::router::BackendSelector::new();
+        // Saturate both single-connection pools so each checkout hits PROBE_POOL_WAIT (500ms).
+        let mut held = Vec::new();
+        for idx in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+                        if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                            return;
+                        }
+                        let mut line = Vec::new();
+                        while let Ok(n) = reader.read_until(b'\n', &mut line).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                                Some(crate::protocol::RequestKind::Compress) => {
+                                    b"500 unsupported\r\n".as_slice()
+                                }
+                                Some(crate::protocol::RequestKind::Date) => {
+                                    b"111 20260526120000\r\n".as_slice()
+                                }
+                                _ => b"200 OK\r\n".as_slice(),
+                            };
+                            if write_half.write_all(reply).await.is_err() {
+                                break;
+                            }
+                            line.clear();
+                        }
+                    });
+                }
+            });
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            held.push(provider.checkout_connection_guard().await.unwrap());
+            selector.add_backend(
+                crate::types::ServerName::try_new(format!("b{idx}")).unwrap(),
+                provider,
+                0,
+            );
+        }
+        let router = Arc::new(selector);
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 1),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(2),
+        )
+        .build();
+
+        let started = tokio::time::Instant::now();
+        let caps = session.resolve_hybrid_extension_caps(&router).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(caps, crate::session::backend::ExtensionCaps::NONE);
+        assert!(
+            elapsed < crate::constants::timeout::PROBE_POOL_WAIT + Duration::from_millis(400),
+            "concurrent bounded hybrid CAPABILITIES probes must not serialize 10s waits, elapsed={elapsed:?}"
+        );
+        drop(held);
     }
 }

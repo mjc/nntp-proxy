@@ -630,9 +630,6 @@ impl ClientSession {
                     None => local_deadline,
                 };
                 loop {
-                    let notified = router.slot_available_notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
                     if state
                         .lookup_budget
                         .is_some_and(ArticleLookupBudget::is_exhausted)
@@ -650,6 +647,13 @@ impl ClientSession {
                     let route_request = crate::router::RouteRequest::new(self.client_id)
                         .with_availability(state.availability)
                         .suppressing_backends(*state.unavailable_backends);
+                    let wait_tier = router.active_tier_for_request(&route_request);
+                    let notified =
+                        wait_tier.and_then(|tier| router.slot_available_notified_for_tier(tier));
+                    tokio::pin!(notified);
+                    if let Some(notified) = notified.as_mut().as_pin_mut() {
+                        notified.enable();
+                    }
                     match router.route_article_or_wait(&route_request) {
                         Ok(crate::router::ArticleDispatchDecision::Selected(backend)) => {
                             break backend;
@@ -677,7 +681,12 @@ impl ClientSession {
                             }
                             let slice =
                                 (wait_deadline - now).min(std::time::Duration::from_millis(25));
-                            let _ = tokio::time::timeout(slice, notified).await;
+                            let _backpressure_wait = router.enter_backpressure_wait(&route_request);
+                            if let Some(notified) = notified.as_pin_mut() {
+                                let _ = tokio::time::timeout(slice, notified).await;
+                            } else {
+                                tokio::time::sleep(slice).await;
+                            }
                         }
                         Ok(crate::router::ArticleDispatchDecision::BackpressureDelay(delay)) => {
                             {
@@ -1165,7 +1174,6 @@ impl ClientSession {
         let buffer_pool = self.buffer_pool.clone();
         let metrics = self.metrics.clone();
         let stat = stat.clone_for_background_probe();
-        let deadline = budget.map(ArticleLookupBudget::deadline);
         let backend_bit = id.availability_bit();
         probes.targeted |= backend_bit;
         let skipped = match checkout_policy {
@@ -1253,22 +1261,27 @@ impl ClientSession {
                     BackendSelector::guard_for_manual_backend(router.clone(), id)
                 });
                 let conn = conn.activate();
+                let exchange_deadline =
+                    bounded_slot_wait_deadline(budget, crate::constants::timeout::PRECHECK_QUERY);
                 let status_deadline =
-                    crate::session::multiline_framing::StatusLineDeadline::from_now_within(
-                        deadline,
-                    );
-                let exchange = match backend::execute_request_exchange_with_deadline(
-                    conn,
-                    &stat,
-                    buffer_pool.acquire(),
-                    &buffer_pool,
-                    id,
-                    status_deadline,
+                    crate::session::multiline_framing::StatusLineDeadline::from_now_within(Some(
+                        exchange_deadline,
+                    ));
+                let exchange = match tokio::time::timeout_at(
+                    exchange_deadline,
+                    backend::execute_request_exchange_with_deadline(
+                        conn,
+                        &stat,
+                        buffer_pool.acquire(),
+                        &buffer_pool,
+                        id,
+                        status_deadline,
+                    ),
                 )
                 .await
                 {
-                    Ok(exchange) => exchange,
-                    Err(err) => {
+                    Ok(Ok(exchange)) => exchange,
+                    Ok(Err(err)) => {
                         let bytes_read =
                             crate::session::multiline_framing::status_line_bytes_read(&err);
                         if bytes_read > 0 {
@@ -1281,12 +1294,13 @@ impl ClientSession {
                         if err
                             .downcast_ref::<crate::session::multiline_framing::StatusLineTimeout>()
                             .is_some()
-                            || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                            || tokio::time::Instant::now() >= exchange_deadline
                         {
                             return Probe::Inconclusive;
                         }
                         return transport_failure;
                     }
+                    Err(_) => return Probe::Inconclusive,
                 };
                 let stat_initial_bytes = exchange.received_len() as u64;
                 let completion = complete_stat_probe(exchange).await;
@@ -2798,13 +2812,7 @@ impl ClientSession {
                         connection: guard,
                         reuse,
                     });
-                    match provider
-                        .checkout_connection_guard_for_request_with_wait_deadline(
-                            request,
-                            wait_deadline,
-                        )
-                        .await
-                    {
+                    match provider.try_checkout_connection_guard().await {
                         Ok(conn) => conn.activate(),
                         Err(err) => {
                             debug!(
@@ -8775,5 +8783,254 @@ mod tests {
             "certificate verification failure must not retry on the same backend"
         );
         cert_server.abort();
+    }
+
+    #[tokio::test]
+    async fn start_stat_probe_caps_exchange_at_precheck_query_not_lookup_budget() {
+        use futures::StreamExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    while let Ok(n) = reader.read_until(b'\n', &mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                            Some(crate::protocol::RequestKind::Compress) => {
+                                Some(b"500 unsupported\r\n".as_slice())
+                            }
+                            Some(crate::protocol::RequestKind::Date) => {
+                                Some(b"111 20260526120000\r\n".as_slice())
+                            }
+                            // Stay silent on STAT to verify PRECHECK_QUERY caps the wait.
+                            Some(crate::protocol::RequestKind::Stat) => None,
+                            _ => Some(b"200 OK\r\n".as_slice()),
+                        };
+                        if let Some(reply) = reply
+                            && write_half.write_all(reply).await.is_err()
+                        {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let router = router_with_backend(provider);
+        let session = test_session();
+        let stat = request_context(b"STAT <silent-stat@example.com>\r\n");
+        let mut probes = super::StatPrefetch::default();
+        let budget =
+            super::ArticleLookupBudget::from_duration(crate::constants::timeout::ARTICLE_LOOKUP);
+
+        let started = tokio::time::Instant::now();
+        session.start_stat_probe(
+            &mut probes,
+            super::StatProbeStart {
+                router: &router,
+                id: BackendId::from_index(0),
+                stat: &stat,
+                budget: Some(budget),
+                transport_failure: super::RetryStatProbeOutcome::Unavailable,
+                checkout_policy: super::StatProbeCheckoutPolicy::WaitWithinBudget(None),
+            },
+        );
+        let (backend_id, outcome) = probes
+            .tasks
+            .next()
+            .await
+            .expect("probe task spawned")
+            .expect("probe task joined");
+        let elapsed = started.elapsed();
+
+        assert_eq!(backend_id, BackendId::from_index(0));
+        assert!(matches!(
+            outcome,
+            super::RetryStatProbeOutcome::Inconclusive
+        ));
+        assert!(
+            elapsed >= crate::constants::timeout::PRECHECK_QUERY
+                && elapsed
+                    < crate::constants::timeout::PRECHECK_QUERY + std::time::Duration::from_secs(1),
+            "STAT probe must time out at PRECHECK_QUERY rather than 20s ARTICLE_LOOKUP, elapsed={elapsed:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prefer_idle_pool_falls_back_immediately_when_slot_race_lost() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    while let Ok(n) = reader.read_until(b'\n', &mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                            Some(crate::protocol::RequestKind::Compress) => {
+                                b"500 unsupported\r\n".as_slice()
+                            }
+                            Some(crate::protocol::RequestKind::Date) => {
+                                b"111 20260526120000\r\n".as_slice()
+                            }
+                            Some(crate::protocol::RequestKind::Quit) => {
+                                let _ = write_half.write_all(b"205 Bye\r\n").await;
+                                break;
+                            }
+                            _ => b"200 OK\r\n".as_slice(),
+                        };
+                        if write_half.write_all(reply).await.is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(2)
+            .build()
+            .unwrap();
+        // Warm two connections: hold one as a healthy cached lease, leave one idle so
+        // `status.available > 0`, then verify losing the checkout race does not wait 2s.
+        let lease_conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let _racer_conn = provider.checkout_connection_guard().await.unwrap();
+
+        let session = test_session();
+        let request = request_context(b"ARTICLE <race@example.com>\r\n");
+        let mut lease = BackendLease::new(BackendId::from_index(0), lease_conn);
+        lease.reuse = crate::session::handlers::BatchLeaseReuse::PreferIdlePool;
+        let mut backend_connection = Some(lease);
+        let wait_deadline =
+            Some(tokio::time::Instant::now() + crate::constants::timeout::ARTICLE_POOL_WAIT);
+
+        let started = tokio::time::Instant::now();
+        let chosen = session
+            .checkout_direct_backend_connection_with_wait_deadline(
+                &provider,
+                BackendId::from_index(0),
+                &request,
+                &mut backend_connection,
+                wait_deadline,
+            )
+            .await
+            .expect("falls back to healthy cached lease");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "PreferIdlePool must fall back immediately without waiting ARTICLE_POOL_WAIT, elapsed={elapsed:?}"
+        );
+        assert!(backend_connection.is_none());
+        chosen.release_idle();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_for_tier_slot_registers_backpressure_wait_on_active_tier() {
+        let mut selector =
+            BackendSelector::with_strategy(crate::config::BackendSelectionStrategy::LeastLoaded);
+        let p0 = DeadpoolConnectionProvider::new(
+            "127.0.0.1".to_string(),
+            119,
+            "b0".to_string(),
+            1,
+            None,
+            None,
+        );
+        let p1 = DeadpoolConnectionProvider::new(
+            "127.0.0.1".to_string(),
+            119,
+            "b1".to_string(),
+            1,
+            None,
+            None,
+        );
+        let id0 = selector.add_backend(
+            crate::types::ServerName::try_new("b0".to_string()).unwrap(),
+            p0.clone(),
+            0,
+        );
+        let id1 = selector.add_backend(
+            crate::types::ServerName::try_new("b1".to_string()).unwrap(),
+            p1.clone(),
+            0,
+        );
+        // Saturate both tier-0 peers so route_article_or_wait returns WaitForTierSlot.
+        selector.mark_backend_pending(id0);
+        selector.mark_backend_pending(id1);
+        let router = Arc::new(selector);
+
+        let notify_b0 = p0.idle_lease_release_notified();
+        tokio::pin!(notify_b0);
+        notify_b0.as_mut().enable();
+
+        let session = test_session();
+        let mut request = request_context(b"BODY <bp-wait@example.com>\r\n");
+        let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
+        let mut availability = ArticleAvailability::new();
+        let mut c2b = ClientToBackendBytes::zero();
+        let mut backend_conn = None;
+        let mut unavailable = SuppressedBackends::empty();
+        let task = tokio::spawn({
+            let router = Arc::clone(&router);
+            async move {
+                let mut state = ArticleAttemptState {
+                    availability: &mut availability,
+                    client_to_backend_bytes: &mut c2b,
+                    backend_connection: &mut backend_conn,
+                    unavailable_backends: &mut unavailable,
+                    lookup_budget: Some(super::ArticleLookupBudget::from_duration(
+                        std::time::Duration::from_millis(200),
+                    )),
+                };
+                session
+                    .try_backend_for_article_with_options(
+                        &router,
+                        &mut request,
+                        &mut client_writer,
+                        &mut state,
+                        super::AttemptDispatchOptions {
+                            is_retry_attempt: false,
+                            transfer_mode:
+                                crate::session::handlers::PassthroughTransferMode::Buffered,
+                            detached_missing: None,
+                        },
+                    )
+                    .await
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_millis(100), notify_b0)
+            .await
+            .expect("WaitForTierSlot must notify retained idle batch leases via enter_backpressure_wait");
+        let _ = task.await;
     }
 }
