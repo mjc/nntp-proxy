@@ -166,9 +166,22 @@ fn classify_capabilities_status_line(
 ///
 /// Single-read replies borrow directly from the pooled read buffer with zero
 /// heap allocation; `acc` is allocated only if the reply spans multiple reads.
+#[cfg(test)]
 pub(crate) async fn read_backend_capabilities_reply<BR>(
     backend_read: &mut BR,
     pool: &crate::pool::BufferPool,
+) -> anyhow::Result<BackendCapabilitiesProbeOutcome>
+where
+    BR: tokio::io::AsyncRead + Unpin,
+{
+    let mut bytes_read = 0u64;
+    read_backend_capabilities_reply_counting(backend_read, pool, &mut bytes_read).await
+}
+
+pub(crate) async fn read_backend_capabilities_reply_counting<BR>(
+    backend_read: &mut BR,
+    pool: &crate::pool::BufferPool,
+    bytes_read: &mut u64,
 ) -> anyhow::Result<BackendCapabilitiesProbeOutcome>
 where
     BR: tokio::io::AsyncRead + Unpin,
@@ -186,6 +199,7 @@ where
         if n == 0 {
             anyhow::bail!("backend closed connection during CAPABILITIES probe");
         }
+        *bytes_read = bytes_read.saturating_add(n as u64);
         if acc.len().saturating_add(n) > MAX_BACKEND_CAPABILITIES_REPLY_BYTES {
             anyhow::bail!(
                 "backend CAPABILITIES reply exceeded {MAX_BACKEND_CAPABILITIES_REPLY_BYTES} bytes"
@@ -465,11 +479,15 @@ impl CompleteResponseWindow {
         io_buffer: &mut crate::pool::PooledBuffer,
         conn: &mut crate::stream::ConnectionStream,
         pool: &crate::pool::BufferPool,
+        progress: &mut crate::session::response_transfer::TransferProgress,
     ) -> Result<ResponseWriteStats, crate::session::response_transfer::ResponseTransferError>
     where
         W: AsyncWrite + Unpin,
     {
-        write_response_chunk_preserving_suffix_on_error(writer, io_buffer, conn, pool, self).await
+        write_response_chunk_preserving_suffix_on_error(
+            writer, io_buffer, conn, pool, self, progress,
+        )
+        .await
     }
 
     fn extend_capture_from(&self, source: &[u8], capture: &mut crate::pool::PooledBuffer) {
@@ -651,6 +669,21 @@ async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Extract any partial backend response bytes preserved on a status-line read failure.
+pub(crate) fn status_line_bytes_read(err: &anyhow::Error) -> u64 {
+    for cause in err.chain() {
+        if let Some(timeout) = cause.downcast_ref::<StatusLineTimeout>() {
+            return timeout.buffered_bytes as u64;
+        }
+        if let Some(read_err) =
+            cause.downcast_ref::<crate::session::response_transfer::StatusLineReadError>()
+        {
+            return read_err.bytes_read;
+        }
+    }
+    0
+}
+
 /// Receive the next response after its request was already written as part of
 /// a pipeline window, retaining the connection in the same exchange as the
 /// queued input and request-scoped framer.
@@ -716,23 +749,35 @@ pub(crate) enum PackedWindowWriteError {
         conn: Box<crate::pool::ConnectionGuard>,
         error: crate::session::response_transfer::ResponseTransferError,
         count: usize,
+        progress: crate::session::response_transfer::TransferProgress,
     },
     /// Writing succeeded, but retaining the trailing suffix failed and the
     /// connection guard was already retired without cooldown.
-    SuffixQueueRetired(crate::session::response_transfer::ResponseTransferError),
+    SuffixQueueRetired {
+        error: crate::session::response_transfer::ResponseTransferError,
+        responses: Box<SmallVec<[PackedWindowResponseMeta; MAX_PACKED_WINDOW_RESPONSES]>>,
+    },
 }
 
 impl std::fmt::Debug for PackedWindowWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ClientWrite { error, count, .. } => f
+            Self::ClientWrite {
+                error,
+                count,
+                progress,
+                ..
+            } => f
                 .debug_struct("ClientWrite")
                 .field("error", error)
                 .field("count", count)
+                .field("progress", progress)
                 .finish_non_exhaustive(),
-            Self::SuffixQueueRetired(error) => {
-                f.debug_tuple("SuffixQueueRetired").field(error).finish()
-            }
+            Self::SuffixQueueRetired { error, responses } => f
+                .debug_struct("SuffixQueueRetired")
+                .field("error", error)
+                .field("count", &responses.len())
+                .finish(),
         }
     }
 }
@@ -765,11 +810,19 @@ impl PackedWindowBatch {
         } = self;
         let count = responses.len();
         let write_len = write_range.len();
-        let write_result = match writer.write_all(&buffer[write_range]).await {
-            Ok(()) => writer.flush().await,
+        let write_result = match crate::session::response_transfer::write_all_counting(
+            writer,
+            &buffer[write_range],
+        )
+        .await
+        {
+            Ok(written) => match writer.flush().await {
+                Ok(()) => Ok(written),
+                Err(err) => Err((written, err)),
+            },
             Err(err) => Err(err),
         };
-        if let Err(err) = write_result {
+        if let Err((written, err)) = write_result {
             let cleanup = if leftover_range.is_empty() {
                 Ok(())
             } else {
@@ -795,6 +848,10 @@ impl PackedWindowBatch {
                 conn: Box::new(conn),
                 error: transfer_err,
                 count,
+                progress: crate::session::response_transfer::TransferProgress::new(
+                    crate::session::response_transfer::BackendBytesRead::new(write_len as u64),
+                    crate::session::response_transfer::ClientBytesWritten::new(written as u64),
+                ),
             });
         }
 
@@ -808,9 +865,10 @@ impl PackedWindowBatch {
                 .queue_pooled_pending_bytes_first(buffer, leftover_range)
             {
                 conn.fail_client();
-                return Err(PackedWindowWriteError::SuffixQueueRetired(
-                    crate::session::response_transfer::ResponseTransferError::Io(err),
-                ));
+                return Err(PackedWindowWriteError::SuffixQueueRetired {
+                    error: crate::session::response_transfer::ResponseTransferError::Io(err),
+                    responses: Box::new(responses),
+                });
             }
         } else if count == in_flight {
             conn.mark_response_complete();
@@ -942,6 +1000,7 @@ where
                                         retained_append_attempted,
                                     }),
                                     kind: request_at(0).kind(),
+                                    rewritten_removed_bytes: RewrittenStatusBytesRemoved::zero(),
                                 },
                                 pool,
                                 backend_id,
@@ -1024,6 +1083,7 @@ where
                                 retained_append_attempted,
                             }),
                             kind: request_at(0).kind(),
+                            rewritten_removed_bytes: RewrittenStatusBytesRemoved::zero(),
                         },
                         pool,
                         backend_id,
@@ -1052,13 +1112,17 @@ async fn write_response_chunk_preserving_suffix_on_error<W>(
     conn: &mut crate::stream::ConnectionStream,
     pool: &crate::pool::BufferPool,
     window: &CompleteResponseWindow,
+    progress: &mut crate::session::response_transfer::TransferProgress,
 ) -> Result<ResponseWriteStats, crate::session::response_transfer::ResponseTransferError>
 where
     W: AsyncWrite + Unpin,
 {
     let total_len = io_buffer.initialized();
     let chunk = &io_buffer[..total_len][window.response.clone()];
-    if let Err(err) = writer.write_all(chunk).await {
+    if let Err((written, err)) =
+        crate::session::response_transfer::write_all_counting(writer, chunk).await
+    {
+        progress.add_client_written(written as u64);
         let cleanup = window.queue_pooled_next_response_input(io_buffer, conn, pool);
         return Err(
             crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
@@ -1066,6 +1130,7 @@ where
             ),
         );
     }
+    progress.add_client_written(chunk.len() as u64);
     let mut stats = ResponseWriteStats::default();
     stats.add_chunk(chunk.len());
     window.queue_pooled_next_response_input(io_buffer, conn, pool)?;
@@ -1870,10 +1935,36 @@ impl ResponseFrame {
 
 /// Classification retains its input and request-scoped shape. The buffer cannot
 /// be replaced or mutated before the consuming transfer operation uses it.
+/// Bytes removed when borrowed-stateful rewriting collapses a nonzero
+/// article number to `0`, bounded by the maximum NNTP command/status line size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RewrittenStatusBytesRemoved(u16);
+
+impl RewrittenStatusBytesRemoved {
+    #[inline]
+    const fn zero() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    fn from_removed(removed: usize) -> Self {
+        Self(
+            u16::try_from(removed)
+                .expect("borrowed-stateful status line rewrite must fit within u16"),
+        )
+    }
+
+    #[inline]
+    const fn as_u64(self) -> u64 {
+        self.0 as u64
+    }
+}
+
 pub(crate) struct ClassifiedResponse {
     buffer: crate::pool::PooledBuffer,
     frame: Result<ResponseFrame, ResponseReadError>,
     kind: crate::protocol::RequestKind,
+    rewritten_removed_bytes: RewrittenStatusBytesRemoved,
 }
 
 /// Owns a classified response and the backend connection that supplied it.
@@ -2152,24 +2243,45 @@ impl ClassifiedResponse {
             let frame = ResponseFrame::parse(request, &buffer);
             match frame {
                 Err(ResponseReadError::Incomplete) => {
-                    let more = read_with_status_deadline(
+                    let more = match read_with_status_deadline(
                         conn,
                         &mut buffer,
                         deadline,
                         StatusReadMode::Append,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(more) => more,
+                        Err(err) => {
+                            if err.is::<StatusLineTimeout>() {
+                                return Err(err);
+                            }
+                            return Err(anyhow::Error::new(
+                                crate::session::response_transfer::StatusLineReadError::new(
+                                    err,
+                                    buffer.initialized() as u64,
+                                ),
+                            ));
+                        }
+                    };
                     if more == 0 {
-                        if buffer.available_read_capacity() == 0 {
-                            anyhow::bail!(
+                        let err = if buffer.available_read_capacity() == 0 {
+                            anyhow::anyhow!(
                                 "Backend response exceeded the read buffer capacity ({} bytes)",
                                 buffer.initialized()
-                            );
-                        }
-                        anyhow::bail!(
-                            "Backend EOF before complete backend response ({} bytes)",
-                            buffer.initialized()
-                        );
+                            )
+                        } else {
+                            anyhow::anyhow!(
+                                "Backend EOF before complete backend response ({} bytes)",
+                                buffer.initialized()
+                            )
+                        };
+                        return Err(anyhow::Error::new(
+                            crate::session::response_transfer::StatusLineReadError::new(
+                                err,
+                                buffer.initialized() as u64,
+                            ),
+                        ));
                     }
                 }
                 frame => {
@@ -2177,6 +2289,7 @@ impl ClassifiedResponse {
                         buffer,
                         frame,
                         kind: request.kind(),
+                        rewritten_removed_bytes: RewrittenStatusBytesRemoved::zero(),
                     });
                 }
             }
@@ -2244,6 +2357,7 @@ impl ClassifiedResponse {
             buffer,
             frame,
             kind,
+            ..
         } = self;
         match frame {
             Ok(ResponseFrame::SingleLine {
@@ -2407,6 +2521,11 @@ impl ClassifiedResponse {
             return;
         };
         let removed = span.len() - 1;
+        debug_assert_eq!(
+            self.rewritten_removed_bytes,
+            RewrittenStatusBytesRemoved::zero()
+        );
+        self.rewritten_removed_bytes = RewrittenStatusBytesRemoved::from_removed(removed);
         self.buffer.replace_leading_span_with_zero(span);
         match &mut self.frame {
             Ok(ResponseFrame::SingleLine {
@@ -2602,14 +2721,27 @@ impl Receiving<'_> {
         response.complete_single_line(conn)
     }
 
+    #[cfg(test)]
     pub(crate) async fn write<W: AsyncWrite + Unpin>(
         self,
         writer: &mut W,
     ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
+        let mut progress = crate::session::response_transfer::TransferProgress::default();
+        self.write_with_progress(writer, &mut progress).await
+    }
+
+    pub(crate) async fn write_with_progress<W: AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+        progress: &mut crate::session::response_transfer::TransferProgress,
+    ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
         let mut receiving = self;
+        let rewritten_removed = receiving.response.rewritten_removed_bytes.as_u64();
         let (result, completed) = {
             let mut streaming = receiving.stream()?;
-            let result = streaming.write(writer).await;
+            streaming.bytes_received = streaming.bytes_received.saturating_add(rewritten_removed);
+            progress.set_backend_read(streaming.bytes_received);
+            let result = streaming.write_with_progress(writer, progress).await;
             let completed = streaming.is_complete();
             (result, completed)
         };
@@ -2630,19 +2762,28 @@ impl Receiving<'_> {
         Ok(wire_len)
     }
 
-    pub(crate) async fn capture_and_write<W: AsyncWrite + Unpin>(
+    pub(crate) async fn capture_and_write_with_progress<W: AsyncWrite + Unpin>(
         self,
         writer: &mut W,
         captured: &mut crate::pool::ChunkedResponse,
+        progress: &mut crate::session::response_transfer::TransferProgress,
     ) -> Result<
         (u64, Option<CapturedChunkedResponse>),
         crate::session::response_transfer::ResponseTransferError,
     > {
         let mut receiving = self;
+        let rewritten_removed = receiving.response.rewritten_removed_bytes.as_u64();
         let (result, completed) = {
             let mut streaming = receiving.stream()?;
+            streaming.bytes_received = streaming.bytes_received.saturating_add(rewritten_removed);
+            progress.set_backend_read(streaming.bytes_received);
             let result = streaming
-                .capture_and_write(writer, captured, MAX_CAPTURED_MULTILINE_RESPONSE_BYTES)
+                .capture_and_write_with_progress(
+                    writer,
+                    captured,
+                    MAX_CAPTURED_MULTILINE_RESPONSE_BYTES,
+                    progress,
+                )
                 .await;
             let completed = streaming.is_complete();
             (result, completed)
@@ -3025,7 +3166,10 @@ impl<'a> StreamingResponse<'a> {
                     retained_append_attempted,
                 ),
             };
-        let bytes_received = cursor.io_buffer.initialized() as u64;
+        let bytes_received = match &cursor.frame {
+            ResponseWindow::Complete(chunk) => chunk.response.len() as u64,
+            ResponseWindow::Incomplete(chunk) => chunk.response.len() as u64,
+        };
         Ok(Self {
             cursor,
             pool,
@@ -3077,12 +3221,18 @@ impl<'a> StreamingResponse<'a> {
             }
         };
         let new_len = appended.as_new_bytes().len();
-        self.bytes_received += new_len as u64;
         self.cursor.frame = self
             .cursor
             .framer
             .split_appended(appended, self.cursor.packed_policy)
             .expect("pending bytes policy cannot reject trailing bytes");
+        let leftover_len = match &self.cursor.frame {
+            ResponseWindow::Complete(chunk) => chunk.next_response_input.len(),
+            ResponseWindow::Incomplete(_) => 0,
+        };
+        self.bytes_received = self
+            .bytes_received
+            .saturating_add(new_len.saturating_sub(leftover_len) as u64);
         self.progress.record_chunk_progress(
             new_len,
             self.is_complete(),
@@ -3112,12 +3262,18 @@ impl<'a> StreamingResponse<'a> {
                 },
             );
         }
-        self.bytes_received += read as u64;
         self.cursor.frame_next_chunk().map_err(|error| {
             crate::session::response_transfer::ResponseTransferError::Io(isolated_multiline_error(
                 error,
             ))
         })?;
+        let leftover_len = match &self.cursor.frame {
+            ResponseWindow::Complete(chunk) => chunk.next_response_input.len(),
+            ResponseWindow::Incomplete(_) => 0,
+        };
+        self.bytes_received = self
+            .bytes_received
+            .saturating_add(read.saturating_sub(leftover_len) as u64);
         self.progress.record_chunk_progress(
             read,
             self.is_complete(),
@@ -3172,25 +3328,46 @@ impl<'a> StreamingResponse<'a> {
         }
     }
 
+    #[cfg(test)]
     async fn write<W: AsyncWrite + Unpin>(
         &mut self,
         writer: &mut W,
     ) -> Result<ResponseWriteStats, crate::session::response_transfer::ResponseTransferError> {
-        self.append_to_retained_prefix_if_writable().await?;
-        self.write_current_and_remaining_chunks(writer).await
+        let mut progress = crate::session::response_transfer::TransferProgress::default();
+        self.write_with_progress(writer, &mut progress).await
+    }
+
+    async fn write_with_progress<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        progress: &mut crate::session::response_transfer::TransferProgress,
+    ) -> Result<ResponseWriteStats, crate::session::response_transfer::ResponseTransferError> {
+        let res = self.append_to_retained_prefix_if_writable().await;
+        progress.set_backend_read(self.bytes_received);
+        res?;
+        self.write_current_and_remaining_chunks(writer, progress)
+            .await
     }
 
     async fn write_current_and_remaining_chunks<W: AsyncWrite + Unpin>(
         &mut self,
         writer: &mut W,
+        progress: &mut crate::session::response_transfer::TransferProgress,
     ) -> Result<ResponseWriteStats, crate::session::response_transfer::ResponseTransferError> {
         let mut stats = ResponseWriteStats::default();
         loop {
+            progress.set_backend_read(self.bytes_received);
             match &self.cursor.frame {
                 ResponseWindow::Complete(chunk) => {
                     let write_started = tokio::time::Instant::now();
                     let chunk_stats = chunk
-                        .write_from(writer, self.cursor.io_buffer, self.cursor.conn, self.pool)
+                        .write_from(
+                            writer,
+                            self.cursor.io_buffer,
+                            self.cursor.conn,
+                            self.pool,
+                            progress,
+                        )
                         .await?;
                     self.timing.client_write_wait += write_started.elapsed();
                     stats += chunk_stats;
@@ -3200,21 +3377,27 @@ impl<'a> StreamingResponse<'a> {
                 ResponseWindow::Incomplete(chunk) => {
                     let bytes = &self.cursor.io_buffer[chunk.response.clone()];
                     let write_started = tokio::time::Instant::now();
-                    let write_result = writer.write_all(bytes).await;
+                    let write_result =
+                        crate::session::response_transfer::write_all_counting(writer, bytes).await;
                     self.timing.client_write_wait += write_started.elapsed();
-                    if let Err(error) = write_result {
+                    if let Err((written, error)) = write_result {
+                        progress.add_client_written(written as u64);
                         if crate::stream::write_idle::is_pipeline_stall(&error) {
                             return Err(crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(error));
                         }
                         let cleanup = self.drain().await;
+                        progress.set_backend_read(self.bytes_received);
                         return Err(
                             crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
                                 error, cleanup,
                             ),
                         );
                     }
+                    progress.add_client_written(bytes.len() as u64);
                     stats.add_chunk(bytes.len());
-                    if let Err(error) = self.read_next_chunk().await {
+                    let read_res = self.read_next_chunk().await;
+                    progress.set_backend_read(self.bytes_received);
+                    if let Err(error) = read_res {
                         return Err(if stats.bytes_written > 0 {
                             error.after_client_delivery()
                         } else {
@@ -3226,6 +3409,7 @@ impl<'a> StreamingResponse<'a> {
         }
     }
 
+    #[cfg(test)]
     async fn capture_and_write<W: AsyncWrite + Unpin>(
         &mut self,
         writer: &mut W,
@@ -3235,8 +3419,24 @@ impl<'a> StreamingResponse<'a> {
         (u64, Option<CapturedChunkedResponse>),
         crate::session::response_transfer::ResponseTransferError,
     > {
+        let mut progress = crate::session::response_transfer::TransferProgress::default();
+        self.capture_and_write_with_progress(writer, response, retention_limit, &mut progress)
+            .await
+    }
+
+    async fn capture_and_write_with_progress<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        response: &mut crate::pool::ChunkedResponse,
+        retention_limit: usize,
+        progress: &mut crate::session::response_transfer::TransferProgress,
+    ) -> Result<
+        (u64, Option<CapturedChunkedResponse>),
+        crate::session::response_transfer::ResponseTransferError,
+    > {
         response.clear();
         loop {
+            progress.set_backend_read(self.bytes_received);
             let chunk_len = match &self.cursor.frame {
                 ResponseWindow::Complete(chunk) => chunk.response.len(),
                 ResponseWindow::Incomplete(chunk) => chunk.response.len(),
@@ -3250,19 +3450,26 @@ impl<'a> StreamingResponse<'a> {
             if exceeds_limit {
                 let mut stats = ResponseWriteStats::default();
                 stats.add_buffered_response(response);
-                if let Err(error) = response.write_all_to_recording(writer).await {
+                if let Err((written, error)) =
+                    response.write_all_to_recording_counting(writer).await
+                {
+                    progress.add_client_written(written as u64);
                     if crate::stream::write_idle::is_pipeline_stall(&error) {
                         return Err(crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(error));
                     }
                     let cleanup = self.observe().await.map(|_| ());
+                    progress.set_backend_read(self.bytes_received);
                     return Err(
                         crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
                             error, cleanup,
                         ),
                     );
                 }
+                progress.add_client_written(response.len() as u64);
                 response.clear();
-                stats += self.write_current_and_remaining_chunks(writer).await?;
+                stats += self
+                    .write_current_and_remaining_chunks(writer, progress)
+                    .await?;
                 stats.record();
                 return Ok((stats.bytes_written_u64(), None));
             }
@@ -3277,9 +3484,17 @@ impl<'a> StreamingResponse<'a> {
                     )?;
                     let mut stats = ResponseWriteStats::default();
                     stats.add_buffered_response(response);
-                    response.write_all_to_recording(writer).await.map_err(
-                        crate::session::response_transfer::ResponseTransferError::from_client_write,
-                    )?;
+                    if let Err((written, error)) =
+                        response.write_all_to_recording_counting(writer).await
+                    {
+                        progress.add_client_written(written as u64);
+                        return Err(
+                            crate::session::response_transfer::ResponseTransferError::from_client_write(
+                                error,
+                            ),
+                        );
+                    }
+                    progress.add_client_written(response.len() as u64);
                     stats.record();
                     let payload_end = match self.shape {
                         ResponseShape::SingleLine => response.len(),
@@ -3302,7 +3517,9 @@ impl<'a> StreamingResponse<'a> {
                 }
                 ResponseWindow::Incomplete(chunk) => {
                     chunk.push_buffer_to(response, self.pool, self.cursor.io_buffer);
-                    self.read_next_chunk().await?;
+                    let read_res = self.read_next_chunk().await;
+                    progress.set_backend_read(self.bytes_received);
+                    read_res?;
                 }
             }
         }
@@ -5476,10 +5693,9 @@ pub(crate) enum SplicedForwardOutcome<'pool> {
         conn: crate::pool::ConnectionGuard,
         cursor: SplicedBackendCursor,
         status_code: crate::protocol::StatusCode,
-        bytes_written: u64,
+        bytes_written: crate::session::response_transfer::ClientBytesWritten,
         first_read_at: Option<std::time::Instant>,
-        #[cfg(test)]
-        bytes_received: u64,
+        bytes_received: crate::session::response_transfer::BackendBytesRead,
     },
     FallbackExchange(BackendResponseExchange<'pool>),
 }
@@ -5489,10 +5705,12 @@ pub(crate) enum SplicedForwardError {
     BeforeClientDelivery {
         conn: Option<crate::pool::ConnectionGuard>,
         error: anyhow::Error,
+        progress: crate::session::response_transfer::TransferProgress,
     },
     AfterClientDelivery {
         conn: crate::pool::ConnectionGuard,
         error: crate::session::response_transfer::ResponseTransferError,
+        progress: crate::session::response_transfer::TransferProgress,
     },
 }
 
@@ -5500,13 +5718,19 @@ pub(crate) enum SplicedForwardError {
 impl std::fmt::Debug for SplicedForwardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BeforeClientDelivery { error, .. } => f
+            Self::BeforeClientDelivery {
+                error, progress, ..
+            } => f
                 .debug_struct("BeforeClientDelivery")
                 .field("error", error)
+                .field("progress", progress)
                 .finish_non_exhaustive(),
-            Self::AfterClientDelivery { error, .. } => f
+            Self::AfterClientDelivery {
+                error, progress, ..
+            } => f
                 .debug_struct("AfterClientDelivery")
                 .field("error", error)
+                .field("progress", progress)
                 .finish_non_exhaustive(),
         }
     }
@@ -5517,9 +5741,11 @@ async fn write_all_tcp(
     policy: crate::stream::write_idle::WritePolicy,
     client_tcp: &tokio::net::TcpStream,
     mut bytes: &[u8],
-) -> std::io::Result<()> {
+) -> Result<usize, (usize, std::io::Error)> {
+    let total = bytes.len();
+    let mut written = 0usize;
     while !bytes.is_empty() {
-        let n = policy
+        let n = match policy
             .write_once(async {
                 loop {
                     client_tcp.writable().await?;
@@ -5536,13 +5762,18 @@ async fn write_all_tcp(
                     }
                 }
             })
-            .await?;
+            .await
+        {
+            Ok(n) => n,
+            Err(err) => return Err((written, err)),
+        };
         if n == 0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
+            return Err((written, std::io::ErrorKind::WriteZero.into()));
         }
+        written += n;
         bytes = &bytes[n..];
     }
-    Ok(())
+    Ok(total)
 }
 
 #[cfg(target_os = "linux")]
@@ -5577,6 +5808,7 @@ async fn fallback_from_spliced_cursor<'pool>(
                 return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                     conn: Some(conn),
                     error,
+                    progress: crate::session::response_transfer::TransferProgress::default(),
                 }));
             }
         };
@@ -5591,10 +5823,17 @@ async fn fallback_from_spliced_cursor<'pool>(
     .await
     {
         Ok(exchange) => Ok(SplicedForwardOutcome::FallbackExchange(exchange)),
-        Err(error) => Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-            conn: None,
-            error,
-        })),
+        Err(error) => {
+            let bytes_read = status_line_bytes_read(&error);
+            Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+                conn: None,
+                error,
+                progress: crate::session::response_transfer::TransferProgress::new(
+                    crate::session::response_transfer::BackendBytesRead::new(bytes_read),
+                    crate::session::response_transfer::ClientBytesWritten::new(0),
+                ),
+            }))
+        }
     }
 }
 
@@ -5621,37 +5860,48 @@ async fn write_pipe_prefix_fallback(
     ctx: &SplicedClientContext<'_, '_>,
     pipe: &mut crate::stream::SplicePipePair,
     mut remaining: usize,
-) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+) -> Result<
+    usize,
+    (
+        usize,
+        crate::session::response_transfer::ResponseTransferError,
+    ),
+> {
+    let mut written_total = 0usize;
     let mut buf = ctx.pool.acquire();
     while remaining > 0 {
         let n = match buf.read_from_splice_pipe_up_to(pipe, remaining) {
             Ok(0) => {
-                return Err(
+                return Err((
+                    written_total,
                     crate::session::response_transfer::ResponseTransferError::Io(anyhow::anyhow!(
                         "splice pipe p1 unexpectedly empty during client fallback write"
                     ))
                     .after_client_delivery(),
-                );
+                ));
             }
             Ok(n) => n,
             Err(err) => {
-                return Err(
+                return Err((
+                    written_total,
                     crate::session::response_transfer::ResponseTransferError::Io(
                         anyhow::Error::from(err)
                             .context("failed to drain splice pipe during client fallback write"),
                     )
                     .after_client_delivery(),
-                );
+                ));
             }
         };
-        if let Err(err) = write_all_tcp(ctx.policy, ctx.client_tcp, &buf[..n]).await {
-            return Err(
+        if let Err((written, err)) = write_all_tcp(ctx.policy, ctx.client_tcp, &buf[..n]).await {
+            return Err((
+                written_total + written,
                 crate::session::response_transfer::ResponseTransferError::from_client_write(err),
-            );
+            ));
         }
+        written_total += n;
         remaining -= n;
     }
-    Ok(())
+    Ok(written_total)
 }
 
 #[cfg(target_os = "linux")]
@@ -5661,13 +5911,27 @@ async fn send_pipe_prefix_to_client<'a, 'pool>(
     ctx: &SplicedClientContext<'a, 'pool>,
     to_send: usize,
     bytes_written: usize,
+    bytes_received: u64,
     client_splice_denied: &mut bool,
 ) -> SplicedClientWriteStep<'pool> {
+    use crate::session::response_transfer::TransferProgress;
+
     if *client_splice_denied {
         return match write_pipe_prefix_fallback(ctx, &mut cursor.pipe, to_send).await {
-            Ok(()) => SplicedClientWriteStep::Sent { cursor, conn },
-            Err(error) => SplicedClientWriteStep::Return(Err(Box::new(
-                SplicedForwardError::AfterClientDelivery { conn, error },
+            Ok(_) => SplicedClientWriteStep::Sent { cursor, conn },
+            Err((sent, error)) => SplicedClientWriteStep::Return(Err(Box::new(
+                SplicedForwardError::AfterClientDelivery {
+                    conn,
+                    error,
+                    progress: TransferProgress::new(
+                        crate::session::response_transfer::BackendBytesRead::new(
+                            bytes_received.max(bytes_written.saturating_add(sent) as u64),
+                        ),
+                        crate::session::response_transfer::ClientBytesWritten::new(
+                            bytes_written.saturating_add(sent) as u64,
+                        ),
+                    ),
+                },
             ))),
         };
     }
@@ -5712,12 +5976,29 @@ async fn send_pipe_prefix_to_client<'a, 'pool>(
                 }
                 *client_splice_denied = true;
                 return match write_pipe_prefix_fallback(ctx, &mut cursor.pipe, to_send).await {
-                    Ok(()) => SplicedClientWriteStep::Sent { cursor, conn },
-                    Err(error) => SplicedClientWriteStep::Return(Err(Box::new(
-                        SplicedForwardError::AfterClientDelivery { conn, error },
+                    Ok(_) => SplicedClientWriteStep::Sent { cursor, conn },
+                    Err((sent, error)) => SplicedClientWriteStep::Return(Err(Box::new(
+                        SplicedForwardError::AfterClientDelivery {
+                            conn,
+                            error,
+                            progress: TransferProgress::new(
+                                crate::session::response_transfer::BackendBytesRead::new(
+                                    bytes_received.max(bytes_written.saturating_add(sent) as u64),
+                                ),
+                                crate::session::response_transfer::ClientBytesWritten::new(
+                                    bytes_written.saturating_add(sent) as u64,
+                                ),
+                            ),
+                        },
                     ))),
                 };
             }
+            let sent = before_buffered
+                .saturating_sub(cursor.pipe.buffered())
+                .min(to_send);
+            let total_written = bytes_written.saturating_add(sent) as u64;
+            let total_read =
+                bytes_received.max(bytes_written.saturating_add(before_buffered) as u64);
             SplicedClientWriteStep::Return(Err(Box::new(
                 SplicedForwardError::AfterClientDelivery {
                     conn,
@@ -5725,6 +6006,10 @@ async fn send_pipe_prefix_to_client<'a, 'pool>(
                         crate::session::response_transfer::ResponseTransferError::from_client_write(
                             err,
                         ),
+                    progress: TransferProgress::new(
+                        crate::session::response_transfer::BackendBytesRead::new(total_read),
+                        crate::session::response_transfer::ClientBytesWritten::new(total_written),
+                    ),
                 },
             )))
         }
@@ -5895,6 +6180,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 error: anyhow::anyhow!(
                     "spliced passthrough received both pending bytes and non-empty splice cursor"
                 ),
+                progress: crate::session::response_transfer::TransferProgress::default(),
             }));
         }
         match take_incomplete_pending_prefix_for_splice(&mut conn, request) {
@@ -5906,7 +6192,8 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             } => {
                 let first_read_at = sample_timing.then(std::time::Instant::now);
                 let prefix = &buffer[range];
-                if let Err(err) = write_all_tcp(policy, client_tcp, prefix).await {
+                let prefix_len = prefix.len() as u64;
+                if let Err((written, err)) = write_all_tcp(policy, client_tcp, prefix).await {
                     drop(buffer);
                     cursor.release_or_drop(pool);
                     return Err(Box::new(SplicedForwardError::AfterClientDelivery {
@@ -5916,6 +6203,12 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                                 err,
                             )
                             .after_client_delivery(),
+                        progress: crate::session::response_transfer::TransferProgress::new(
+                            crate::session::response_transfer::BackendBytesRead::new(prefix_len),
+                            crate::session::response_transfer::ClientBytesWritten::new(
+                                written as u64,
+                            ),
+                        ),
                     }));
                 }
                 let sent_len = prefix.len();
@@ -5938,9 +6231,16 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                     {
                         Ok(n) => n,
                         Err(read_err) => {
+                            let bytes_read = status_line_bytes_read(&read_err);
                             return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                                 conn: Some(conn),
                                 error: read_err,
+                                progress: crate::session::response_transfer::TransferProgress::new(
+                                    crate::session::response_transfer::BackendBytesRead::new(
+                                        bytes_read,
+                                    ),
+                                    crate::session::response_transfer::ClientBytesWritten::new(0),
+                                ),
                             }));
                         }
                     };
@@ -5948,6 +6248,8 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                         return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                             conn: Some(conn),
                             error: anyhow::anyhow!("Backend connection closed unexpectedly"),
+                            progress: crate::session::response_transfer::TransferProgress::default(
+                            ),
                         }));
                     }
                 }
@@ -5962,10 +6264,19 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 .await
                 {
                     Ok(exchange) => Ok(SplicedForwardOutcome::FallbackExchange(exchange)),
-                    Err(read_err) => Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                        conn: None,
-                        error: read_err,
-                    })),
+                    Err(read_err) => {
+                        let bytes_read = status_line_bytes_read(&read_err);
+                        Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+                            conn: None,
+                            error: read_err,
+                            progress: crate::session::response_transfer::TransferProgress::new(
+                                crate::session::response_transfer::BackendBytesRead::new(
+                                    bytes_read,
+                                ),
+                                crate::session::response_transfer::ClientBytesWritten::new(0),
+                            ),
+                        }))
+                    }
                 };
             }
         }
@@ -5976,6 +6287,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                     conn: Some(conn),
                     error: anyhow::anyhow!("spliced passthrough requires plain TCP backend stream"),
+                    progress: crate::session::response_transfer::TransferProgress::default(),
                 }));
             };
             let splice_result = cursor
@@ -6003,10 +6315,16 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                             {
                                 Ok(n) => n,
                                 Err(read_err) => {
+                                    let bytes_read = status_line_bytes_read(&read_err);
                                     return Err(Box::new(
                                         SplicedForwardError::BeforeClientDelivery {
                                             conn: Some(conn),
                                             error: read_err,
+                                            progress:
+                                                crate::session::response_transfer::TransferProgress::new(
+                                                    crate::session::response_transfer::BackendBytesRead::new(bytes_read),
+                                                    crate::session::response_transfer::ClientBytesWritten::new(0),
+                                                ),
                                         },
                                     ));
                                 }
@@ -6017,6 +6335,9 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                                     error: anyhow::anyhow!(
                                         "Backend connection closed unexpectedly"
                                     ),
+                                    progress:
+                                        crate::session::response_transfer::TransferProgress::default(
+                                        ),
                                 }));
                             }
                             return match BackendResponseExchange::read_with_status_deadline(
@@ -6033,9 +6354,15 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                                     Ok(SplicedForwardOutcome::FallbackExchange(exchange))
                                 }
                                 Err(read_err) => {
+                                    let bytes_read = status_line_bytes_read(&read_err);
                                     Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                                         conn: None,
                                         error: read_err,
+                                        progress:
+                                            crate::session::response_transfer::TransferProgress::new(
+                                                crate::session::response_transfer::BackendBytesRead::new(bytes_read),
+                                                crate::session::response_transfer::ClientBytesWritten::new(0),
+                                            ),
                                     }))
                                 }
                             };
@@ -6052,11 +6379,16 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                         )
                         .await;
                     }
+                    let buffered = cursor.pipe.buffered() as u64;
                     cursor.release_or_drop(pool);
                     return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                         conn: Some(conn),
                         error: anyhow::Error::from(error)
                             .context("failed to splice initial backend bytes"),
+                        progress: crate::session::response_transfer::TransferProgress::new(
+                            crate::session::response_transfer::BackendBytesRead::new(buffered),
+                            crate::session::response_transfer::ClientBytesWritten::new(0),
+                        ),
                     }));
                 }
             }
@@ -6066,6 +6398,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                 conn: Some(conn),
                 error: anyhow::anyhow!("Backend connection closed unexpectedly"),
+                progress: crate::session::response_transfer::TransferProgress::default(),
             }));
         }
 
@@ -6182,18 +6515,24 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 .await;
             }
             InitialSpliceScan::IoError(error) => {
+                let buffered = cursor.pipe.buffered() as u64;
                 cursor.release_or_drop(pool);
                 return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                     conn: Some(conn),
                     error: anyhow::Error::from(error)
                         .context("failed to tee initial spliced backend bytes"),
+                    progress: crate::session::response_transfer::TransferProgress::new(
+                        crate::session::response_transfer::BackendBytesRead::new(buffered),
+                        crate::session::response_transfer::ClientBytesWritten::new(0),
+                    ),
                 }));
             }
         };
 
         let first_read_at = sample_timing.then(std::time::Instant::now);
         let initial_pipe_to_send = if let Some(rewritten_buf) = rewritten_status {
-            if let Err(err) = write_all_tcp(policy, client_tcp, &rewritten_buf).await {
+            if let Err((written, err)) = write_all_tcp(policy, client_tcp, &rewritten_buf).await {
+                let buffered = cursor.pipe.buffered() as u64;
                 cursor.release_or_drop(pool);
                 return Err(Box::new(SplicedForwardError::AfterClientDelivery {
                     conn,
@@ -6201,10 +6540,17 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                         crate::session::response_transfer::ResponseTransferError::from_client_write(
                             err,
                         ),
+                    progress: crate::session::response_transfer::TransferProgress::new(
+                        crate::session::response_transfer::BackendBytesRead::new(
+                            bytes_received.saturating_add(buffered.max(status_line_end as u64)),
+                        ),
+                        crate::session::response_transfer::ClientBytesWritten::new(written as u64),
+                    ),
                 }));
             }
             write_stats.add_chunk(rewritten_buf.len());
             if let Err(err) = cursor.pipe.discard_from_p1(status_line_end) {
+                let buffered = cursor.pipe.buffered() as u64;
                 return Err(Box::new(SplicedForwardError::AfterClientDelivery {
                     conn,
                     error: crate::session::response_transfer::ResponseTransferError::Io(
@@ -6212,6 +6558,14 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                             .context("failed to discard rewritten status line from splice pipe"),
                     )
                     .after_client_delivery(),
+                    progress: crate::session::response_transfer::TransferProgress::new(
+                        crate::session::response_transfer::BackendBytesRead::new(
+                            bytes_received.saturating_add(buffered.max(status_line_end as u64)),
+                        ),
+                        crate::session::response_transfer::ClientBytesWritten::new(
+                            write_stats.bytes_written_u64(),
+                        ),
+                    ),
                 }));
             }
             bytes_received += status_line_end as u64;
@@ -6243,6 +6597,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                     &client_ctx,
                     to_send,
                     write_stats.bytes_written,
+                    bytes_received,
                     &mut client_splice_denied,
                 )
                 .await
@@ -6257,10 +6612,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                     SplicedClientWriteStep::Return(outcome) => return outcome,
                 }
                 write_stats.add_chunk(to_send);
-                #[cfg(test)]
-                {
-                    bytes_received += to_send as u64;
-                }
+                bytes_received += to_send as u64;
             }
             write_stats.record();
             conn.mark_response_complete();
@@ -6268,10 +6620,13 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 conn,
                 cursor,
                 status_code,
-                bytes_written: write_stats.bytes_written_u64(),
+                bytes_written: crate::session::response_transfer::ClientBytesWritten::new(
+                    write_stats.bytes_written_u64(),
+                ),
                 first_read_at,
-                #[cfg(test)]
-                bytes_received,
+                bytes_received: crate::session::response_transfer::BackendBytesRead::new(
+                    bytes_received,
+                ),
             });
         }
 
@@ -6282,6 +6637,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 &client_ctx,
                 to_send,
                 write_stats.bytes_written,
+                bytes_received,
                 &mut client_splice_denied,
             )
             .await
@@ -6308,6 +6664,14 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                             anyhow::anyhow!("backend stream ceased to be plain TCP mid-splice"),
                         )
                         .after_client_delivery(),
+                        progress: crate::session::response_transfer::TransferProgress::new(
+                            crate::session::response_transfer::BackendBytesRead::new(
+                                bytes_received,
+                            ),
+                            crate::session::response_transfer::ClientBytesWritten::new(
+                                write_stats.bytes_written_u64(),
+                            ),
+                        ),
                     }));
                 };
                 match cursor
@@ -6316,6 +6680,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 {
                     Ok(n) => n,
                     Err(err) => {
+                        let buffered = cursor.pipe.buffered() as u64;
                         let error = crate::session::response_transfer::ResponseTransferError::Io(
                             anyhow::Error::from(err)
                                 .context("failed to read remaining response body via splice"),
@@ -6327,6 +6692,14 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                             } else {
                                 error
                             },
+                            progress: crate::session::response_transfer::TransferProgress::new(
+                                crate::session::response_transfer::BackendBytesRead::new(
+                                    bytes_received.saturating_add(buffered),
+                                ),
+                                crate::session::response_transfer::ClientBytesWritten::new(
+                                    write_stats.bytes_written_u64(),
+                                ),
+                            ),
                         }));
                     }
                 }
@@ -6343,6 +6716,12 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                     } else {
                         error
                     },
+                    progress: crate::session::response_transfer::TransferProgress::new(
+                        crate::session::response_transfer::BackendBytesRead::new(bytes_received),
+                        crate::session::response_transfer::ClientBytesWritten::new(
+                            write_stats.bytes_written_u64(),
+                        ),
+                    ),
                 }));
             }
         }
@@ -6361,6 +6740,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
         pending_send = match next_step {
             Ok(step) => step,
             Err(err) => {
+                let buffered = cursor.pipe.buffered() as u64;
                 let error = crate::session::response_transfer::ResponseTransferError::Io(
                     anyhow::Error::from(err)
                         .context("failed to tee remaining response body via splice"),
@@ -6372,6 +6752,14 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                     } else {
                         error
                     },
+                    progress: crate::session::response_transfer::TransferProgress::new(
+                        crate::session::response_transfer::BackendBytesRead::new(
+                            bytes_received.saturating_add(buffered),
+                        ),
+                        crate::session::response_transfer::ClientBytesWritten::new(
+                            write_stats.bytes_written_u64(),
+                        ),
+                    ),
                 }));
             }
         };
@@ -6417,24 +6805,32 @@ pub(crate) enum TlsForwardError {
     BeforeClientDelivery {
         conn: Option<crate::pool::ConnectionGuard>,
         error: anyhow::Error,
+        progress: crate::session::response_transfer::TransferProgress,
     },
     /// Failed after response bytes were already written to the client.
     AfterClientDelivery {
         conn: crate::pool::ConnectionGuard,
         error: crate::session::response_transfer::ResponseTransferError,
+        progress: crate::session::response_transfer::TransferProgress,
     },
 }
 
 impl std::fmt::Debug for TlsForwardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BeforeClientDelivery { error, .. } => f
+            Self::BeforeClientDelivery {
+                error, progress, ..
+            } => f
                 .debug_struct("BeforeClientDelivery")
                 .field("error", error)
+                .field("progress", progress)
                 .finish_non_exhaustive(),
-            Self::AfterClientDelivery { error, .. } => f
+            Self::AfterClientDelivery {
+                error, progress, ..
+            } => f
                 .debug_struct("AfterClientDelivery")
                 .field("error", error)
+                .field("progress", progress)
                 .finish_non_exhaustive(),
         }
     }
@@ -6622,6 +7018,7 @@ async fn fallback_from_tls_initial<'pool>(
             return Err(Box::new(TlsForwardError::BeforeClientDelivery {
                 conn: Some(conn),
                 error: anyhow::anyhow!("TLS passthrough fallback requires uncompressed TLS stream"),
+                progress: crate::session::response_transfer::TransferProgress::default(),
             }));
         };
         if let Some(data) = tls.peek_plaintext() {
@@ -6639,9 +7036,14 @@ async fn fallback_from_tls_initial<'pool>(
             {
                 Ok(n) => n,
                 Err(err) => {
+                    let bytes_read = status_line_bytes_read(&err);
                     return Err(Box::new(TlsForwardError::BeforeClientDelivery {
                         conn: Some(conn),
                         error: err.context("Failed to read TLS initial fallback bytes"),
+                        progress: crate::session::response_transfer::TransferProgress::new(
+                            crate::session::response_transfer::BackendBytesRead::new(bytes_read),
+                            crate::session::response_transfer::ClientBytesWritten::new(0),
+                        ),
                     }));
                 }
             };
@@ -6649,6 +7051,7 @@ async fn fallback_from_tls_initial<'pool>(
                 return Err(Box::new(TlsForwardError::BeforeClientDelivery {
                     conn: Some(conn),
                     error: anyhow::anyhow!("Backend connection closed unexpectedly"),
+                    progress: crate::session::response_transfer::TransferProgress::default(),
                 }));
             }
         }
@@ -6665,10 +7068,17 @@ async fn fallback_from_tls_initial<'pool>(
     .await
     {
         Ok(exchange) => Ok(TlsForwardOutcome::FallbackExchange(exchange)),
-        Err(error) => Err(Box::new(TlsForwardError::BeforeClientDelivery {
-            conn: None,
-            error,
-        })),
+        Err(error) => {
+            let bytes_read = status_line_bytes_read(&error);
+            Err(Box::new(TlsForwardError::BeforeClientDelivery {
+                conn: None,
+                error,
+                progress: crate::session::response_transfer::TransferProgress::new(
+                    crate::session::response_transfer::BackendBytesRead::new(bytes_read),
+                    crate::session::response_transfer::ClientBytesWritten::new(0),
+                ),
+            }))
+        }
     }
 }
 
@@ -6764,7 +7174,10 @@ async fn process_tls_plaintext_slice<W: AsyncWrite + Unpin>(
             let end = status_line_prefix_len + complete.consumed.0;
             let leftover_start = (end < slice.len()).then_some(end);
             progress.bytes_received += end as u64;
-            if let Err(error) = writer.write_all(&slice[..end]).await {
+            if let Err((written, error)) =
+                crate::session::response_transfer::write_all_counting(writer, &slice[..end]).await
+            {
+                progress.write_stats.add_chunk(written);
                 return TlsRecordAction::ClientWriteError {
                     error,
                     response_complete: true,
@@ -6777,7 +7190,10 @@ async fn process_tls_plaintext_slice<W: AsyncWrite + Unpin>(
         Ok(ChunkProgress::Incomplete) => {
             let len = slice.len();
             progress.bytes_received += len as u64;
-            if let Err(error) = writer.write_all(slice).await {
+            if let Err((written, error)) =
+                crate::session::response_transfer::write_all_counting(writer, slice).await
+            {
+                progress.write_stats.add_chunk(written);
                 return TlsRecordAction::ClientWriteError {
                     error,
                     response_complete: false,
@@ -6840,6 +7256,12 @@ fn finish_tls_transfer_error(
     progress: &TlsForwardProgress,
     error: crate::session::response_transfer::ResponseTransferError,
 ) -> Box<TlsForwardError> {
+    let transfer_progress = crate::session::response_transfer::TransferProgress::new(
+        crate::session::response_transfer::BackendBytesRead::new(progress.bytes_received),
+        crate::session::response_transfer::ClientBytesWritten::new(
+            progress.write_stats.bytes_written_u64(),
+        ),
+    );
     if progress.write_stats.bytes_written == 0 && !error.is_client_write_error() {
         let anyhow_err = match error {
             crate::session::response_transfer::ResponseTransferError::Io(err) => err,
@@ -6848,6 +7270,7 @@ fn finish_tls_transfer_error(
         return Box::new(TlsForwardError::BeforeClientDelivery {
             conn: Some(conn),
             error: anyhow_err,
+            progress: transfer_progress,
         });
     }
     let error = if progress.write_stats.bytes_written > 0 {
@@ -6855,7 +7278,11 @@ fn finish_tls_transfer_error(
     } else {
         error
     };
-    Box::new(TlsForwardError::AfterClientDelivery { conn, error })
+    Box::new(TlsForwardError::AfterClientDelivery {
+        conn,
+        error,
+        progress: transfer_progress,
+    })
 }
 
 /// Frame and zero-copy forward a pass-through 2xx multiline response directly
@@ -6892,6 +7319,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
         return Err(Box::new(TlsForwardError::BeforeClientDelivery {
             conn: Some(conn),
             error: anyhow::anyhow!("TLS passthrough requires uncompressed TLS backend stream"),
+            progress: crate::session::response_transfer::TransferProgress::default(),
         }));
     }
 
@@ -7002,6 +7430,14 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                             error: anyhow::anyhow!(
                                 "Backend timed out reading TLS status line after {:?}",
                                 crate::constants::timeout::BACKEND_READ
+                            ),
+                            progress: crate::session::response_transfer::TransferProgress::new(
+                                crate::session::response_transfer::BackendBytesRead::new(
+                                    progress.bytes_received,
+                                ),
+                                crate::session::response_transfer::ClientBytesWritten::new(
+                                    progress.write_stats.bytes_written_u64(),
+                                ),
                             ),
                         }));
                     }
@@ -7222,6 +7658,15 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                                         "Backend timed out flushing TLS control record before status line after {:?}",
                                         crate::constants::timeout::BACKEND_READ
                                     ),
+                                    progress:
+                                        crate::session::response_transfer::TransferProgress::new(
+                                            crate::session::response_transfer::BackendBytesRead::new(
+                                                progress.bytes_received,
+                                            ),
+                                            crate::session::response_transfer::ClientBytesWritten::new(
+                                                progress.write_stats.bytes_written_u64(),
+                                            ),
+                                        ),
                                 }));
                             }
                         }
@@ -9773,12 +10218,14 @@ mod tests {
         let mut conn = loopback_connection_stream().await;
         let mut writer = Vec::new();
 
+        let mut progress = crate::session::response_transfer::TransferProgress::default();
         let written = framed
-            .write_from(&mut writer, &mut io_buffer, &mut conn, &pool)
+            .write_from(&mut writer, &mut io_buffer, &mut conn, &pool, &mut progress)
             .await
             .expect("complete response should write");
 
         assert_eq!(written.bytes_written_u64(), response_len as u64);
+        assert_eq!(progress.client_bytes_written.as_u64(), response_len as u64);
         assert_eq!(writer, &chunk[..response_len]);
         assert_eq!(conn.pending_bytes_len(), b"223 0 <next>\r\n".len());
         let metrics = crate::pool::buffer::hot_path_allocation_metrics_snapshot();
@@ -9830,14 +10277,16 @@ mod tests {
         let mut conn = loopback_connection_stream().await;
         let mut writer = FailingWriter;
 
+        let mut progress = crate::session::response_transfer::TransferProgress::default();
         let err = framed
-            .write_from(&mut writer, &mut io_buffer, &mut conn, &pool)
+            .write_from(&mut writer, &mut io_buffer, &mut conn, &pool, &mut progress)
             .await;
 
         assert!(matches!(
             err,
             Err(ResponseTransferError::ClientDisconnect(_))
         ));
+        assert_eq!(progress.client_bytes_written.as_u64(), 0);
         assert_eq!(conn.pending_bytes_len(), b"223 0 <next>\r\n".len());
     }
 
@@ -9896,14 +10345,16 @@ mod tests {
             let mut conn = loopback_connection_stream().await;
             let mut writer = FailingWriter;
 
+            let mut progress = crate::session::response_transfer::TransferProgress::default();
             let err = complete
-                .write_from(&mut writer, &mut io_buffer, &mut conn, &pool)
+                .write_from(&mut writer, &mut io_buffer, &mut conn, &pool, &mut progress)
                 .await;
 
             assert!(matches!(
                 err,
                 Err(ResponseTransferError::ClientDisconnect(_))
             ));
+            assert_eq!(progress.client_bytes_written.as_u64(), 0);
             assert_eq!(
                 conn.pending_bytes_len(),
                 next_response.len(),
@@ -12062,10 +12513,18 @@ mod tests {
             let Err(err) = batch.write(&mut writer, 3).await else {
                 panic!("expected PackedWindowWriteError");
             };
-            let PackedWindowWriteError::ClientWrite { conn, error, count } = err else {
+            let PackedWindowWriteError::ClientWrite {
+                conn,
+                error,
+                count,
+                progress,
+            } = err
+            else {
                 panic!("expected ClientWrite");
             };
             assert_eq!(count, 2);
+            assert!(progress.backend_bytes_read.as_u64() > 0);
+            assert_eq!(progress.client_bytes_written.as_u64(), 0);
             assert!(matches!(error, ResponseTransferError::ClientDisconnect(_)));
             assert!(conn.response_is_complete());
             assert_eq!(conn.pending_bytes_len(), partial2.len());
@@ -12729,8 +13188,8 @@ mod tests {
                 };
 
                 assert_eq!(status_code, StatusCode::new(220));
-                assert_eq!(bytes_written, full.len() as u64);
-                assert_eq!(bytes_received, full.len() as u64);
+                assert_eq!(bytes_written.as_u64(), full.len() as u64);
+                assert_eq!(bytes_received.as_u64(), full.len() as u64);
                 assert!(cursor.is_empty());
                 cursor.release_or_drop(&pool);
                 conn.complete_success();
@@ -12802,7 +13261,7 @@ mod tests {
                     panic!("expected Forwarded");
                 };
                 assert_eq!(status_code, StatusCode::new(220));
-                assert_eq!(bytes_written, full.len() as u64);
+                assert_eq!(bytes_written.as_u64(), full.len() as u64);
                 assert!(cursor.is_empty());
                 cursor.release_or_drop(&pool);
                 conn.complete_success();
@@ -12884,8 +13343,8 @@ mod tests {
                 panic!("expected Forwarded");
             };
             assert_eq!(status_code, StatusCode::new(220));
-            assert_eq!(bytes_written, expected.len() as u64);
-            assert_eq!(bytes_received, raw.len() as u64);
+            assert_eq!(bytes_written.as_u64(), expected.len() as u64);
+            assert_eq!(bytes_received.as_u64(), raw.len() as u64);
             assert!(cursor.is_empty());
             cursor.release_or_drop(&pool);
             conn.complete_success();
@@ -13008,7 +13467,7 @@ mod tests {
                 panic!("expected Forwarded for art1");
             };
             assert_eq!(status_code, StatusCode::new(220));
-            assert_eq!(bytes_written, art1.len() as u64);
+            assert_eq!(bytes_written.as_u64(), art1.len() as u64);
 
             // 2. Next response is 430: falls back via FallbackExchange while preserving art2!
             let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
@@ -13121,9 +13580,15 @@ mod tests {
             let Err(err) = res else {
                 panic!("expected AfterClientDelivery disconnect error");
             };
-            let SplicedForwardError::AfterClientDelivery { conn, error } = *err else {
+            let SplicedForwardError::AfterClientDelivery {
+                conn,
+                error,
+                progress,
+            } = *err
+            else {
                 panic!("expected AfterClientDelivery");
             };
+            assert!(progress.backend_bytes_read.as_u64() > 0);
             assert!(
                 matches!(
                     error,
@@ -13246,8 +13711,8 @@ mod tests {
                 panic!("expected Forwarded");
             };
             assert_eq!(status_code, StatusCode::new(220));
-            assert_eq!(bytes_written, full.len() as u64);
-            assert_eq!(bytes_received, full.len() as u64);
+            assert_eq!(bytes_written.as_u64(), full.len() as u64);
+            assert_eq!(bytes_received.as_u64(), full.len() as u64);
             assert!(cursor.is_empty());
             cursor.release_or_drop(&small_pool);
             conn.complete_success();
@@ -13504,8 +13969,8 @@ mod tests {
                     panic!("expected Forwarded");
                 };
                 assert_eq!(status_code, StatusCode::new(220));
-                assert_eq!(bytes_written, expected.len() as u64);
-                assert_eq!(bytes_received, raw.len() as u64);
+                assert_eq!(bytes_written.as_u64(), expected.len() as u64);
+                assert_eq!(bytes_received.as_u64(), raw.len() as u64);
                 assert!(cursor.is_empty());
                 cursor.release_or_drop(&pool);
                 conn.complete_success();
@@ -13636,7 +14101,7 @@ mod tests {
             assert_eq!(got_second, second_chunk);
 
             let bytes_written = forward_task.await.unwrap();
-            assert_eq!(bytes_written, expected.len() as u64);
+            assert_eq!(bytes_written.as_u64(), expected.len() as u64);
             server_task.await.unwrap();
             assert_eq!(pool.available_buffers(), 0);
         }
@@ -13735,7 +14200,7 @@ mod tests {
             else {
                 panic!("expected Forwarded for resp1");
             };
-            assert_eq!(bytes_written, resp1.len() as u64);
+            assert_eq!(bytes_written.as_u64(), resp1.len() as u64);
             assert_eq!(pool.available_buffers(), 0);
 
             let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
@@ -13759,7 +14224,7 @@ mod tests {
             else {
                 panic!("expected Forwarded for resp2");
             };
-            assert_eq!(bytes_written, resp2.len() as u64);
+            assert_eq!(bytes_written.as_u64(), resp2.len() as u64);
             assert_eq!(pool.available_buffers(), 0);
 
             let outcome3 = forward_spliced_passthrough_response(SplicedForwardRequest {
@@ -13891,7 +14356,7 @@ mod tests {
                 else {
                     panic!("expected Forwarded outcome");
                 };
-                assert_eq!(bytes_written, first_len as u64);
+                assert_eq!(bytes_written.as_u64(), first_len as u64);
                 // TCP may leave any fraction of the next response in the socket.
                 cursor.drain_into_pending(conn.stream_mut(), &pool).unwrap();
                 let mut tail = vec![0; expected.len() - first_len];
@@ -14013,7 +14478,7 @@ mod tests {
             else {
                 panic!("expected Forwarded for resp1");
             };
-            assert_eq!(bytes_written, resp1.len() as u64);
+            assert_eq!(bytes_written.as_u64(), resp1.len() as u64);
 
             let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
@@ -14036,7 +14501,7 @@ mod tests {
             else {
                 panic!("expected Forwarded for resp2");
             };
-            assert_eq!(bytes_written, resp2.len() as u64);
+            assert_eq!(bytes_written.as_u64(), resp2.len() as u64);
             assert!(cursor.is_empty());
             cursor.release_or_drop(&pool);
             conn.complete_success();
@@ -14235,7 +14700,7 @@ mod tests {
             else {
                 panic!("expected Forwarded for handoff resp1");
             };
-            assert_eq!(bytes_written, resp1.len() as u64);
+            assert_eq!(bytes_written.as_u64(), resp1.len() as u64);
             assert!(!conn.has_pending_bytes());
 
             let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
@@ -14259,7 +14724,7 @@ mod tests {
             else {
                 panic!("expected Forwarded for resp2");
             };
-            assert_eq!(bytes_written, resp2.len() as u64);
+            assert_eq!(bytes_written.as_u64(), resp2.len() as u64);
             assert!(cursor.is_empty());
             cursor.release_or_drop(&pool);
             conn.complete_success();
@@ -15133,10 +15598,15 @@ mod tests {
                 tokio::time::Instant::now()
             };
             let (result, start) = tokio::join!(transfer, stop_reading);
-            let TlsForwardError::AfterClientDelivery { conn, error } = *result.err().unwrap()
+            let TlsForwardError::AfterClientDelivery {
+                conn,
+                error,
+                progress,
+            } = *result.err().unwrap()
             else {
                 panic!("a partial reply cannot be retried");
             };
+            assert!(progress.backend_bytes_read.as_u64() > 0);
             assert!(
                 matches!(error, ResponseTransferError::ClientWriteUnpreserved(ref e) if is_pipeline_stall(e))
             );
@@ -15182,9 +15652,16 @@ mod tests {
             .err()
             .expect("client disconnect should return error");
 
-            let TlsForwardError::AfterClientDelivery { mut conn, error } = *err else {
+            let TlsForwardError::AfterClientDelivery {
+                mut conn,
+                error,
+                progress,
+            } = *err
+            else {
                 panic!("expected AfterClientDelivery");
             };
+            assert_eq!(progress.client_bytes_written.as_u64(), 2048);
+            assert!(progress.backend_bytes_read.as_u64() >= progress.client_bytes_written.as_u64());
             assert!(matches!(error, ResponseTransferError::ClientDisconnect(_)));
             assert!(
                 conn.response_is_complete(),

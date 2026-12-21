@@ -3,6 +3,7 @@
 //! Bidirectional proxy: each client gets a dedicated backend connection.
 
 use crate::command::{AuthenticationAccess, CommandHandler, CommandPlan, RejectResponse};
+#[cfg(test)]
 use crate::io_util::write_all_vectored;
 use crate::pool::StatefulExitDisposition;
 use crate::protocol::{RequestContext, RequestKind, RequestRouteClass};
@@ -753,21 +754,31 @@ impl ClientSession {
         BW: tokio::io::AsyncWrite + Unpin,
     {
         if !ctx.backend_write_buf.is_empty() {
-            backend_write
-                .write_all(&ctx.backend_write_buf)
-                .await
-                .map_err(|error| StatefulLoopError::backend(error.into()))?;
-            backend_write
-                .flush()
-                .await
-                .map_err(|error| StatefulLoopError::backend(error.into()))?;
-            ctx.state.add_client_to_backend(ctx.backend_write_buf.len());
-            ctx.backend_write_buf.clear();
-            let flushed_commands = *pending_backend_writes as u64;
-            if flushed_commands > 0 {
-                self.metrics
-                    .record_commands(ctx.backend_id, flushed_commands);
-                self.record_user_commands(flushed_commands);
+            match crate::session::response_transfer::write_all_counting(
+                backend_write,
+                &ctx.backend_write_buf,
+            )
+            .await
+            {
+                Ok(written) => {
+                    ctx.state.add_client_to_backend(written);
+                    ctx.backend_write_buf.clear();
+                    if let Err(error) = backend_write.flush().await {
+                        return Err(StatefulLoopError::backend(error.into()));
+                    }
+                    let flushed_commands = *pending_backend_writes as u64;
+                    if flushed_commands > 0 {
+                        self.metrics
+                            .record_commands(ctx.backend_id, flushed_commands);
+                        self.record_user_commands(flushed_commands);
+                    }
+                }
+                Err((written, error)) => {
+                    if written > 0 {
+                        ctx.state.add_client_to_backend(written);
+                    }
+                    return Err(StatefulLoopError::backend(error.into()));
+                }
             }
         }
         *pending_backend_writes = 0;
@@ -929,40 +940,93 @@ impl ClientSession {
         W: tokio::io::AsyncWrite + Unpin,
     {
         let writes = ctx.state.client_writes_for_backend_read(&buffer[..len]);
+        // Match reply-tally advancement synchronously (excluding unsolicited
+        // bytes dropped by BackendResponseOrder) so failed client writes never
+        // commit article counts with zero backend bytes received.
+        let backend_bytes_read = writes.iter().fold(0u64, |acc, write| match write {
+            crate::session::multiline_framing::OrderedClientWrite::Backend { bytes, .. } => {
+                acc.saturating_add(bytes.len() as u64)
+            }
+            crate::session::multiline_framing::OrderedClientWrite::Local(_) => acc,
+        });
+        ctx.state
+            .add_backend_bytes_read(crate::session::response_transfer::BackendBytesRead::new(
+                backend_bytes_read,
+            ));
         let mut io_slices: SmallVec<[std::io::IoSlice<'_>; 32]> = writes
             .iter()
             .map(|write| std::io::IoSlice::new(write.as_ref()))
             .collect();
-        write_all_vectored(&mut ctx.client_write, &mut io_slices)
-            .await
-            .map_err(|error| StatefulLoopError::client(error.into()))?;
+        let write_result =
+            crate::io_util::write_all_vectored_counting(&mut ctx.client_write, &mut io_slices)
+                .await;
         drop(io_slices);
-        ctx.client_write
-            .flush()
-            .await
-            .map_err(|error| StatefulLoopError::client(error.into()))?;
-        let mut flushed_local_replies = 0usize;
-        for write in writes {
-            match write {
-                crate::session::multiline_framing::OrderedClientWrite::Local(bytes) => {
-                    self.record_user_bytes_transferred(0, bytes.len() as u64);
-                    flushed_local_replies += 1;
+        match write_result {
+            Ok(_) => {
+                for write in writes.iter() {
+                    match write {
+                        crate::session::multiline_framing::OrderedClientWrite::Local(_) => {}
+                        crate::session::multiline_framing::OrderedClientWrite::Backend {
+                            bytes,
+                            completed,
+                        } => {
+                            ctx.state.add_client_backend_bytes(
+                                crate::session::response_transfer::ClientBytesWritten::new(
+                                    bytes.len() as u64,
+                                ),
+                            );
+                            ctx.transfer_mode.observe_streaming_chunk(
+                                &mut ctx.current_reply_bytes,
+                                bytes.len() as u64,
+                                *completed,
+                            );
+                        }
+                    }
                 }
-                crate::session::multiline_framing::OrderedClientWrite::Backend {
-                    bytes,
-                    completed,
-                } => {
-                    ctx.state.add_backend_to_client(bytes.len() as u64);
-                    ctx.transfer_mode.observe_streaming_chunk(
-                        &mut ctx.current_reply_bytes,
-                        bytes.len() as u64,
-                        completed,
-                    );
+                ctx.client_write
+                    .flush()
+                    .await
+                    .map_err(|error| StatefulLoopError::client(error.into()))?;
+                let mut flushed_local_replies = 0usize;
+                for write in writes {
+                    if let crate::session::multiline_framing::OrderedClientWrite::Local(bytes) =
+                        write
+                    {
+                        self.record_user_bytes_transferred(0, bytes.len() as u64);
+                        flushed_local_replies += 1;
+                    }
                 }
+                self.commit_pending_auth_publications(&mut ctx.state, flushed_local_replies);
+                Ok(())
+            }
+            Err((mut remaining, error)) => {
+                for write in writes {
+                    if remaining == 0 {
+                        break;
+                    }
+                    match write {
+                        crate::session::multiline_framing::OrderedClientWrite::Local(bytes) => {
+                            let taken = remaining.min(bytes.len());
+                            self.record_user_bytes_transferred(0, taken as u64);
+                            remaining -= taken;
+                        }
+                        crate::session::multiline_framing::OrderedClientWrite::Backend {
+                            bytes,
+                            ..
+                        } => {
+                            let taken = remaining.min(bytes.len());
+                            ctx.state.add_client_backend_bytes(
+                                crate::session::response_transfer::ClientBytesWritten::new(
+                                    taken as u64,
+                                ),
+                            );
+                            remaining -= taken;
+                        }
+                    }
+                }
+                Err(StatefulLoopError::client(error.into()))
             }
         }
-        self.commit_pending_auth_publications(&mut ctx.state, flushed_local_replies);
-        Ok(())
     }
 
     /// Handle stateful session - acquire backend and proxy bidirectionally
@@ -1176,13 +1240,16 @@ impl ClientSession {
         client_write: &mut W,
         pipe: &mut crate::stream::SplicePipePair,
         slice: &[u8],
-    ) -> std::result::Result<(), StatefulLoopError> {
-        client_write
-            .write_all(slice)
-            .await
-            .map_err(|error| StatefulLoopError::client(error.into()))?;
-        pipe.discard_from_p1(slice.len())
-            .map_err(|error| StatefulLoopError::backend(error.into()))
+    ) -> std::result::Result<(), (usize, StatefulLoopError)> {
+        if let Err((written, error)) =
+            crate::session::response_transfer::write_all_counting(client_write, slice).await
+        {
+            return Err((written, StatefulLoopError::client(error.into())));
+        }
+        if let Err(error) = pipe.discard_from_p1(slice.len()) {
+            return Err((slice.len(), StatefulLoopError::backend(error.into())));
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -1216,12 +1283,12 @@ impl ClientSession {
                 .expect("spliced stateful path requires plain TCP backend stream");
             pipe.try_splice_from_tcp(backend_tcp, scan_buf.read_limit())
         };
-        match splice_res {
+        let spliced = match splice_res {
             Ok(0) => {
                 self.buffer_pool.release_splice_pipe(pipe);
                 return Ok(Some(StatefulSessionExit::BackendDisconnected));
             }
-            Ok(_) => {}
+            Ok(n) => n,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 self.buffer_pool.release_splice_pipe(pipe);
                 return Ok(None);
@@ -1236,8 +1303,9 @@ impl ClientSession {
                 warn!(client = %self.client_addr, error = %err, "Backend read error");
                 return Ok(Some(StatefulSessionExit::BackendReadError));
             }
-        }
+        };
 
+        let mut accounted_from_pipe = 0usize;
         let mut client_splice_denied = false;
         let mut wrote_userspace = false;
         let mut local_reply_bytes = 0u64;
@@ -1245,6 +1313,11 @@ impl ClientSession {
         while !pipe.is_empty() {
             let teed = match scan_buf.tee_from_pipe(&mut pipe) {
                 Ok(0) => {
+                    ctx.state.add_backend_bytes_read(
+                        crate::session::response_transfer::BackendBytesRead::new(
+                            spliced.saturating_sub(accounted_from_pipe) as u64,
+                        ),
+                    );
                     warn!(
                         client = %self.client_addr,
                         "Backend splice tee returned 0 bytes on non-empty pipe"
@@ -1255,16 +1328,19 @@ impl ClientSession {
                 Err(err) if crate::stream::is_splice_syscall_unsupported(&err) => {
                     self.buffer_pool.mark_splice_unsupported();
                     if wrote_userspace {
-                        ctx.client_write
-                            .flush()
-                            .await
-                            .map_err(|error| StatefulLoopError::client(error.into()))?;
+                        let flush_res = ctx.client_write.flush().await;
                         self.record_user_bytes_transferred(0, local_reply_bytes);
+                        flush_res.map_err(|error| StatefulLoopError::client(error.into()))?;
                     }
                     self.commit_pending_auth_publications(&mut ctx.state, flushed_local_replies);
                     while !pipe.is_empty() {
                         match scan_buf.read_from_splice_pipe(&mut pipe) {
                             Ok(0) => {
+                                ctx.state.add_backend_bytes_read(
+                                    crate::session::response_transfer::BackendBytesRead::new(
+                                        spliced.saturating_sub(accounted_from_pipe) as u64,
+                                    ),
+                                );
                                 warn!(
                                     client = %self.client_addr,
                                     "Backend splice drain returned 0 bytes on non-empty pipe"
@@ -1272,13 +1348,24 @@ impl ClientSession {
                                 return Ok(Some(StatefulSessionExit::BackendReadError));
                             }
                             Ok(got) => {
+                                accounted_from_pipe = accounted_from_pipe.saturating_add(got);
                                 self.write_stateful_backend_bytes(ctx, &scan_buf, got)
                                     .await?;
                                 if ctx.state.backend_requires_close() {
+                                    ctx.state.add_backend_bytes_read(
+                                        crate::session::response_transfer::BackendBytesRead::new(
+                                            spliced.saturating_sub(accounted_from_pipe) as u64,
+                                        ),
+                                    );
                                     return Ok(Some(StatefulSessionExit::BackendDisconnected));
                                 }
                             }
                             Err(read_err) => {
+                                ctx.state.add_backend_bytes_read(
+                                    crate::session::response_transfer::BackendBytesRead::new(
+                                        spliced.saturating_sub(accounted_from_pipe) as u64,
+                                    ),
+                                );
                                 warn!(client = %self.client_addr, error = %read_err, "Backend read error");
                                 return Ok(Some(StatefulSessionExit::BackendReadError));
                             }
@@ -1288,21 +1375,44 @@ impl ClientSession {
                     return Ok(None);
                 }
                 Err(err) => {
+                    ctx.state.add_backend_bytes_read(
+                        crate::session::response_transfer::BackendBytesRead::new(
+                            spliced.saturating_sub(accounted_from_pipe) as u64,
+                        ),
+                    );
                     warn!(client = %self.client_addr, error = %err, "Backend read error");
                     return Ok(Some(StatefulSessionExit::BackendReadError));
                 }
             };
 
-            for write in ctx.state.client_writes_for_backend_read(&scan_buf[..teed]) {
+            let writes = ctx.state.client_writes_for_backend_read(&scan_buf[..teed]);
+            ctx.state.add_backend_bytes_read(
+                crate::session::response_transfer::BackendBytesRead::new(teed as u64),
+            );
+            accounted_from_pipe = accounted_from_pipe.saturating_add(teed);
+            for write in writes {
                 match write {
                     OrderedClientWrite::Local(bytes) => {
                         wrote_userspace = true;
-                        ctx.client_write
-                            .write_all(bytes)
-                            .await
-                            .map_err(|error| StatefulLoopError::client(error.into()))?;
-                        local_reply_bytes = local_reply_bytes.saturating_add(bytes.len() as u64);
-                        flushed_local_replies += 1;
+                        match crate::session::response_transfer::write_all_counting(
+                            &mut ctx.client_write,
+                            bytes,
+                        )
+                        .await
+                        {
+                            Ok(written) => {
+                                local_reply_bytes =
+                                    local_reply_bytes.saturating_add(written as u64);
+                                flushed_local_replies += 1;
+                            }
+                            Err((written, error)) => {
+                                self.record_user_bytes_transferred(
+                                    0,
+                                    local_reply_bytes.saturating_add(written as u64),
+                                );
+                                return Err(StatefulLoopError::client(error.into()));
+                            }
+                        }
                     }
                     OrderedClientWrite::Backend {
                         bytes: slice,
@@ -1321,23 +1431,71 @@ impl ClientSession {
                                 Err(err) if crate::stream::is_splice_syscall_unsupported(&err) => {
                                     let sent =
                                         before.saturating_sub(pipe.buffered()).min(slice.len());
+                                    ctx.state.add_client_backend_bytes(
+                                        crate::session::response_transfer::ClientBytesWritten::new(
+                                            sent as u64,
+                                        ),
+                                    );
                                     self.buffer_pool.mark_splice_unsupported();
                                     client_splice_denied = true;
                                     Some(&slice[sent..])
                                 }
-                                Err(err) => return Err(StatefulLoopError::client(err.into())),
+                                Err(err) => {
+                                    let sent =
+                                        before.saturating_sub(pipe.buffered()).min(slice.len());
+                                    ctx.state.add_client_backend_bytes(
+                                        crate::session::response_transfer::ClientBytesWritten::new(
+                                            sent as u64,
+                                        ),
+                                    );
+                                    ctx.state.add_backend_bytes_read(
+                                        crate::session::response_transfer::BackendBytesRead::new(
+                                            spliced.saturating_sub(accounted_from_pipe) as u64,
+                                        ),
+                                    );
+                                    if local_reply_bytes > 0 {
+                                        self.record_user_bytes_transferred(0, local_reply_bytes);
+                                    }
+                                    return Err(StatefulLoopError::client(err.into()));
+                                }
                             }
                         };
                         if let Some(remaining) = unsent_slice {
                             wrote_userspace = true;
-                            Self::write_and_discard_spliced_slice(
+                            if let Err((written, err)) = Self::write_and_discard_spliced_slice(
                                 &mut ctx.client_write,
                                 &mut pipe,
                                 remaining,
                             )
-                            .await?;
+                            .await
+                            {
+                                ctx.state.add_client_backend_bytes(
+                                    crate::session::response_transfer::ClientBytesWritten::new(
+                                        written as u64,
+                                    ),
+                                );
+                                ctx.state.add_backend_bytes_read(
+                                    crate::session::response_transfer::BackendBytesRead::new(
+                                        spliced.saturating_sub(accounted_from_pipe) as u64,
+                                    ),
+                                );
+                                if local_reply_bytes > 0 {
+                                    self.record_user_bytes_transferred(0, local_reply_bytes);
+                                }
+                                return Err(err);
+                            }
+                            ctx.state.add_client_backend_bytes(
+                                crate::session::response_transfer::ClientBytesWritten::new(
+                                    remaining.len() as u64,
+                                ),
+                            );
+                        } else {
+                            ctx.state.add_client_backend_bytes(
+                                crate::session::response_transfer::ClientBytesWritten::new(
+                                    slice.len() as u64,
+                                ),
+                            );
                         }
-                        ctx.state.add_backend_to_client(slice.len() as u64);
                         ctx.transfer_mode.observe_streaming_chunk(
                             &mut ctx.current_reply_bytes,
                             slice.len() as u64,
@@ -1352,15 +1510,19 @@ impl ClientSession {
         }
 
         if wrote_userspace {
-            ctx.client_write
-                .flush()
-                .await
-                .map_err(|error| StatefulLoopError::client(error.into()))?;
+            let flush_res = ctx.client_write.flush().await;
             self.record_user_bytes_transferred(0, local_reply_bytes);
+            flush_res.map_err(|error| StatefulLoopError::client(error.into()))?;
         }
         self.commit_pending_auth_publications(&mut ctx.state, flushed_local_replies);
         if ctx.state.backend_requires_close() {
-            // Drop any bytes still in the pipe along with the retired backend.
+            // Count bytes still left in the pipe (unseen by client_writes_for_backend_read)
+            // before dropping them along with the retired backend.
+            ctx.state.add_backend_bytes_read(
+                crate::session::response_transfer::BackendBytesRead::new(
+                    spliced.saturating_sub(accounted_from_pipe) as u64,
+                ),
+            );
             return Ok(Some(StatefulSessionExit::BackendDisconnected));
         }
         self.buffer_pool.release_splice_pipe(pipe);
@@ -1383,16 +1545,48 @@ impl ClientSession {
         let mut session_conn = crate::pool::StatefulConnectionSession::new(conn_guard);
         let loan_registry = session_conn.clone_loan_registry();
         let provider = session_conn.provider().clone();
-        let mut ctx = StatefulLoopContext {
-            client_stream: BufferedClientStream::new(client_reader),
-            client_write,
-            command_reader: StatefulCommandReader::new(),
-            backend_write_buf: Vec::with_capacity(4096),
-            state,
-            backend_id,
-            quit_state: QuitState::Active,
-            transfer_mode: super::PassthroughTransferMode::Buffered,
-            current_reply_bytes: 0,
+        struct StatefulMetricsFlushGuard<'a, R, W> {
+            session: &'a ClientSession,
+            ctx: Option<StatefulLoopContext<R, W>>,
+        }
+        impl<R, W> StatefulMetricsFlushGuard<'_, R, W> {
+            fn take_ctx(mut self) -> StatefulLoopContext<R, W> {
+                self.ctx.take().expect("stateful context still held")
+            }
+        }
+        impl<R, W> std::ops::Deref for StatefulMetricsFlushGuard<'_, R, W> {
+            type Target = StatefulLoopContext<R, W>;
+            fn deref(&self) -> &Self::Target {
+                self.ctx.as_ref().expect("stateful context still held")
+            }
+        }
+        impl<R, W> std::ops::DerefMut for StatefulMetricsFlushGuard<'_, R, W> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                self.ctx.as_mut().expect("stateful context still held")
+            }
+        }
+        impl<R, W> Drop for StatefulMetricsFlushGuard<'_, R, W> {
+            fn drop(&mut self) {
+                if let Some(ctx) = self.ctx.as_mut() {
+                    ctx.state
+                        .flush_byte_deltas_for_session(self.session, ctx.backend_id);
+                }
+            }
+        }
+
+        let mut ctx = StatefulMetricsFlushGuard {
+            session: self,
+            ctx: Some(StatefulLoopContext {
+                client_stream: BufferedClientStream::new(client_reader),
+                client_write,
+                command_reader: StatefulCommandReader::new(),
+                backend_write_buf: Vec::with_capacity(4096),
+                state,
+                backend_id,
+                quit_state: QuitState::Active,
+                transfer_mode: super::PassthroughTransferMode::Buffered,
+                current_reply_bytes: 0,
+            }),
         };
 
         let loop_result: std::result::Result<StatefulSessionExit, StatefulLoopError> = loop {
@@ -1455,6 +1649,7 @@ impl ClientSession {
             }
         };
 
+        let mut ctx = ctx.take_ctx();
         ctx.state
             .flush_byte_deltas_for_session(self, ctx.backend_id);
 
@@ -1711,14 +1906,16 @@ impl ClientSession {
                             request_wire_len,
                         } => {
                             self.record_user_bytes_transferred(request_wire_len, 0);
-                            let caps = crate::session::backend::probe_backend_extension_caps_on_stream(
-                                backend_read,
-                                backend_write,
-                                &self.buffer_pool,
-                                provider,
-                            )
-                            .await
-                            .map_err(StatefulLoopError::backend)?;
+                            let caps =
+                                crate::session::backend::probe_backend_extension_caps_on_stream_with_metrics(
+                                    backend_read,
+                                    backend_write,
+                                    &self.buffer_pool,
+                                    provider,
+                                    Some((&self.metrics, ctx.backend_id)),
+                                )
+                                .await
+                                .map_err(StatefulLoopError::backend)?;
                             let reply =
                                 crate::session::backend::capabilities_response_for_extensions(
                                     self.mode_state.routing_mode(),

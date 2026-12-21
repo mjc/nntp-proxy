@@ -1367,13 +1367,13 @@ mod tests {
         let snapshot = proxy.metrics().snapshot(None);
         assert_eq!(
             snapshot.backend_stats[0].bytes_sent.as_u64(),
-            b"DATE\r\n".len() as u64,
-            "stateful backend bytes_sent must flush exactly once and exclude local commands"
+            (b"DATE\r\n".len() + b"CAPABILITIES\r\n".len()) as u64,
+            "stateful backend bytes_sent must include the upstream DATE and CAPABILITIES probe"
         );
         assert_eq!(
             snapshot.backend_stats[0].bytes_received.as_u64(),
-            b"111 20260101000000\r\n".len() as u64,
-            "stateful backend bytes_received must flush exactly once and exclude local replies"
+            (b"111 20260101000000\r\n".len() + b"200 OK\r\n".len()) as u64,
+            "stateful backend bytes_received must include the upstream DATE and CAPABILITIES probe replies and exclude local replies"
         );
         assert_eq!(snapshot.backend_stats[0].errors.get(), 0);
 

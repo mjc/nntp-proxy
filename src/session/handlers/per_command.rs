@@ -697,11 +697,12 @@ impl ClientSession {
                 let mut conn = idle_conn.activate();
                 let result = {
                     let (mut backend_read, mut backend_write) = tokio::io::split(conn.stream_mut());
-                    crate::session::backend::probe_backend_extension_caps_on_stream(
+                    crate::session::backend::probe_backend_extension_caps_on_stream_with_metrics(
                         &mut backend_read,
                         &mut backend_write,
                         &self.buffer_pool,
                         Some(provider),
+                        Some((&self.metrics, backend_id)),
                     )
                     .await
                 };
@@ -1691,6 +1692,7 @@ impl ClientSession {
         {
             Ok(in_flight) => in_flight,
             Err(_) => {
+                self.charge_sent_unanswered_requests(target.backend_id, &mut requests, batch, 0);
                 conn.fail_backend();
                 return ArticleWindowSend::RetryAllSequentially;
             }
@@ -1704,6 +1706,33 @@ impl ClientSession {
         })
     }
 
+    /// Charge backend `bytes_sent` once for every already-sent window request,
+    /// consuming its command guard so the same request cannot be charged twice.
+    fn charge_sent_unanswered_requests(
+        &self,
+        backend_id: crate::types::BackendId,
+        requests: &mut [ArticleWindowRequest],
+        batch: &crate::session::handlers::pipeline::RequestBatch,
+        start_index: usize,
+    ) {
+        let mut sent_bytes = 0u64;
+        for (idx, req) in requests.iter_mut().enumerate().skip(start_index) {
+            if let ArticleWindowRequest::SendUpstream {
+                sent: true, guard, ..
+            } = req
+                && let Some(active_guard) = guard.take()
+            {
+                drop(active_guard);
+                sent_bytes = sent_bytes
+                    .saturating_add(batch.context(idx).request().request_wire_len().as_u64());
+            }
+        }
+        if sent_bytes > 0 {
+            self.metrics
+                .record_backend_transfer_bytes(backend_id, sent_bytes, 0);
+        }
+    }
+
     async fn retry_window_sequentially_from(
         &self,
         retry: WindowSequentialRetry<'_>,
@@ -1715,7 +1744,7 @@ impl ClientSession {
             conn,
             #[cfg(target_os = "linux")]
             splice_cursor,
-            requests,
+            mut requests,
             reason,
             error,
         } = retry;
@@ -1725,6 +1754,7 @@ impl ClientSession {
             error = %error,
             "{reason}"
         );
+        self.charge_sent_unanswered_requests(backend_id, &mut requests, params.batch, start_index);
         #[cfg(target_os = "linux")]
         if let Some(cursor) = splice_cursor {
             cursor.release_or_drop(&self.buffer_pool);
@@ -1781,6 +1811,10 @@ impl ClientSession {
         let mut initial_suppressed = crate::router::SuppressedBackends::empty();
         initial_suppressed.suppress(backend_id);
         let mut retry_lease = None;
+        // Request bytes for the whole article window were already recorded in
+        // `record_article_window_request_bytes`; pass a scratch counter so
+        // sequential retry does not double-count this request.
+        let mut already_recorded_c2b = ClientToBackendBytes::zero();
         let retry_result = self
             .execute_article_retry_loop_with_suppressed(
                 params.router,
@@ -1790,7 +1824,7 @@ impl ClientSession {
                 &mut super::article_retry::RequestExecutionIo {
                     client_writer: params.client_writer,
                     backend_connection: &mut retry_lease,
-                    client_to_backend_bytes: &mut params.state.client_to_backend_bytes,
+                    client_to_backend_bytes: &mut already_recorded_c2b,
                     backend_to_client_bytes: &mut params.state.backend_to_client_bytes,
                     transfer_mode: &mut params.state.transfer_mode,
                 },
@@ -1814,6 +1848,7 @@ impl ClientSession {
 
         let next_index = index + 1;
         let total = requests.len();
+        self.charge_sent_unanswered_requests(backend_id, requests, params.batch, next_index);
         requests.clear();
         if next_index < total {
             self.execute_pipelineable_commands_with_recorded_request_bytes_from(

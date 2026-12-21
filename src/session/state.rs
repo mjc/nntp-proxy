@@ -74,10 +74,14 @@ pub struct SessionLoopState {
     pub client_to_backend: ClientToBackendBytes,
     /// Bytes sent from backend to client
     pub backend_to_client: BackendToClientBytes,
+    /// Bytes read from the backend (may exceed `backend_to_client` if a client write fails)
+    backend_bytes_read: crate::session::response_transfer::BackendBytesRead,
     /// Last reported client-to-backend bytes (for incremental metrics)
     pub last_reported_c2b: ClientToBackendBytes,
     /// Last reported backend-to-client bytes (for incremental metrics)
     pub last_reported_b2c: BackendToClientBytes,
+    /// Last reported backend-read bytes (for incremental backend metrics)
+    last_reported_backend_read: crate::session::response_transfer::BackendBytesRead,
     /// Iteration counter for metrics flush timing
     iteration_count: u32,
     /// Runtime authentication state for this session loop.
@@ -112,8 +116,10 @@ impl SessionLoopState {
         Self {
             client_to_backend: ClientToBackendBytes::zero(),
             backend_to_client: BackendToClientBytes::zero(),
+            backend_bytes_read: crate::session::response_transfer::BackendBytesRead::new(0),
             last_reported_c2b: ClientToBackendBytes::zero(),
             last_reported_b2c: BackendToClientBytes::zero(),
+            last_reported_backend_read: crate::session::response_transfer::BackendBytesRead::new(0),
             iteration_count: 0,
             auth_username: ClientAuthState::anonymous(),
             auth_access: AuthenticationAccess::from_auth_enabled(auth_enabled),
@@ -142,8 +148,11 @@ impl SessionLoopState {
     pub const fn with_initial_bytes(mut self, c2b: u64, b2c: u64) -> Self {
         self.client_to_backend = ClientToBackendBytes::new(c2b);
         self.backend_to_client = BackendToClientBytes::new(b2c);
+        self.backend_bytes_read = crate::session::response_transfer::BackendBytesRead::new(b2c);
         self.last_reported_c2b = self.client_to_backend;
         self.last_reported_b2c = self.backend_to_client;
+        self.last_reported_backend_read =
+            crate::session::response_transfer::BackendBytesRead::new(b2c);
         self
     }
 
@@ -167,14 +176,39 @@ impl SessionLoopState {
         self.client_to_backend = self.client_to_backend.add(bytes);
     }
 
-    /// Add bytes to backend-to-client counter
+    /// Add bytes to backend-to-client counter and backend-read counter together.
     #[inline]
     pub const fn add_backend_to_client(&mut self, bytes: u64) {
         self.backend_to_client = self.backend_to_client.add_u64(bytes);
+        self.backend_bytes_read = crate::session::response_transfer::BackendBytesRead::new(
+            self.backend_bytes_read.as_u64().saturating_add(bytes),
+        );
+    }
+
+    /// Record bytes read from the backend immediately when reply tally advances.
+    #[inline]
+    pub(in crate::session) const fn add_backend_bytes_read(
+        &mut self,
+        bytes: crate::session::response_transfer::BackendBytesRead,
+    ) {
+        self.backend_bytes_read = crate::session::response_transfer::BackendBytesRead::new(
+            self.backend_bytes_read
+                .as_u64()
+                .saturating_add(bytes.as_u64()),
+        );
+    }
+
+    /// Record backend bytes actually written to the client.
+    #[inline]
+    pub(in crate::session) const fn add_client_backend_bytes(
+        &mut self,
+        bytes: crate::session::response_transfer::ClientBytesWritten,
+    ) {
+        self.backend_to_client = self.backend_to_client.add_u64(bytes.as_u64());
     }
 
     #[inline]
-    const fn take_byte_deltas(&mut self) -> (u64, u64) {
+    const fn take_byte_deltas(&mut self) -> (u64, u64, u64) {
         let delta_c2b = self
             .client_to_backend
             .as_u64()
@@ -183,9 +217,14 @@ impl SessionLoopState {
             .backend_to_client
             .as_u64()
             .saturating_sub(self.last_reported_b2c.as_u64());
+        let delta_backend_read = self
+            .backend_bytes_read
+            .as_u64()
+            .saturating_sub(self.last_reported_backend_read.as_u64());
         self.last_reported_c2b = self.client_to_backend;
         self.last_reported_b2c = self.backend_to_client;
-        (delta_c2b, delta_b2c)
+        self.last_reported_backend_read = self.backend_bytes_read;
+        (delta_c2b, delta_b2c, delta_backend_read)
     }
 
     /// Flush accumulated byte and reply-classification deltas to the metrics collector.
@@ -198,10 +237,12 @@ impl SessionLoopState {
         backend_id: crate::types::BackendId,
         username: Option<&str>,
     ) {
-        let (delta_c2b, delta_b2c) = self.take_byte_deltas();
+        let (delta_c2b, delta_b2c, delta_backend_read) = self.take_byte_deltas();
 
+        if delta_c2b > 0 || delta_backend_read > 0 {
+            metrics.record_backend_transfer_bytes(backend_id, delta_c2b, delta_backend_read);
+        }
         if delta_c2b > 0 || delta_b2c > 0 {
-            metrics.record_backend_transfer_bytes(backend_id, delta_c2b, delta_b2c);
             metrics.user_bytes_transferred(username, delta_c2b, delta_b2c);
         }
         metrics.record_response_tally(backend_id, self.backend_replies.take_reply_tally());
@@ -214,12 +255,16 @@ impl SessionLoopState {
         session: &crate::session::ClientSession,
         backend_id: crate::types::BackendId,
     ) {
-        let (delta_c2b, delta_b2c) = self.take_byte_deltas();
+        let (delta_c2b, delta_b2c, delta_backend_read) = self.take_byte_deltas();
 
+        if delta_c2b > 0 || delta_backend_read > 0 {
+            session.metrics.record_backend_transfer_bytes(
+                backend_id,
+                delta_c2b,
+                delta_backend_read,
+            );
+        }
         if delta_c2b > 0 || delta_b2c > 0 {
-            session
-                .metrics
-                .record_backend_transfer_bytes(backend_id, delta_c2b, delta_b2c);
             session.record_user_bytes_transferred(delta_c2b, delta_b2c);
         }
         session
@@ -1047,5 +1092,34 @@ mod tests {
         assert_eq!(stats.errors_4xx.get(), 2, "430 + 411 counted; 423 excluded");
         assert_eq!(stats.errors_5xx.get(), 1, "502 counted");
         assert_eq!(stats.errors.get(), 3, "430 + 411 + 502 total errors");
+    }
+
+    #[test]
+    fn flush_byte_deltas_separates_backend_bytes_read_from_client_bytes_written() {
+        let metrics = crate::metrics::MetricsCollector::new(1);
+        let backend_id = crate::types::BackendId::from_index(0);
+        let mut state = SessionLoopState::from_initial_bytes(10, 20, false);
+
+        state.add_client_to_backend(6);
+        state.add_backend_bytes_read(crate::session::response_transfer::BackendBytesRead::new(
+            100,
+        ));
+        state.add_client_backend_bytes(crate::session::response_transfer::ClientBytesWritten::new(
+            40,
+        ));
+        state.flush_byte_deltas(&metrics, backend_id, Some("alice"));
+        state.flush_byte_deltas(&metrics, backend_id, Some("alice"));
+
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(snapshot.backend_stats[0].bytes_sent.as_u64(), 6);
+        assert_eq!(snapshot.backend_stats[0].bytes_received.as_u64(), 100);
+        let alice = snapshot
+            .user_stats
+            .iter()
+            .find(|u| u.username == "alice")
+            .expect("alice stats present");
+        assert_eq!(alice.bytes_sent.as_u64(), 6);
+        assert_eq!(alice.bytes_received.as_u64(), 40);
+        assert_eq!(state.backend_to_client.as_u64(), 60);
     }
 }

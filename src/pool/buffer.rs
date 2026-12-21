@@ -1455,10 +1455,31 @@ impl ChunkedResponse {
     where
         W: AsyncWriteExt + Unpin,
     {
+        self.write_all_to_recording_counting(writer)
+            .await
+            .map(|_| ())
+            .map_err(|(_, err)| err)
+    }
+
+    /// Write all buffered chunks to a sink in order, returning bytes written before an error.
+    ///
+    /// # Errors
+    /// Returns `(bytes_written, io_error)` on the first write failure.
+    pub(crate) async fn write_all_to_recording_counting<W>(
+        &self,
+        writer: &mut W,
+    ) -> Result<usize, (usize, std::io::Error)>
+    where
+        W: AsyncWriteExt + Unpin,
+    {
+        let mut total_written = 0usize;
         for chunk in self.iter_chunks() {
-            writer.write_all(chunk).await?;
+            match crate::session::response_transfer::write_all_counting(writer, chunk).await {
+                Ok(n) => total_written += n,
+                Err((n, err)) => return Err((total_written + n, err)),
+            }
         }
-        Ok(())
+        Ok(total_written)
     }
 }
 
