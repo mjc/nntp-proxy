@@ -645,7 +645,7 @@ impl DeadpoolConnectionProvider {
         let pool = super::deadpool_connection::try_configured_pool(manager, max_size)?;
         let slot_tracker = Arc::clone(&pool.manager().slot_tracker);
 
-        let keepalive_interval = server.connection_keepalive;
+        let keepalive_interval = server.connection_keepalive.filter(|d| !d.is_zero());
 
         // Create metrics and shutdown channel if keepalive is enabled
         let metrics = Arc::new(HealthCheckMetrics::new());
@@ -792,37 +792,43 @@ impl DeadpoolConnectionProvider {
             let lease = match slot_tracker.try_acquire_lease() {
                 Some(lease) => lease,
                 None => {
-                    let deadline = *wait_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + crate::constants::timeout::CONNECTION
-                    });
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(ConnectionError::PoolExhausted {
-                            backend: self.name.to_string(),
-                            max_size: self.max_size(),
+                    self.evict_excess_idle_connections_if_needed();
+                    if let Some(lease) = slot_tracker.try_acquire_lease() {
+                        lease
+                    } else {
+                        let deadline = *wait_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + crate::constants::timeout::CONNECTION
                         });
-                    }
-                    self.checkout_waiters.count.fetch_add(1, Ordering::SeqCst);
-                    let _checkout_wait_guard = CheckoutWaitGuard {
-                        waiters: &self.checkout_waiters,
-                    };
-                    self.checkout_waiters.notify.notify_waiters();
-
-                    let sleep = tokio::time::sleep_until(deadline);
-                    tokio::pin!(sleep);
-                    loop {
-                        let notified = slot_tracker.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if let Some(lease) = slot_tracker.try_acquire_lease() {
-                            break lease;
-                        }
-                        if self.pool.is_closed() {
-                            return Err(ConnectionError::PoolClosed {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(ConnectionError::PoolExhausted {
                                 backend: self.name.to_string(),
+                                max_size: self.max_size(),
                             });
                         }
-                        self.wait_for_slot_change(deadline, sleep.as_mut(), notified)
-                            .await?;
+                        self.checkout_waiters.count.fetch_add(1, Ordering::SeqCst);
+                        let _checkout_wait_guard = CheckoutWaitGuard {
+                            waiters: &self.checkout_waiters,
+                        };
+                        self.checkout_waiters.notify.notify_waiters();
+
+                        let sleep = tokio::time::sleep_until(deadline);
+                        tokio::pin!(sleep);
+                        loop {
+                            let notified = slot_tracker.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            self.evict_excess_idle_connections_if_needed();
+                            if let Some(lease) = slot_tracker.try_acquire_lease() {
+                                break lease;
+                            }
+                            if self.pool.is_closed() {
+                                return Err(ConnectionError::PoolClosed {
+                                    backend: self.name.to_string(),
+                                });
+                            }
+                            self.wait_for_slot_change(deadline, sleep.as_mut(), notified)
+                                .await?;
+                        }
                     }
                 }
             };
@@ -1211,15 +1217,7 @@ impl DeadpoolConnectionProvider {
         Ok(idle)
     }
 
-    fn apply_target_resize_locked(&self, new_target: usize) {
-        let effective = self
-            .resize_state
-            .slot_tracker
-            .set_target_max_size(new_target);
-        self.pool.resize(effective);
-        self.resize_state
-            .current_max_size
-            .store(effective, Ordering::Release);
+    fn evict_excess_idle_connections_locked(&self, effective: usize) {
         let mut to_drop = self
             .resize_state
             .slot_tracker
@@ -1235,6 +1233,37 @@ impl DeadpoolConnectionProvider {
             });
             drop(evicted);
         }
+    }
+
+    fn evict_excess_idle_connections_if_needed(&self) {
+        let effective = self.resize_state.slot_tracker.effective_max_size();
+        if self.pool.status().available == 0
+            || self
+                .resize_state
+                .slot_tracker
+                .excess_over_effective(effective)
+                == 0
+        {
+            return;
+        }
+        let _resize_guard = self.resize_state.lock();
+        if self.pool.is_closed() {
+            return;
+        }
+        let effective = self.resize_state.slot_tracker.effective_max_size();
+        self.evict_excess_idle_connections_locked(effective);
+    }
+
+    fn apply_target_resize_locked(&self, new_target: usize) {
+        let effective = self
+            .resize_state
+            .slot_tracker
+            .set_target_max_size(new_target);
+        self.pool.resize(effective);
+        self.resize_state
+            .current_max_size
+            .store(effective, Ordering::Release);
+        self.evict_excess_idle_connections_locked(effective);
     }
 
     pub fn shrink_target(&self, new_target: usize) {
@@ -1564,7 +1593,7 @@ impl DeadpoolConnectionProvider {
     /// either [`shutdown_and_drop`] or [`resize_then_drop`], so the caller cannot
     /// accidentally `drop(conn)` before `pool.resize()`. Any attempt to reorder
     /// would be a use-after-move error.
-    pub(super) fn remove_with_cooldown(&self, conn: PooledConnection) {
+    pub(crate) fn remove_with_cooldown(&self, conn: PooledConnection) {
         if self.is_shutting_down.load(Ordering::Acquire) {
             shutdown_and_drop(conn);
             return;
@@ -1605,21 +1634,7 @@ impl DeadpoolConnectionProvider {
                 conn,
                 new_max,
             );
-            let mut to_drop = self
-                .resize_state
-                .slot_tracker
-                .excess_over_effective(new_max);
-            if to_drop > 0 {
-                let evicted = self.pool.retain(|_, _| {
-                    if to_drop > 0 {
-                        to_drop -= 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-                drop(evicted);
-            }
+            self.evict_excess_idle_connections_locked(new_max);
             (new_max, cooldowns, target_max)
         };
 
@@ -1632,11 +1647,16 @@ impl DeadpoolConnectionProvider {
             "Connection removed, pool size temporarily reduced"
         );
 
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            finish_cooldown_and_resize(&self.resize_state, &self.pool, &self.name);
+            return;
+        };
+
         // Schedule restoration with Drop guard to ensure slot_tracker updates
         let resize_state = self.resize_state.clone();
         let pool = self.pool.clone();
         let name = self.name.clone();
-        tokio::spawn(async move {
+        handle.spawn(async move {
             // Drop guard ensures finish_cooldown runs even if task is cancelled
             struct CooldownGuard {
                 resize_state: Arc<PoolResizeState>,
@@ -1645,27 +1665,7 @@ impl DeadpoolConnectionProvider {
             }
             impl Drop for CooldownGuard {
                 fn drop(&mut self) {
-                    {
-                        let _resize_guard = self.resize_state.lock();
-                        let (restored_max, remaining) =
-                            self.resize_state.slot_tracker.finish_cooldown();
-                        self.resize_state
-                            .active_cooldowns
-                            .store(remaining, Ordering::Release);
-                        if !self.pool.is_closed() {
-                            self.pool.resize(restored_max);
-                            self.resize_state
-                                .current_max_size
-                                .store(restored_max, Ordering::Release);
-                            debug!(
-                                pool = %self.name,
-                                restored_max_size = restored_max,
-                                remaining_cooldowns = remaining,
-                                "Connection cooldown expired, pool size restored"
-                            );
-                        }
-                    }
-                    self.resize_state.slot_tracker.notify_waiters();
+                    finish_cooldown_and_resize(&self.resize_state, &self.pool, &self.name);
                 }
             }
             let _guard = CooldownGuard {
@@ -1796,6 +1796,14 @@ impl DeadpoolConnectionProvider {
         metrics: Arc<HealthCheckMetrics>,
     ) {
         use tokio::time::sleep;
+
+        if interval.is_zero() {
+            info!(
+                pool = %name,
+                "Periodic health checks disabled (zero keepalive interval)"
+            );
+            return;
+        }
 
         info!(
             pool = %name,
@@ -1995,6 +2003,29 @@ fn resize_then_drop(
 
 fn shutdown_and_drop(conn: PooledConnection) {
     conn.retire();
+}
+
+fn finish_cooldown_and_resize(resize_state: &PoolResizeState, pool: &Pool, name: &str) {
+    {
+        let _resize_guard = resize_state.lock();
+        let (restored_max, remaining) = resize_state.slot_tracker.finish_cooldown();
+        resize_state
+            .active_cooldowns
+            .store(remaining, Ordering::Release);
+        if !pool.is_closed() {
+            pool.resize(restored_max);
+            resize_state
+                .current_max_size
+                .store(restored_max, Ordering::Release);
+            debug!(
+                pool = %name,
+                restored_max_size = restored_max,
+                remaining_cooldowns = remaining,
+                "Connection cooldown expired, pool size restored"
+            );
+        }
+    }
+    resize_state.slot_tracker.notify_waiters();
 }
 
 impl ConnectionProvider for DeadpoolConnectionProvider {
@@ -5291,5 +5322,93 @@ mod tests {
         provider.cache_extension_caps(caps);
         assert_eq!(provider.cached_extension_caps(), Some(caps));
         assert!(provider.should_probe_extension_caps());
+    }
+
+    #[tokio::test]
+    async fn zero_keepalive_disables_periodic_health_checks() {
+        let server =
+            crate::config::Server::builder("127.0.0.1", crate::types::Port::try_new(119).unwrap())
+                .name("zero-keepalive")
+                .connection_keepalive(std::time::Duration::ZERO)
+                .build()
+                .unwrap();
+        let provider = DeadpoolConnectionProvider::from_server_config(&server, 0, 0).unwrap();
+        assert!(
+            provider.shutdown_tx.is_none(),
+            "zero keepalive must not spawn periodic health checks"
+        );
+
+        let (_tx, rx) = broadcast::channel(1);
+        let metrics = Arc::new(HealthCheckMetrics::new());
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            DeadpoolConnectionProvider::run_periodic_health_checks(
+                provider.pool.clone(),
+                Arc::clone(&provider.resize_state.slot_tracker),
+                "zero-keepalive".to_string(),
+                std::time::Duration::ZERO,
+                rx,
+                metrics,
+            ),
+        )
+        .await
+        .expect("run_periodic_health_checks must return immediately for zero interval");
+    }
+
+    #[tokio::test]
+    async fn remove_with_cooldown_outside_tokio_runtime_restores_cooldown_without_panic() {
+        let (port, server_handle) = spawn_nntp_exchange_server().await;
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let provider = provider_with_cooldown(addr, 2, Some(std::time::Duration::from_secs(30)));
+        let conn = provider.get_pooled_connection().await.unwrap();
+
+        let provider_for_thread = provider.clone();
+        std::thread::spawn(move || {
+            provider_for_thread.remove_with_cooldown(conn);
+        })
+        .join()
+        .expect("remove_with_cooldown outside Tokio runtime must not panic");
+
+        assert_eq!(provider.slot_accounting().cooling, 0);
+        assert_eq!(provider.max_size(), 2);
+        provider.shutdown();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn checkout_evicts_excess_idle_sockets_after_shrink_instead_of_deadlocking() {
+        let (port, server_handle) = spawn_nntp_exchange_server().await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .name("excess-idle-after-shrink")
+            .max_connections(2)
+            .build()
+            .unwrap();
+
+        let c1 = provider.get_pooled_connection().await.unwrap();
+        let c2 = provider.get_pooled_connection().await.unwrap();
+        drop((c1, c2));
+        assert_eq!(provider.slot_accounting().live, 2);
+        assert_eq!(provider.status_counts().available, 2);
+
+        // Simulate target shrinking while two sockets end up parked idle in deadpool
+        // without running PooledConnection::drop.
+        provider.resize_state.slot_tracker.set_target_max_size(1);
+        provider.pool.resize(1);
+        provider
+            .resize_state
+            .current_max_size
+            .store(1, Ordering::Release);
+
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            provider.checkout_connection_guard(),
+        )
+        .await
+        .expect("checkout must evict excess idle sockets instead of deadlocking")
+        .unwrap();
+        assert_eq!(provider.slot_accounting().live, 1);
+        guard.release();
+        provider.shutdown();
+        server_handle.abort();
     }
 }

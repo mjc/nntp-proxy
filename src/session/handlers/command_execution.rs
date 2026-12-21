@@ -337,8 +337,48 @@ struct StatProbeStart<'a> {
     checkout_policy: StatProbeCheckoutPolicy,
 }
 
-/// One bounded task per targeted backend. Dropping the handles lets outstanding
-/// exchanges finish and return clean sockets even after a sibling delivers a hit.
+/// Foreground `STAT` probe task that aborts on drop so abandoned probes release
+/// guards and buffers immediately while detached lower-tier prefetches keep running.
+struct StatProbeTask {
+    id: BackendId,
+    handle: tokio::task::JoinHandle<(BackendId, RetryStatProbeOutcome)>,
+}
+
+impl StatProbeTask {
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+}
+
+impl std::future::Future for StatProbeTask {
+    type Output = (
+        BackendId,
+        Result<RetryStatProbeOutcome, tokio::task::JoinError>,
+    );
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.handle)
+            .poll(cx)
+            .map(|res| match res {
+                Ok((id, outcome)) => (id, Ok(outcome)),
+                Err(err) => (self.id, Err(err)),
+            })
+    }
+}
+
+impl Drop for StatProbeTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// One bounded task per targeted backend. Dropping aborts still-pending
+/// foreground probes in `tasks`; non-foreground lower-tier prefetches stay
+/// detached so spare-idle probing continues as designed.
 #[derive(Default)]
 pub(super) struct StatPrefetch {
     // Only checkout failures before any command reached the server can be retried.
@@ -348,7 +388,7 @@ pub(super) struct StatPrefetch {
     detached_missing: Option<Arc<AtomicUsize>>,
     pending: usize,
     pub(super) targeted: usize,
-    tasks: FuturesUnordered<tokio::task::JoinHandle<(BackendId, RetryStatProbeOutcome)>>,
+    tasks: FuturesUnordered<StatProbeTask>,
     #[cfg(test)]
     detached_tasks: Vec<tokio::task::JoinHandle<(BackendId, RetryStatProbeOutcome)>>,
 }
@@ -396,17 +436,18 @@ impl StatPrefetch {
     }
 
     async fn settle_one(&mut self, router: &BackendSelector, state: &mut ArticleAttemptState<'_>) {
-        let Some(result) = self.tasks.next().await else {
+        let Some((id, result)) = self.tasks.next().await else {
+            self.pending = 0;
             return;
         };
-        let Ok((id, outcome)) = result else {
+        self.pending &= !id.availability_bit();
+        let Ok(outcome) = result else {
             // A lost task is not evidence of a miss. Fall back to direct routing.
             if self.tasks.is_empty() {
                 self.pending = 0;
             }
             return;
         };
-        self.pending &= !id.availability_bit();
         match outcome {
             RetryStatProbeOutcome::Missing => {
                 state
@@ -448,13 +489,50 @@ impl StatPrefetch {
 
     #[cfg(test)]
     async fn finish(mut self) -> Result<(), tokio::task::JoinError> {
-        while let Some(task) = self.tasks.next().await {
+        while let Some((_id, task)) = self.tasks.next().await {
             task?;
         }
         for task in self.detached_tasks {
             task.await?;
         }
         Ok(())
+    }
+}
+
+const MAX_CONCURRENT_SALVAGE_TASKS: usize = 16;
+
+static SALVAGE_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_SALVAGE_TASKS);
+
+fn spawn_salvage_with_limit(
+    semaphore: &'static tokio::sync::Semaphore,
+    backend_id: BackendId,
+    request_kind: RequestKind,
+    conn_for_salvage: crate::pool::deadpool_connection::PooledConnection,
+    provider: &crate::pool::DeadpoolConnectionProvider,
+) {
+    match semaphore.try_acquire() {
+        Ok(permit) => {
+            let provider_for_salvage = provider.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                tracing::debug!(
+                    backend = ?backend_id,
+                    request_kind = ?request_kind,
+                    "Attempting to salvage connection after Invalid response"
+                );
+                crate::pool::salvage_with_health_check(conn_for_salvage, provider_for_salvage)
+                    .await;
+            });
+        }
+        Err(_) => {
+            tracing::debug!(
+                backend = ?backend_id,
+                request_kind = ?request_kind,
+                "Salvage concurrency limit reached; retiring connection with cooldown"
+            );
+            provider.remove_with_cooldown(conn_for_salvage);
+        }
     }
 }
 
@@ -1320,7 +1398,7 @@ impl ClientSession {
         });
         if foreground {
             probes.pending |= backend_bit;
-            probes.tasks.push(task);
+            probes.tasks.push(StatProbeTask { id, handle: task });
         } else {
             #[cfg(test)]
             probes.detached_tasks.push(task);
@@ -2160,16 +2238,14 @@ impl ClientSession {
             return;
         }
         let request_kind = request.kind();
-        let provider_for_salvage = provider.clone();
         let conn_for_salvage = response.into_connection_for_health_check();
-        tokio::spawn(async move {
-            tracing::debug!(
-                backend = ?backend_id,
-                request_kind = ?request_kind,
-                "Attempting to salvage connection after Invalid response"
-            );
-            crate::pool::salvage_with_health_check(conn_for_salvage, provider_for_salvage).await;
-        });
+        spawn_salvage_with_limit(
+            &SALVAGE_SEMAPHORE,
+            backend_id,
+            request_kind,
+            conn_for_salvage,
+            provider,
+        );
     }
 
     pub(super) async fn write_successful_backend_response<W>(
@@ -4562,10 +4638,13 @@ mod tests {
             ..Default::default()
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        probes.tasks.push(tokio::spawn(async move {
-            rx.await.unwrap();
-            (id, super::RetryStatProbeOutcome::Fetch)
-        }));
+        probes.tasks.push(super::StatProbeTask {
+            id,
+            handle: tokio::spawn(async move {
+                rx.await.unwrap();
+                (id, super::RetryStatProbeOutcome::Fetch)
+            }),
+        });
         let mut state = ArticleAttemptState {
             availability: &mut ArticleAvailability::new(),
             client_to_backend_bytes: &mut ClientToBackendBytes::zero(),
@@ -4578,14 +4657,152 @@ mod tests {
             id.availability_bit()
         );
         tx.send(()).unwrap();
-        while !probes
-            .tasks
-            .iter()
-            .all(tokio::task::JoinHandle::is_finished)
-        {
+        while !probes.tasks.iter().all(super::StatProbeTask::is_finished) {
             tokio::task::yield_now().await;
         }
         assert_eq!(probes.wait_for_eligible(&router, &mut state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn panicked_stat_probe_clears_its_bit_without_busy_spinning() {
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let router = router_with_tiered_backends([(provider.clone(), 0), (provider, 0)]);
+        let id0 = BackendId::from_index(0);
+        let id1 = BackendId::from_index(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut probes = super::StatPrefetch {
+            pending: id0.availability_bit() | id1.availability_bit(),
+            ..Default::default()
+        };
+        probes.tasks.push(super::StatProbeTask {
+            id: id0,
+            handle: tokio::spawn(async move {
+                panic!("simulated stat probe panic");
+            }),
+        });
+        probes.tasks.push(super::StatProbeTask {
+            id: id1,
+            handle: tokio::spawn(async move {
+                rx.await.unwrap();
+                (id1, super::RetryStatProbeOutcome::Fetch)
+            }),
+        });
+        let mut state = ArticleAttemptState {
+            availability: &mut ArticleAvailability::new(),
+            client_to_backend_bytes: &mut ClientToBackendBytes::zero(),
+            backend_connection: &mut None,
+            unavailable_backends: &mut SuppressedBackends::empty(),
+            lookup_budget: None,
+        };
+
+        // Wait until the panicked task has finished; id0 must clear immediately
+        // while id1 stays pending, and wait_for_eligible must never busy-spin.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let pending = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            probes.wait_for_eligible(&router, &mut state),
+        )
+        .await
+        .expect("panicked task must not cause busy-spin");
+        assert_eq!(pending, id1.availability_bit());
+
+        tx.send(()).unwrap();
+        while !probes.tasks.iter().all(super::StatProbeTask::is_finished) {
+            tokio::task::yield_now().await;
+        }
+        let final_pending = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            probes.wait_for_eligible(&router, &mut state),
+        )
+        .await
+        .expect("settling surviving task must not busy-spin");
+        assert_eq!(final_pending, 0);
+
+        // Stale pending bit with an empty task set must clear on the None branch.
+        let mut stale = super::StatPrefetch {
+            pending: id0.availability_bit(),
+            ..Default::default()
+        };
+        let cleared = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            stale.wait_for_eligible(&router, &mut state),
+        )
+        .await
+        .expect("empty task set must clear stale pending bits");
+        assert_eq!(cleared, 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_stat_prefetch_aborts_pending_foreground_probe() {
+        let id = BackendId::from_index(0);
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let flag = DropFlag(Arc::clone(&dropped));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let probes = super::StatPrefetch {
+            pending: id.availability_bit(),
+            ..Default::default()
+        };
+        probes.tasks.push(super::StatProbeTask {
+            id,
+            handle: tokio::spawn(async move {
+                let _flag = flag;
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+                (id, super::RetryStatProbeOutcome::Fetch)
+            }),
+        });
+        started_rx.await.unwrap();
+        drop(probes);
+        tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            while !dropped.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping StatPrefetch must abort pending foreground probe");
+    }
+
+    #[tokio::test]
+    async fn salvage_limit_retires_connection_with_cooldown_when_saturated() {
+        static TEST_SALVAGE_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+        let (port, _stat_hits, _body_hits) = spawn_stat_missing_probe_server().await;
+        let server =
+            crate::config::Server::builder("127.0.0.1", crate::types::Port::try_new(port).unwrap())
+                .name("salvage-limit")
+                .max_connections(crate::types::MaxConnections::try_new(2).unwrap())
+                .replacement_cooldown(std::time::Duration::from_millis(500))
+                .build()
+                .unwrap();
+        let provider = DeadpoolConnectionProvider::from_server_config(&server, 0, 0).unwrap();
+        let conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate()
+            .into_connection_for_health_check();
+        let _permit = TEST_SALVAGE_SEM.try_acquire().unwrap();
+
+        super::spawn_salvage_with_limit(
+            &TEST_SALVAGE_SEM,
+            BackendId::from_index(0),
+            super::RequestKind::Article,
+            conn,
+            &provider,
+        );
+
+        assert_eq!(provider.slot_accounting().cooling, 1);
+        assert_eq!(provider.slot_accounting().live, 0);
+        provider.shutdown();
     }
 
     #[tokio::test]
