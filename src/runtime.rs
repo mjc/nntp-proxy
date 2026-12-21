@@ -22,35 +22,6 @@ use std::time::Duration;
 
 pub(super) const TOKIO_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-static HOTLAP_TOKIO_RECORDER: std::sync::OnceLock<Option<hotlap_tokio::TaskStitchRecorder>> =
-    std::sync::OnceLock::new();
-
-#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-pub(crate) fn install_hotlap_tokio(builder: &mut tokio::runtime::Builder) {
-    if let Some(recorder) =
-        HOTLAP_TOKIO_RECORDER.get_or_init(|| match hotlap_tokio::TaskStitchRecorder::from_env() {
-            Ok(recorder) => recorder,
-            Err(error) => {
-                tracing::warn!(error = %error, "Failed to initialize hotlap-tokio recorder");
-                None
-            }
-        })
-    {
-        recorder.install(builder);
-    }
-}
-
-/// Flush any buffered `hotlap-tokio` stitch log entries before process exit.
-pub fn flush_hotlap_tokio() {
-    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get()
-        && let Err(error) = recorder.flush()
-    {
-        tracing::warn!(error = %error, "Failed to flush hotlap-tokio stitch log");
-    }
-}
-
 /// Runtime configuration
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -142,8 +113,6 @@ impl RuntimeConfig {
             tracing::info!("Starting NNTP proxy with single-threaded runtime");
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();
-            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-            install_hotlap_tokio(&mut builder);
             if let Some(blocking_affinity) = single_thread_blocking_affinity {
                 // Blocking-pool threads spawned after pinning in `block_on` inherit the
                 // single-CPU mask on Linux clone(); restore a mask that excludes the
@@ -166,8 +135,6 @@ impl RuntimeConfig {
                 .worker_threads(self.worker_threads)
                 .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
                 .enable_all();
-            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-            install_hotlap_tokio(&mut builder);
 
             if self.cpu_pinning.is_enabled() {
                 configure_worker_cpu_pinning(&mut builder, self.worker_threads);
@@ -188,8 +155,6 @@ impl RuntimeConfig {
             }
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();
-            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-            install_hotlap_tokio(&mut builder);
             builder.build()?
         } else {
             let num_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -204,8 +169,6 @@ impl RuntimeConfig {
                 .worker_threads(self.worker_threads)
                 .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
                 .enable_all();
-            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-            install_hotlap_tokio(&mut builder);
 
             if self.cpu_pinning.is_enabled() {
                 configure_worker_cpu_pinning(&mut builder, self.worker_threads);
@@ -251,28 +214,56 @@ impl Default for RuntimeConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn log_pin_result(
+    core: usize,
+    result: Result<(), rustix::io::Errno>,
+    failure_reported: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+
+    match result {
+        Ok(()) => {
+            tracing::debug!(core, "Pinned thread to CPU core");
+        }
+        Err(e) => {
+            if !failure_reported.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    core,
+                    error = %e,
+                    "Failed to pin thread to CPU core, continuing without pinning (suppressing further pinning warnings)"
+                );
+            } else {
+                tracing::debug!(
+                    core,
+                    error = %e,
+                    "Failed to pin thread to CPU core, continuing without pinning"
+                );
+            }
+        }
+    }
+}
+
 /// Pin the current thread to one CPU core for more stable scheduler locality.
 ///
-/// This is a best-effort operation - failures are logged but not fatal.
+/// This is a best-effort operation - the first failure warns once and later
+/// per-thread details are emitted at debug level.
 ///
 /// # Arguments
 /// * `core` - CPU core ID to pin the current thread to
 #[cfg(target_os = "linux")]
 pub(super) fn pin_current_thread_to_cpu(core: usize) {
     use rustix::thread::{gettid, sched_setaffinity};
+    use std::sync::atomic::AtomicBool;
+
+    static PIN_FAILURE_REPORTED: AtomicBool = AtomicBool::new(false);
 
     let cpu_set = build_single_cpu_affinity_set(core);
-
-    match sched_setaffinity(Some(gettid()), &cpu_set) {
-        Ok(()) => {
-            tracing::info!("Successfully pinned thread to CPU core {core}");
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Failed to pin thread to CPU core {core}: {e}, continuing without pinning"
-            );
-        }
-    }
+    log_pin_result(
+        core,
+        sched_setaffinity(Some(gettid()), &cpu_set),
+        &PIN_FAILURE_REPORTED,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1350,11 +1341,10 @@ pub(crate) async fn run_ingress_loop_with_shutdown(
                     };
 
                     match result {
-                        // Normal completion or client disconnect — no action needed
-                        Ok(()) | Err(crate::session::SessionError::ClientDisconnect(_)) => {}
-                        Err(crate::session::SessionError::Backend(e)) => {
-                            error!("Error handling client {}: {:?}", addr, e);
-                        }
+                        // Normal completion, client disconnect, or backend error already logged by lifecycle.
+                        Ok(())
+                        | Err(crate::session::SessionError::ClientDisconnect(_))
+                        | Err(crate::session::SessionError::Backend(_)) => {}
                     }
                 };
 
@@ -2699,7 +2689,6 @@ pub(crate) mod tests {
             });
         }
     }
-
     #[tokio::test]
     async fn ingress_accept_loop_exits_on_fatal_accept_error() {
         use std::sync::Arc;
@@ -2734,8 +2723,48 @@ pub(crate) mod tests {
         assert_eq!(listener.poll_timestamps().len(), 1);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn flush_hotlap_tokio_is_callable_without_recorder() {
-        flush_hotlap_tokio();
+    fn test_log_pin_result_warns_once_and_demotes_subsequent_events_to_debug() {
+        use std::sync::atomic::AtomicBool;
+
+        let failure_reported = AtomicBool::new(false);
+        let warn_buffer = crate::tui::LogBuffer::new();
+        let warn_subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(crate::tui::LogMakeWriter::new(warn_buffer.clone()))
+            .finish();
+
+        tracing::subscriber::with_default(warn_subscriber, || {
+            log_pin_result(0, Ok(()), &failure_reported);
+            log_pin_result(1, Err(rustix::io::Errno::PERM), &failure_reported);
+            log_pin_result(2, Err(rustix::io::Errno::PERM), &failure_reported);
+        });
+
+        let info_entries = warn_buffer.all_lines();
+        assert_eq!(
+            info_entries.len(),
+            1,
+            "expected only the first pinning failure at info/warn level: {info_entries:?}"
+        );
+        assert!(info_entries[0].contains("core=1"), "{}", info_entries[0]);
+
+        let debug_buffer = crate::tui::LogBuffer::new();
+        let debug_subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(crate::tui::LogMakeWriter::new(debug_buffer.clone()))
+            .finish();
+
+        tracing::subscriber::with_default(debug_subscriber, || {
+            log_pin_result(3, Ok(()), &failure_reported);
+            log_pin_result(4, Err(rustix::io::Errno::PERM), &failure_reported);
+        });
+
+        let debug_entries = debug_buffer.all_lines();
+        assert_eq!(debug_entries.len(), 2);
+        assert!(debug_entries[0].contains("core=3"), "{}", debug_entries[0]);
+        assert!(debug_entries[1].contains("core=4"), "{}", debug_entries[1]);
     }
 }

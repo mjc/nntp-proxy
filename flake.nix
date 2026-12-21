@@ -180,11 +180,11 @@
       # We do NOT need pkgsCross.mingwW64 tools as they pollute CC/CXX environment variables
       # and cause conflicts with CMAKE builds. Zig handles all cross-compilation itself.
       devShells.cross = pkgs.mkShell {
-        nativeBuildInputs = basicNativeBuildInputs ++ crossCompilationTools;
+        nativeBuildInputs = crossCompilationTools;
         buildInputs = devBuildInputs;
 
         shellHook = ''
-          export RUST_SRC_PATH="${rustToolchain}/lib/rustlib/src/rust/library"
+          export RUST_SRC_PATH="${rustCrossToolchain}/lib/rustlib/src/rust/library"
           export PATH="${rustCrossToolchain}/bin:$PATH"
           export NNTP_PROXY_CROSS_SHELL=1
 
@@ -198,9 +198,8 @@
           # windows-sys 0.61+ with windows-link needs actual Windows lib files to link against
           MINGW_LIBS="${pkgs.pkgsCross.mingwW64.windows.mingw_w64}/lib"
           if [ -d "''${MINGW_LIBS}" ] && ls "''${MINGW_LIBS}"/libkernel32.* >/dev/null 2>&1; then
-            export LIBRARY_PATH="''${MINGW_LIBS}:''${LIBRARY_PATH:-}"
-            # Pass mingw libs to rustflags so cargo-zigbuild's zig linker can find them
-            export RUSTFLAGS="''${RUSTFLAGS:-} -C link-arg=-L''${MINGW_LIBS}"
+            # Scope mingw-w64 libs to the Windows target so Linux builds never link against Windows libm.
+            export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C link-arg=-L''${MINGW_LIBS}"
           else
             echo "warning: mingw-w64 libraries not found in nixpkgs (expected at ''${MINGW_LIBS}); Windows cross-linking may fail" >&2
           fi

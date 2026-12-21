@@ -1,6 +1,6 @@
 [package]
 name = "nntp-proxy"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 description = "High-throughput NNTP proxy with connection pooling, multiple backends, article caching, and a live terminal dashboard"
@@ -29,6 +29,7 @@ include = [
     "/config.full.toml",
     "/config.minimal.toml",
     "/docs/**",
+    "!/docs/profiles/**",
     "/src/**",
     "/tests/**",
 ]
@@ -44,7 +45,6 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { version = "1.54", features = ["net", "rt-multi-thread", "io-util", "time", "macros", "signal"] }
-hotlap-tokio = { version = "0.1.0", git = "https://github.com/mjc/hotlap", rev = "be395464c0c1e8cc6c28d364b575d8adc406df6d", optional = true }
 futures = "0.3"  # Future combinators for join_all
 clap = { version = "4.6", features = ["derive", "env", "std", "help"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -107,7 +107,6 @@ gungraun = "0.20"  # Callgrind instruction/branch/cache benchmarking
 [features]
 default = []
 framing-bench = ["dep:yenc"]
-hotlap-tokio = ["dep:hotlap-tokio"]  # Optional Tokio poll interval hooks for Hot Lap task stitching; build with RUSTFLAGS="--cfg tokio_unstable"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)', 'cfg(response_contract, values(none(), "append_twice", "append_alias", "response_twice", "classified_buffer_reuse", "chunk_coordinate", "exchange_constructor", "validated_view_mutation", "validated_storage_reuse", "article_layout_rebind", "availability_coordinate"))'] }

@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install "$(sed -n 's/^channel = \"\\(.*\\)\"/\\1/p' rust-toolchain.toml)"
+RUN rustup toolchain install --profile minimal --no-self-update "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
 
 # Copy everything and build
 COPY Cargo.toml Cargo.lock ./
@@ -19,7 +19,7 @@ COPY src/ src/
 COPY benches/ benches/
 
 # Build the application
-RUN cargo build --release --bin nntp-proxy
+RUN cargo build --release --locked --bin nntp-proxy
 
 # Runtime stage
 FROM debian:bookworm-slim

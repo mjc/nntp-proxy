@@ -5,13 +5,118 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-21
+
+### Added
+
+- Linux zero-copy `splice` + `tee` passthrough for large multiline `ARTICLE`/`BODY`/`HEAD` responses on plain TCP connections, with automatic fallback when `splice` is unsupported or denied.
+- Sharded per-core `current_thread` Tokio workers on Linux (enabled at `>= 4` backend connections per worker) with least-connections accept dispatch, blocking-pool CPU affinity exclusion, and single-thread pinning scoped to `RuntimeConfig::block_on`.
+- Idle stateful connection lending (#178), allowing idle pinned backend connections to be reused by other clients.
+- Lazy backend `CAPABILITIES` probing without adding a connect RTT, caching definitive `OVER`/`HDR` support atomically across `Stateful` and `Hybrid` modes (#200).
+- `SharedProxyState` re-exported from the library root (`src/lib.rs`).
+- Service-time-weighted late-binding least-loaded backend dispatch, coalesced capacity-refusal canary gating, and bounded equal-jitter exponential backoff (`SetupRefusalGate`) for repeated backend setup refusals.
+- Typed backend setup error variants (`ConnectionError::SetupTimeout`, `ServiceUnavailable`, `SetupRejected`) with `SetupTimeoutStage` and `SetupRefusalStage` enums (#207).
+- Expanded property-based test suites covering protocol parsing, auth sequencing, framing, pooling, caching, routing, and streaming resilience (#182, #183, #184, #185, #200).
+- `--macos-only` and `--macos-arch <aarch64|x86_64>` options in `scripts/build-release.sh`.
 
 ### Changed
 
-- **Breaking (library metrics API)**: `BackendStore`, `UserMetrics`, and `MetricsStore` replace public `AtomicU64` counter fields with `CachePadded` per-thread striped storage and method accessors; `UserMetrics::new` is no longer `const`.
-- `RuntimeConfig::block_on` scopes single-threaded Linux CPU pinning and blocking-pool affinity exclusion to the `block_on` call without narrowing the constructor thread's affinity mask.
-- Linux splice pipe pairs budget total live pipe capacity across `48 MiB` (`1 MiB` down to `64 KiB` per pipe under concurrent demand), and TLS backends bypass spliced passthrough setup.
+- **Breaking (library API)**:
+  - `BackendStore`, `UserMetrics`, and `MetricsStore` replace public `AtomicU64` counter fields with `CachePadded` per-thread striped storage and method accessors; `UserMetrics::new` is no longer `const`.
+  - `MetricsStore::user_metrics` stores `Arc<UserMetrics>`; `UserMetrics` no longer implements `Clone` and changes its connection field types.
+  - `Server` adds three required fields (`backend_pipelining`, `pipeline_queue_depth`, `pipeline_batch_size`) with TOML defaults `true`, `1000`, and `4`. Cross-client backend pipelining is enabled by default and excluded in stateful mode.
+  - `tls::TlsStream<TcpStream>` changed from a generic alias to a concrete alias.
+  - `DashboardState::new` was removed in favor of struct construction followed by `.normalized()`.
+- **Breaking (Cargo features / API)**: Removed `tokio-console` / `console-subscriber` and the optional `hotlap-tokio` git dependency (along with `runtime::flush_hotlap_tokio`).
+- **Breaking (disk cache format)**: Writes cache format `V10` (removing the stored article number). `V6`–`V9` entries remain readable on upgrade, but **downgrading to `v0.6.0` rejects `V10` entries**.
+- **Breaking (config validation)**: Startup rejects duplicate backend names, duplicate credential-overlay entries, invalid numeric/boolean environment values, and pool sizes above `65,536`. (`NNTP_SERVER_<N>_USERNAME` env vars still trim edge whitespace, unlike `PASSWORD`.)
+- **Breaking (wire codes / protocol behavior, #200)**:
+  - `BACKEND_ERROR` changed from `503` to `403`.
+  - `MODE` is classified as `Stateful` rather than `Stateless`: `MODE READER` is answered locally (`201` before auth, `502` after auth); `MODE STREAM`, `IHAVE`, `CHECK`, and `TAKETHIS` return `500`.
+  - `STARTTLS` returns `502` both before and after authentication; `AUTHINFO` returns `502` when authentication is disabled.
+  - `Username` and `Password` no longer trim leading, trailing, or Unicode whitespace (`sanitize(trim)` removed); credential bytes are preserved verbatim.
+  - `CAPABILITIES` advertises `AUTHINFO USER` (dropping invalid `PASS`), omits `READER`/`OVER`/`HDR` in `PerCommand` mode, and only advertises `OVER`/`HDR` in `Stateful`/`Hybrid` when lazy probing confirms backend support.
+  - Message-ID cache hits always emit article number `0`.
+- **Release & packaging**:
+  - Dropped macOS universal (`lipo`) builds from `scripts/build-release.sh`; macOS releases now build native host arch (`aarch64` or `x86_64`) in a sanitized Apple SDK + `/usr/bin/clang` environment with `otool -arch all -L/-l` verification that rejects `/nix/store/` dylibs and `LC_RPATH` entries, fail packaging if the host `--version` smoke check exits non-zero, and report only current-run built artifacts in the summary.
+  - Cleared inherited dev-shell `RUSTFLAGS`, `LINKER`, and `LIBRARY_PATH` env vars before cross-builds, passed `--locked` to all release builds (`scripts/build-release.sh` and `Dockerfile`), and scoped MinGW-w64 libs to `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS` in `flake.nix`.
+  - Removed `basicNativeBuildInputs` from `devShells.cross` (fixing `cargo-llvm-cov` `0.9.0` build failure against `llvm-22.1.8` in nixpkgs) and fell back to `package.repository` for `meta.homepage` in `nix/package.nix`.
+  - Excluded `/docs/profiles/**` from crates.io packages via negated include pattern in `Cargo.toml` (reducing package size from `358.7 MiB` to `6.4 MiB` / `1.1 MiB` compressed) and removed stale `allow-git` / `RUSTSEC-2026-0542` entries from `deny.toml`.
+- Splice passthrough keeps a persistent `64 KiB` L2-resident `p2` scan mirror across pipelined responses (#199), budgets live splice pipes across `48 MiB` (`1 MiB` down to `64 KiB` per pipe, keeping `1 MiB` for up to 17 concurrent pairs), bypasses splice setup for TLS backends, and hands incomplete pooled pending prefixes directly to `splice`.
+- Switched backend TLS transport to `rustls::UnbufferedClientConnection` and kept the `ring` provider (no `aws-lc-rs`).
+- Multiline framing uses a folded AVX2 CR-mask terminator filter (124-byte step) and removes `PackedPendingBytesPolicy::AllowIfStatusPrefix` terminator demotion so malformed pipelined replies are never absorbed into the preceding article (#200).
+- Replaced `chrono` with `time` for RFC 3339 timestamps, migrated profiling scripts to Hot Lap (#196), moved `yenc` to optional behind `framing-bench`, and updated the pinned Rust toolchain to `1.100.1`.
+- Enabled stricter Clippy denials (`string_slice`, `panicking_unwrap`, `unnecessary_unwrap`, `checked_conversions`, `mem_forget`, `float_cmp`, `lossy_float_literal`, `fallible_impl_from`, `unnecessary_fallible_conversions`).
+- `connection_keepalive = 0` (`Duration::ZERO`) now disables periodic backend health checks cleanly instead of spawning a zero-delay loop or emitting a low-keepalive warning (#205).
+- Hybrid cache mutations now use per-key async locks instead of 16-shard locks (keeping `foyer` on `psync`), router slot wakeups are scoped per tier instead of globally, and precheck cache upserts return stored entries directly (#206).
+- Backend setup refusals are classified semantically (`400`/`502` capacity-text replies trip capacity gating; out-of-sequence `482` classifies as `SetupRejected` rather than `ConnectionLimitExceeded`) (#207).
+- Deduplicated `SessionError::Backend` logging to a single structured entry per failure (`client`, `session_id`, `backend`, `error`) while keeping `ClientDisconnect` silent (including non-disconnect stateful setup errors without charging backend error metrics), and rate-limited Linux thread CPU-pinning failure warnings to once per process (demoting repeat failures and successful pins to `debug`).
+- Updated dependencies (`Cargo.lock`, `flake.lock`, `devenv.lock`): `tokio` `1.54.1 -> 1.55.0`, `nutype` `0.8.0 -> 0.8.1`, `smallvec` `1.16.4 -> 1.16.7`, `tracing` `0.1.44 -> 0.1.45`, `tracing-appender` `0.2.5 -> 0.2.6`, `tracing-subscriber` `0.3.23 -> 0.3.24`, `libc` `0.2.191 -> 0.2.192`, `zlib-rs` `0.6.8 -> 0.6.10`, `rustls` `0.23.46 -> 0.23.49`, `rustls-webpki` `0.103.16 -> 0.103.17`, `rustls-pki-types` `1.15.1 -> 1.16.0`, `webpki-roots` `1.0.11 -> 1.0.12`, `crc32fast` `1.5.4 -> 1.5.6`, `postcard` `1.1.3 -> 1.2.0`, `hickory-resolver` `0.26.3 -> 0.26.4`, `uuid` `1.29.0 -> 1.29.3`, `clap` `4.6.7 -> 4.6.10`, `toml` `1.2.0 -> 1.2.3`, and `rustix` `1.1` with `pipe`.
+
+### Performance
+
+- Compared to `bef3e6a9` (PR #197, pre-Dec-21 `main`) on `8/32/32`, `100 GiB` transfer (`nntpbench@85d37534`, `n=5` interleaved pairs): median throughput rose from `18,303.7 MiB/s` to `34,423.8 MiB/s` (**`+88.1%`**), proxy CPU dropped from `39.09s` to `18.13s` (**`-53.6%`**), and CPU efficiency rose from `2,638.2` to `5,682.1 MiB/cpu-s` (**`+115.4%`**).
+- Earlier PR #199 A/B vs `bef3e6a9` (`nntpbench@122eefb3`): `1/1/1` `+78.5%` wall (`+93.5%` CPU eff), `4/16/16` `+84.9%` wall (`+113.4%` CPU eff), `4/16/64` `+61.3%` wall (`+92.0%` CPU eff).
+- Eliminated client starvation under 64-client / 16-connection contention (#198): `timed_out_connections` `48 -> 0`, `incomplete_requests` `1,536 -> 0`, median `sched_ms` `567.6 -> 27.7 ms`, single-poll `p99` `3.70 -> 0.371 ms`, `p99.9` `7.79 -> 0.632 ms`, and `>= 5 ms` polls `488 -> 2`.
+- Eliminated the `has_pending_bytes()` buffered-mode fallback trap on pipelined `768 KiB` articles: `splice` CPU share rose `89.2% -> 94.4%` (`4/16/64`) and `93.1% -> 97.4%` (`8/32/32`), dropping `clear_page_erms` from `1.54–1.65%` to `0.06%`.
+- Cut hot-path overhead with per-thread striped counters, batched packed-window accounting, LIFO buffer pool reuse, retained clean backend leases across batches, and direct TLS `430` fast-path.
+
+### Fixed
+
+- **Docker build**: kept `rust-toolchain.toml` in `.dockerignore`, fixed double-escaped `sed` quoting in `Dockerfile` (with `--profile minimal --no-self-update`), and added `--locked` to `cargo build`. Verified with `podman build` (`101 MB` image, `nntp-proxy 0.7.0`).
+- **NNTP / RFC compliance (#200)**:
+  - Enforced 512-octet wire and 497-octet argument caps, CRLF-only framing with no embedded CR/LF/NUL, and NNTP `SP`/`HTAB` separators instead of `is_ascii_whitespace`/`trim`.
+  - Validated `CAPABILITIES [keyword]` (RFC 3977 §9.8) and included `218` (`XINDEX`) in response-body statuses.
+  - Distinguished `381` from `480` when continuing `AUTHINFO PASS`; cleared cached username on `481`; rejected repeated `AUTHINFO USER` with `482`; validated `AUTHINFO` sequencing before rejecting undecodable usernames; replaced the single `pending_auth_publication` slot with a FIFO `VecDeque`.
+  - Sent `MODE READER` before `AUTHINFO` during backend setup (RFC 4643 §2.2), stopped caching temporary `4xx` `COMPRESS DEFLATE` failures, replied `205` on unauthenticated stateful `QUIT`, and delayed the stateful greeting until backend checkout succeeds.
+  - Accepted empty-header `220 ARTICLE`; rejected leading blank lines in `221 HEAD`, blank lines inside headers, whitespace-only folded continuations (RFC 5322 §2.2.3), bare trailing CR, and garbage before `<message-id>`; trimmed trailing blank lines when merging `221` + `222`.
+  - Rejected invalid hex `crc32`/`pcrc32` and bare LF/CR in yEnc while still accepting a final `=yend` line whose trailing CRLF was stripped by response capture.
+  - Recorded lazy `CAPABILITIES` probe cooldowns on write/flush/timeout/read errors and treated all session-fatal replies (`400`, `480..=483`, `502`) as errors so callers retire the connection.
+  - Fixed `OVER MSGID` capability parsing and removed a Linux-only `splice_tests::test_pool` dependency from an unconditional unit test.
+- **Routing, pooling, and timeouts**:
+  - Rejected late pool slot releases for expired waiters (#195).
+  - Fixed stalled pipeline sibling blocking (#190), unbounded pool slot waits (#191), nonretryable backend retries (#192), lost TLS handshake EOF retries (#193), stale retry availability (#194), eligible article fetch resumption (#189), and pipeline lookup timeouts (#188).
+  - Failed over message-ID lookup refusals within tier across direct, article-window, and backend-pipeline paths; clamped status waits and retries to shared article deadlines; enforced minimum-progress upstream body-read timeouts.
+  - Yielded contested batch leases and bounded article window polls (#198).
+  - Stopped dispatching duplicate lower-tier `STAT` prefetches, removed `SO_LINGER` from accepted client sockets, and survived transient/`EMFILE` accept errors while exiting cleanly on permanent/fatal accept errors (`EBADF`, `EINVAL`, `ENOTSOCK`, `EOPNOTSUPP`/`ENOTSUP`, `InvalidInput`, `Unsupported`) across client, sharded, and dashboard listeners (#205).
+  - Fixed stateful metrics double-counting, hybrid handoff gaps, and cache usage reporting (#187); protected active users during metrics pruning.
+  - Fixed `DecompressStream::poll_write` byte reporting, uninspected TLS `rx_partial` reads, earliest overlapping/spanning multiline terminator selection, and router backpressure TOCTOU (#180).
+  - Fixed stateful `QUIT` cooldown (#179) and `pin-project-lite` update (#181).
+  - Drained client tasks and ran shutdown on fatal ingress errors; hardened sharded worker stack size and shutdown cleanup.
+- **Byte accounting (#203)**:
+  - Tracked exact backend-read and client-written byte progress across buffered, packed-window, direct TLS, and Linux `splice` passthrough paths, including partial writes, client flush failures, and status-line read failures.
+  - Recorded packed-window completions after write and flush succeed (with saturating totals), excluded packed trailing bytes from `StreamingResponse::bytes_received`, and preserved original wire byte counts when borrowed-stateful rewriting shrinks status lines.
+  - Separated stateful backend-read bytes from client-delivered bytes, flushed stateful byte deltas via drop guard on cancellation/error, recorded upstream `CAPABILITIES` probe exchanges and failed precheck/`STAT`/pipeline-worker attempts, charged unanswered sent window requests once, avoided double-counting `client_to_backend_bytes` on lookup-refusal retries, and recorded commands only after send succeeds.
+- **Pool lifecycle, cooldowns, and error attribution (#204, #205)**:
+  - Prevented client disconnects/write/flush errors, local `splice`-pipe errors, cancellation drops, trailing buffered bytes, and non-fatal NNTP status replies (including `430` in `NntpClient`) from shrinking healthy backend pools, applying replacement cooldowns, or charging backend error metrics and suppressions (#204).
+  - Returned clean parked batch leases via `complete_success()`, retired dirty/incomplete leases and stateful sessions on the client side without cooling backends, kept `ConnectionError::IoError` classified as `SessionError::Backend` regardless of error kind, and retried stateful and hybrid handoff checkouts across eligible backends and tiers before replying `400 BACKEND_UNAVAILABLE` (#204).
+  - Aborted abandoned foreground `STAT` probes and cancelled prewarm dial tasks (`JoinSet`), bounded concurrent connection-salvage tasks (`16`), stopped cooling backend addresses on setup cancellation or post-shrink rejection, evicted excess idle connections on checkout after pool shrinks to prevent deadlocks, restored cooldowns safely outside a Tokio runtime, and skipped stale-pool clearing when a backend has no idle connections (#205).
+- **Timeouts, refusal classification, and stalls (#206, #207)**:
+  - Capped retry `STAT` probe exchanges to the precheck query timeout (bounded by the lookup budget) instead of the 20s article-lookup budget, probed uncached hybrid extension capabilities concurrently with bounded checkout/probe timeouts, registered backpressure waits during tier-slot waits, and avoided blocking in `BatchLeaseReuse::PreferIdlePool` when a healthy held lease is available (#206); filtered already-expired entries (e.g., zero-TTL caches) to `None` in returning cache upserts.
+  - Preserved typed `StatusLineTimeout` across direct TLS, spliced passthrough, `CAPABILITIES` probes, and stateful reads; walked full error chains (`anyhow` and nested `io::Error`) so precheck/`STAT` timeouts and `StatusLineTimeout`/`TimedOut`/`ConnectionRefused` skip same-backend retries instead of double-stalling; failed fast on `SetupTimeout`/`ServiceUnavailable`/`SetupRejected`; disarmed `AddrSetupGuard` once TCP+TLS succeed so protocol/auth/capacity refusals do not cool reachable IPs; emitted typed precheck malformed and session-fatal status errors; and stopped counting `PoolExhausted`/`PoolClosed` pipeline-worker checkouts as connection failures (#207).
+- **Authoritative `430` preservation and TLS alert draining**:
+  - Preserved authoritative `430` availability facts when retiring dirty `STAT` probe connections, on stopped/active pipeline-worker waiters (recording directly into `UnifiedCache`), across same-batch post-`430` TLS passthrough errors, and when merging late sibling `430` bits after a racing precheck fallback.
+  - Stopped re-feeding post-handshake corrupt TLS records into `rustls` during `try_drain_alert_records`, preventing double-sent fatal alerts and debug-assertion panics while keeping handshake deframer ranges intact.
+
+### Security
+
+- Redacted usernames and passwords in `Debug` output, backend setup logs, TOML parse errors, and client auth/disconnect logs (#186).
+- Kept raw backend setup refusal reply text redacted out of logs and errors (#207).
+
+### Upgrade notes
+
+- Update dependent library callers for the breaking API changes in `BackendStore`, `UserMetrics`, `MetricsStore`, `Server` (three new pipelining fields), `tls::TlsStream`, and `DashboardState`.
+- Disk cache upgrades automatically to `V10` (`V6`–`V9` remain readable); rolling back to `v0.6.0` will reject `V10` entries.
+- Backend pipelining is now enabled by default (`backend_pipelining = true`, `pipeline_queue_depth = 1000` per connection of the shared backend queue, `pipeline_batch_size = 4` concurrent in-flight commands per connection). Set `backend_pipelining = false` per server to opt out.
+- Check configs for duplicate backend names, duplicate credential-overlay entries, invalid numeric/boolean environment values, or pool sizes above `65,536`, which are now rejected at startup.
+- Remove `--features tokio-console` from any custom builds.
+- Expect `403` (previously `503`) for backend errors, `502` for `STARTTLS` and disabled `AUTHINFO`, local `201`/`502` for `MODE READER`, `500` for `MODE STREAM`/`IHAVE`/`CHECK`/`TAKETHIS`, and preserved whitespace (including Unicode spaces) in `AUTHINFO` usernames and passwords.
+- Setting `connection_keepalive = 0` disables periodic backend health checks without triggering a low-keepalive warning.
+- Minimum supported Rust version remains `1.95` (verified with `cargo-msrv 0.19.6`).
+
+### Docs
+
+- Documented in `docs/operator/tcp-tuning.md` why `SO_LINGER` is intentionally left unset on accepted client sockets (`TCP_USER_TIMEOUT` handles dead peers asynchronously without blocking Tokio workers on `close()`).
 
 ## [0.6.0] - 2026-11-05
 
@@ -234,7 +339,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- Large cache-miss forwarding borrows pooled buffers to avoid retaining a full response during pass-through. See [release benchmarks](docs/archive/release-benchmarks.md) for the measurement workflow. Historical results may differ from current performance.
+- Large cache-miss forwarding borrows pooled buffers to avoid retaining a full response during pass-through. See [development guide](docs/development.md) for the measurement workflow. Historical results may differ from current performance.
 - Per-command direct forwarding and cache-hit serving are now built around borrowed buffers and vectored writes, so the steady-state hot path is intended to be allocation-free after buffer-pool warmup when configured pools have capacity. Stateful mode, payload retention/cache ingest, connection setup, logging, metrics snapshots, pool exhaustion, and oversized-retention fallbacks can still allocate.
 - Sequential article fetches benefit from backend command pipelining, response batching, fewer request re-parses, and reduced connection churn.
 
@@ -665,6 +770,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Docker support
   - Development documentation
 
+[0.7.0]: https://github.com/mjc/nntp-proxy/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/mjc/nntp-proxy/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/mjc/nntp-proxy/compare/v0.5.0...v0.5.1
 [0.5.2]: https://github.com/mjc/nntp-proxy/compare/v0.5.1...v0.5.2

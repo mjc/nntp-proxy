@@ -371,6 +371,44 @@ impl NntpProxy {
         }
     }
 
+    /// Log session backend error once with structured client, session, and backend fields.
+    fn log_session_backend_error(
+        &self,
+        client_addr: ClientAddress,
+        session_id: &str,
+        backend_id: Option<crate::types::BackendId>,
+        inner: &anyhow::Error,
+    ) {
+        let backend = backend_id
+            .and_then(|bid| self.servers.get(bid.as_index()))
+            .map_or("none", |server| server.name.as_str());
+        warn!(
+            client = %client_addr,
+            session_id = %session_id,
+            backend = %backend,
+            error = ?inner,
+            "Session error"
+        );
+    }
+
+    /// Log session outcome once, keeping client disconnects silent.
+    pub(super) fn log_session_outcome(
+        &self,
+        metrics: &Result<TransferMetrics, SessionError>,
+        client_addr: ClientAddress,
+        session_id: &str,
+        session: &ClientSession,
+        backend_id: Option<crate::types::BackendId>,
+    ) {
+        match metrics {
+            Ok(m) => self.log_session_completion(client_addr, session_id, session, m),
+            Err(SessionError::ClientDisconnect(_)) => {}
+            Err(SessionError::Backend(inner)) => {
+                self.log_session_backend_error(client_addr, session_id, backend_id, inner);
+            }
+        }
+    }
+
     /// Record session metrics and log completion or errors
     pub(super) fn record_session_metrics(
         &self,
@@ -380,23 +418,19 @@ impl NntpProxy {
         session: &ClientSession,
         backend_id: Option<crate::types::BackendId>,
     ) -> Result<(), SessionError> {
+        self.log_session_outcome(&metrics, client_addr, session_id, session, backend_id);
         match metrics {
-            Ok(m) => {
-                self.log_session_completion(client_addr, session_id, session, &m);
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(e) => {
                 // Only charge backend error metrics for backend faults — client
                 // disconnects, client-side write/auth errors, and local pipe
                 // errors are not backend failures.
-                if let SessionError::Backend(ref inner) = e {
-                    if let Some(bid) = backend_id
-                        && !e.is_client_error()
-                        && !e.is_local_pipe_error()
-                    {
-                        self.metrics.record_error(bid);
-                    }
-                    warn!("Session error for client {}: {:?}", client_addr, inner);
+                if matches!(e, SessionError::Backend(_))
+                    && let Some(bid) = backend_id
+                    && !e.is_client_error()
+                    && !e.is_local_pipe_error()
+                {
+                    self.metrics.record_error(bid);
                 }
                 Err(e)
             }
@@ -430,9 +464,18 @@ impl NntpProxy {
         let _connection_guard = ClientConnectionGuard::new(self);
 
         async {
-            let (backend_id, _backend_reservation, conn_guard) = self
+            let (backend_id, _backend_reservation, conn_guard) = match self
                 .acquire_stateful_connection(&mut client_stream, client_addr)
-                .await?;
+                .await
+            {
+                Ok(acquired) => acquired,
+                Err(e) => {
+                    if let SessionError::Backend(ref inner) = e {
+                        self.log_session_backend_error(client_addr, "setup", None, inner);
+                    }
+                    return Err(e);
+                }
+            };
 
             let session = self.create_session(client_addr, None);
             let session_id = Self::generate_session_id(&session);
@@ -481,9 +524,16 @@ impl NntpProxy {
             mode_label, client_addr
         );
 
-        self.prepare_per_command_connection(&mut client_stream, client_addr)
+        if let Err(e) = self
+            .prepare_per_command_connection(&mut client_stream, client_addr)
             .await
-            .map_err(SessionError::from)?;
+            .map_err(SessionError::from)
+        {
+            if let SessionError::Backend(ref inner) = e {
+                self.log_session_backend_error(client_addr, "setup", None, inner);
+            }
+            return Err(e);
+        }
 
         let mut session = self.create_session(client_addr, Some(self.router.clone()));
         let session_id = Self::generate_session_id(&session);
@@ -1601,5 +1651,55 @@ mod tests {
             .expect("should fall back to live tier-1 backend");
         assert_eq!(backend_id, crate::types::BackendId::from_index(1));
         conn_guard.fail_client();
+    }
+
+    #[test]
+    fn test_log_session_outcome_structured_and_disconnect_silent() {
+        let config = create_test_config();
+        let backend_name = config.servers[0].name.to_string();
+        let proxy = Arc::new(NntpProxy::new_sync(config, RoutingMode::Stateful).unwrap());
+        let client_addr =
+            ClientAddress::from("127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap());
+        let session = proxy.create_session(client_addr, None);
+        let session_id = NntpProxy::generate_session_id(&session);
+
+        let log_buffer = crate::tui::LogBuffer::new();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(crate::tui::LogMakeWriter::new(log_buffer.clone()))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            proxy.log_session_outcome(
+                &Err(SessionError::ClientDisconnect(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "peer reset",
+                ))),
+                client_addr,
+                &session_id,
+                &session,
+                Some(crate::types::BackendId::from_index(0)),
+            );
+            assert!(
+                log_buffer.all_lines().is_empty(),
+                "client disconnect must stay silent at warn/error"
+            );
+
+            proxy.log_session_outcome(
+                &Err(SessionError::Backend(anyhow::anyhow!("upstream boom"))),
+                client_addr,
+                &session_id,
+                &session,
+                Some(crate::types::BackendId::from_index(0)),
+            );
+        });
+
+        let entries = log_buffer.all_lines();
+        assert_eq!(entries.len(), 1);
+        let msg = &entries[0];
+        assert!(msg.contains(&format!("session_id={session_id}")), "{msg}");
+        assert!(msg.contains(&format!("backend={backend_name}")), "{msg}");
+        assert!(msg.contains("upstream boom"), "{msg}");
     }
 }
