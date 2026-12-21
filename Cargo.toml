@@ -1,6 +1,6 @@
 [package]
 name = "nntp-proxy"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 description = "High-throughput NNTP proxy with connection pooling, multiple backends, article caching, and a live terminal dashboard"
