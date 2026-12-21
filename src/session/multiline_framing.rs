@@ -6551,9 +6551,10 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             write_stats.add_chunk(rewritten_buf.len());
             if let Err(err) = cursor.pipe.discard_from_p1(status_line_end) {
                 let buffered = cursor.pipe.buffered() as u64;
+                drop(cursor);
                 return Err(Box::new(SplicedForwardError::AfterClientDelivery {
                     conn,
-                    error: crate::session::response_transfer::ResponseTransferError::Io(
+                    error: crate::session::response_transfer::ResponseTransferError::LocalPipe(
                         anyhow::Error::from(err)
                             .context("failed to discard rewritten status line from splice pipe"),
                     )

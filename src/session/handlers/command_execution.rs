@@ -989,7 +989,7 @@ impl ClientSession {
             .await
         {
             Ok(response) => response,
-            Err(e @ SessionError::ClientDisconnect(_)) => {
+            Err(e) if e.is_client_error() || e.is_local_pipe_error() => {
                 return Err(e);
             }
             Err(e) => {
@@ -1406,6 +1406,8 @@ impl ClientSession {
             Err(error) => {
                 match error {
                     SessionError::ClientDisconnect(_) => {}
+                    SessionError::Backend(_)
+                        if error.is_client_error() || error.is_local_pipe_error() => {}
                     SessionError::Backend(_) => state.unavailable_backends.suppress(backend_id),
                 }
                 Err(error)
@@ -2390,7 +2392,7 @@ async fn complete_stat_probe(
         };
     };
     if conn.has_pending_bytes() || conn.has_tls_buffered_plaintext() {
-        conn.fail_backend();
+        conn.fail_client();
         return StatProbeCompletion::Retired {
             status_code: Some(status),
             reply_bytes,
@@ -2430,7 +2432,18 @@ impl ClientSession {
         reuse_policy: PipelineReusePolicy,
     ) -> SessionError {
         match error {
-            ResponseTransferError::ClientDisconnect(io_err)
+            error if error.is_local_pipe_error() => {
+                debug!(
+                    client = %self.client_addr,
+                    backend = backend_id.as_index(),
+                    command_verb = ?request.verb(),
+                    error = %error,
+                    "Local splice-pipe error mid-passthrough; retiring backend connection without cooldown"
+                );
+                conn.fail_client();
+                SessionError::from(error)
+            }
+            ResponseTransferError::ClientDisconnect(_) | ResponseTransferError::ClientWrite(_)
                 if !conn.response_is_complete()
                     && !matches!(reuse_policy, PipelineReusePolicy::RetireSessionFatal) =>
             {
@@ -2438,11 +2451,11 @@ impl ClientSession {
                     client = %self.client_addr,
                     backend = backend_id.as_index(),
                     command_verb = ?request.verb(),
-                    error = %io_err,
-                    "Client disconnected mid-passthrough; retiring incomplete backend connection without cooldown"
+                    error = %error,
+                    "Client write/disconnect mid-passthrough; retiring incomplete backend connection without cooldown"
                 );
                 conn.fail_client();
-                SessionError::ClientDisconnect(io_err)
+                SessionError::from(error)
             }
             other => self.handle_response_transfer_error_with_policy(
                 conn,
@@ -2495,16 +2508,34 @@ impl ClientSession {
         let reuse = crate::session::response_transfer::connection_reuse_after_response(&conn);
         match error.pool_fate(reuse) {
             BackendConnectionOutcome::Failed => {
-                warn!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    error = %error,
-                    "Response write error, removing connection from pool"
-                );
-                self.metrics.record_error(backend_id);
-                self.record_user_error();
-                conn.fail_backend();
+                if error.is_local_pipe_error()
+                    || (!matches!(reuse_policy, PipelineReusePolicy::RetireSessionFatal)
+                        && matches!(
+                            error,
+                            ResponseTransferError::ClientDisconnect(_)
+                                | ResponseTransferError::ClientWrite(_)
+                        ))
+                {
+                    debug!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        error = %error,
+                        "Non-backend transfer error on incomplete response; retiring connection without cooldown"
+                    );
+                    conn.fail_client();
+                } else {
+                    warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        command_verb = ?request.verb(),
+                        error = %error,
+                        "Response write error, removing connection from pool"
+                    );
+                    self.metrics.record_error(backend_id);
+                    self.record_user_error();
+                    conn.fail_backend();
+                }
             }
             BackendConnectionOutcome::Dirty => {
                 let ResponseConnectionReuse::QueuedBytes { len } = reuse else {
@@ -2980,7 +3011,7 @@ impl ClientSession {
                 }
             }
             if guard.has_pending_bytes() || guard.has_tls_buffered_plaintext() {
-                guard.fail_backend();
+                guard.fail_client();
                 anyhow::bail!("STAT miss probe left trailing backend bytes before ARTICLE send");
             }
             let Some(status) = probe_status
@@ -6205,6 +6236,95 @@ mod tests {
             stateful_session.reclaim().await.err(),
             Some(ReclaimError::Retired)
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_client_write_and_local_pipe_retire_without_cooldown_or_backend_error() {
+        use super::PipelineReusePolicy;
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let (port, _accept_count) = spawn_greeting_server().await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(2)
+            .build()
+            .unwrap();
+        let request = request_context(b"ARTICLE <test@example.com>\r\n");
+        let bid = BackendId::from_index(0);
+
+        for (label, use_passthrough, err) in [
+            (
+                "passthrough client write",
+                true,
+                ResponseTransferError::ClientWrite(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                )),
+            ),
+            (
+                "non-passthrough client disconnect",
+                false,
+                ResponseTransferError::ClientDisconnect(std::io::Error::from(
+                    std::io::ErrorKind::BrokenPipe,
+                )),
+            ),
+            (
+                "non-passthrough client write",
+                false,
+                ResponseTransferError::ClientWrite(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                )),
+            ),
+            (
+                "passthrough local pipe",
+                true,
+                ResponseTransferError::LocalPipe(anyhow::anyhow!("discard failed"))
+                    .after_client_delivery(),
+            ),
+            (
+                "non-passthrough local pipe",
+                false,
+                ResponseTransferError::LocalPipe(anyhow::anyhow!("discard failed"))
+                    .after_client_delivery(),
+            ),
+        ] {
+            let session = test_session();
+            let conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            assert!(!conn.response_is_complete());
+            let session_err = if use_passthrough {
+                session.handle_passthrough_response_transfer_error(
+                    conn,
+                    bid,
+                    &request,
+                    err,
+                    PipelineReusePolicy::SingleInFlight,
+                )
+            } else {
+                session.handle_response_transfer_error_with_policy(
+                    conn,
+                    bid,
+                    &request,
+                    err,
+                    PipelineReusePolicy::SingleInFlight,
+                )
+            };
+            assert!(
+                session_err.is_client_error() || session_err.is_local_pipe_error(),
+                "{label}: expected client or local pipe error, got {session_err:?}"
+            );
+            assert_eq!(
+                session.metrics.snapshot(None).backend_stats[0].errors.get(),
+                0,
+                "{label}: must not charge backend error metric"
+            );
+            assert_eq!(
+                provider.status_counts().max_size,
+                provider.max_size(),
+                "{label}: must not shrink pool max_size with cooldown"
+            );
+        }
     }
 
     #[tokio::test]

@@ -238,8 +238,15 @@ impl BatchBackendConnection {
 
 impl Drop for BatchBackendConnection {
     fn drop(&mut self) {
-        if let Some(lease) = self.conn.take() {
-            lease.fail_backend();
+        if let Some(mut lease) = self.conn.take() {
+            if lease.connection.response_is_complete()
+                && !lease.connection.has_pending_bytes()
+                && !lease.connection.has_tls_buffered_plaintext()
+            {
+                lease.complete_success();
+            } else {
+                lease.fail_client();
+            }
         }
     }
 }
@@ -2446,7 +2453,12 @@ impl ClientSession {
             }
         }
         if has_unflushed_known_missing {
-            params.client_writer.get_mut().flush().await?;
+            params
+                .client_writer
+                .get_mut()
+                .flush()
+                .await
+                .map_err(SessionError::from_client_io)?;
         }
         Ok(())
     }
@@ -2658,6 +2670,39 @@ mod tests {
             2,
             "timeout/cancel cleanup must retire the batch connection instead of returning it to the pool"
         );
+        assert_eq!(
+            provider.status_counts().max_size,
+            provider.max_size(),
+            "batch drop of an incomplete connection must not shrink pool max_size with cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_connection_drop_returns_clean_parked_lease_to_pool() {
+        let (port, accept_count) = spawn_greeting_server().await;
+        let provider = make_provider(port);
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let _ = conn.stream_mut();
+        conn.mark_response_complete();
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        let batch = super::BatchBackendConnection {
+            conn: Some(super::BackendLease::new(BackendId::from_index(0), conn)),
+        };
+        drop(batch);
+
+        let next = provider.checkout_connection_guard().await.unwrap();
+        next.release();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "dropping a clean parked lease must return it to the pool without reconnecting"
+        );
+        assert_eq!(provider.status_counts().max_size, provider.max_size());
     }
 
     #[test]

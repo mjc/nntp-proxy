@@ -219,36 +219,72 @@ impl NntpProxy {
     }
 
     /// Delay the greeting until checkout succeeds so a failed checkout sends only 400.
-    pub(super) async fn prepare_stateful_connection(
+    ///
+    /// Retries eligible backends across tiers before giving up and replying 400.
+    pub(super) async fn acquire_stateful_connection(
         &self,
         client_stream: &mut TcpStream,
         client_addr: ClientAddress,
-    ) -> Result<(crate::types::BackendId, crate::router::CommandGuard)> {
+    ) -> Result<
+        (
+            crate::types::BackendId,
+            crate::router::CommandGuard,
+            crate::pool::ConnectionGuard,
+        ),
+        SessionError,
+    > {
+        use tokio::io::AsyncWriteExt;
+
         let client_id = types::ClientId::new();
-        let backend_id = match self
-            .router
-            .route(crate::router::RouteRequest::new(client_id))
-        {
-            Ok(id) => id,
-            Err(error) => {
-                use tokio::io::AsyncWriteExt;
-                client_stream
-                    .write_all(crate::protocol::BACKEND_UNAVAILABLE)
-                    .await?;
-                return Err(error);
+        let mut unavailable = crate::router::SuppressedBackends::empty();
+        let mut last_error = None;
+        loop {
+            let backend_id = match self.router.route(
+                crate::router::RouteRequest::new(client_id).suppressing_backends(unavailable),
+            ) {
+                Ok(id) => id,
+                Err(error) => {
+                    client_stream
+                        .write_all(crate::protocol::BACKEND_UNAVAILABLE)
+                        .await
+                        .map_err(SessionError::from_client_io)?;
+                    return Err(SessionError::Backend(last_error.unwrap_or(error)));
+                }
+            };
+            let reservation = crate::router::BackendSelector::guard_for_routed_backend(
+                Arc::clone(&self.router),
+                backend_id,
+            );
+            let server_idx = backend_id.as_index();
+            let server_name = &self.servers[server_idx].name;
+
+            self.log_routing_selection(client_addr, backend_id, &self.servers[server_idx]);
+            self.log_pool_status(server_idx);
+
+            match self.connection_providers[server_idx]
+                .checkout_connection_guard()
+                .await
+            {
+                Ok(conn_guard) => {
+                    debug!(server = %server_name, "Got pooled connection");
+                    self.apply_tcp_optimizations(client_stream);
+                    return Ok((backend_id, reservation, conn_guard.activate()));
+                }
+                Err(e) => {
+                    tracing::error!(
+                        server = %server_name,
+                        client = %client_addr,
+                        error = %e,
+                        "Failed to get pooled connection"
+                    );
+                    unavailable.suppress(backend_id);
+                    last_error = Some(anyhow::anyhow!(
+                        "Failed to get pooled connection for '{server_name}': {e}"
+                    ));
+                    drop(reservation);
+                }
             }
-        };
-        let reservation = crate::router::BackendSelector::guard_for_routed_backend(
-            Arc::clone(&self.router),
-            backend_id,
-        );
-        let server_idx = backend_id.as_index();
-
-        self.log_routing_selection(client_addr, backend_id, &self.servers[server_idx]);
-        self.log_pool_status(server_idx);
-        self.apply_tcp_optimizations(client_stream);
-
-        Ok((backend_id, reservation))
+        }
     }
 
     /// Prepare per-command connection - record, greet, optimize
@@ -348,9 +384,14 @@ impl NntpProxy {
                 Ok(())
             }
             Err(e) => {
-                // Only log and count backend errors — client disconnects are normal operation
+                // Only charge backend error metrics for backend faults — client
+                // disconnects, client-side write/auth errors, and local pipe
+                // errors are not backend failures.
                 if let SessionError::Backend(ref inner) = e {
-                    if let Some(bid) = backend_id {
+                    if let Some(bid) = backend_id
+                        && !e.is_client_error()
+                        && !e.is_local_pipe_error()
+                    {
                         self.metrics.record_error(bid);
                     }
                     warn!("Session error for client {}: {:?}", client_addr, inner);
@@ -387,11 +428,9 @@ impl NntpProxy {
         let _connection_guard = ClientConnectionGuard::new(self);
 
         async {
-            let (backend_id, _backend_reservation) = self
-                .prepare_stateful_connection(&mut client_stream, client_addr)
-                .await
-                .map_err(SessionError::from)?;
-            let server_idx = backend_id.as_index();
+            let (backend_id, _backend_reservation, conn_guard) = self
+                .acquire_stateful_connection(&mut client_stream, client_addr)
+                .await?;
 
             let session = self.create_session(client_addr, None);
             let session_id = Self::generate_session_id(&session);
@@ -399,12 +438,7 @@ impl NntpProxy {
             debug!("Starting stateful session for client {}", client_addr);
 
             let metrics = session
-                .handle_stateful_session(
-                    client_stream,
-                    backend_id,
-                    &self.connection_providers[server_idx],
-                    &self.servers[server_idx].name,
-                )
+                .handle_stateful_session_with_guard(client_stream, backend_id, conn_guard)
                 .await;
 
             self.finalize_stateful_session(metrics, client_addr, &session_id, &session, backend_id)
@@ -1466,5 +1500,94 @@ mod tests {
                 proptest::prop_assert_eq!(snapshot.backend_stats[idx].errors_5xx.get(), 0);
             }
         }
+    }
+
+    #[test]
+    fn finalize_stateful_session_ignores_client_and_local_pipe_errors_for_backend_metrics() {
+        let config = create_test_config();
+        let proxy = NntpProxy::new_sync(config, RoutingMode::Stateful).unwrap();
+        let addr = ClientAddress::from("127.0.0.1:41001".parse::<std::net::SocketAddr>().unwrap());
+        let session = proxy.create_session(addr, None);
+        let bid = crate::types::BackendId::from_index(0);
+
+        let non_backend_errors = [
+            SessionError::from_client_io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+            SessionError::from_client_error(anyhow::anyhow!("auth failure")),
+            SessionError::from(
+                crate::session::response_transfer::ResponseTransferError::LocalPipe(
+                    anyhow::anyhow!("pipe discard error"),
+                )
+                .after_client_delivery(),
+            ),
+        ];
+        for err in non_backend_errors {
+            assert!(
+                proxy
+                    .finalize_stateful_session(Err(err), addr, "s1", &session, bid)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            proxy.metrics().snapshot(None).backend_stats[0].errors.get(),
+            0
+        );
+
+        let backend_err = SessionError::from_backend_error(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+        );
+        assert!(
+            proxy
+                .finalize_stateful_session(Err(backend_err), addr, "s2", &session, bid)
+                .is_err()
+        );
+        assert_eq!(
+            proxy.metrics().snapshot(None).backend_stats[0].errors.get(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_stateful_connection_retries_next_eligible_backend() {
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let live_addr = spawn_mock_backend().await;
+
+        let mut config = create_test_config();
+        config.servers = vec![
+            crate::config::Server::builder(
+                "127.0.0.1",
+                crate::types::Port::try_new(dead_port).unwrap(),
+            )
+            .name("dead-tier0")
+            .max_connections(crate::types::MaxConnections::try_new(1).unwrap())
+            .tier(0)
+            .build()
+            .unwrap(),
+            crate::config::Server::builder(
+                "127.0.0.1",
+                crate::types::Port::try_new(live_addr.port()).unwrap(),
+            )
+            .name("live-tier1")
+            .max_connections(crate::types::MaxConnections::try_new(1).unwrap())
+            .tier(1)
+            .build()
+            .unwrap(),
+        ];
+        let proxy = NntpProxy::new_sync(config, RoutingMode::Stateful).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_fut = TcpStream::connect(listener.local_addr().unwrap());
+        let (client_stream, accept_res) = tokio::join!(client_fut, listener.accept());
+        let _client_stream = client_stream.unwrap();
+        let (mut server_stream, client_addr) = accept_res.unwrap();
+
+        let (backend_id, _reservation, conn_guard) = proxy
+            .acquire_stateful_connection(&mut server_stream, client_addr.into())
+            .await
+            .expect("should fall back to live tier-1 backend");
+        assert_eq!(backend_id, crate::types::BackendId::from_index(1));
+        conn_guard.fail_client();
     }
 }

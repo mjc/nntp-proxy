@@ -128,8 +128,12 @@ impl ClientSession {
             Err(error) => {
                 client_write
                     .write_all(crate::protocol::BACKEND_UNAVAILABLE)
-                    .await?;
-                client_write.flush().await?;
+                    .await
+                    .map_err(crate::session::SessionError::from_client_io)?;
+                client_write
+                    .flush()
+                    .await
+                    .map_err(crate::session::SessionError::from_client_io)?;
                 return Err(crate::session::SessionError::Backend(
                     error.context("Failed to acquire backend for stateful mode"),
                 ));
@@ -155,8 +159,12 @@ impl ClientSession {
             backend.connection.fail_backend();
             client_write
                 .write_all(crate::protocol::BACKEND_UNAVAILABLE)
-                .await?;
-            client_write.flush().await?;
+                .await
+                .map_err(crate::session::SessionError::from_client_io)?;
+            client_write
+                .flush()
+                .await
+                .map_err(crate::session::SessionError::from_client_io)?;
             return Err(crate::session::SessionError::Backend(error));
         }
 
@@ -174,7 +182,7 @@ impl ClientSession {
             crate::session::ModeTransition::Switched => {}
             transition => {
                 state.flush_byte_deltas_for_session(self, backend.backend_id());
-                backend.connection.fail_backend();
+                backend.connection.fail_client();
                 return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
                     "stateful handoff entered from invalid mode: {transition:?}"
                 )));
@@ -194,41 +202,70 @@ impl ClientSession {
             backend_id,
         )
         .await
-        .map_err(|error| crate::session::SessionError::from(error.into_source()))
+        .map_err(super::stateful::StatefulLoopError::into_session_error)
     }
 
     /// Acquire a dedicated backend connection for stateful mode
     ///
-    /// Routes the client to a backend, then gets a pooled connection.
+    /// Routes the client across eligible backends (respecting tier order) until
+    /// a pooled connection checkout succeeds or no eligible backend remains.
     /// Returns a lease owning the connection, backend ID, and `CommandGuard`
     /// that decrements `pending_count` on drop. Creating the guard immediately after
-    /// routing ensures the count is decremented even if `get_pooled_connection`
-    /// fails.
+    /// routing ensures the count is decremented even if checkout fails.
     async fn acquire_stateful_backend(&self) -> Result<StatefulBackendLease> {
         let router = self
             .router
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!(error::ROUTER_REQUIRED))?;
 
-        let backend_id = router.route(crate::router::RouteRequest::new(self.client_id))?;
+        let mut unavailable = crate::router::SuppressedBackends::empty();
+        let mut last_error = None;
+        loop {
+            let backend_id = match router.route(
+                crate::router::RouteRequest::new(self.client_id).suppressing_backends(unavailable),
+            ) {
+                Ok(id) => id,
+                Err(route_err) => return Err(last_error.unwrap_or(route_err)),
+            };
 
-        // Guard pending_count immediately — if get_pooled_connection fails,
-        // the guard drops and decrements automatically
-        let pending_guard =
-            crate::router::BackendSelector::guard_for_routed_backend(router.clone(), backend_id);
+            // Guard pending_count immediately — if checkout fails,
+            // the guard drops and decrements automatically.
+            let pending_guard = crate::router::BackendSelector::guard_for_routed_backend(
+                router.clone(),
+                backend_id,
+            );
 
-        let provider = router
-            .backend_provider(backend_id)
-            .ok_or_else(|| anyhow::anyhow!("{}: {:?}", error::BACKEND_NOT_FOUND, backend_id))?;
+            let Some(provider) = router.backend_provider(backend_id) else {
+                unavailable.suppress(backend_id);
+                last_error = Some(anyhow::anyhow!(
+                    "{}: {:?}",
+                    error::BACKEND_NOT_FOUND,
+                    backend_id
+                ));
+                continue;
+            };
 
-        let provider = provider.clone();
-        let conn_guard = provider.checkout_connection_guard().await?.activate();
-
-        Ok(StatefulBackendLease::new(
-            conn_guard,
-            backend_id,
-            pending_guard,
-        ))
+            let provider = provider.clone();
+            match provider.checkout_connection_guard().await {
+                Ok(conn_guard) => {
+                    return Ok(StatefulBackendLease::new(
+                        conn_guard.activate(),
+                        backend_id,
+                        pending_guard,
+                    ));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        client = %self.client_addr,
+                        backend = backend_id.as_index(),
+                        error = %err,
+                        "Failed to get pooled connection for stateful handoff; trying next eligible backend"
+                    );
+                    unavailable.suppress(backend_id);
+                    last_error = Some(err.into());
+                }
+            }
+        }
     }
 }
 
@@ -1076,5 +1113,57 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[tokio::test]
+    async fn acquire_stateful_backend_retries_next_eligible_backend_on_checkout_failure() {
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        let live_task = tokio::spawn(async move {
+            let (mut stream, _) = live_listener.accept().await.unwrap();
+            stream.write_all(b"200 live ready\r\n").await.unwrap();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if stream.write_all(b"200 OK\r\n").await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let dead_provider = DeadpoolConnectionProvider::builder("127.0.0.1", dead_port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let live_provider = DeadpoolConnectionProvider::builder("127.0.0.1", live_port)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let mut router = BackendSelector::new();
+        router.add_backend(
+            ServerName::try_new("dead-tier0".to_owned()).unwrap(),
+            dead_provider,
+            0,
+        );
+        router.add_backend(
+            ServerName::try_new("live-tier1".to_owned()).unwrap(),
+            live_provider,
+            1,
+        );
+        let session = test_hybrid_session(Arc::new(router));
+
+        let lease = session
+            .acquire_stateful_backend()
+            .await
+            .expect("should fall back to healthy tier-1 backend after tier-0 checkout fails");
+        assert_eq!(lease.backend_id(), crate::types::BackendId::from_index(1));
+        lease.connection.fail_client();
+        live_task.abort();
     }
 }
