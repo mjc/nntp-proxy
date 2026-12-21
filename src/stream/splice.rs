@@ -171,10 +171,19 @@ fn configure_pipe_size(fd: &OwnedFd, target_pipe_size: usize) -> io::Result<()> 
     Ok(())
 }
 
+/// L2-resident scratch buffer size for scanning `p2` bytes via `read(2)`.
+///
+/// Sizing this well below per-core L2 cache keeps `_copy_to_iter` writes hot
+/// for the immediately following SIMD terminator scan while avoiding re-copying
+/// pipelined bytes belonging to subsequent responses.
+const SPLICE_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Paired kernel pipes (`p1` for zero-copy socket transfer, `p2` for `tee` inspection).
 ///
-/// `p2` is always drained completely before `tee_and_read_into_uninit` returns,
-/// and `splice_from_tcp` is only valid when `p1_buffered == 0`.
+/// `p1` holds unread backend bytes waiting to be spliced to the client.
+/// `p2` and `scan_buf[scan_pos..scan_end]` hold already-`tee`'d bytes waiting
+/// to be framed so trailing pipelined responses are never `tee`'d or copied
+/// more than once: `scanned_in_p1 + (scan_end - scan_pos) + p2_buffered <= p1_buffered`.
 #[derive(Debug)]
 pub(crate) struct SplicePipePair {
     p1_read: OwnedFd,
@@ -183,6 +192,11 @@ pub(crate) struct SplicePipePair {
     p2_write: OwnedFd,
     capacity: usize,
     p1_buffered: usize,
+    p2_buffered: usize,
+    scan_buf: Box<[u8]>,
+    scan_pos: usize,
+    scan_end: usize,
+    scanned_in_p1: usize,
     _live_slot: LivePipePairSlot,
 }
 
@@ -241,6 +255,11 @@ impl SplicePipePair {
             p2_write,
             capacity,
             p1_buffered: 0,
+            p2_buffered: 0,
+            scan_buf: vec![0u8; capacity.min(SPLICE_SCAN_CHUNK_BYTES)].into_boxed_slice(),
+            scan_pos: 0,
+            scan_end: 0,
+            scanned_in_p1: 0,
             _live_slot: live_slot,
         })
     }
@@ -255,10 +274,13 @@ impl SplicePipePair {
         self._live_slot.bytes
     }
 
-    /// Returns `true` when no unread bytes remain buffered in `p1`.
+    /// Returns `true` when no unread bytes remain buffered in `p1` or its scan mirror.
     #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
         self.p1_buffered == 0
+            && self.p2_buffered == 0
+            && self.scan_pos == self.scan_end
+            && self.scanned_in_p1 == 0
     }
 
     /// Number of bytes currently buffered in `p1`.
@@ -284,6 +306,9 @@ impl SplicePipePair {
             self.p1_buffered, 0,
             "try_splice_from_tcp requires empty p1 pipe"
         );
+        debug_assert_eq!(self.p2_buffered, 0);
+        debug_assert_eq!(self.scan_pos, self.scan_end);
+        debug_assert_eq!(self.scanned_in_p1, 0);
         let want = max_len.min(self.capacity);
         if want == 0 {
             return Ok(0);
@@ -370,6 +395,90 @@ impl SplicePipePair {
         self.read_via_uninit(dst, TestPipeReadOp::Tee)
     }
 
+    /// Ensure at least `min_bytes` (or all remaining mirrored bytes) are available
+    /// in the L2-resident scan buffer without re-copying bytes already read from `p2`.
+    pub(crate) fn fill_scan_buf_if_short(&mut self, min_bytes: usize) -> io::Result<&[u8]> {
+        let unread = self.scan_end - self.scan_pos;
+        if unread >= min_bytes {
+            return Ok(&self.scan_buf[self.scan_pos..self.scan_end]);
+        }
+
+        if self.p2_buffered == 0 && unread == 0 && self.scanned_in_p1 == 0 && self.p1_buffered > 0 {
+            self.p2_buffered = self.tee_to_p2(self.p1_buffered)?;
+        }
+
+        if self.p2_buffered > 0 {
+            if self.scan_pos > 0 {
+                if unread > 0 {
+                    self.scan_buf.copy_within(self.scan_pos..self.scan_end, 0);
+                }
+                self.scan_pos = 0;
+                self.scan_end = unread;
+            }
+            let target = (self.scan_end + self.p2_buffered).min(self.scan_buf.len());
+            while self.scan_end < target {
+                match rustix::io::read(&self.p2_read, &mut self.scan_buf[self.scan_end..target]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "pipe p2 returned unexpected EOF while refilling scan buffer",
+                        ));
+                    }
+                    Ok(n) => {
+                        self.scan_end += n;
+                        self.p2_buffered -= n;
+                    }
+                    Err(err) if err == Errno::INTR => continue,
+                    Err(err) => return Err(io::Error::from(err)),
+                }
+            }
+        }
+
+        Ok(&self.scan_buf[self.scan_pos..self.scan_end])
+    }
+
+    /// Return the next non-empty slice of unscanned bytes from the L2-resident
+    /// scan buffer, refilling from `p2` (or `tee`'ing `p1` when `p2` is empty)
+    /// as needed. Returns an empty slice once all currently mirrored bytes have
+    /// been scanned.
+    pub(crate) fn next_scan_chunk(&mut self) -> io::Result<&[u8]> {
+        self.fill_scan_buf_if_short(1)
+    }
+
+    /// Mark `len` leading bytes of the current scan slice as framed for the active
+    /// response so they stay aligned with `p1` without being rescanned.
+    #[inline]
+    pub(crate) fn consume_scan_bytes(&mut self, len: usize) {
+        debug_assert!(len <= self.scan_end - self.scan_pos);
+        self.scan_pos += len;
+        if self.scan_pos == self.scan_end {
+            self.scan_pos = 0;
+            self.scan_end = 0;
+        }
+        self.scanned_in_p1 += len;
+    }
+
+    /// Drain any unread mirrored bytes from `p2` and clear the scan buffer while
+    /// leaving `p1` untouched. Used only on fallback/drain paths.
+    pub(crate) fn discard_p2_and_scan_cache(&mut self) -> io::Result<()> {
+        self.scan_pos = 0;
+        self.scan_end = 0;
+        self.scanned_in_p1 = 0;
+        while self.p2_buffered > 0 {
+            let want = self.p2_buffered.min(self.scan_buf.len());
+            match rustix::io::read(&self.p2_read, &mut self.scan_buf[..want]) {
+                Ok(0) => {
+                    self.p2_buffered = 0;
+                    break;
+                }
+                Ok(n) => self.p2_buffered -= n,
+                Err(err) if err == Errno::INTR => continue,
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+        Ok(())
+    }
+
     /// Duplicate up to `min(p1_buffered, dst.len())` bytes via `tee` into `p2`
     /// and drain all `tee`'d bytes into uninitialized buffer storage without consuming `p1`.
     pub(crate) fn tee_and_read_into_uninit(
@@ -446,6 +555,7 @@ impl SplicePipePair {
                 ));
             }
             self.p1_buffered -= written;
+            self.scanned_in_p1 = self.scanned_in_p1.saturating_sub(written);
             len -= written;
             total += written;
         }
@@ -474,6 +584,7 @@ impl SplicePipePair {
                 }
                 Ok(n) => {
                     self.p1_buffered -= n;
+                    self.scanned_in_p1 = self.scanned_in_p1.saturating_sub(n);
                     len -= n;
                 }
                 Err(err) if err == Errno::INTR => continue,
@@ -504,6 +615,7 @@ impl SplicePipePair {
                 Ok((init, _)) => {
                     let n = init.len();
                     self.p1_buffered -= n;
+                    self.scanned_in_p1 = self.scanned_in_p1.saturating_sub(n);
                     got += n;
                 }
                 Err(err) if err == Errno::INTR => continue,
@@ -1123,6 +1235,148 @@ mod tests {
         if let Some(default_pair) = try_new_test_pipe() {
             assert!(default_pair.capacity() >= MIN_USEFUL_PIPE_SIZE);
         }
+    }
+
+    #[tokio::test]
+    async fn persistent_p2_scan_serves_pipelined_tail_without_recopying() {
+        let Some(mut pipe) = try_new_test_pipe() else {
+            return;
+        };
+        let (mut sender, src_tcp) = loopback_tcp_pair().await;
+        let (mut receiver, dst_tcp) = loopback_tcp_pair().await;
+
+        let cap = pipe.capacity();
+        let total = cap.min(320 * 1024);
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let expected = payload.clone();
+
+        let payload_len = payload.len();
+        let send_task = tokio::spawn(async move {
+            sender.write_all(&payload).await.unwrap();
+        });
+        // Wait for the sender write to land in loopback socket buffers so one
+        // splice_from_tcp pulls a multi-tile pipelined chunk (> 64 KiB).
+        send_task.await.unwrap();
+        let recv_task = tokio::spawn(async move {
+            let mut got = vec![0u8; payload_len];
+            receiver.read_exact(&mut got).await.unwrap();
+            got
+        });
+
+        let loaded = match pipe.splice_from_tcp(&src_tcp, total).await {
+            Ok(n) => n,
+            Err(err) if is_splice_syscall_unsupported(&err) => return,
+            Err(err) => panic!("splice_from_tcp failed: {err}"),
+        };
+        assert!(
+            loaded > 1024,
+            "expected multi-kilobyte splice, got {loaded}"
+        );
+        let first_len = (loaded / 2) + 37;
+        let second_len = loaded - first_len;
+        assert!(second_len > 0);
+
+        // Scan first logical response across scan tiles and stop at first_len.
+        let mut scanned1 = Vec::with_capacity(first_len);
+        while scanned1.len() < first_len {
+            let chunk = match pipe.next_scan_chunk() {
+                Ok(chunk) => chunk,
+                Err(err) if is_splice_syscall_unsupported(&err) => return,
+                Err(err) => panic!("next_scan_chunk failed: {err}"),
+            };
+            assert!(!chunk.is_empty());
+            let take = (first_len - scanned1.len()).min(chunk.len());
+            scanned1.extend_from_slice(&chunk[..take]);
+            pipe.consume_scan_bytes(take);
+        }
+        assert_eq!(scanned1, expected[..first_len]);
+
+        // Splice only the first logical response out of p1.
+        let sent1 = pipe.splice_to_tcp(&dst_tcp, first_len).await.unwrap();
+        assert_eq!(sent1, first_len);
+        assert_eq!(pipe.buffered(), second_len);
+        assert!(!pipe.is_empty());
+
+        // Scan second logical response directly from persistent scan_buf + p2.
+        let mut scanned2 = Vec::with_capacity(second_len);
+        if second_len > 0 {
+            let head = pipe.fill_scan_buf_if_short(512).unwrap();
+            assert!(!head.is_empty());
+            let take = second_len.min(head.len());
+            scanned2.extend_from_slice(&head[..take]);
+            pipe.consume_scan_bytes(take);
+            while scanned2.len() < second_len {
+                let chunk = pipe.next_scan_chunk().unwrap();
+                assert!(!chunk.is_empty());
+                let take = (second_len - scanned2.len()).min(chunk.len());
+                scanned2.extend_from_slice(&chunk[..take]);
+                pipe.consume_scan_bytes(take);
+            }
+            assert_eq!(scanned2, expected[first_len..loaded]);
+
+            let sent2 = pipe.splice_to_tcp(&dst_tcp, second_len).await.unwrap();
+            assert_eq!(sent2, second_len);
+        }
+
+        assert!(pipe.is_empty());
+
+        // Drain any remaining bytes if initial splice_from_tcp was partial so recv_task finishes.
+        let mut offset = loaded;
+        while offset < total {
+            let n = pipe
+                .splice_from_tcp(&src_tcp, total - offset)
+                .await
+                .unwrap();
+            let sent = pipe.splice_to_tcp(&dst_tcp, n).await.unwrap();
+            assert_eq!(sent, n);
+            offset += n;
+        }
+        assert!(pipe.is_empty());
+
+        assert_eq!(recv_task.await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn discard_p2_and_scan_cache_preserves_p1_bytes_for_fallback_drain() {
+        let Some(mut pipe) = try_new_test_pipe() else {
+            return;
+        };
+        let (mut sender, src_tcp) = loopback_tcp_pair().await;
+
+        let payload: Vec<u8> = (0usize..(128 * 1024)).map(|i| (i & 0xff) as u8).collect();
+        let expected = payload.clone();
+        let send_task = tokio::spawn(async move {
+            sender.write_all(&payload).await.unwrap();
+        });
+
+        let mut loaded = 0;
+        while loaded == 0 {
+            match pipe.splice_from_tcp(&src_tcp, expected.len()).await {
+                Ok(n) => loaded = n,
+                Err(err) if is_splice_syscall_unsupported(&err) => return,
+                Err(err) => panic!("splice_from_tcp failed: {err}"),
+            }
+        }
+
+        // Tee into p2 and read the first scan tile without consuming p1.
+        let head = match pipe.fill_scan_buf_if_short(512) {
+            Ok(head) => head,
+            Err(err) if is_splice_syscall_unsupported(&err) => return,
+            Err(err) => panic!("fill_scan_buf_if_short failed: {err}"),
+        };
+        assert!(!head.is_empty());
+
+        pipe.discard_p2_and_scan_cache().unwrap();
+        assert_eq!(pipe.buffered(), loaded);
+
+        // Draining p1 must still yield every single byte in exact wire order.
+        let mut drained = vec![0u8; loaded];
+        let n = pipe.read_from_p1_into(&mut drained).unwrap();
+        assert_eq!(n, loaded);
+        assert_eq!(drained, expected[..loaded]);
+        assert!(pipe.is_empty());
+
+        send_task.abort();
     }
 
     proptest::proptest! {
