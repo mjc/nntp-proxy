@@ -171,6 +171,7 @@ pub(crate) enum ResponseTransferError {
     ///
     /// Retires the dirty socket without charging backend error metrics or
     /// applying replacement cooldown.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     LocalPipe(anyhow::Error),
 
     /// Other I/O / protocol error.
