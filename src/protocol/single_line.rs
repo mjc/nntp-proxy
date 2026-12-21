@@ -47,7 +47,7 @@ impl Line<'_> {
 
 #[inline]
 fn end(bytes: &[u8]) -> Option<usize> {
-    memchr::memchr(b'\n', bytes).map(|i| i + 1)
+    super::byte_scan::find_lf(bytes).map(|i| i + 1)
 }
 
 /// The transport, retained prefix and reclaim queue always move together,
