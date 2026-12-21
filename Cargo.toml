@@ -29,6 +29,7 @@ include = [
     "/config.full.toml",
     "/config.minimal.toml",
     "/docs/**",
+    "!/docs/profiles/**",
     "/src/**",
     "/tests/**",
 ]

@@ -41,7 +41,6 @@ run cargo deny check advisories
 
 tree_for bincode
 tree_for paste
-tree_for humantime
 tree_for proc-macro-error3
 tree_for gungraun
 

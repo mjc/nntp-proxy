@@ -16,7 +16,7 @@ With [Rust and Cargo](https://rustup.rs/) installed:
 cargo install nntp-proxy --locked
 ```
 
-Building version 0.6 requires Rust 1.95 or newer and a native C/C++ build
+Building version 0.7 requires Rust 1.95 or newer and a native C/C++ build
 toolchain. Make sure Cargo's bin directory is on your `PATH`, then run
 `nntp-proxy --help` to see the available options.
 

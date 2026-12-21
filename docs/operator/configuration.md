@@ -142,7 +142,10 @@ password = "reader-password"
 | `health_check_pool_timeout` | `100ms` | Wait time when health-checking the pool |
 | `compress` | auto-detect | RFC 8054 backend `COMPRESS DEFLATE` |
 | `compress_level` | unset | Level `0`-`9` when compression is enabled |
-| `backend_idle_timeout` | `600` seconds | Clears idle backend connections after proxy-wide inactivity |
+| `backend_idle_timeout` | `600` seconds | Evicts idle backend connections after inactivity (including during active traffic) |
+| `backend_pipelining` | `true` | Multiplexes eligible requests across shared backend connections (excluded in stateful mode) |
+| `pipeline_queue_depth` | `1000` | Per-connection depth of the single shared backend queue (aggregate capacity `pipeline_queue_depth * max_connections`, not per worker) |
+| `pipeline_batch_size` | `4` | Maximum concurrent in-flight commands per backend connection (initial write sends at most 2 requests; refills write 1 at a time) |
 
 Availability identity is derived from the configured `host` value only; the
 proxy does not resolve DNS to infer provider identity. Hostnames are compared
