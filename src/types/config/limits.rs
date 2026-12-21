@@ -155,12 +155,42 @@ impl ThreadCount {
         self.0.get()
     }
 
-    /// Get the number of available CPU cores (private helper)
+    /// Get the default worker thread count for this host.
+    ///
+    /// On Apple Silicon macOS, prefers the performance-core count (`hw.perflevel0.physicalcpu`)
+    /// so Tokio workers do not spill onto efficiency cores under load; falls back to
+    /// `std::thread::available_parallelism()`.
     fn num_cpus() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(perf_cores) = macos_perf_core_count() {
+                return Self(perf_cores);
+            }
+        }
         let count = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         // SAFETY: available_parallelism always returns at least 1
         Self(NonZeroUsize::new(count).unwrap())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_perf_core_count() -> Option<NonZeroUsize> {
+    static PERF_CORES: std::sync::OnceLock<Option<NonZeroUsize>> = std::sync::OnceLock::new();
+    *PERF_CORES.get_or_init(|| {
+        let output = std::process::Command::new("sysctl")
+            .args(["-n", "hw.perflevel0.physicalcpu"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let parsed = std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()?;
+        NonZeroUsize::new(parsed)
+    })
 }
 
 impl Default for ThreadCount {

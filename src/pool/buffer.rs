@@ -624,6 +624,16 @@ impl PooledBuffer {
         Some(RetainedAppendPermit { buffer: self })
     }
 
+    /// True when appending would have to memmove a large retained tail back to offset 0.
+    ///
+    /// Above 16 KiB, forwarding the retained bytes directly and reading into offset 0
+    /// beats compacting hundreds of KiB inside a 1 MiB buffer on every pipelined article.
+    #[inline]
+    pub(crate) fn should_flush_retained_instead_of_compacting(&self) -> bool {
+        const COMPACT_SKIP_THRESHOLD: usize = 16 * 1024;
+        self.buffer.tail_is_full() && self.buffer.initialized_len() > COMPACT_SKIP_THRESHOLD
+    }
+
     #[cfg(test)]
     pub(crate) fn allocation_ptr(&self) -> *const u8 {
         self.buffer.bytes.as_ptr()
@@ -1500,24 +1510,39 @@ pub struct BufferPool {
 }
 
 impl BufferPool {
-    /// Create a page-aligned buffer for optimal DMA performance
+    /// Create a page-aligned buffer for optimal DMA and ERMS `rep movsb` performance.
+    ///
+    /// Rounds both size and starting pointer to a 4096-byte page boundary so kernel
+    /// `copy_to_iter` reads from page-aligned pipe/socket pages avoid Zen 3's
+    /// `(dst - src) mod 4096 in 1..=31` ERMS 4K-aliasing fallback when glibc serves
+    /// `>128 KiB` allocations from `mmap()` at `+0x10`.
     ///
     /// Returns a raw `BytesMut` that will be wrapped in `PooledBuffer` by `acquire()`.
     /// The buffer has a logical length of zero before it enters the pool.
-    ///
-    /// # Safety
-    ///
-    /// **INTERNAL USE ONLY.** This function is not exposed publicly and is only used
-    /// within the buffer pool implementation where the safety contract is guaranteed.
-    ///
-    /// The returned buffer has a logical length of zero. Only bytes added to the
-    /// `BytesMut` logical length are exposed through the public initialized slice APIs.
     fn create_aligned_buffer(size: usize) -> BytesMut {
-        // Align to page boundaries (4KB) for better memory performance
-        let page_size = 4096;
-        let aligned_size = size.div_ceil(page_size) * page_size;
+        const PAGE_SIZE: usize = 4096;
+        let aligned_size = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
 
-        BytesMut::with_capacity(aligned_size)
+        let mut buffer = BytesMut::with_capacity(aligned_size + PAGE_SIZE);
+        let misalign = (buffer.as_ptr() as usize) & (PAGE_SIZE - 1);
+        let skip = if misalign == 0 {
+            0
+        } else {
+            PAGE_SIZE - misalign
+        };
+
+        // Keep exact `aligned_size` capacity and `ptr % 4096 == 0` with zero unsafe code:
+        // splitting off the misaligned head and excess tail preserves exact deallocation
+        // layout inside `BytesMut`'s shared backing header.
+        buffer.resize(skip + aligned_size, 0);
+        if skip > 0 {
+            let _ = buffer.split_to(skip);
+        }
+        let _ = buffer.split_off(aligned_size);
+        buffer.clear();
+        debug_assert_eq!((buffer.as_ptr() as usize) % PAGE_SIZE, 0);
+        debug_assert_eq!(buffer.capacity(), aligned_size);
+        buffer
     }
 
     /// Create a new lazy buffer pool
@@ -1758,9 +1783,20 @@ impl BufferPool {
                 self.buffer_size.get()
             };
 
+            // Page-align real (>= 4 KiB) capture buffers so >128 KiB glibc mmap()
+            // allocations do not land at +0x10; preserve exact sub-page capacities
+            // used by chunked-response unit tests.
+            let alloc_capture = |cap: usize| {
+                if cap >= 4096 {
+                    Self::create_aligned_buffer(cap)
+                } else {
+                    BytesMut::with_capacity(cap)
+                }
+            };
+
             if self.capture.try_reserve_slot() {
                 BufferAcquisition {
-                    buffer: BytesMut::with_capacity(capacity),
+                    buffer: alloc_capture(capacity),
                     fallback: false,
                     counts_toward_pool: true,
                 }
@@ -1774,7 +1810,7 @@ impl BufferPool {
                 );
                 // Pool exhausted - allocate a visible fallback buffer.
                 BufferAcquisition {
-                    buffer: BytesMut::with_capacity(capacity),
+                    buffer: alloc_capture(capacity),
                     fallback: true,
                     counts_toward_pool: false,
                 }
@@ -2905,15 +2941,48 @@ mod tests {
 
     #[test]
     fn test_buffer_size_alignment() {
-        // Test that create_aligned_buffer aligns to page boundaries
+        // Test that create_aligned_buffer aligns both size and pointer to 4096-byte pages
         let buffer = BufferPool::create_aligned_buffer(1000);
-        // Should be aligned to 4096
         assert_eq!(buffer.len(), 0);
         assert_eq!(buffer.capacity() % 4096, 0);
+        assert_eq!((buffer.as_ptr() as usize) % 4096, 0);
 
         let buffer2 = BufferPool::create_aligned_buffer(8192);
         assert_eq!(buffer2.len(), 0);
         assert_eq!(buffer2.capacity() % 4096, 0);
+        assert_eq!((buffer2.as_ptr() as usize) % 4096, 0);
+
+        // Large (>128 KiB) buffers are served by glibc mmap() at +0x10 unless aligned.
+        let large = BufferPool::create_aligned_buffer(1024 * 1024);
+        assert_eq!(large.len(), 0);
+        assert_eq!(large.capacity(), 1024 * 1024);
+        assert_eq!((large.as_ptr() as usize) % 4096, 0);
+    }
+
+    #[test]
+    fn test_pool_regular_and_capture_buffers_stay_page_aligned_after_reuse() {
+        let pool = BufferPool::new(BufferSize::try_new(1024 * 1024).unwrap(), 2)
+            .with_capture_pool(1024 * 1024, 2);
+
+        let mut reg = pool.acquire();
+        let reg_ptr = reg.allocation_ptr();
+        assert_eq!((reg_ptr as usize) % 4096, 0);
+        reg.copy_from_slice(b"hello");
+        drop(reg);
+
+        let reg_reused = pool.acquire();
+        assert_eq!(reg_reused.allocation_ptr(), reg_ptr);
+        assert_eq!((reg_reused.allocation_ptr() as usize) % 4096, 0);
+
+        let mut cap = pool.acquire_capture();
+        let cap_ptr = cap.allocation_ptr();
+        assert_eq!((cap_ptr as usize) % 4096, 0);
+        cap.copy_from_slice(b"world");
+        drop(cap);
+
+        let cap_reused = pool.acquire_capture();
+        assert_eq!(cap_reused.allocation_ptr(), cap_ptr);
+        assert_eq!((cap_reused.allocation_ptr() as usize) % 4096, 0);
     }
 
     #[test]
