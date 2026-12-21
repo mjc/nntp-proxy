@@ -887,6 +887,39 @@ impl UnifiedCache {
         }
     }
 
+    /// Store a framer-bounded article response and return the resulting cached
+    /// entry directly so callers do not pay for a second cache lookup.
+    pub(crate) async fn upsert_framed_ingest_returning(
+        &self,
+        message_id: MessageId<'_>,
+        buffer: FramedChunkedResponse,
+        backend: BackendId,
+        tier: ttl::CacheTier,
+    ) -> Option<CachedArticle> {
+        match &self.kind {
+            UnifiedCacheKind::Availability(_) => None,
+            UnifiedCacheKind::Memory(cache) => Some(
+                cache
+                    .upsert_framed_ingest_for_slot_returning(
+                        message_id,
+                        buffer,
+                        cache.availability_slot(backend),
+                        tier,
+                    )
+                    .await,
+            ),
+            UnifiedCacheKind::Hybrid(cache) => cache
+                .upsert_framed_ingest_for_slot_returning(
+                    message_id,
+                    buffer,
+                    cache.availability_slot(backend),
+                    tier,
+                )
+                .await
+                .map(hybrid_codec::DiskCachedArticle::into_cached_article),
+        }
+    }
+
     /// Parse an unframed response for cache compatibility tests.
     /// Production response paths must use [`Self::upsert_framed_ingest`].
     pub(crate) async fn upsert_unframed_ingest(
@@ -1015,6 +1048,32 @@ impl UnifiedCache {
                     .record_stat_for_slot(message_id, cache.availability_slot(backend), tier)
                     .await;
             }
+        }
+    }
+
+    /// Record a successful STAT response and return the resulting cached entry
+    /// directly so callers avoid a second cache lookup.
+    pub(crate) async fn record_backend_stat_returning(
+        &self,
+        message_id: MessageId<'_>,
+        backend: BackendId,
+        tier: ttl::CacheTier,
+    ) -> Option<CachedArticle> {
+        match &self.kind {
+            UnifiedCacheKind::Availability(_) => None,
+            UnifiedCacheKind::Memory(cache) => Some(
+                cache
+                    .record_stat_for_slot_returning(
+                        message_id,
+                        cache.availability_slot(backend),
+                        tier,
+                    )
+                    .await,
+            ),
+            UnifiedCacheKind::Hybrid(cache) => cache
+                .record_stat_for_slot_returning(message_id, cache.availability_slot(backend), tier)
+                .await
+                .map(hybrid_codec::DiskCachedArticle::into_cached_article),
         }
     }
 

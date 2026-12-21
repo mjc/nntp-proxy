@@ -81,7 +81,7 @@ pub enum ArticleDispatchDecision {
     /// A backend was selected and its pending command count was reserved.
     Selected(ArticleBackend),
     /// Every eligible backend in a multi-backend least-loaded tier already has
-    /// `pending >= max_size`; caller should wait on [`BackendSelector::slot_available_notified`]
+    /// `pending >= max_size`; caller should wait on [`BackendSelector::slot_available_notified_for_tier`]
     /// so whichever backend finishes first serves this request.
     WaitForTierSlot,
     /// Every eligible backend in the active tier exceeds hard queue depth.
@@ -543,8 +543,9 @@ pub struct BackendSelector {
     queue_backpressure_limits: QueuePressureLimits,
     /// Delay to apply when all eligible backends in a tier are hard-saturated.
     queue_backpressure_all_busy_sleep_ms: u64,
-    /// Signaled whenever any backend completes a command and frees a pending slot.
-    slot_available_notify: Arc<tokio::sync::Notify>,
+    /// Signaled per tier whenever a backend in that tier completes a command
+    /// and frees a pending slot.
+    tier_slot_notify: smallvec::SmallVec<[(u8, Arc<tokio::sync::Notify>); 4]>,
 }
 
 impl Default for BackendSelector {
@@ -707,7 +708,7 @@ impl BackendSelector {
             queue_backpressure_limits: QueuePressureLimits::default(),
             queue_backpressure_all_busy_sleep_ms:
                 Self::DEFAULT_QUEUE_BACKPRESSURE_ALL_BUSY_SLEEP_MS,
-            slot_available_notify: Arc::new(tokio::sync::Notify::new()),
+            tier_slot_notify: smallvec::SmallVec::new(),
         }
     }
 
@@ -811,6 +812,8 @@ impl BackendSelector {
         if !self.sorted_tiers.contains(&tier) {
             self.sorted_tiers.push(tier);
             self.sorted_tiers.sort_unstable();
+            self.tier_slot_notify
+                .push((tier, Arc::new(tokio::sync::Notify::new())));
         }
 
         backend_id
@@ -1554,11 +1557,35 @@ impl BackendSelector {
         }
     }
 
-    /// Return a future notified whenever any backend finishes a command and
-    /// releases a pending tier slot.
+    /// Return the highest-priority tier that still has an eligible backend for
+    /// `request`.
     #[inline]
-    pub fn slot_available_notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.slot_available_notify.notified()
+    #[must_use]
+    pub(crate) fn active_tier_for_request(
+        &self,
+        request: &RouteRequest<'_, ArticleRoute<'_>>,
+    ) -> Option<u8> {
+        let availability = request.mode.availability;
+        self.sorted_tiers.iter().copied().find(|&tier| {
+            self.backends.iter().any(|backend| {
+                backend.tier == tier
+                    && !request.suppressed_backends.contains(backend.id)
+                    && availability.should_try_slot(backend.availability_slot)
+            })
+        })
+    }
+
+    /// Return a future notified whenever a backend in `tier` finishes a command
+    /// and releases a pending tier slot.
+    #[inline]
+    pub fn slot_available_notified_for_tier(
+        &self,
+        tier: u8,
+    ) -> Option<tokio::sync::futures::Notified<'_>> {
+        self.tier_slot_notify
+            .iter()
+            .find(|(candidate, _)| *candidate == tier)
+            .map(|(_, notify)| notify.notified())
     }
 
     /// Register a backpressure waiter on every eligible backend in the active
@@ -1661,7 +1688,13 @@ impl BackendSelector {
     pub fn complete_command(&self, backend_id: BackendId) {
         if let Some(backend) = self.find_backend(backend_id) {
             backend.pending_count.decrement();
-            self.slot_available_notify.notify_one();
+            if let Some((_, notify)) = self
+                .tier_slot_notify
+                .iter()
+                .find(|(tier, _)| *tier == backend.tier)
+            {
+                notify.notify_one();
+            }
         }
     }
 
@@ -2937,5 +2970,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn complete_command_notifies_only_matching_tier() {
+        let mut selector = BackendSelector::with_strategy(BackendSelectionStrategy::LeastLoaded);
+        let tier0 = selector.add_backend(
+            ServerName::try_new("tier0".to_string()).unwrap(),
+            DeadpoolConnectionProvider::new(
+                "127.0.0.1".to_string(),
+                119,
+                "tier0".to_string(),
+                1,
+                None,
+                None,
+            ),
+            0,
+        );
+        let tier1 = selector.add_backend(
+            ServerName::try_new("tier1".to_string()).unwrap(),
+            DeadpoolConnectionProvider::new(
+                "127.0.0.1".to_string(),
+                119,
+                "tier1".to_string(),
+                1,
+                None,
+                None,
+            ),
+            1,
+        );
+
+        selector.mark_backend_pending(tier0);
+        selector.mark_backend_pending(tier1);
+
+        let tier0_wait = selector.slot_available_notified_for_tier(0).unwrap();
+        let tier1_wait = selector.slot_available_notified_for_tier(1).unwrap();
+        tokio::pin!(tier0_wait);
+        tokio::pin!(tier1_wait);
+        tier0_wait.as_mut().enable();
+        tier1_wait.as_mut().enable();
+
+        selector.complete_command(tier1);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), tier1_wait)
+                .await
+                .is_ok(),
+            "matching tier waiter must wake on completion"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), tier0_wait)
+                .await
+                .is_err(),
+            "unrelated tier completion must not steal another tier's wakeup"
+        );
     }
 }

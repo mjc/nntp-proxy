@@ -1183,9 +1183,21 @@ impl ArticleCache {
         slot: AvailabilitySlot,
         tier: ttl::CacheTier,
     ) {
-        let new_entry_template = CachedArticle::from_framed_chunked_with_tier(buffer, tier);
-        self.upsert_cached_entry_for_slot(message_id, new_entry_template, slot)
+        let _ = self
+            .upsert_framed_ingest_for_slot_returning(message_id, buffer, slot, tier)
             .await;
+    }
+
+    pub(crate) async fn upsert_framed_ingest_for_slot_returning(
+        &self,
+        message_id: MessageId<'_>,
+        buffer: super::FramedChunkedResponse,
+        slot: AvailabilitySlot,
+        tier: ttl::CacheTier,
+    ) -> CachedArticle {
+        let new_entry_template = CachedArticle::from_framed_chunked_with_tier(buffer, tier);
+        self.upsert_cached_entry_for_slot_returning(message_id, new_entry_template, slot)
+            .await
     }
 
     /// Parse an unframed response for cache compatibility tests.
@@ -1243,6 +1255,17 @@ impl ArticleCache {
         new_entry_template: CachedArticle,
         slot: AvailabilitySlot,
     ) {
+        let _ = self
+            .upsert_cached_entry_for_slot_returning(message_id, new_entry_template, slot)
+            .await;
+    }
+
+    async fn upsert_cached_entry_for_slot_returning(
+        &self,
+        message_id: MessageId<'_>,
+        new_entry_template: CachedArticle,
+        slot: AvailabilitySlot,
+    ) -> CachedArticle {
         let key: Arc<str> = message_id.without_brackets().into();
         let ttl_millis = self.ttl_millis;
 
@@ -1258,7 +1281,8 @@ impl ArticleCache {
                     ttl_millis,
                 ))
             })
-            .await;
+            .await
+            .into_value()
     }
 
     /// Record successful provider-slot availability without storing response payload bytes.
@@ -1310,6 +1334,17 @@ impl ArticleCache {
         slot: AvailabilitySlot,
         tier: ttl::CacheTier,
     ) {
+        let _ = self
+            .record_stat_for_slot_returning(message_id, slot, tier)
+            .await;
+    }
+
+    pub(crate) async fn record_stat_for_slot_returning(
+        &self,
+        message_id: MessageId<'_>,
+        slot: AvailabilitySlot,
+        tier: ttl::CacheTier,
+    ) -> CachedArticle {
         let key: Arc<str> = message_id.without_brackets().into();
         let new_entry_template = CachedArticle::stat(tier);
         let ttl_millis = self.ttl_millis;
@@ -1324,7 +1359,8 @@ impl ArticleCache {
                     ttl_millis,
                 ))
             })
-            .await;
+            .await
+            .into_value()
     }
 
     /// Record that a backend returned 430 for this article - ATOMIC OPERATION

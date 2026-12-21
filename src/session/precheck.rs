@@ -752,15 +752,16 @@ pub(crate) async fn precheck(
                 PrecheckHit::Payload(response) => {
                     if owned.cache.stores_payload_responses() {
                         let tier = crate::cache::ttl::CacheTier::new(0);
-                        cache_precheck_hit(
-                            &owned.cache,
-                            msg_id.to_owned(),
-                            backend,
-                            PrecheckHit::Payload(response),
-                            tier,
-                        )
-                        .await;
-                        owned.cache.get(msg_id).await.map(PrecheckResponse::Cached)
+                        owned
+                            .cache
+                            .upsert_framed_ingest_returning(
+                                msg_id.to_owned(),
+                                response,
+                                backend,
+                                tier,
+                            )
+                            .await
+                            .map(PrecheckResponse::Cached)
                     } else {
                         Some(PrecheckResponse::Direct(DirectResponse::Framed(response)))
                     }
@@ -768,15 +769,11 @@ pub(crate) async fn precheck(
                 PrecheckHit::SingleLine(response) => {
                     if owned.cache.stores_payload_responses() {
                         let tier = crate::cache::ttl::CacheTier::new(0);
-                        cache_precheck_hit(
-                            &owned.cache,
-                            msg_id.to_owned(),
-                            backend,
-                            PrecheckHit::SingleLine(response),
-                            tier,
-                        )
-                        .await;
-                        owned.cache.get(msg_id).await.map(PrecheckResponse::Cached)
+                        owned
+                            .cache
+                            .record_backend_stat_returning(msg_id.to_owned(), backend, tier)
+                            .await
+                            .map(PrecheckResponse::Cached)
                     } else {
                         Some(PrecheckResponse::Direct(DirectResponse::SingleLine(
                             response,
@@ -2495,5 +2492,110 @@ mod tests {
                 s1.abort();
             });
         }
+    }
+
+    #[tokio::test]
+    async fn precheck_payload_and_stat_hits_do_not_reread_cache() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    if write_half.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut line = Vec::new();
+                    while let Ok(n) = reader.read_until(b'\n', &mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let reply = match RequestContext::parse(&line).map(|r| r.kind()) {
+                            Some(crate::protocol::RequestKind::Compress) => {
+                                b"500 unsupported\r\n".as_slice()
+                            }
+                            Some(crate::protocol::RequestKind::Date) => {
+                                b"111 20260526120000\r\n".as_slice()
+                            }
+                            Some(crate::protocol::RequestKind::Article) => {
+                                b"220 42 <p-hit@example.com>\r\nSubject: Hi\r\n\r\nBody\r\n.\r\n"
+                                    .as_slice()
+                            }
+                            Some(crate::protocol::RequestKind::Stat) => {
+                                b"223 42 <s-hit@example.com>\r\n".as_slice()
+                            }
+                            _ => b"200 OK\r\n".as_slice(),
+                        };
+                        if write_half.write_all(reply).await.is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let mut selector = BackendSelector::new();
+        selector.add_backend(
+            crate::types::ServerName::try_new("b0".to_string()).unwrap(),
+            crate::pool::DeadpoolConnectionProvider::new(
+                "127.0.0.1".to_string(),
+                addr.port(),
+                "b0".to_string(),
+                2,
+                None,
+                None,
+            ),
+            0,
+        );
+        let router = Arc::new(selector);
+        let cache = Arc::new(UnifiedCache::memory(1024 * 1024, Duration::from_secs(60)));
+        let deps = PrecheckDeps {
+            router: &router,
+            cache: &cache,
+            buffer_pool: &BufferPool::new(BufferSize::try_new(4096).unwrap(), 2),
+            metrics: &MetricsCollector::new(1),
+        };
+
+        let article_req = RequestContext::parse(b"ARTICLE <p-hit@example.com>\r\n").unwrap();
+        let article_id = MessageId::new("<p-hit@example.com>".to_string()).unwrap();
+        let mut avail = ArticleAvailability::new();
+        let res = precheck(&deps, &article_req, &article_id, &mut avail)
+            .await
+            .expect("article hit");
+        assert!(matches!(res, PrecheckResponse::Cached(entry) if entry.is_complete_article()));
+
+        let stat_req = RequestContext::parse(b"STAT <s-hit@example.com>\r\n").unwrap();
+        let stat_id = MessageId::new("<s-hit@example.com>".to_string()).unwrap();
+        let mut stat_avail = ArticleAvailability::new();
+        let stat_res = precheck(&deps, &stat_req, &stat_id, &mut stat_avail)
+            .await
+            .expect("stat hit");
+        match stat_res {
+            PrecheckResponse::Cached(entry) => {
+                assert!(
+                    entry
+                        .cached_response_for(crate::protocol::RequestKind::Stat, stat_id.as_str())
+                        .is_some()
+                );
+            }
+            PrecheckResponse::Direct(_) => panic!("expected cached STAT entry"),
+        }
+
+        let (hits, misses, _disk_hits) = cache.lookup_counts();
+        assert_eq!(
+            hits, 0,
+            "precheck must return the upserted entry directly without a second cache.get()"
+        );
+        assert_eq!(
+            misses, 2,
+            "only the two initial precheck lookups should miss"
+        );
+
+        server.abort();
     }
 }
