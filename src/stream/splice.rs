@@ -29,17 +29,14 @@ fn select_target_pipe_size(remaining: usize, max_live_bytes: usize) -> Option<us
         return None;
     }
 
-    let two_thirds = max_live_bytes - max_live_bytes / 3;
-    let headroom_target = if remaining >= two_thirds {
+    let headroom_target = if remaining >= max_live_bytes / 3 {
         PREFERRED_PIPE_SIZES[0]
-    } else if remaining >= max_live_bytes / 3 {
-        PREFERRED_PIPE_SIZES[1]
     } else if remaining >= max_live_bytes / 6 {
-        PREFERRED_PIPE_SIZES[2]
+        PREFERRED_PIPE_SIZES[1]
     } else if remaining >= max_live_bytes / 12 {
-        PREFERRED_PIPE_SIZES[3]
+        PREFERRED_PIPE_SIZES[2]
     } else {
-        PREFERRED_PIPE_SIZES[4]
+        PREFERRED_PIPE_SIZES[3]
     };
 
     PREFERRED_PIPE_SIZES
@@ -1012,36 +1009,28 @@ mod tests {
         let budget = MAX_LIVE_SPLICE_PIPE_BYTES;
         assert_eq!(select_target_pipe_size(budget, budget), Some(1024 * 1024));
         assert_eq!(
-            select_target_pipe_size(budget * 2 / 3, budget),
+            select_target_pipe_size(budget / 3, budget),
             Some(1024 * 1024)
         );
         assert_eq!(
-            select_target_pipe_size(budget * 2 / 3 - 1, budget),
-            Some(512 * 1024)
-        );
-        assert_eq!(
-            select_target_pipe_size(budget / 3, budget),
-            Some(512 * 1024)
-        );
-        assert_eq!(
             select_target_pipe_size(budget / 3 - 1, budget),
-            Some(256 * 1024)
+            Some(512 * 1024)
         );
         assert_eq!(
             select_target_pipe_size(budget / 6, budget),
-            Some(256 * 1024)
+            Some(512 * 1024)
         );
         assert_eq!(
             select_target_pipe_size(budget / 6 - 1, budget),
-            Some(128 * 1024)
+            Some(256 * 1024)
         );
         assert_eq!(
             select_target_pipe_size(budget / 12, budget),
-            Some(128 * 1024)
+            Some(256 * 1024)
         );
         assert_eq!(
             select_target_pipe_size(budget / 12 - 1, budget),
-            Some(64 * 1024)
+            Some(128 * 1024)
         );
         assert_eq!(
             select_target_pipe_size(2 * MIN_USEFUL_PIPE_SIZE, budget),
@@ -1052,7 +1041,7 @@ mod tests {
             None
         );
 
-        // Even when remaining >= 2/3 of a tiny budget, clamp so 2 * target <= remaining.
+        // Even when remaining >= 1/3 of a tiny budget, clamp so 2 * target <= remaining.
         let small_budget = 512 * 1024;
         assert_eq!(
             select_target_pipe_size(small_budget, small_budget),
@@ -1101,10 +1090,10 @@ mod tests {
 
         let (mut second, second_target) =
             LivePipePairSlot::try_acquire_from(&TEST_SLOT_CAP_BUDGET, MAX_BUDGET).unwrap();
-        assert_eq!(second_target, 512 * 1024);
+        assert_eq!(second_target, 1024 * 1024);
         assert_eq!(
             TEST_SLOT_CAP_BUDGET.load(Ordering::Acquire),
-            3 * 1024 * 1024
+            4 * 1024 * 1024
         );
 
         // Reconciling a larger actual capacity with insufficient headroom fails with WouldBlock
@@ -1113,10 +1102,10 @@ mod tests {
             .try_adjust_to_actual(2 * 1024 * 1024 + 64 * 1024, MAX_BUDGET)
             .expect_err("exceeding live byte budget during reconciliation must fail");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(second.bytes, 1024 * 1024);
+        assert_eq!(second.bytes, 2 * 1024 * 1024);
         assert_eq!(
             TEST_SLOT_CAP_BUDGET.load(Ordering::Acquire),
-            3 * 1024 * 1024
+            4 * 1024 * 1024
         );
 
         let mut held = vec![first, second];
