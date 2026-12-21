@@ -1911,8 +1911,7 @@ impl ClientSession {
                                 params.batch.context(i).request().kind(),
                                 RequestKind::Article | RequestKind::Body
                             )
-                            && response_conn.get().as_tcp_stream().is_some()
-                            && !response_conn.has_pending_bytes();
+                            && response_conn.get().as_tcp_stream().is_some();
                         if splice_eligible {
                             let cursor = splice_cursor.take().or_else(|| {
                                 self.buffer_pool.acquire_splice_pipe().map(
