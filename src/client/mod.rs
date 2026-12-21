@@ -174,7 +174,7 @@ impl NntpClient {
         if result.is_ok() {
             exchange.capture_isolated_and_reuse().await?;
         } else {
-            exchange.fail_backend();
+            Self::finish_rejected_exchange(exchange, status_code).await;
         }
         result
     }
@@ -216,11 +216,32 @@ impl NntpClient {
             anyhow::bail!("Invalid response from server");
         };
 
-        Self::validate_response(status_code)?;
-        Self::validate_article_response_shape(request.kind(), status_code)?;
+        if let Err(err) = Self::validate_response(status_code)
+            .and_then(|()| Self::validate_article_response_shape(request.kind(), status_code))
+        {
+            Self::finish_rejected_exchange(exchange, status_code).await;
+            return Err(err);
+        }
 
         let captured = exchange.capture_isolated_and_reuse().await?;
         Ok(FramedArticle::from_framed(captured))
+    }
+
+    async fn finish_rejected_exchange(
+        exchange: crate::session::backend::BackendResponseExchange<'_>,
+        status_code: crate::protocol::StatusCode,
+    ) {
+        if status_code.is_session_fatal() || status_code.is_continuation() {
+            exchange.fail_backend();
+            return;
+        }
+        if let Ok(mut observed) = exchange.observe_and_reuse().await {
+            if observed.conn.has_pending_bytes() || observed.conn.has_tls_buffered_plaintext() {
+                observed.conn.fail_client();
+            } else {
+                observed.conn.complete_success();
+            }
+        }
     }
 
     /// Validate NNTP response status code
@@ -1005,5 +1026,64 @@ mod tests {
         let framed = client.fetch_body(&msg_id).await.unwrap();
 
         assert_eq!(framed.as_bytes(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn fetch_430_and_unexpected_non_fatal_stat_reuse_connection_without_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts = std::sync::Arc::clone(&accept_count);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if stream.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp: &[u8] =
+                            match RequestContext::parse(&buf[..n]).map(|ctx| ctx.kind()) {
+                                Some(crate::protocol::RequestKind::Article) => {
+                                    b"430 No such article\r\n"
+                                }
+                                Some(crate::protocol::RequestKind::Stat) => {
+                                    b"403 Temporary failure\r\n"
+                                }
+                                _ => b"200 OK\r\n",
+                            };
+                        if stream.write_all(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .name("test")
+            .max_connections(2)
+            .build()
+            .unwrap();
+        let buffer_pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 2);
+        let client = NntpClient::new(provider.clone(), buffer_pool);
+        let msg_id = crate::types::MessageId::new("<missing@example.com>".to_string()).unwrap();
+
+        assert!(client.fetch_article(&msg_id).await.is_err());
+        assert!(client.stat(&msg_id).await.is_err());
+
+        assert_eq!(
+            accept_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "430 and non-fatal STAT status must reuse the healthy connection"
+        );
+        assert_eq!(provider.status_counts().max_size, provider.max_size());
     }
 }

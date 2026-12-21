@@ -184,7 +184,7 @@ async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
                     backend = ctx.backend_id.as_index(),
                     "Backend pipeline burst ended with trailing buffered bytes; retiring connection"
                 );
-                clean_conn.fail_backend();
+                clean_conn.fail_client();
             } else {
                 clean_conn.complete_success();
             }
@@ -449,7 +449,7 @@ async fn run_active_burst(
                             error = %error,
                             "Failed to drain splice cursor before buffered pipeline response"
                         );
-                        conn.fail_backend();
+                        conn.fail_client();
                         state.in_flight_counter.resolve(1);
                         front.queued.fail_backend_retryable(
                             front.sent_wire_len,
@@ -530,7 +530,7 @@ async fn run_active_burst(
                 "Backend pipeline burst ended with trailing splice cursor bytes; retiring connection"
             );
             drop(cursor);
-            conn.fail_backend();
+            conn.fail_client();
             state.record_batch_if_pipelined();
             return None;
         }
@@ -857,6 +857,7 @@ async fn complete_tls_in_flight_response(
                     ResponseTransferError::ClientWriteUnpreserved(_)
                     | ResponseTransferError::DeliveredPrefix(_)
                     | ResponseTransferError::BackendEof { .. }
+                    | ResponseTransferError::LocalPipe(_)
                     | ResponseTransferError::Io(_) => false,
                 };
                 state.in_flight_counter.resolve(1);
@@ -978,7 +979,7 @@ async fn complete_spliced_in_flight_response(
                     front.sent_wire_len,
                     progress.backend_bytes_read.as_u64(),
                 );
-                if error.is_client_write_error() {
+                if error.is_client_write_error() || error.is_local_pipe_error() {
                     state.retire_for_client(conn);
                 } else {
                     conn.fail_backend();

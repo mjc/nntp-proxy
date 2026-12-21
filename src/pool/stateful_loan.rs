@@ -1313,7 +1313,7 @@ impl StatefulConnectionSession {
 
 impl Drop for StatefulConnectionSession {
     fn drop(&mut self) {
-        self.exit(StatefulExitDisposition::RetireBackend);
+        self.exit(StatefulExitDisposition::RetireClient);
     }
 }
 
@@ -1942,5 +1942,27 @@ mod tests {
                 registry.assert_queue_invariants();
             });
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_stateful_session_retires_without_cooldown() {
+        let port = spawn_greeting_server_with_first_close(None).await;
+        let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+            .max_connections(2)
+            .build()
+            .unwrap();
+        let guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let session = StatefulConnectionSession::new(guard);
+        drop(session);
+
+        assert_eq!(
+            provider.status_counts().max_size,
+            provider.max_size(),
+            "dropping StatefulConnectionSession must not shrink pool max_size with cooldown"
+        );
     }
 }
