@@ -44,8 +44,10 @@ pub(crate) fn install_hotlap_tokio(builder: &mut tokio::runtime::Builder) {
 /// Flush any buffered `hotlap-tokio` stitch log entries before process exit.
 pub fn flush_hotlap_tokio() {
     #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
-    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get() {
-        recorder.flush();
+    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get()
+        && let Err(error) = recorder.flush()
+    {
+        tracing::warn!(error = %error, "Failed to flush hotlap-tokio stitch log");
     }
 }
 
