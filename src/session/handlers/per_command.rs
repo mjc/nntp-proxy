@@ -243,6 +243,12 @@ struct PerCommandLoopState {
 const MAX_UPSTREAM_ARTICLE_WINDOW: usize = 16;
 const WINDOW_COALESCE_BUF_LEN: usize = 4096;
 
+#[derive(Clone, Copy)]
+struct WindowGuardTarget<'a> {
+    router: &'a Arc<BackendSelector>,
+    backend_id: crate::types::BackendId,
+}
+
 async fn flush_coalesced_window_buffer<W>(
     writer: &mut W,
     buf: &[u8],
@@ -250,6 +256,7 @@ async fn flush_coalesced_window_buffer<W>(
     requests: &mut [ArticleWindowRequest],
     in_flight: &mut usize,
     newly_sent: &mut usize,
+    guard_target: Option<WindowGuardTarget<'_>>,
 ) -> std::io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -271,11 +278,7 @@ where
                     if written < end_offset {
                         break;
                     }
-                    if let ArticleWindowRequest::SendUpstream { sent, .. } =
-                        &mut requests[route_index]
-                    {
-                        *sent = true;
-                    }
+                    requests[route_index].mark_sent(guard_target);
                     *newly_sent += 1;
                     *in_flight += 1;
                     next_span += 1;
@@ -291,6 +294,7 @@ where
 async fn write_coalesced_window_requests<'a, W, F, M>(
     writer: &mut W,
     requests: &mut [ArticleWindowRequest],
+    guard_target: Option<WindowGuardTarget<'_>>,
     request_at: F,
     record_commands: M,
 ) -> std::io::Result<usize>
@@ -299,7 +303,16 @@ where
     F: Fn(usize) -> &'a crate::protocol::RequestContext,
     M: FnMut(u64),
 {
-    write_coalesced_window_requests_from(writer, requests, 0, 0, request_at, record_commands).await
+    write_coalesced_window_requests_from(
+        writer,
+        requests,
+        0,
+        0,
+        guard_target,
+        request_at,
+        record_commands,
+    )
+    .await
 }
 
 async fn write_coalesced_window_requests_inner<'a, W, F>(
@@ -308,6 +321,7 @@ async fn write_coalesced_window_requests_inner<'a, W, F>(
     start_index: usize,
     mut in_flight: usize,
     newly_sent: &mut usize,
+    guard_target: Option<WindowGuardTarget<'_>>,
     request_at: F,
 ) -> std::io::Result<usize>
 where
@@ -337,6 +351,7 @@ where
                 requests,
                 &mut in_flight,
                 newly_sent,
+                guard_target,
             )
             .await?;
             buffered = 0;
@@ -344,9 +359,7 @@ where
         }
         if wire_len > WINDOW_COALESCE_BUF_LEN {
             request.write_wire_to(writer).await?;
-            if let ArticleWindowRequest::SendUpstream { sent, .. } = &mut requests[i] {
-                *sent = true;
-            }
+            requests[i].mark_sent(guard_target);
             *newly_sent += 1;
             in_flight += 1;
         } else {
@@ -365,6 +378,7 @@ where
             requests,
             &mut in_flight,
             newly_sent,
+            guard_target,
         )
         .await?;
     }
@@ -392,6 +406,7 @@ async fn write_coalesced_window_requests_from<'a, W, F, M>(
     requests: &mut [ArticleWindowRequest],
     start_index: usize,
     in_flight: usize,
+    guard_target: Option<WindowGuardTarget<'_>>,
     request_at: F,
     record_commands: M,
 ) -> std::io::Result<usize>
@@ -410,6 +425,7 @@ where
         start_index,
         in_flight,
         &mut guard.sent,
+        guard_target,
         request_at,
     )
     .await
@@ -432,6 +448,20 @@ impl ArticleWindowRequest {
 
     const fn needs_unsent_upstream_request(&self) -> bool {
         matches!(self, Self::SendUpstream { sent: false, .. })
+    }
+
+    fn mark_sent(&mut self, guard_target: Option<WindowGuardTarget<'_>>) {
+        if let Self::SendUpstream { sent, guard, .. } = self {
+            *sent = true;
+            if guard.is_none()
+                && let Some(target) = guard_target
+            {
+                *guard = Some(BackendSelector::guard_for_manual_backend(
+                    Arc::clone(target.router),
+                    target.backend_id,
+                ));
+            }
+        }
     }
 }
 
@@ -1366,6 +1396,7 @@ impl ClientSession {
 
     async fn write_and_flush_article_window_requests(
         &self,
+        router: &Arc<BackendSelector>,
         backend_id: crate::types::BackendId,
         requests: &mut [ArticleWindowRequest],
         batch: &crate::session::handlers::pipeline::RequestBatch,
@@ -1374,6 +1405,7 @@ impl ClientSession {
         write_coalesced_window_requests(
             conn.stream_mut(),
             requests,
+            Some(WindowGuardTarget { router, backend_id }),
             |i| batch.context(i).request(),
             |count| {
                 self.metrics.record_commands(backend_id, count);
@@ -1516,25 +1548,6 @@ impl ClientSession {
         Ok(ArticleWindowExecution::ForwardedAllResponses)
     }
 
-    fn attach_guards_for_sent_window_requests(
-        router: &Arc<BackendSelector>,
-        backend_id: crate::types::BackendId,
-        requests: &mut [ArticleWindowRequest],
-    ) {
-        for request in requests {
-            if let ArticleWindowRequest::SendUpstream {
-                sent: true, guard, ..
-            } = request
-                && guard.is_none()
-            {
-                *guard = Some(BackendSelector::guard_for_manual_backend(
-                    Arc::clone(router),
-                    backend_id,
-                ));
-            }
-        }
-    }
-
     async fn transition_routed_article_window_to_sent(
         &self,
         router: &Arc<BackendSelector>,
@@ -1569,6 +1582,7 @@ impl ClientSession {
 
         let in_flight = match self
             .write_and_flush_article_window_requests(
+                router,
                 target.backend_id,
                 &mut requests,
                 batch,
@@ -1582,7 +1596,6 @@ impl ClientSession {
                 return ArticleWindowSend::RetryAllSequentially;
             }
         };
-        Self::attach_guards_for_sent_window_requests(router, target.backend_id, &mut requests);
         Self::record_article_window_request_bytes(state, batch);
         ArticleWindowSend::Sent(SentArticleWindow {
             backend_id: target.backend_id,
@@ -1840,10 +1853,7 @@ impl ClientSession {
                         let request = params.batch.context(i).request();
                         let write_result = {
                             let connection = conn.as_mut().expect("backend connection is live");
-                            match request.write_wire_to(connection.stream_mut()).await {
-                                Ok(()) => connection.stream_mut().flush().await,
-                                Err(error) => Err(error),
-                            }
+                            request.write_wire_to(connection.stream_mut()).await
                         };
                         if let Err(error) = write_result {
                             return self
@@ -1863,18 +1873,32 @@ impl ClientSession {
                                 .await;
                         }
                         self.metrics.record_command(backend_id);
-                        if let ArticleWindowRequest::SendUpstream { sent, guard, .. } =
-                            &mut requests[i]
-                        {
-                            *sent = true;
-                            if guard.is_none() {
-                                *guard = Some(BackendSelector::guard_for_manual_backend(
-                                    Arc::clone(params.router),
-                                    backend_id,
-                                ));
-                            }
-                        }
+                        requests[i].mark_sent(Some(WindowGuardTarget {
+                            router: params.router,
+                            backend_id,
+                        }));
                         in_flight += 1;
+                        let flush_result = {
+                            let connection = conn.as_mut().expect("backend connection is live");
+                            connection.stream_mut().flush().await
+                        };
+                        if let Err(error) = flush_result {
+                            return self
+                                .retry_window_sequentially_from(
+                                    WindowSequentialRetry {
+                                        backend_id,
+                                        start_index: i,
+                                        conn: Some(conn.take().expect("backend connection is live")),
+                                        #[cfg(target_os = "linux")]
+                                        splice_cursor: splice_cursor.take(),
+                                        requests,
+                                        reason: "Unsent upstream window request flush failed; retrying unread requests sequentially",
+                                        error: &error,
+                                    },
+                                    params,
+                                )
+                                .await;
+                        }
                     }
                     let response_conn = conn.take().expect("backend connection is live");
                     #[cfg(target_os = "linux")]
@@ -2219,6 +2243,10 @@ impl ClientSession {
                     &mut requests,
                     i + step,
                     in_flight,
+                    Some(WindowGuardTarget {
+                        router: params.router,
+                        backend_id,
+                    }),
                     |idx| params.batch.context(idx).request(),
                     |count| {
                         self.metrics.record_commands(backend_id, count);
@@ -2243,11 +2271,6 @@ impl ClientSession {
                         .await;
                 }
                 in_flight = refill_result.expect("handled Err above");
-                Self::attach_guards_for_sent_window_requests(
-                    params.router,
-                    backend_id,
-                    &mut requests[i + step..],
-                );
             }
             bytes_forwarded_since_yield = bytes_forwarded_since_yield.saturating_add(
                 params
@@ -2720,6 +2743,7 @@ mod tests {
         let in_flight = super::write_coalesced_window_requests(
             &mut writer,
             &mut routes,
+            None,
             |idx| &requests[if idx == 0 { 0 } else { idx - 1 }],
             |count| {
                 recorded_commands += count as usize;
@@ -2784,6 +2808,7 @@ mod tests {
         let in_flight = super::write_coalesced_window_requests(
             &mut writer,
             &mut routes,
+            None,
             |i| &requests[i],
             |count| {
                 recorded_commands += count as usize;
@@ -2827,6 +2852,7 @@ mod tests {
         let err = super::write_coalesced_window_requests(
             &mut writer,
             &mut routes,
+            None,
             |i| &requests[i],
             |count| recorded_commands += count as usize,
         )
@@ -2851,6 +2877,7 @@ mod tests {
         let err = super::write_coalesced_window_requests(
             &mut boundary_writer,
             &mut boundary_routes,
+            None,
             |i| &boundary_requests[i],
             |count| boundary_recorded += count as usize,
         )
@@ -2916,6 +2943,7 @@ mod tests {
         let err = super::write_coalesced_window_requests(
             &mut writer,
             &mut routes,
+            None,
             |i| &requests[i],
             |count| recorded_commands += count as usize,
         )
@@ -2942,6 +2970,13 @@ mod tests {
             .await
             .unwrap()
             .activate();
+        let mut router = crate::router::BackendSelector::new();
+        let backend_id = router.add_backend(
+            crate::types::ServerName::try_new("primary").unwrap(),
+            make_provider(port),
+            0,
+        );
+        let router = Arc::new(router);
 
         let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client_listener.local_addr().unwrap();
@@ -2969,7 +3004,8 @@ mod tests {
 
         let in_flight = session
             .write_and_flush_article_window_requests(
-                BackendId::from_index(0),
+                &router,
+                backend_id,
                 &mut routes,
                 &batch,
                 &mut conn,
@@ -2979,6 +3015,9 @@ mod tests {
         conn.fail_backend();
 
         assert_eq!(in_flight, 3);
+        assert_eq!(router.backend_load(backend_id).unwrap().get(), 3);
+        drop(routes);
+        assert_eq!(router.backend_load(backend_id).unwrap().get(), 0);
         let snapshot = session.metrics.snapshot(None);
         assert_eq!(snapshot.backend_stats[0].total_commands.get(), 3);
         assert!(
@@ -3053,6 +3092,7 @@ mod tests {
                 &mut routes,
                 0,
                 0,
+                None,
                 |idx| &requests[idx],
                 |count| {
                     session.metrics.record_commands(backend_id, count);
@@ -3080,6 +3120,69 @@ mod tests {
             .find(|u| u.username == "alice")
             .expect("authenticated user stats present");
         assert_eq!(alice.total_commands.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn write_coalesced_window_requests_from_attaches_guard_while_blocked_on_next_write() {
+        let mut router = crate::router::BackendSelector::new();
+        let backend_id = router.add_backend(
+            crate::types::ServerName::try_new("primary").unwrap(),
+            make_provider(0),
+            0,
+        );
+        let router = Arc::new(router);
+
+        let requests = [
+            RequestContext::parse(b"ARTICLE <pending0@example.com>\r\n").unwrap(),
+            RequestContext::parse(b"ARTICLE <pending1@example.com>\r\n").unwrap(),
+        ];
+        let cmd0_len = requests[0].request_wire_len().get();
+        let mut routes = vec![send_upstream_route(), send_upstream_route()];
+        let mut writer = PendingAfterFirstCommandWriter {
+            remaining_bytes: cmd0_len,
+        };
+
+        {
+            let write_fut = super::write_coalesced_window_requests_from(
+                &mut writer,
+                &mut routes,
+                0,
+                0,
+                Some(super::WindowGuardTarget {
+                    router: &router,
+                    backend_id,
+                }),
+                |idx| &requests[idx],
+                |_| {},
+            );
+            tokio::pin!(write_fut);
+            assert!(futures::poll!(write_fut.as_mut()).is_pending());
+            assert_eq!(
+                router.backend_load(backend_id).unwrap().get(),
+                1,
+                "command written before blocking must already be tracked as pending load"
+            );
+        }
+
+        assert!(matches!(
+            routes[0],
+            super::ArticleWindowRequest::SendUpstream {
+                sent: true,
+                guard: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            routes[1],
+            super::ArticleWindowRequest::SendUpstream {
+                sent: false,
+                guard: None,
+                ..
+            }
+        ));
+        assert_eq!(router.backend_load(backend_id).unwrap().get(), 1);
+        drop(routes);
+        assert_eq!(router.backend_load(backend_id).unwrap().get(), 0);
     }
 
     #[tokio::test]
