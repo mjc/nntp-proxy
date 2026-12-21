@@ -1278,8 +1278,7 @@ impl ClientSession {
                                 bytes_read,
                             );
                         }
-                        if err
-                            .downcast_ref::<crate::session::multiline_framing::StatusLineTimeout>()
+                        if crate::session::multiline_framing::find_status_line_timeout(&err)
                             .is_some()
                             || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
                         {
@@ -5593,27 +5592,8 @@ mod tests {
             .await;
         tokio::time::resume();
 
-        let (retry_socket, _) = tokio::select! {
-            accepted = stalled_listener.accept() => accepted.unwrap(),
-            _ = &mut attempt => panic!("attempt finished before the setup retry connected"),
-        };
-        tokio::spawn(async move {
-            let _held = retry_socket;
-            std::future::pending::<()>().await;
-        });
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !attempt.is_finished(),
-            "the setup retry finished before its deadline"
-        );
-
-        tokio::time::pause();
-        tokio::time::advance(crate::constants::timeout::CONNECTION + Duration::from_millis(1))
-            .await;
-        tokio::time::resume();
-
+        // SetupTimeout must skip same-backend retry so the next backend is tried immediately
+        // instead of stalling for a second CONNECTION timeout.
         let (first, second, unavailable_bits, written, read, backend_id) =
             tokio::time::timeout(Duration::from_secs(2), attempt)
                 .await

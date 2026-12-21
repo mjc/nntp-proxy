@@ -160,7 +160,7 @@ impl StatefulStatusBudget {
     fn deadline_for(
         &mut self,
         awaiting_reply_id: Option<u64>,
-    ) -> Option<(u64, tokio::time::Instant)> {
+    ) -> Option<(u64, tokio::time::Instant, std::time::Duration)> {
         let reply_id = awaiting_reply_id?;
         let remaining = match self.active {
             Some((active_id, rem)) if active_id == reply_id => rem,
@@ -170,7 +170,7 @@ impl StatefulStatusBudget {
                 full
             }
         };
-        Some((reply_id, tokio::time::Instant::now() + remaining))
+        Some((reply_id, tokio::time::Instant::now() + remaining, remaining))
     }
 
     fn record_wait_elapsed(&mut self, reply_id: u64, elapsed: std::time::Duration) {
@@ -905,13 +905,13 @@ impl ClientSession {
         Ok(())
     }
 
-    fn stateful_status_timeout_io_error() -> std::io::Error {
+    fn stateful_status_timeout_io_error(timeout: std::time::Duration) -> std::io::Error {
         std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!(
-                "Backend timed out reading stateful status line after {:?}",
-                crate::constants::timeout::BACKEND_READ
-            ),
+            crate::session::multiline_framing::StatusLineTimeout {
+                buffered_bytes: 0,
+                timeout,
+            },
         )
     }
 
@@ -1206,7 +1206,7 @@ impl ClientSession {
         &self,
         backend_read: &mut BR,
         ctx: &mut StatefulLoopContext<R, W>,
-        status_deadline: Option<(u64, tokio::time::Instant)>,
+        status_deadline: Option<(u64, tokio::time::Instant, std::time::Duration)>,
         status_budget: &mut StatefulStatusBudget,
     ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
     where
@@ -1216,7 +1216,7 @@ impl ClientSession {
     {
         let wait_started = status_deadline.map(|_| tokio::time::Instant::now());
         let read_result = match status_deadline {
-            Some((_, deadline)) => {
+            Some((_, deadline, timeout)) => {
                 match tokio::time::timeout_at(
                     deadline,
                     self.read_stateful_backend_bytes(backend_read),
@@ -1224,12 +1224,12 @@ impl ClientSession {
                 .await
                 {
                     Ok(res) => res,
-                    Err(_) => Err(Self::stateful_status_timeout_io_error().into()),
+                    Err(_) => Err(Self::stateful_status_timeout_io_error(timeout).into()),
                 }
             }
             None => self.read_stateful_backend_bytes(backend_read).await,
         };
-        if let (Some((reply_id, _)), Some(started)) = (status_deadline, wait_started) {
+        if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started) {
             status_budget.record_wait_elapsed(reply_id, started.elapsed());
         }
         self.handle_stateful_backend_read(read_result, ctx).await
@@ -1753,18 +1753,19 @@ impl ClientSession {
                             .as_plain_tcp()
                             .expect("can_splice implies plain TCP backend stream");
                         match status_deadline {
-                            Some((_, deadline)) => {
+                            Some((_, deadline, timeout)) => {
                                 match tokio::time::timeout_at(deadline, backend_tcp.readable())
                                     .await
                                 {
                                     Ok(res) => res,
-                                    Err(_) => Err(Self::stateful_status_timeout_io_error()),
+                                    Err(_) => Err(Self::stateful_status_timeout_io_error(timeout)),
                                 }
                             }
                             None => backend_tcp.readable().await,
                         }
                     };
-                    if let (Some((reply_id, _)), Some(started)) = (status_deadline, wait_started) {
+                    if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started)
+                    {
                         status_budget.record_wait_elapsed(reply_id, started.elapsed());
                     }
                     if let Some(exit) = Box::pin(self.handle_spliced_stateful_backend_readable(
@@ -1837,10 +1838,10 @@ impl ClientSession {
                         .as_plain_tcp()
                         .expect("can_splice implies plain TCP backend stream");
                     let readable_res = match status_deadline {
-                        Some((_, deadline)) => {
+                        Some((_, deadline, timeout)) => {
                             match tokio::time::timeout_at(deadline, backend_tcp.readable()).await {
                                 Ok(res) => res,
-                                Err(_) => Err(Self::stateful_status_timeout_io_error()),
+                                Err(_) => Err(Self::stateful_status_timeout_io_error(timeout)),
                             }
                         }
                         None => backend_tcp.readable().await,
@@ -1848,7 +1849,7 @@ impl ClientSession {
                     return BackendSelectReady::Spliced(readable_res);
                 }
                 let read_res = match status_deadline {
-                    Some((_, deadline)) => {
+                    Some((_, deadline, timeout)) => {
                         match tokio::time::timeout_at(
                             deadline,
                             self.read_stateful_backend_bytes(backend_read),
@@ -1856,7 +1857,7 @@ impl ClientSession {
                         .await
                         {
                             Ok(res) => res,
-                            Err(_) => Err(Self::stateful_status_timeout_io_error().into()),
+                            Err(_) => Err(Self::stateful_status_timeout_io_error(timeout).into()),
                         }
                     }
                     None => self.read_stateful_backend_bytes(backend_read).await,
@@ -1872,7 +1873,7 @@ impl ClientSession {
 
                 // Client → Backend
                 result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
-                    if let (Some((reply_id, _)), Some(started)) = (status_deadline, wait_started) {
+                    if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started) {
                         status_budget.record_wait_elapsed(reply_id, started.elapsed());
                     }
                     let can_probe_backend = !ctx.state.has_pending_backend_replies()
@@ -1937,7 +1938,7 @@ impl ClientSession {
 
                 // Backend → Client
                 result = backend_ready, if loan_target.is_none() => {
-                    if let (Some((reply_id, _)), Some(started)) = (status_deadline, wait_started) {
+                    if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started) {
                         status_budget.record_wait_elapsed(reply_id, started.elapsed());
                     }
                     match result {
@@ -6213,7 +6214,7 @@ mod tests {
                                             full
                                         }
                                     };
-                                    assert_eq!(got, Some((id, now + expected_rem)));
+                                    assert_eq!(got, Some((id, now + expected_rem, expected_rem)));
                                 }
                             }
                         }

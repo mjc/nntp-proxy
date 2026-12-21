@@ -104,12 +104,32 @@ impl SessionError {
     }
 }
 
+/// Typed error emitted when a backend returns a session-fatal or unexpected
+/// continuation status code during a probe or exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionFatalStatusError {
+    pub(crate) status: crate::protocol::StatusCode,
+}
+
+impl fmt::Display for SessionFatalStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "backend returned session-fatal or continuation status {}",
+            self.status.as_u16()
+        )
+    }
+}
+
+impl std::error::Error for SessionFatalStatusError {}
+
 /// Classify an `anyhow::Error` chain for direct same-backend retries while
 /// preserving typed error causes across any `.context(...)` wrappers.
 pub(crate) fn same_backend_retry_for_anyhow(
     error: &anyhow::Error,
 ) -> crate::connection_error::SameBackendRetry {
     use crate::connection_error::{ConnectionError, SameBackendRetry};
+    use crate::session::multiline_framing::StatusLineTimeout;
     use crate::session::response_transfer::ResponseTransferError;
 
     for cause in error.chain() {
@@ -118,6 +138,20 @@ pub(crate) fn same_backend_retry_for_anyhow(
         }
         if let Some(session_err) = cause.downcast_ref::<SessionError>() {
             return session_err.same_backend_retry();
+        }
+        if cause.downcast_ref::<StatusLineTimeout>().is_some() {
+            return SameBackendRetry::Skip;
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && (matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionRefused
+            ) || io_err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<StatusLineTimeout>())
+                .is_some())
+        {
+            return SameBackendRetry::Skip;
         }
         if let Some(transfer_err) = cause.downcast_ref::<ResponseTransferError>() {
             return match transfer_err {
@@ -365,6 +399,23 @@ mod tests {
                 ErrorKind::BrokenPipe,
             )))
             .context("disconnect"),
+            anyhow::Error::new(crate::session::multiline_framing::StatusLineTimeout {
+                buffered_bytes: 12,
+                timeout: std::time::Duration::from_secs(2),
+            })
+            .context("status wait failed"),
+            anyhow::Error::from(std::io::Error::from(ErrorKind::TimedOut))
+                .context("splice timed out"),
+            anyhow::Error::from(std::io::Error::from(ErrorKind::ConnectionRefused))
+                .context("dial refused"),
+            anyhow::Error::from(std::io::Error::new(
+                ErrorKind::TimedOut,
+                crate::session::multiline_framing::StatusLineTimeout {
+                    buffered_bytes: 0,
+                    timeout: std::time::Duration::from_secs(5),
+                },
+            ))
+            .context("failed to splice initial backend bytes"),
         ];
         for err in &non_retryable {
             assert_eq!(

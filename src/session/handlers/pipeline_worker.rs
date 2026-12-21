@@ -159,13 +159,41 @@ async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
         {
             Ok(idle_conn) => idle_conn.activate(),
             Err(error) => {
+                use crate::connection_error::ConnectionError;
+                let (record_failure, reason) = match &error {
+                    ConnectionError::PoolExhausted { .. } => {
+                        (false, "backend connection pool exhausted")
+                    }
+                    ConnectionError::PoolClosed { .. } => (false, "backend connection pool closed"),
+                    ConnectionError::ConnectionLimitExceeded { .. } => {
+                        (true, "backend connection limit exceeded")
+                    }
+                    ConnectionError::SetupTimeout { .. } => {
+                        (true, "backend connection setup timed out")
+                    }
+                    ConnectionError::AuthenticationFailed { .. }
+                    | ConnectionError::PasswordRequired { .. }
+                    | ConnectionError::UnexpectedAuthResponse { .. } => {
+                        (true, "backend authentication failed")
+                    }
+                    ConnectionError::ServiceUnavailable { .. } => {
+                        (true, "backend service unavailable")
+                    }
+                    ConnectionError::SetupRejected { .. }
+                    | ConnectionError::InvalidGreeting { .. } => {
+                        (true, "backend connection setup rejected")
+                    }
+                    _ => (true, "backend connection acquisition failed"),
+                };
                 warn!(
                     backend = ctx.backend_id.as_index(),
                     error = %error,
                     "Backend pipeline worker failed to acquire pooled connection"
                 );
-                ctx.metrics.record_connection_failure(ctx.backend_id);
-                first_req.fail_backend_retryable(0, "backend connection acquisition failed");
+                if record_failure {
+                    ctx.metrics.record_connection_failure(ctx.backend_id);
+                }
+                first_req.fail_backend_retryable(0, reason);
                 continue;
             }
         };
