@@ -831,13 +831,14 @@ async fn complete_tls_in_flight_response(
                 front.sent_wire_len,
                 bytes_read,
             );
+            record_pipeline_article_not_found(state.ctx, &front.queued.lookup.request).await;
             state.in_flight_counter.resolve(1);
             state.ctx.metrics.record_pipeline_complete();
             state.burst_pipelined_responses += 1;
             front
                 .queued
                 .complete_article_not_found(status_code, front.sent_wire_len);
-            retire_if_session_fatal(next_conn, status_code)
+            next_conn.and_then(|conn| retire_if_session_fatal(conn, status_code))
         }
         Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
             complete_in_flight_response(state, front, exchange).await
@@ -1269,6 +1270,9 @@ async fn complete_in_flight_response(
             front.sent_wire_len,
             reply_bytes,
         );
+        if status_code.as_u16() == crate::protocol::codes::NO_SUCH_ARTICLE_ID {
+            record_pipeline_article_not_found(state.ctx, &front.queued.lookup.request).await;
+        }
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;
@@ -1310,6 +1314,7 @@ async fn complete_in_flight_response(
             front.sent_wire_len,
             reply_bytes,
         );
+        record_pipeline_article_not_found(state.ctx, &front.queued.lookup.request).await;
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;
@@ -1494,6 +1499,19 @@ async fn complete_in_flight_response(
         crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
     );
     retire_if_session_fatal(next_conn, status_code)
+}
+
+async fn record_pipeline_article_not_found(
+    ctx: &PipelineWorkerContext,
+    request: &crate::protocol::RequestContext,
+) {
+    if let Some(article_request) = CommandHandler::article_lookup_request(request)
+        && let Some(slot) = ctx.router.availability_slot(ctx.backend_id)
+    {
+        ctx.cache
+            .record_availability_missing(article_request.message_id(), slot)
+            .await;
+    }
 }
 
 #[inline]

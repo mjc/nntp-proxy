@@ -2424,7 +2424,7 @@ mod tests {
             let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
 
             // 1. Pre-lookup STAT miss probe on a backend sending Dirty430 must retire the dirty
-            //    connection and NOT record a missing bit or skip subsequent tiers.
+            //    connection while preserving the authoritative 430 missing bit.
             let backup_stat = Arc::new(AtomicUsize::new(0));
             let backup_body = Arc::new(AtomicUsize::new(0));
 
@@ -2553,17 +2553,17 @@ mod tests {
                 .get(&msg_id)
                 .await
                 .map_or(0usize, |entry| entry.availability().missing_bits());
-            assert_eq!(
+            assert_ne!(
                 cached_missing & AvailabilitySlot::new(0).unwrap().bit(),
                 0,
-                "dirty STAT probe 430 must never set missing bit"
+                "dirty STAT probe 430 must preserve authoritative missing bit"
             );
 
             drop(client_writer);
             let mut client_reader = BufReader::new(client_read);
             let mut line = String::new();
             client_reader.read_line(&mut line).await.unwrap();
-            assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 403);
+            assert_eq!(StatusCode::parse(line.as_bytes()).unwrap().as_u16(), 430);
 
             // 2. Cross-client pipeline path receiving 480 must retire the backend connection.
             let fatal_stat = Arc::new(AtomicUsize::new(0));

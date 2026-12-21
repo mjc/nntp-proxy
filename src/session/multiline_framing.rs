@@ -6840,8 +6840,11 @@ pub(crate) enum TlsForwardOutcome<'pool> {
     },
     /// Authoritative single-line 430 article-not-found response consumed directly
     /// from TLS without allocating a fallback buffer or writing to the client.
+    ///
+    /// `conn` is `None` when a post-430 error occurred in the same ciphertext
+    /// batch and the connection was retired immediately.
     ArticleNotFound {
-        conn: crate::pool::ConnectionGuard,
+        conn: Option<crate::pool::ConnectionGuard>,
         status_code: crate::protocol::StatusCode,
         bytes_read: u64,
     },
@@ -7017,7 +7020,7 @@ async fn drain_tls_multiline(
             }
 
             if let Some(err) = tls_error {
-                tls.send_pending_alert(batch.remaining_mut()).await;
+                tls.send_pending_alert().await;
                 return Err(ResponseTransferError::Io(
                     anyhow::Error::from(err).context("TLS error while draining response body"),
                 ));
@@ -7429,7 +7432,7 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
             } => {
                 conn.mark_response_complete();
                 return Ok(TlsForwardOutcome::ArticleNotFound {
-                    conn,
+                    conn: Some(conn),
                     status_code,
                     bytes_read: end as u64,
                 });
@@ -7654,33 +7657,47 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                 }
             }
 
+            let mut batch_error = false;
             if let Some(err) = encode_error {
-                return Err(finish_tls_transfer_error(
-                    conn,
-                    &progress,
-                    ResponseTransferError::Io(anyhow::Error::from(err)),
-                ));
+                if article_not_found.is_some() {
+                    batch_error = true;
+                } else {
+                    return Err(finish_tls_transfer_error(
+                        conn,
+                        &progress,
+                        ResponseTransferError::Io(anyhow::Error::from(err)),
+                    ));
+                }
             }
             if let Some(err) = tls_error {
                 let tls = conn
                     .stream_mut()
                     .as_tls_stream_mut()
                     .expect("verified uncompressed TLS stream");
-                tls.send_pending_alert(batch.remaining_mut()).await;
-                return Err(finish_tls_transfer_error(
-                    conn,
-                    &progress,
-                    ResponseTransferError::Io(
-                        anyhow::Error::from(err).context("Failed to decrypt TLS backend response"),
-                    ),
-                ));
+                tls.send_pending_alert().await;
+                if article_not_found.is_some() {
+                    batch_error = true;
+                } else {
+                    return Err(finish_tls_transfer_error(
+                        conn,
+                        &progress,
+                        ResponseTransferError::Io(
+                            anyhow::Error::from(err)
+                                .context("Failed to decrypt TLS backend response"),
+                        ),
+                    ));
+                }
             }
             if let Some(err) = framing_error {
-                return Err(finish_tls_transfer_error(
-                    conn,
-                    &progress,
-                    ResponseTransferError::Io(err),
-                ));
+                if article_not_found.is_some() {
+                    batch_error = true;
+                } else {
+                    return Err(finish_tls_transfer_error(
+                        conn,
+                        &progress,
+                        ResponseTransferError::Io(err),
+                    ));
+                }
             }
             if peer_closed {
                 let tls = conn
@@ -7688,78 +7705,95 @@ pub(crate) async fn forward_tls_passthrough_response<'a, 'pool, W: AsyncWrite + 
                     .as_tls_stream_mut()
                     .expect("verified uncompressed TLS stream");
                 tls.mark_peer_closed();
-                let transfer_err = if progress.write_stats.bytes_written == 0 {
-                    ResponseTransferError::Io(anyhow::anyhow!(
-                        "Backend connection closed unexpectedly"
-                    ))
+                if article_not_found.is_some() {
+                    batch_error = true;
                 } else {
-                    ResponseTransferError::BackendEof {
-                        backend_id,
-                        bytes_received: progress.bytes_received,
-                    }
-                };
-                return Err(finish_tls_transfer_error(conn, &progress, transfer_err));
+                    let transfer_err = if progress.write_stats.bytes_written == 0 {
+                        ResponseTransferError::Io(anyhow::anyhow!(
+                            "Backend connection closed unexpectedly"
+                        ))
+                    } else {
+                        ResponseTransferError::BackendEof {
+                            backend_id,
+                            bytes_received: progress.bytes_received,
+                        }
+                    };
+                    return Err(finish_tls_transfer_error(conn, &progress, transfer_err));
+                }
             }
             if need_flush {
-                let flush_res = {
-                    let tls = conn
-                        .stream_mut()
-                        .as_tls_stream_mut()
-                        .expect("verified uncompressed TLS stream");
-                    if progress.status_code.is_none() {
-                        let deadline = status_deadline.resolve();
-                        let timeout = status_deadline.effective_timeout();
-                        match tokio::time::timeout_at(deadline, tls.flush_tx()).await {
-                            Ok(res) => res,
-                            Err(_) => {
-                                return Err(Box::new(TlsForwardError::BeforeClientDelivery {
-                                    conn: Some(conn),
-                                    error: anyhow::Error::new(StatusLineTimeout {
-                                        buffered_bytes: usize::try_from(progress.bytes_received)
-                                            .unwrap_or(usize::MAX),
-                                        timeout,
-                                    })
-                                    .context(
-                                        "Backend timed out flushing TLS control record before status line",
-                                    ),
-                                    progress:
-                                        crate::session::response_transfer::TransferProgress::new(
-                                            crate::session::response_transfer::BackendBytesRead::new(
+                if article_not_found.is_some() {
+                    batch_error = true;
+                } else {
+                    let flush_res = {
+                        let tls = conn
+                            .stream_mut()
+                            .as_tls_stream_mut()
+                            .expect("verified uncompressed TLS stream");
+                        if progress.status_code.is_none() {
+                            let deadline = status_deadline.resolve();
+                            let timeout = status_deadline.effective_timeout();
+                            match tokio::time::timeout_at(deadline, tls.flush_tx()).await {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    return Err(Box::new(TlsForwardError::BeforeClientDelivery {
+                                        conn: Some(conn),
+                                        error: anyhow::Error::new(StatusLineTimeout {
+                                            buffered_bytes: usize::try_from(
                                                 progress.bytes_received,
-                                            ),
-                                            crate::session::response_transfer::ClientBytesWritten::new(
-                                                progress.write_stats.bytes_written_u64(),
-                                            ),
+                                            )
+                                            .unwrap_or(usize::MAX),
+                                            timeout,
+                                        })
+                                        .context(
+                                            "Backend timed out flushing TLS control record before status line",
                                         ),
-                                }));
+                                        progress:
+                                            crate::session::response_transfer::TransferProgress::new(
+                                                crate::session::response_transfer::BackendBytesRead::new(
+                                                    progress.bytes_received,
+                                                ),
+                                                crate::session::response_transfer::ClientBytesWritten::new(
+                                                    progress.write_stats.bytes_written_u64(),
+                                                ),
+                                            ),
+                                    }));
+                                }
                             }
+                        } else {
+                            tls.flush_tx().await
                         }
-                    } else {
-                        tls.flush_tx().await
+                    };
+                    if let Err(err) = flush_res {
+                        return Err(finish_tls_transfer_error(
+                            conn,
+                            &progress,
+                            ResponseTransferError::Io(
+                                anyhow::Error::from(err)
+                                    .context("Failed to flush TLS control record"),
+                            ),
+                        ));
                     }
-                };
-                if let Err(err) = flush_res {
-                    return Err(finish_tls_transfer_error(
-                        conn,
-                        &progress,
-                        ResponseTransferError::Io(
-                            anyhow::Error::from(err).context("Failed to flush TLS control record"),
-                        ),
-                    ));
                 }
             }
             if let Some((status_code, bytes_read)) = article_not_found {
-                {
-                    let tls = conn
-                        .stream_mut()
-                        .as_tls_stream_mut()
-                        .expect("verified uncompressed TLS stream");
-                    tls.stash_wire_batch(
-                        batch,
-                        crate::stream::WireBatchRemainder::MayContainCompleteRecord,
-                    );
-                }
-                conn.mark_response_complete();
+                let conn = if batch_error {
+                    conn.fail_backend();
+                    None
+                } else {
+                    {
+                        let tls = conn
+                            .stream_mut()
+                            .as_tls_stream_mut()
+                            .expect("verified uncompressed TLS stream");
+                        tls.stash_wire_batch(
+                            batch,
+                            crate::stream::WireBatchRemainder::MayContainCompleteRecord,
+                        );
+                    }
+                    conn.mark_response_complete();
+                    Some(conn)
+                };
                 return Ok(TlsForwardOutcome::ArticleNotFound {
                     conn,
                     status_code,
@@ -15458,6 +15492,76 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn forward_tls_passthrough_preserves_430_with_trailing_corrupt_tls_record() {
+            use std::io::Write as _;
+
+            let (conn, mut server_tls) = tls_connection_pair().await;
+            let mut wire_bytes = Vec::new();
+            {
+                let (tcp, server_conn) = server_tls.get_mut();
+                server_conn
+                    .writer()
+                    .write_all(b"430 No such article\r\n")
+                    .unwrap();
+                server_conn.write_tls(&mut wire_bytes).unwrap();
+                // Append a corrupt TLS application-data record in the same TCP batch.
+                wire_bytes.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x20]);
+                wire_bytes.extend_from_slice(&[0xde; 32]);
+                tcp.write_all(&wire_bytes).await.unwrap();
+                tcp.flush().await.unwrap();
+            }
+
+            let request = RequestContext::parse(b"ARTICLE <same-batch-err@example>\r\n").unwrap();
+            let pool = BufferPool::new(BufferSize::try_new(65536).unwrap(), 2);
+            let mut client_out = Vec::new();
+            let outcome = forward_tls_passthrough_response(TlsForwardRequest {
+                conn,
+                writer: &mut client_out,
+                request: &request,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+                sample_timing: false,
+                status_deadline: StatusLineDeadline::default_backend_read(),
+            })
+            .await
+            .expect("already-decrypted 430 must survive a trailing corrupt TLS record");
+
+            assert!(client_out.is_empty(), "430 must not write to client");
+            let TlsForwardOutcome::ArticleNotFound {
+                conn,
+                status_code,
+                bytes_read,
+            } = outcome
+            else {
+                panic!("expected ArticleNotFound for already-decrypted 430");
+            };
+            assert_eq!(status_code, StatusCode::new(430));
+            assert_eq!(bytes_read, b"430 No such article\r\n".len() as u64);
+            // rustls 0.23 unbuffered yields ReadTraffic for the valid 430 before
+            // decrypting the trailing corrupt record; if a batch error occurs in the
+            // same ReadTraffic call `conn` is None, otherwise the next exchange on
+            // the stashed wire batch fails decryption and retires the connection.
+            if let Some(conn) = conn {
+                let next_req =
+                    RequestContext::parse(b"ARTICLE <after-corrupt@example>\r\n").unwrap();
+                let err = forward_tls_passthrough_response(TlsForwardRequest {
+                    conn,
+                    writer: &mut client_out,
+                    request: &next_req,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
+                })
+                .await;
+                assert!(
+                    matches!(err, Err(ref e) if matches!(**e, TlsForwardError::BeforeClientDelivery { .. })),
+                    "stashed corrupt TLS record must fail decryption on the next exchange"
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn forward_tls_passthrough_falls_back_on_430_without_client_bytes() {
             let (conn, mut server) = tls_connection_pair().await;
             let send_task = tokio::spawn(async move {
@@ -15483,7 +15587,7 @@ mod tests {
 
             assert!(client_out.is_empty(), "430 must not write to client");
             let TlsForwardOutcome::ArticleNotFound {
-                conn,
+                conn: Some(conn),
                 status_code,
                 bytes_read,
             } = outcome
@@ -15550,7 +15654,7 @@ mod tests {
             let req2 = RequestContext::parse(b"BODY <two@example>\r\n").unwrap();
             let mut out2 = Vec::new();
             let TlsForwardOutcome::ArticleNotFound {
-                conn,
+                conn: Some(conn),
                 status_code,
                 bytes_read,
             } = tokio::time::timeout(
@@ -15578,7 +15682,7 @@ mod tests {
             let req3 = RequestContext::parse(b"BODY <three@example>\r\n").unwrap();
             let mut out3 = Vec::new();
             let TlsForwardOutcome::ArticleNotFound {
-                mut conn,
+                conn: Some(mut conn),
                 status_code,
                 bytes_read,
             } = tokio::time::timeout(
