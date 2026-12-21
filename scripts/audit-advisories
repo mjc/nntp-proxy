@@ -48,5 +48,4 @@ tree_for gungraun
 echo
 echo "Upstream projects to watch:"
 echo "- foyer: https://github.com/foyer-rs/foyer"
-echo "- console-subscriber: https://github.com/tokio-rs/console"
 echo "- gungraun: https://github.com/gungraun/gungraun"
