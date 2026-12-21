@@ -67,6 +67,7 @@ PROFILE_MEASURED=${PROFILE_MEASURED:-0}
 PROFILE_MEASURED_HEAP=${PROFILE_MEASURED_HEAP:-0}
 PROFILE_EVENT=${PROFILE_EVENT:-cpu-clock}
 PROFILE_FREQ=${PROFILE_FREQ:-997}
+PROFILE_CALL_GRAPH=${PROFILE_CALL_GRAPH:-dwarf}
 TOKIO_CONSOLE=${TOKIO_CONSOLE:-0}
 TOKIO_CONSOLE_PROCESS=${TOKIO_CONSOLE_PROCESS:-measured}
 SHARDED_MEASURED_INSTANCES=${SHARDED_MEASURED_INSTANCES:-1}
@@ -196,21 +197,6 @@ print(total)
 PY
 }
 
-proc_tids_csv() {
-    python3 - "$1" <<'PY'
-import pathlib
-import sys
-
-task_dir = pathlib.Path("/proc") / sys.argv[1] / "task"
-try:
-    tids = sorted(path.name for path in task_dir.iterdir() if path.name.isdigit())
-except OSError:
-    tids = [sys.argv[1]]
-
-print(",".join(tids))
-PY
-}
-
 sum_proc_rss() {
     python3 - "$@" <<'PY'
 import sys
@@ -245,21 +231,111 @@ print(float(sys.argv[1]) / float(sys.argv[2]))
 PY
 }
 
-finish_perf_record() {
-    local pid="$1"
-    local data="$2"
-    local report="$3"
-    local label="$4"
+HOTLAP_STARTED_PID=""
 
-    if [ -z "$pid" ]; then
+require_hotlap() {
+    if ! command -v hotlap >/dev/null 2>&1; then
+        echo "hotlap is required on PATH when PROFILE_UPSTREAM, PROFILE_MEASURED, or PROFILE_MEASURED_HEAP is 1" >&2
+        exit 1
+    fi
+}
+
+find_descendant_pid() {
+    local root_pid="$1"
+    local exe_name="$2"
+    local required_arg1="${3:-}"
+    local -a queue=("$root_pid")
+    local idx=0
+
+    while [ "$idx" -lt "${#queue[@]}" ]; do
+        local current="${queue[$idx]}"
+        idx=$((idx + 1))
+
+        local child
+        while read -r child; do
+            [ -n "$child" ] || continue
+            local -a argv=()
+            if [ -r "/proc/$child/cmdline" ]; then
+                mapfile -d '' -t argv <"/proc/$child/cmdline" 2>/dev/null || true
+            fi
+            local exe_base="${argv[0]:-}"
+            exe_base="${exe_base##*/}"
+            if [ "$exe_base" = "$exe_name" ] || [ "$exe_base" = ".${exe_name}-wrapped" ]; then
+                if [ -z "$required_arg1" ] || [ "${argv[1]:-}" = "$required_arg1" ]; then
+                    echo "$child"
+                    return 0
+                fi
+            fi
+            queue+=("$child")
+        done < <(pgrep -P "$current" 2>/dev/null || true)
+    done
+
+    return 1
+}
+
+start_hotlap_cpu() {
+    local target_pid="$1"
+    local out_dir="$2"
+    local log_file="$3"
+
+    rm -rf "$out_dir"
+    mkdir -p "$(dirname "$out_dir")"
+    hotlap cpu \
+        --event "$PROFILE_EVENT" \
+        --frequency "$PROFILE_FREQ" \
+        --call-graph "$PROFILE_CALL_GRAPH" \
+        --threads-of-pid "$target_pid" \
+        --out "$out_dir" \
+        --json >"$log_file" 2>&1 &
+    local hotlap_pid=$!
+
+    local perf_pid=""
+    for _ in $(seq 1 50); do
+        if ! kill -0 "$hotlap_pid" 2>/dev/null; then
+            echo "hotlap cpu exited early while attaching to PID $target_pid; see $log_file" >&2
+            wait "$hotlap_pid" 2>/dev/null || true
+            return 1
+        fi
+        perf_pid=$(find_descendant_pid "$hotlap_pid" "perf" "record" || true)
+        if [ -n "$perf_pid" ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    if [ -z "$perf_pid" ]; then
+        echo "Timed out waiting for hotlap perf recorder child (hotlap PID $hotlap_pid); see $log_file" >&2
+        kill -INT "$hotlap_pid" 2>/dev/null || true
+        wait "$hotlap_pid" 2>/dev/null || true
+        return 1
+    fi
+
+    HOTLAP_STARTED_PID="$hotlap_pid"
+}
+
+finish_hotlap_cpu() {
+    local hotlap_pid="$1"
+    local out_dir="$2"
+    local label="$3"
+
+    if [ -z "$hotlap_pid" ]; then
         return
     fi
 
-    kill -INT "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    perf report --stdio --no-children -i "$data" >"$report" 2>&1 || true
-    echo "$label perf data: $data"
-    echo "$label perf report: $report"
+    local perf_pid
+    perf_pid=$(find_descendant_pid "$hotlap_pid" "perf" "record" || true)
+    if [ -n "$perf_pid" ]; then
+        kill -INT "$perf_pid" 2>/dev/null || true
+    else
+        kill -INT "$hotlap_pid" 2>/dev/null || true
+    fi
+    wait "$hotlap_pid" 2>/dev/null || true
+    echo "$label hotlap run: $out_dir"
+    if [ -f "$out_dir/flamegraph.svg" ]; then
+        echo "$label flamegraph: $out_dir/flamegraph.svg"
+    fi
+    if [ -f "$out_dir/summary.txt" ]; then
+        echo "$label summary: $out_dir/summary.txt"
+    fi
 }
 
 run_with_optional_taskset() {
@@ -626,7 +702,11 @@ start_measured_shards() {
             proxy_cmd+=(--ui headless)
         fi
         if [ "$PROFILE_MEASURED_HEAP" = "1" ]; then
-            proxy_cmd=(heaptrack --record-only -o "$WORK_DIR/measured-heap-$threads-$backend_connections-$clients-repeat-$repeat_index-shard-$shard_index" "${proxy_cmd[@]}")
+            local heap_out_dir="$WORK_DIR/hotlap/measured-heap-$threads-$backend_connections-$clients-repeat-$repeat_index-shard-$shard_index"
+            rm -rf "$heap_out_dir"
+            mkdir -p "$(dirname "$heap_out_dir")"
+            proxy_cmd=(hotlap memory --out "$heap_out_dir" --json -- "${proxy_cmd[@]}")
+            echo "Measured heap hotlap run: $heap_out_dir"
         fi
 
         if [ "${#measured_env[@]}" -gt 0 ]; then
@@ -655,14 +735,14 @@ start_measured_shards() {
         for wrapper_pid in "${MEASURED_WRAPPER_PIDS[@]}"; do
             local child_pid=""
             for _ in $(seq 1 50); do
-                child_pid=$(pgrep -P "$wrapper_pid" -f 'nntp-proxy' | head -1 || true)
+                child_pid=$(find_descendant_pid "$wrapper_pid" "nntp-proxy" || true)
                 if [ -n "$child_pid" ]; then
                     break
                 fi
                 sleep 0.1
             done
             if [ -z "$child_pid" ]; then
-                echo "Could not find heaptrack child process for wrapper $wrapper_pid" >&2
+                echo "Could not find nntp-proxy descendant process for hotlap memory wrapper $wrapper_pid" >&2
                 exit 1
             fi
             MEASURED_PIDS+=("$child_pid")
@@ -814,22 +894,20 @@ run_direct_upstream_matrix() {
 
     local clients
     for clients in $CLIENTS_MATRIX; do
-        local perf_upstream_pid=""
-        local perf_upstream_data="$WORK_DIR/upstream-direct-perf-$clients.data"
-        local perf_upstream_report="$WORK_DIR/upstream-direct-perf-$clients.txt"
+        local hotlap_upstream_pid=""
+        local hotlap_upstream_dir="$WORK_DIR/hotlap/upstream-direct-$clients"
 
         if [ "$PROFILE_UPSTREAM" = "1" ]; then
-            rm -f "$perf_upstream_data" "$perf_upstream_report"
-            perf record -e "$PROFILE_EVENT" -F "$PROFILE_FREQ" -g -t "$(proc_tids_csv "$UPSTREAM_PID")" -o "$perf_upstream_data" -- sleep 3600 >"$WORK_DIR/upstream-direct-perf.log" 2>&1 &
-            perf_upstream_pid=$!
-            sleep 0.2
+            start_hotlap_cpu "$UPSTREAM_PID" "$hotlap_upstream_dir" "$WORK_DIR/upstream-direct-hotlap.log"
+            hotlap_upstream_pid="$HOTLAP_STARTED_PID"
+            HOTLAP_STARTED_PID=""
         fi
 
         local result
         local result_status=0
         result=$(run_client_load "$UPSTREAM_PORT" "" "$clients" "$requests" "$transfer_bytes" 0 "$clients") || result_status=$?
 
-        finish_perf_record "$perf_upstream_pid" "$perf_upstream_data" "$perf_upstream_report" "Upstream direct"
+        finish_hotlap_cpu "$hotlap_upstream_pid" "$hotlap_upstream_dir" "Upstream direct"
         if [ "$result_status" -ne 0 ]; then
             return "$result_status"
         fi
@@ -860,24 +938,20 @@ run_measured_scenario() {
     local before_ticks
     before_ticks=$(sum_proc_ticks "${MEASURED_PIDS[@]}")
 
-    local perf_upstream_pid=""
-    local perf_upstream_data="$WORK_DIR/upstream-perf-$threads-$backend_connections-$clients-repeat-$repeat_index.data"
-    local perf_upstream_report="$WORK_DIR/upstream-perf-$threads-$backend_connections-$clients-repeat-$repeat_index.txt"
+    local hotlap_upstream_pid=""
+    local hotlap_upstream_dir="$WORK_DIR/hotlap/upstream-$threads-$backend_connections-$clients-repeat-$repeat_index"
     if [ "$PROFILE_UPSTREAM" = "1" ]; then
-        rm -f "$perf_upstream_data" "$perf_upstream_report"
-        perf record -e "$PROFILE_EVENT" -F "$PROFILE_FREQ" -g -t "$(proc_tids_csv "$UPSTREAM_PID")" -o "$perf_upstream_data" -- sleep 3600 >"$WORK_DIR/upstream-perf.log" 2>&1 &
-        perf_upstream_pid=$!
-        sleep 0.2
+        start_hotlap_cpu "$UPSTREAM_PID" "$hotlap_upstream_dir" "$WORK_DIR/upstream-hotlap.log"
+        hotlap_upstream_pid="$HOTLAP_STARTED_PID"
+        HOTLAP_STARTED_PID=""
     fi
 
-    local perf_measured_pid=""
-    local perf_measured_data="$WORK_DIR/measured-perf-$threads-$backend_connections-$clients-repeat-$repeat_index.data"
-    local perf_measured_report="$WORK_DIR/measured-perf-$threads-$backend_connections-$clients-repeat-$repeat_index.txt"
+    local hotlap_measured_pid=""
+    local hotlap_measured_dir="$WORK_DIR/hotlap/measured-$threads-$backend_connections-$clients-repeat-$repeat_index"
     if [ "$PROFILE_MEASURED" = "1" ]; then
-        rm -f "$perf_measured_data" "$perf_measured_report"
-        perf record -e "$PROFILE_EVENT" -F "$PROFILE_FREQ" -g -t "$(proc_tids_csv "$MEASURED_PID")" -o "$perf_measured_data" -- sleep 3600 >"$WORK_DIR/measured-perf.log" 2>&1 &
-        perf_measured_pid=$!
-        sleep 0.2
+        start_hotlap_cpu "$MEASURED_PID" "$hotlap_measured_dir" "$WORK_DIR/measured-hotlap.log"
+        hotlap_measured_pid="$HOTLAP_STARTED_PID"
+        HOTLAP_STARTED_PID=""
     fi
 
     local result
@@ -892,8 +966,8 @@ run_measured_scenario() {
         "$clients" \
         "$WORK_DIR/client-load-$threads-$backend_connections-$clients-repeat-$repeat_index") || result_status=$?
 
-    finish_perf_record "$perf_upstream_pid" "$perf_upstream_data" "$perf_upstream_report" "Upstream"
-    finish_perf_record "$perf_measured_pid" "$perf_measured_data" "$perf_measured_report" "Measured"
+    finish_hotlap_cpu "$hotlap_upstream_pid" "$hotlap_upstream_dir" "Upstream"
+    finish_hotlap_cpu "$hotlap_measured_pid" "$hotlap_measured_dir" "Measured"
     if [ "$result_status" -ne 0 ]; then
         stop_measured_processes
         return "$result_status"
@@ -1933,6 +2007,10 @@ main() {
     if [ "$TRANSFER_REPEAT_FACTOR" -le 0 ]; then
         echo "TRANSFER_REPEAT_FACTOR must be greater than zero" >&2
         exit 1
+    fi
+
+    if [ "$PROFILE_UPSTREAM" = "1" ] || [ "$PROFILE_MEASURED" = "1" ] || [ "$PROFILE_MEASURED_HEAP" = "1" ]; then
+        require_hotlap
     fi
 
     mkdir -p "$RESULT_DIR" "$WORK_DIR"
