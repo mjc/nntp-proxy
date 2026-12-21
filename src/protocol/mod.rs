@@ -73,6 +73,15 @@ mod response_contracts {
         };
         std::hint::black_box(layout);
     }
+
+    #[cfg(response_contract = "article_layout_message_id_rebind")]
+    fn article_layout_message_id_rebind(
+        mut original: super::article::ArticleLayout,
+        message_id: super::article::ArticleFrameRange,
+    ) {
+        original.message_id = message_id;
+        std::hint::black_box(original);
+    }
 }
 
 // Re-export command construction helpers
