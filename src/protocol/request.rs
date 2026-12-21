@@ -384,21 +384,12 @@ impl<'a> RequestLine<'a> {
             return Self::empty();
         }
         let message_id = find_message_id(kind, args, start);
-        if message_id.is_none_or(|(id_start, _)| id_start != start) {
-            let credentials = kind == RequestKind::AuthInfo
-                && (first_token_eq_ignore_ascii_case_const(arguments, b"USER")
-                    || first_token_eq_ignore_ascii_case_const(arguments, b"PASS"));
-            if credentials {
-                // RFC 4643 B-CHAR allows trailing spaces and arbitrary octets
-                // except NUL, CR, and LF.
-                if memchr::memchr3(b'\r', b'\n', 0, arguments).is_some() {
-                    return Self::empty();
-                }
-            } else if bytes.last().is_some_and(|&byte| is_nntp_ws(byte))
-                || arguments.iter().copied().any(is_forbidden_argument_octet)
-            {
-                return Self::empty();
-            }
+        if message_id.is_none_or(|(id_start, _)| id_start != start)
+            && (bytes.last().is_some_and(|&byte| is_nntp_ws(byte))
+                || has_forbidden_octet(arguments))
+            && !valid_credential_arguments(kind, arguments)
+        {
+            return Self::empty();
         }
         Self {
             kind,
@@ -1263,6 +1254,31 @@ const fn is_forbidden_argument_octet(byte: u8) -> bool {
     matches!(byte, 0x00..=0x08 | 0x0a..=0x1f | 0x7f)
 }
 
+// Fixed-width comparisons allow the compiler to check ordinary arguments
+// in parallel. Overlap the last block to avoid a second scalar pass.
+#[inline]
+fn has_forbidden_octet(bytes: &[u8]) -> bool {
+    fn invalid(block: &[u8; 8]) -> bool {
+        block
+            .iter()
+            .fold(false, |bad, &b| bad | is_forbidden_argument_octet(b))
+    }
+    let Some(last) = bytes.last_chunk::<8>() else {
+        return bytes.iter().copied().any(is_forbidden_argument_octet);
+    };
+    let (blocks, _) = bytes[..bytes.len() - 1].as_chunks::<8>();
+    blocks.iter().any(invalid) || invalid(last)
+}
+
+/// RFC 4643 B-CHAR permits trailing spaces and all bytes except NUL, CR and LF.
+/// Check this exception only when the ordinary token grammar failed.
+fn valid_credential_arguments(kind: RequestKind, args: &[u8]) -> bool {
+    kind == RequestKind::AuthInfo
+        && (first_token_eq_ignore_ascii_case_const(args, b"USER")
+            || first_token_eq_ignore_ascii_case_const(args, b"PASS"))
+        && memchr::memchr3(b'\r', b'\n', 0, args).is_none()
+}
+
 fn argument_start(args: &[u8]) -> usize {
     args.iter()
         .position(|&byte| !is_nntp_ws(byte))
@@ -1281,7 +1297,7 @@ fn find_message_id(kind: RequestKind, args: &[u8], start: usize) -> Option<(usiz
         | RequestKind::Ihave
         | RequestKind::Check
         | RequestKind::TakeThis => start,
-        RequestKind::Hdr | RequestKind::Xhdr => {
+        RequestKind::Hdr | RequestKind::Xhdr if args.last() == Some(&b'>') => {
             let sep = start + memchr::memchr2(b' ', b'\t', &args[start..])?;
             sep + args[sep..].iter().position(|&byte| !is_nntp_ws(byte))?
         }
@@ -1812,6 +1828,24 @@ mod tests {
 
         assert!(RequestContext::parse(b"AUTHINFO USER a\x00b\r\n").is_none());
         assert!(RequestContext::parse(b"AUTHINFO SASL MECH \x01\r\n").is_none());
+    }
+
+    #[test]
+    fn argument_scanner_matches_the_grammar_at_every_block_offset() {
+        for len in 0..=33 {
+            let mut bytes = vec![b'a'; len];
+            assert!(!has_forbidden_octet(&bytes));
+            for index in 0..len {
+                for byte in 0..=u8::MAX {
+                    bytes[index] = byte;
+                    assert_eq!(
+                        has_forbidden_octet(&bytes),
+                        is_forbidden_argument_octet(byte)
+                    );
+                }
+                bytes[index] = b'a';
+            }
+        }
     }
 
     #[test]
