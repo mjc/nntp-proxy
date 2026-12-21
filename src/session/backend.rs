@@ -244,14 +244,35 @@ where
     use tokio::io::AsyncWriteExt;
 
     let write_deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
-    tokio::time::timeout_at(write_deadline, async {
+    let write_result = tokio::time::timeout_at(write_deadline, async {
         backend_write.write_all(b"CAPABILITIES\r\n").await?;
         backend_write.flush().await
     })
-    .await
-    .map_err(|_| anyhow::anyhow!("backend timed out writing CAPABILITIES probe"))??;
+    .await;
+    if let Err(err) = match write_result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(anyhow::anyhow!(
+            "backend timed out writing CAPABILITIES probe"
+        )),
+    } {
+        if let Some(provider) = provider {
+            provider.record_extension_caps_transient_failure();
+        }
+        return Err(err);
+    }
 
-    match read_backend_capabilities_reply(backend_read, pool).await? {
+    let outcome = match read_backend_capabilities_reply(backend_read, pool).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            return Err(err);
+        }
+    };
+
+    match outcome {
         BackendCapabilitiesProbeOutcome::Definitive { over, hdr } => {
             let caps = ExtensionCaps { over, hdr };
             if let Some(provider) = provider {
@@ -717,6 +738,61 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_backend_extension_caps_records_cooldown_on_io_and_session_fatal_errors() {
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 4);
+
+        // Write error must record cooldown before returning Err.
+        let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let (mut reader, _) = tokio::io::duplex(64);
+        let (mut writer, closed_peer) = tokio::io::duplex(64);
+        drop(closed_peer);
+        assert!(
+            probe_backend_extension_caps_on_stream(
+                &mut reader,
+                &mut writer,
+                &pool,
+                Some(&provider)
+            )
+            .await
+            .is_err()
+        );
+        assert!(!provider.should_probe_extension_caps());
+        assert!(provider.cached_extension_caps().is_none());
+
+        // Session-fatal replies (400/480/502) must return Err and record cooldown.
+        for reply in [
+            b"400 Bye\r\n".as_slice(),
+            b"480 Authentication required\r\n".as_slice(),
+            b"502 Permission denied\r\n".as_slice(),
+        ] {
+            let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let (mut reader, mut server_write) = tokio::io::duplex(128);
+            let (mut writer, _server_read) = tokio::io::duplex(128);
+            server_write.write_all(reply).await.unwrap();
+            assert!(
+                probe_backend_extension_caps_on_stream(
+                    &mut reader,
+                    &mut writer,
+                    &pool,
+                    Some(&provider),
+                )
+                .await
+                .is_err(),
+                "expected error for session-fatal reply {reply:?}"
+            );
+            assert!(!provider.should_probe_extension_caps());
+            assert!(provider.cached_extension_caps().is_none());
         }
     }
 }

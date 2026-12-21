@@ -243,8 +243,10 @@ fn is_metadata_token(line: &[u8], token: &[u8]) -> bool {
 
 /// Zero-allocation line iterator over an in-memory yEnc body slice.
 ///
-/// Yields each CRLF-terminated line without its terminator. Every line,
-/// including the final one, must be CRLF-terminated.
+/// Yields each CRLF-terminated line without its terminator. Non-final lines and
+/// bare LF endings are rejected; a final `=yend` footer with no CR or LF is
+/// accepted because response capture strips the trailing CRLF as part of the
+/// 5-byte NNTP terminator (`\r\n.\r\n`).
 struct YencLines<'a> {
     rest: &'a [u8],
 }
@@ -269,6 +271,18 @@ impl<'a> Iterator for YencLines<'a> {
         self.rest = remainder;
         let content = match line {
             [.., b'\r', b'\n'] => &line[..line.len() - 2],
+            _ if self.rest.is_empty() && !line.contains(&b'\n') && !line.contains(&b'\r') => {
+                // `capture_payload_into` removes `\r\n.\r\n`, leaving the final
+                // `=yend` footer without its trailing CRLF.
+                match YencLine::classify(line) {
+                    footer @ YencLine::End(_) => return Some(Ok(footer)),
+                    _ => {
+                        return Some(Err(ParseError::InvalidYenc(
+                            "yEnc line must end with CRLF".to_string(),
+                        )));
+                    }
+                }
+            }
             _ => {
                 return Some(Err(ParseError::InvalidYenc(
                     "yEnc line must end with CRLF".to_string(),
@@ -822,12 +836,18 @@ mod tests {
             b"=ybegin line=128 size=6 name=sample.bin\nklmnop\r\n=yend size=6\r\n".as_slice(),
             b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop\n=yend size=6\r\n".as_slice(),
             b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop\r\n=yend size=6\n".as_slice(),
+            b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop\r\n=yend size=6\r".as_slice(),
+            b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop".as_slice(),
         ] {
             assert!(matches!(
                 validate_yenc_structure(data),
                 Err(ParseError::InvalidYenc(_))
             ));
         }
+
+        // Captured responses strip `\r\n.\r\n`, leaving the final `=yend` line without CRLF.
+        let captured = b"=ybegin line=128 size=6 name=sample.bin\r\nklmnop\r\n=yend size=6";
+        assert!(validate_yenc_structure(captured).is_ok());
     }
 
     #[test]

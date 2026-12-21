@@ -3,7 +3,10 @@
 //! Adaptive prechecking allows STAT/HEAD commands to check all backends
 //! simultaneously to build accurate availability cache while serving clients efficiently.
 
-use crate::test_helpers::{MockNntpServer, create_test_server_config, wait_for_server};
+use crate::test_helpers::{
+    MockNntpServer, create_test_server_config, send_command_read_multiline_response,
+    wait_for_server,
+};
 use anyhow::Result;
 use nntp_proxy::{Cache, Config, NntpProxy, RoutingMode, Server};
 use std::sync::Arc;
@@ -262,9 +265,12 @@ async fn test_head_precheck_first_response_wins() -> Result<()> {
 
     let start = std::time::Instant::now();
     let slow_head_seen = slow_head_seen.notified();
-    client.write_all(b"HEAD <test@example.com>\r\n").await?;
-    let n = timeout(Duration::from_secs(1), client.read(&mut buf)).await??;
-    let response = String::from_utf8_lossy(&buf[..n]);
+    let (status_line, header_lines) = timeout(
+        Duration::from_secs(1),
+        send_command_read_multiline_response(&mut client, "HEAD <test@example.com>"),
+    )
+    .await??;
+    let headers = header_lines.concat();
     let elapsed = start.elapsed();
 
     // Should get fast backend's response quickly
@@ -273,12 +279,12 @@ async fn test_head_precheck_first_response_wins() -> Result<()> {
         "Response took too long: {elapsed:?}"
     );
     assert!(
-        response.starts_with("221 0"),
-        "Expected the fast backend response with article number 0, got: {response}"
+        status_line.starts_with("221 0"),
+        "Expected the fast backend response with article number 0, got: {status_line}"
     );
     assert!(
-        response.contains("Subject: Fast"),
-        "Expected fast backend headers, got: {response}"
+        headers.contains("Subject: Fast"),
+        "Expected fast backend headers, got: {headers}"
     );
     timeout(Duration::from_secs(1), slow_head_seen).await?;
 

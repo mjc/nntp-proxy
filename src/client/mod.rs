@@ -961,6 +961,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_body_and_article_validate_captured_yenc_without_final_crlf() {
+        let body_response = b"222 0 <yenc-body@example.com>\r\n=ybegin line=128 size=6 name=x\r\nklmnop\r\n=yend size=6\r\n.\r\n";
+        let addr = spawn_fetch_test_server("BODY <yenc-body@example.com>", body_response).await;
+        let client = make_test_client(addr);
+        let msg_id = crate::types::MessageId::new("<yenc-body@example.com>".to_string()).unwrap();
+
+        let validated = client
+            .fetch_body(&msg_id)
+            .await
+            .unwrap()
+            .validate_with_yenc(YencValidation::Enabled)
+            .unwrap();
+        assert_eq!(validated.article().decode().unwrap().len(), 6);
+
+        let article_response = b"220 0 <yenc-art@example.com>\r\nSubject: test\r\n\r\n=ybegin line=128 size=6 name=x\r\nklmnop\r\n=yend size=6\r\n.\r\n";
+        let addr =
+            spawn_fetch_test_server("ARTICLE <yenc-art@example.com>", article_response).await;
+        let client = make_test_client(addr);
+        let msg_id = crate::types::MessageId::new("<yenc-art@example.com>".to_string()).unwrap();
+
+        let validated = client
+            .fetch_article(&msg_id)
+            .await
+            .unwrap()
+            .validate_with_yenc(YencValidation::Enabled)
+            .unwrap();
+        assert_eq!(validated.article().decode().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
     async fn fetch_body_reads_multiline_response_above_retention_limit() {
         let mut expected = Vec::with_capacity((4 * 1024 * 1024) + 64);
         expected.extend_from_slice(b"222 0 <large@example.com>\r\n");

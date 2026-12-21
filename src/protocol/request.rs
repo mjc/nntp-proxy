@@ -1568,7 +1568,10 @@ mod tests {
                 if !defines_msg_id {
                     prop_assert_eq!(parsed_wire.message_id(), None, "wire={:?}", wire);
                     prop_assert!(!parsed_wire.is_pipelineable());
-                } else if body_arg == b"<a@b>" || (matches!(verb, "HDR" | "XHDR") && body_arg == b"Subject <a@b>") {
+                } else if matches!(verb, "HDR" | "XHDR") {
+                    let expected = (body_arg == b"Subject <a@b>").then_some("<a@b>");
+                    prop_assert_eq!(parsed_wire.message_id(), expected, "wire={:?}", wire);
+                } else if body_arg == b"<a@b>" {
                     prop_assert_eq!(parsed_wire.message_id(), Some("<a@b>"), "wire={:?}", wire);
                 }
             }

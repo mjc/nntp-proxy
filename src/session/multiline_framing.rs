@@ -150,7 +150,9 @@ fn classify_capabilities_status_line(
         anyhow::bail!("unexpected trailing bytes after non-101 CAPABILITIES reply");
     }
     match status.as_u16() {
-        400 => anyhow::bail!("backend discontinued service during CAPABILITIES"),
+        code if status.is_session_fatal() => {
+            anyhow::bail!("backend returned session-fatal {code} during CAPABILITIES")
+        }
         500 | 501 | 503 => Ok(BackendCapabilitiesProbeOutcome::Definitive {
             over: false,
             hdr: false,
@@ -11008,7 +11010,7 @@ mod tests {
             }
         }
 
-        let pool = splice_tests::test_pool(4096);
+        let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 8);
 
         // Split 101 multiline reply including split terminator `\r\n.\r` + `\n`.
         let mut split_101 =
@@ -11056,7 +11058,7 @@ mod tests {
         // Unexpected/transient single-line replies must not be cached permanently.
         for reply in [
             b"200 OK\r\n".as_slice(),
-            b"502 Permission denied\r\n".as_slice(),
+            b"403 Temporary failure\r\n".as_slice(),
         ] {
             let mut stream = ChunkedCapsReader::new(vec![reply]);
             assert_eq!(
@@ -11067,12 +11069,20 @@ mod tests {
             );
         }
 
-        let mut closed = ChunkedCapsReader::new(vec![b"400 Bye\r\n"]);
-        assert!(
-            read_backend_capabilities_reply(&mut closed, &pool)
-                .await
-                .is_err()
-        );
+        // Session-fatal replies must error so callers retire the connection.
+        for reply in [
+            b"400 Bye\r\n".as_slice(),
+            b"480 Authentication required\r\n".as_slice(),
+            b"502 Permission denied\r\n".as_slice(),
+        ] {
+            let mut stream = ChunkedCapsReader::new(vec![reply]);
+            assert!(
+                read_backend_capabilities_reply(&mut stream, &pool)
+                    .await
+                    .is_err(),
+                "expected error for session-fatal reply {reply:?}"
+            );
+        }
 
         // Trailing packed bytes must be rejected.
         let mut packed =
@@ -13454,7 +13464,7 @@ mod tests {
                 request.send_to(conn.stream_mut()).await.unwrap();
 
                 let (client_proxy, mut client_peer) = loopback_pair().await;
-                let pool = splice_tests::test_pool(4096);
+                let pool = crate::pool::BufferPool::new(BufferSize::try_new(4096).unwrap(), 8);
                 let Some(pipe) = pool.acquire_splice_pipe() else {
                     return;
                 };

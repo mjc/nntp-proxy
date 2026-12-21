@@ -712,7 +712,6 @@ impl ClientSession {
                         caps
                     }
                     Err(error) => {
-                        provider.record_extension_caps_transient_failure();
                         debug!(
                             backend = backend_id.as_index(),
                             error = %error,
