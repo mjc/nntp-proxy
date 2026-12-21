@@ -114,8 +114,9 @@ fn validate_server(server: &Server) -> Result<()> {
     // - Port cannot be 0 (NonZeroU16)
     // - max_connections cannot be 0 (NonZeroUsize via MaxConnections)
 
-    // Warn if connection_keepalive is outside recommended range
-    if let Some(keepalive) = server.connection_keepalive
+    // Warn if an enabled connection_keepalive is outside the recommended range.
+    // Duration::ZERO disables periodic health checks.
+    if let Some(keepalive) = server.connection_keepalive.filter(|d| !d.is_zero())
         && keepalive < MIN_RECOMMENDED_KEEPALIVE
     {
         tracing::warn!(
