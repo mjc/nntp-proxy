@@ -276,6 +276,7 @@ where
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct BodyTransferTiming {
     upstream_body_read_wait: std::time::Duration,
@@ -311,7 +312,7 @@ impl BodyReadProgress {
 
     async fn read_with_timeout<F, T, E>(
         &mut self,
-        timing: &mut BodyTransferTiming,
+        #[cfg(test)] timing: &mut BodyTransferTiming,
         fut: F,
         backend_id: crate::types::BackendId,
         bytes_received: u64,
@@ -320,12 +321,26 @@ impl BodyReadProgress {
         F: std::future::Future<Output = Result<T, E>>,
         anyhow::Error: From<E>,
     {
+        tokio::pin!(fut);
+        // Fast path: when bytes are already buffered in userspace or the socket
+        // receive queue, complete without reading the clock or arming a timer.
+        if let std::task::Poll::Ready(ready) = futures::poll!(&mut fut) {
+            return ready.map_err(|error| {
+                crate::session::response_transfer::ResponseTransferError::Io(
+                    anyhow::Error::from(error).context("Failed to read remaining response body"),
+                )
+            });
+        }
+
         let window = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW;
         let remaining = window.saturating_sub(self.active_read_wait_in_window);
         let started = tokio::time::Instant::now();
-        let timed = await_with_deadline(started + remaining, fut).await;
+        let timed = tokio::time::timeout_at(started + remaining, fut).await;
         let elapsed = started.elapsed();
-        timing.upstream_body_read_wait += elapsed;
+        #[cfg(test)]
+        {
+            timing.upstream_body_read_wait += elapsed;
+        }
         self.active_read_wait_in_window += elapsed;
 
         match timed {
@@ -391,6 +406,7 @@ struct ResponseWriteStats {
     tiny_chunk_bytes: usize,
     small_chunks: usize,
     small_chunk_bytes: usize,
+    #[cfg(test)]
     timing: BodyTransferTiming,
 }
 
@@ -619,15 +635,16 @@ impl StatusLineDeadline {
         }
     }
 
-    /// Pin a deadline at `min(now + BACKEND_READ, outer_deadline)`.
+    /// Pin a deadline at `min(now + BACKEND_READ, outer_deadline)`, or remain
+    /// lazily unarmed when `outer_deadline` is `None`.
     pub(crate) fn from_now_within(outer_deadline: Option<tokio::time::Instant>) -> Self {
+        let Some(outer) = outer_deadline else {
+            return Self::default_backend_read();
+        };
         let now = tokio::time::Instant::now();
         let backend_deadline = now + crate::constants::timeout::BACKEND_READ;
-        let outer_deadline_is_limit = outer_deadline.is_some_and(|outer| outer <= backend_deadline);
-        let deadline = match outer_deadline {
-            Some(outer) => backend_deadline.min(outer),
-            None => backend_deadline,
-        };
+        let outer_deadline_is_limit = outer <= backend_deadline;
+        let deadline = backend_deadline.min(outer);
         Self {
             deadline: Some(deadline),
             timeout: Some(deadline.saturating_duration_since(now)),
@@ -676,18 +693,39 @@ async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
     deadline: &mut Option<tokio::time::Instant>,
     mode: StatusReadMode,
 ) -> anyhow::Result<usize> {
-    let started = tokio::time::Instant::now();
-    let deadline =
-        *deadline.get_or_insert_with(|| started + crate::constants::timeout::BACKEND_READ);
-    let read = match mode {
-        StatusReadMode::Initial => await_with_deadline(deadline, buffer.read_from(conn)).await,
-        StatusReadMode::Append => await_with_deadline(deadline, buffer.read_more(conn)).await,
+    let timed = match mode {
+        StatusReadMode::Initial => {
+            let fut = buffer.read_from(conn);
+            tokio::pin!(fut);
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut fut) {
+                return Ok(result?);
+            }
+            let started = tokio::time::Instant::now();
+            let resolved =
+                *deadline.get_or_insert_with(|| started + crate::constants::timeout::BACKEND_READ);
+            tokio::time::timeout_at(resolved, fut)
+                .await
+                .map_err(|_| resolved.saturating_duration_since(started))
+        }
+        StatusReadMode::Append => {
+            let fut = buffer.read_more(conn);
+            tokio::pin!(fut);
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut fut) {
+                return Ok(result?);
+            }
+            let started = tokio::time::Instant::now();
+            let resolved =
+                *deadline.get_or_insert_with(|| started + crate::constants::timeout::BACKEND_READ);
+            tokio::time::timeout_at(resolved, fut)
+                .await
+                .map_err(|_| resolved.saturating_duration_since(started))
+        }
     };
-    match read {
+    match timed {
         Ok(result) => Ok(result?),
-        Err(_) => Err(anyhow::Error::new(StatusLineTimeout {
+        Err(timeout) => Err(anyhow::Error::new(StatusLineTimeout {
             buffered_bytes: buffer.initialized(),
-            timeout: deadline.saturating_duration_since(started),
+            timeout,
         })),
     }
 }
@@ -3109,6 +3147,7 @@ struct StreamingResponse<'a> {
     shape: ResponseShape,
     bytes_received: u64,
     retained_append_attempted: bool,
+    #[cfg(test)]
     timing: BodyTransferTiming,
     progress: BodyReadProgress,
 }
@@ -3225,6 +3264,7 @@ impl<'a> StreamingResponse<'a> {
             shape,
             bytes_received,
             retained_append_attempted,
+            #[cfg(test)]
             timing: BodyTransferTiming::default(),
             progress: BodyReadProgress::default(),
         })
@@ -3257,6 +3297,7 @@ impl<'a> StreamingResponse<'a> {
         let appended = match self
             .progress
             .read_with_timeout(
+                #[cfg(test)]
                 &mut self.timing,
                 permit.read(self.cursor.conn),
                 self.backend_id,
@@ -3303,6 +3344,7 @@ impl<'a> StreamingResponse<'a> {
         let read = self
             .progress
             .read_with_timeout(
+                #[cfg(test)]
                 &mut self.timing,
                 self.cursor.io_buffer.read_from(self.cursor.conn),
                 self.backend_id,
@@ -3414,6 +3456,7 @@ impl<'a> StreamingResponse<'a> {
             progress.set_backend_read(self.bytes_received);
             match &self.cursor.frame {
                 ResponseWindow::Complete(chunk) => {
+                    #[cfg(test)]
                     let write_started = tokio::time::Instant::now();
                     let chunk_stats = chunk
                         .write_from(
@@ -3424,17 +3467,27 @@ impl<'a> StreamingResponse<'a> {
                             progress,
                         )
                         .await?;
-                    self.timing.client_write_wait += write_started.elapsed();
+                    #[cfg(test)]
+                    {
+                        self.timing.client_write_wait += write_started.elapsed();
+                    }
                     stats += chunk_stats;
-                    stats.timing = self.timing;
+                    #[cfg(test)]
+                    {
+                        stats.timing = self.timing;
+                    }
                     return Ok(stats);
                 }
                 ResponseWindow::Incomplete(chunk) => {
                     let bytes = &self.cursor.io_buffer[chunk.response.clone()];
+                    #[cfg(test)]
                     let write_started = tokio::time::Instant::now();
                     let write_result =
                         crate::session::response_transfer::write_all_counting(writer, bytes).await;
-                    self.timing.client_write_wait += write_started.elapsed();
+                    #[cfg(test)]
+                    {
+                        self.timing.client_write_wait += write_started.elapsed();
+                    }
                     if let Err((written, error)) = write_result {
                         progress.add_client_written(written as u64);
                         if crate::stream::write_idle::is_pipeline_stall(&error) {
@@ -5712,11 +5765,21 @@ impl SplicedBackendCursor {
         if !self.pipe.is_empty() {
             return Ok(self.pipe.buffered());
         }
-        let deadline = status_deadline.resolve();
-        let timeout = status_deadline.effective_timeout();
-        match await_with_deadline(deadline, self.pipe.splice_from_tcp(backend_tcp, max_len)).await {
+        let timed = {
+            let fut = self.pipe.splice_from_tcp(backend_tcp, max_len);
+            tokio::pin!(fut);
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut fut) {
+                return result;
+            }
+            let deadline = status_deadline.resolve();
+            let timeout = status_deadline.effective_timeout();
+            tokio::time::timeout_at(deadline, fut)
+                .await
+                .map_err(|_| timeout)
+        };
+        match timed {
             Ok(result) => result,
-            Err(_) => Err(std::io::Error::new(
+            Err(timeout) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 StatusLineTimeout {
                     buffered_bytes: self.pipe.buffered(),
@@ -14785,6 +14848,31 @@ mod tests {
             assert_eq!(
                 stats.timing.upstream_body_read_wait,
                 std::time::Duration::ZERO
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn ready_status_read_leaves_lazy_deadline_unarmed() {
+            let pool = make_pool();
+            let mut buffer = pool.acquire();
+            let (mut backend, mut client) = tokio::io::duplex(64);
+            client.write_all(b"222 0 <fast@example>\r\n").await.unwrap();
+
+            let mut status_deadline = StatusLineDeadline::from_now_within(None);
+            assert!(status_deadline.as_mut_option().is_none());
+
+            let n = read_with_status_deadline(
+                &mut backend,
+                &mut buffer,
+                status_deadline.as_mut_option(),
+                StatusReadMode::Initial,
+            )
+            .await
+            .expect("ready read must succeed immediately");
+            assert_eq!(n, b"222 0 <fast@example>\r\n".len());
+            assert!(
+                status_deadline.as_mut_option().is_none(),
+                "synchronous first-poll read should not arm the lazy deadline"
             );
         }
 
