@@ -15,17 +15,12 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
 };
 use std::sync::Arc;
-use tokio::io::BufReader;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
-/// Read-ahead buffer under `tokio-rustls` so ciphertext is fetched in 256 KiB
-/// batches rather than `rustls`'s 4–18 KiB `DeframerVecBuffer` slices.
-const TLS_READ_BUF_CAP: usize = 256 * 1024;
-
-/// Backend TLS client stream backed by `tokio-rustls` over a buffered TCP reader.
-pub type TlsStream = tokio_rustls::client::TlsStream<BufReader<TcpStream>>;
+/// Backend TLS client stream backed by `tokio-rustls`.
+pub use tokio_rustls::client::TlsStream;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TlsVerification {
@@ -340,7 +335,7 @@ impl TlsManager {
         stream: TcpStream,
         hostname: &str,
         backend_name: &str,
-    ) -> Result<TlsStream, anyhow::Error> {
+    ) -> Result<TlsStream<TcpStream>, anyhow::Error> {
         use anyhow::Context;
 
         debug!("TLS: Connecting to {} with cached config", hostname);
@@ -349,9 +344,8 @@ impl TlsManager {
             .context("Invalid hostname for TLS")?
             .to_owned();
 
-        let buffered = BufReader::with_capacity(TLS_READ_BUF_CAP, stream);
         self.cached_connector
-            .connect(domain, buffered)
+            .connect(domain, stream)
             .await
             .map_err(|e| {
                 if crate::connection_error::is_connection_error_kind(e.kind())

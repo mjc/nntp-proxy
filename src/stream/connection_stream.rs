@@ -14,13 +14,41 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+/// Cap each TLS `poll_read` so large pooled buffers do not stall pipelined
+/// client delivery or thrash L2/L3 cache across concurrent TLS connections.
+const TLS_MAX_READ_BYTES: usize = 64 * 1024;
+
 #[inline]
-fn tls_has_buffered_input(tls: &mut TlsStream) -> bool {
-    let (reader, conn) = tls.get_mut();
-    !reader.buffer().is_empty()
-        || conn
-            .process_new_packets()
-            .map_or(true, |state| state.plaintext_bytes_to_read() > 0)
+fn tls_has_buffered_input(tls: &mut TlsStream<TcpStream>) -> bool {
+    let (_tcp, conn) = tls.get_mut();
+    conn.process_new_packets()
+        .map_or(true, |state| state.plaintext_bytes_to_read() > 0)
+}
+
+fn poll_read_capped<S: AsyncRead>(
+    stream: Pin<&mut S>,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+    max_bytes: usize,
+) -> Poll<io::Result<()>> {
+    if buf.remaining() <= max_bytes {
+        return stream.poll_read(cx, buf);
+    }
+
+    let mut limited = buf.take(max_bytes);
+    let poll = stream.poll_read(cx, &mut limited);
+    let filled = limited.filled().len();
+    let init = limited.initialized().len();
+    // SAFETY: `ReadBuf::take` wraps `buf.unfilled_mut()[..max]`, starting at
+    // `buf.filled().len()`. `ReadBuf::assume_init(n)` is relative to `self.filled`
+    // (taking `max(self.initialized, self.filled + n)`), so passing `init` marks
+    // exactly the bytes initialized through `limited`, and `filled <= init` new
+    // bytes were written into that prefix.
+    unsafe {
+        buf.assume_init(init);
+    }
+    buf.advance(filled);
+    poll
 }
 
 #[derive(Clone, Copy)]
@@ -197,11 +225,11 @@ enum ConnectionTransport {
     /// Plain TCP connection
     Plain(TcpStream),
     /// TLS-encrypted connection
-    Tls(Box<TlsStream>),
+    Tls(Box<TlsStream<TcpStream>>),
     /// Compressed plain TCP connection (RFC 8054 / XFEATURE COMPRESS GZIP)
     CompressedPlain(Box<DecompressStream<TcpStream>>),
     /// Compressed TLS connection (RFC 8054 / XFEATURE COMPRESS GZIP)
-    CompressedTls(Box<DecompressStream<TlsStream>>),
+    CompressedTls(Box<DecompressStream<TlsStream<TcpStream>>>),
     #[cfg(test)]
     Test(TestStream),
 }
@@ -243,7 +271,7 @@ impl ConnectionStream {
     }
 
     /// Create a new TLS-encrypted connection stream
-    pub fn tls(stream: TlsStream) -> Self {
+    pub fn tls(stream: TlsStream<TcpStream>) -> Self {
         Self::new(ConnectionTransport::Tls(Box::new(stream)))
     }
 
@@ -255,7 +283,7 @@ impl ConnectionStream {
     }
 
     /// Create a compressed TLS connection stream
-    pub fn compressed_tls(stream: TlsStream) -> Self {
+    pub fn compressed_tls(stream: TlsStream<TcpStream>) -> Self {
         Self::new(ConnectionTransport::CompressedTls(Box::new(
             DecompressStream::new(stream),
         )))
@@ -373,7 +401,7 @@ impl ConnectionStream {
 
     /// Get a reference to the TLS stream (if uncompressed TLS connection)
     #[must_use]
-    pub fn as_tls_stream(&self) -> Option<&TlsStream> {
+    pub fn as_tls_stream(&self) -> Option<&TlsStream<TcpStream>> {
         match &self.transport {
             ConnectionTransport::Tls(tls) => Some(tls.as_ref()),
             _ => None,
@@ -381,7 +409,7 @@ impl ConnectionStream {
     }
 
     /// Get a mutable reference to the TLS stream (if uncompressed TLS connection)
-    pub fn as_tls_stream_mut(&mut self) -> Option<&mut TlsStream> {
+    pub fn as_tls_stream_mut(&mut self) -> Option<&mut TlsStream<TcpStream>> {
         match &mut self.transport {
             ConnectionTransport::Tls(tls) => Some(tls.as_mut()),
             _ => None,
@@ -418,9 +446,9 @@ impl ConnectionStream {
     pub fn underlying_tcp_stream(&self) -> &TcpStream {
         match &self.transport {
             ConnectionTransport::Plain(tcp) => tcp,
-            ConnectionTransport::Tls(tls) => tls.get_ref().0.get_ref(),
+            ConnectionTransport::Tls(tls) => tls.get_ref().0,
             ConnectionTransport::CompressedPlain(cs) => cs.get_ref(),
-            ConnectionTransport::CompressedTls(cs) => cs.get_ref().get_ref().0.get_ref(),
+            ConnectionTransport::CompressedTls(cs) => cs.get_ref().get_ref().0,
             #[cfg(test)]
             ConnectionTransport::Test(_) => panic!("test transport has no underlying TCP stream"),
         }
@@ -546,7 +574,9 @@ impl AsyncRead for ConnectionStream {
 
         match &mut self.transport {
             ConnectionTransport::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            ConnectionTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            ConnectionTransport::Tls(stream) => {
+                poll_read_capped(Pin::new(stream.as_mut()), cx, buf, TLS_MAX_READ_BYTES)
+            }
             ConnectionTransport::CompressedPlain(stream) => {
                 Pin::new(stream.as_mut()).poll_read(cx, buf)
             }
@@ -1347,5 +1377,63 @@ mod tests {
             size <= 144,
             "ConnectionStream grew to {size} bytes; keep pending input compact"
         );
+    }
+
+    #[test]
+    fn poll_read_capped_limits_read_and_preserves_existing_prefix() {
+        struct FillStream {
+            remaining: usize,
+            byte: u8,
+            seen_remaining: Vec<usize>,
+        }
+
+        impl AsyncRead for FillStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.seen_remaining.push(buf.remaining());
+                let n = self.remaining.min(buf.remaining());
+                let byte = self.byte;
+                let dest = buf.initialize_unfilled_to(n);
+                dest.fill(byte);
+                buf.advance(n);
+                self.remaining -= n;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut backing = [std::mem::MaybeUninit::uninit(); TLS_MAX_READ_BYTES + 1024];
+        let mut buf = ReadBuf::uninit(&mut backing);
+        buf.put_slice(b"prefix:");
+        let prefix_len = buf.filled().len();
+
+        let mut stream = FillStream {
+            remaining: TLS_MAX_READ_BYTES + 500,
+            byte: b'x',
+            seen_remaining: Vec::new(),
+        };
+
+        let poll = poll_read_capped(Pin::new(&mut stream), &mut cx, &mut buf, TLS_MAX_READ_BYTES);
+        assert!(matches!(poll, Poll::Ready(Ok(()))));
+        assert_eq!(stream.seen_remaining, vec![TLS_MAX_READ_BYTES]);
+        assert_eq!(buf.filled().len(), prefix_len + TLS_MAX_READ_BYTES);
+        assert_eq!(buf.initialized().len(), prefix_len + TLS_MAX_READ_BYTES);
+        assert_eq!(&buf.filled()[..prefix_len], b"prefix:");
+        assert!(buf.filled()[prefix_len..].iter().all(|&b| b == b'x'));
+
+        // Remaining space is now <= TLS_MAX_READ_BYTES, so the next call passes through directly.
+        let expected_rem = buf.remaining();
+        let poll = poll_read_capped(Pin::new(&mut stream), &mut cx, &mut buf, TLS_MAX_READ_BYTES);
+        assert!(matches!(poll, Poll::Ready(Ok(()))));
+        assert_eq!(
+            stream.seen_remaining,
+            vec![TLS_MAX_READ_BYTES, expected_rem]
+        );
+        assert_eq!(buf.filled().len(), prefix_len + TLS_MAX_READ_BYTES + 500);
     }
 }
