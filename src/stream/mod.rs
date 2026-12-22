@@ -6,7 +6,6 @@
 mod connection_stream;
 #[cfg(target_os = "linux")]
 mod splice;
-mod unbuffered_tls;
 pub(crate) mod write_idle;
 
 pub use connection_stream::{AsyncStream, ConnectionStream};
@@ -14,5 +13,3 @@ pub use connection_stream::{AsyncStream, ConnectionStream};
 pub(crate) use splice::{
     DEFAULT_MAX_IDLE_PIPE_PAIRS, SplicePipePair, SplicePipePool, is_splice_syscall_unsupported,
 };
-pub use unbuffered_tls::UnbufferedTlsStream;
-pub(crate) use unbuffered_tls::WireBatchRemainder;

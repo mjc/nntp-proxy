@@ -8,7 +8,6 @@
 //! - System certificate loading with Mozilla CA bundle fallback
 
 use crate::connection_error::ConnectionError;
-use crate::stream::UnbufferedTlsStream;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -16,11 +15,17 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
 };
 use std::sync::Arc;
+use tokio::io::BufReader;
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
-/// Backend TLS client stream backed by `rustls::client::UnbufferedClientConnection`.
-pub type TlsStream = UnbufferedTlsStream;
+/// Read-ahead buffer under `tokio-rustls` so ciphertext is fetched in 256 KiB
+/// batches rather than `rustls`'s 4–18 KiB `DeframerVecBuffer` slices.
+const TLS_READ_BUF_CAP: usize = 256 * 1024;
+
+/// Backend TLS client stream backed by `tokio-rustls` over a buffered TCP reader.
+pub type TlsStream = tokio_rustls::client::TlsStream<BufReader<TcpStream>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TlsVerification {
@@ -275,18 +280,18 @@ mod rustls_backend {
 /// during initialization and reused for all connections.
 pub struct TlsManager {
     config: TlsConfig,
-    /// Cached TLS client configuration with pre-loaded certificates.
+    /// Cached TLS connector with pre-loaded certificates.
     ///
     /// Avoids expensive certificate parsing overhead (DER parsing, X.509 validation,
     /// signature verification) on every connection by loading certificates once at init.
-    client_config: Arc<ClientConfig>,
+    cached_connector: Arc<TlsConnector>,
 }
 
 impl std::fmt::Debug for TlsManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsManager")
             .field("config", &self.config)
-            .field("client_config", &"<ClientConfig>")
+            .field("cached_connector", &"<TlsConnector>")
             .finish()
     }
 }
@@ -295,7 +300,7 @@ impl Clone for TlsManager {
     fn clone(&self) -> Self {
         Self {
             config: self.config.clone(),
-            client_config: Arc::clone(&self.client_config),
+            cached_connector: Arc::clone(&self.cached_connector),
         }
     }
 }
@@ -321,7 +326,7 @@ impl TlsManager {
 
         Ok(Self {
             config,
-            client_config: Arc::new(client_config),
+            cached_connector: Arc::new(TlsConnector::from(Arc::new(client_config))),
         })
     }
 
@@ -344,7 +349,9 @@ impl TlsManager {
             .context("Invalid hostname for TLS")?
             .to_owned();
 
-        UnbufferedTlsStream::connect(stream, Arc::clone(&self.client_config), domain)
+        let buffered = BufReader::with_capacity(TLS_READ_BUF_CAP, stream);
+        self.cached_connector
+            .connect(domain, buffered)
             .await
             .map_err(|e| {
                 if crate::connection_error::is_connection_error_kind(e.kind())
@@ -573,7 +580,7 @@ mod tests {
         let config = TlsConfig::default();
         let manager = TlsManager::new(config).unwrap();
         // Manager should successfully initialize with cached config
-        assert!(Arc::strong_count(&manager.client_config) >= 1);
+        assert!(Arc::strong_count(&manager.cached_connector) >= 1);
     }
 
     #[test]
@@ -624,10 +631,10 @@ mod tests {
         let manager1 = TlsManager::new(config).unwrap();
         let manager2 = manager1.clone();
 
-        // Both should share the same Arc<ClientConfig>
+        // Both should share the same Arc<TlsConnector>
         assert!(Arc::ptr_eq(
-            &manager1.client_config,
-            &manager2.client_config
+            &manager1.cached_connector,
+            &manager2.cached_connector
         ));
     }
 
@@ -638,7 +645,7 @@ mod tests {
         let debug_str = format!("{manager:?}");
 
         assert!(debug_str.contains("TlsManager"));
-        assert!(debug_str.contains("<ClientConfig>"));
+        assert!(debug_str.contains("<TlsConnector>"));
     }
 
     #[test]

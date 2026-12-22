@@ -14,6 +14,15 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+#[inline]
+fn tls_has_buffered_input(tls: &mut TlsStream) -> bool {
+    let (reader, conn) = tls.get_mut();
+    !reader.buffer().is_empty()
+        || conn
+            .process_new_packets()
+            .map_or(true, |state| state.plaintext_bytes_to_read() > 0)
+}
+
 #[derive(Clone, Copy)]
 enum PendingByteOrder {
     Front,
@@ -383,8 +392,8 @@ impl ConnectionStream {
     /// or read-ahead ciphertext buffered in userspace.
     #[must_use]
     pub fn has_tls_buffered_plaintext(&mut self) -> bool {
-        match &self.transport {
-            ConnectionTransport::Tls(tls) => tls.has_buffered_input(),
+        match &mut self.transport {
+            ConnectionTransport::Tls(tls) => tls_has_buffered_input(tls),
             _ => false,
         }
     }
@@ -392,10 +401,10 @@ impl ConnectionStream {
     /// Returns true if the underlying transport holds unread buffered bytes.
     #[inline]
     #[must_use]
-    pub fn has_buffered_transport_bytes(&self) -> bool {
-        match &self.transport {
-            ConnectionTransport::Tls(tls) => tls.has_buffered_input(),
-            ConnectionTransport::CompressedTls(cs) => cs.get_ref().has_buffered_input(),
+    pub fn has_buffered_transport_bytes(&mut self) -> bool {
+        match &mut self.transport {
+            ConnectionTransport::Tls(tls) => tls_has_buffered_input(tls),
+            ConnectionTransport::CompressedTls(cs) => tls_has_buffered_input(cs.get_mut()),
             _ => false,
         }
     }
@@ -409,9 +418,9 @@ impl ConnectionStream {
     pub fn underlying_tcp_stream(&self) -> &TcpStream {
         match &self.transport {
             ConnectionTransport::Plain(tcp) => tcp,
-            ConnectionTransport::Tls(tls) => tls.get_ref(),
+            ConnectionTransport::Tls(tls) => tls.get_ref().0.get_ref(),
             ConnectionTransport::CompressedPlain(cs) => cs.get_ref(),
-            ConnectionTransport::CompressedTls(cs) => cs.get_ref().get_ref(),
+            ConnectionTransport::CompressedTls(cs) => cs.get_ref().get_ref().0.get_ref(),
             #[cfg(test)]
             ConnectionTransport::Test(_) => panic!("test transport has no underlying TCP stream"),
         }

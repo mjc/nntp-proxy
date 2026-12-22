@@ -175,6 +175,10 @@ impl<S> DecompressStream<S> {
     pub const fn get_ref(&self) -> &S {
         &self.inner
     }
+
+    pub const fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
 }
 
 impl<S: fmt::Debug> fmt::Debug for DecompressStream<S> {

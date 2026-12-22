@@ -263,7 +263,6 @@ enum PassthroughDirectOutcome<'pool> {
         response: RequestResponseMetadata,
         service_duration: std::time::Duration,
     },
-    ArticleNotFound(StatusCode),
     FallbackAttempt(Box<PreparedBackendAttempt<'pool>>),
     BackendUnavailable,
 }
@@ -273,7 +272,6 @@ enum PassthroughAttemptResult<'pool> {
         response: RequestResponseMetadata,
         service_duration: std::time::Duration,
     },
-    ArticleNotFound(StatusCode),
     FallbackAttempt(Box<PreparedBackendAttempt<'pool>>),
 }
 
@@ -880,7 +878,6 @@ impl ClientSession {
 
         let is_article_or_body =
             request.kind() == RequestKind::Article || request.kind() == RequestKind::Body;
-        let is_tls_multiline_article = is_article_or_body || request.kind() == RequestKind::Head;
         let can_bypass_stat_probe =
             !Self::should_use_stat_missing_probe(provider, request, is_retry_attempt);
         let passthrough_outcome = if !self.cache.stores_payload_responses() && can_bypass_stat_probe
@@ -913,17 +910,6 @@ impl ClientSession {
                 {
                     None
                 }
-            } else if !provider.is_plain_tcp() && is_tls_multiline_article {
-                Some(
-                    Box::pin(self.try_tls_backend_for_article(
-                        provider,
-                        &backend,
-                        request,
-                        client_writer,
-                        state,
-                    ))
-                    .await?,
-                )
             } else {
                 None
             }
@@ -942,24 +928,6 @@ impl ClientSession {
                 guard.complete();
                 request.record_backend_response(backend_id, response);
                 return Ok(BackendAttemptResult::Success);
-            }
-            Some(PassthroughDirectOutcome::ArticleNotFound(status_code)) => {
-                let missing = AuthoritativeArticleMissing::from_status_code(backend, status_code)
-                    .expect("TLS passthrough ArticleNotFound only returns status 430");
-                trace!(
-                    client = %self.client_addr,
-                    backend = backend_id.as_index(),
-                    command_verb = ?request.verb(),
-                    msg_id = ?request.message_id_value(),
-                    "Direct backend attempt returned 430 before writing response"
-                );
-                self.record_authoritative_missing_for_request(
-                    &missing,
-                    request,
-                    state.availability,
-                )
-                .await;
-                return Ok(BackendAttemptResult::ArticleNotFound { missing });
             }
             Some(PassthroughDirectOutcome::FallbackAttempt(attempt)) => {
                 let Some(attempt) = self.finalize_prepared_backend_attempt(
@@ -1488,9 +1456,6 @@ impl ClientSession {
                 response,
                 service_duration,
             }),
-            Ok(PassthroughAttemptResult::ArticleNotFound(status_code)) => {
-                Ok(PassthroughDirectOutcome::ArticleNotFound(status_code))
-            }
             Ok(PassthroughAttemptResult::FallbackAttempt(attempt)) => {
                 Ok(PassthroughDirectOutcome::FallbackAttempt(attempt))
             }
@@ -1503,238 +1468,6 @@ impl ClientSession {
                 }
                 Err(error)
             }
-        }
-    }
-
-    async fn try_tls_backend_for_article(
-        &self,
-        provider: &crate::pool::DeadpoolConnectionProvider,
-        backend: &ArticleBackend,
-        request: &RequestContext,
-        client_writer: &mut crate::session::ClientWriter,
-        state: &mut ArticleAttemptState<'_>,
-    ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
-        let backend_id = backend.backend_id();
-        let lookup_budget = state.lookup_budget;
-        let retry_result = retry_once_if!(
-            self.execute_tls_backend_attempt(
-                provider,
-                backend,
-                request,
-                client_writer.get_mut(),
-                state.backend_connection,
-                lookup_budget,
-            )
-            .await,
-            |err| should_retry_same_backend(err, lookup_budget),
-            client = self.client_addr,
-            backend = backend_id.as_index()
-        );
-        self.finish_passthrough_direct_attempt(
-            backend_id,
-            request,
-            state,
-            retry_result,
-            "TLS passthrough",
-        )
-    }
-
-    async fn execute_tls_backend_attempt<W: AsyncWrite + Unpin>(
-        &self,
-        provider: &crate::pool::DeadpoolConnectionProvider,
-        backend: &ArticleBackend,
-        request: &RequestContext,
-        client_write: &mut W,
-        backend_connection: &mut Option<BackendLease>,
-        lookup_budget: Option<ArticleLookupBudget>,
-    ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
-        use crate::session::multiline_framing::{
-            StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
-            forward_tls_passthrough_response,
-        };
-
-        let backend_id = backend.backend_id();
-        let checkout_wait_deadline = Some(bounded_slot_wait_deadline(
-            lookup_budget,
-            crate::constants::timeout::ARTICLE_POOL_WAIT,
-        ));
-        let status_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
-        let mut conn = self
-            .checkout_direct_backend_connection_with_wait_deadline(
-                provider,
-                backend_id,
-                request,
-                backend_connection,
-                checkout_wait_deadline,
-            )
-            .await?;
-
-        if conn.get().as_tls_stream().is_none()
-            || conn.has_pending_bytes()
-            || conn.is_borrowed_stateful()
-        {
-            let attempt = self
-                .execute_and_read_response_with_deadline(
-                    conn,
-                    backend,
-                    request,
-                    StatusLineDeadline::from_now_within(status_deadline),
-                )
-                .await
-                .map_err(|BackendReadAttemptError::Backend(e)| e)?;
-            return Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
-                attempt,
-            ))));
-        }
-
-        let service_start = std::time::Instant::now();
-        let sample_timing = should_sample_backend_timing();
-        let start = sample_timing.then_some(service_start);
-
-        if let Err(error) = request.send_to(conn.stream_mut()).await {
-            conn.fail_backend();
-            return Err(error.into());
-        }
-        self.metrics.record_command(backend_id);
-        let after_send = start.map(|_| std::time::Instant::now());
-
-        match forward_tls_passthrough_response(TlsForwardRequest {
-            conn,
-            writer: client_write,
-            request,
-            pool: &self.buffer_pool,
-            backend_id,
-            sample_timing,
-            status_deadline: StatusLineDeadline::from_now_within(status_deadline),
-        })
-        .await
-        {
-            Ok(TlsForwardOutcome::Forwarded {
-                conn,
-                status_code,
-                bytes_written,
-                first_read_at,
-            }) => {
-                if let Err(io_err) = client_write.flush().await {
-                    self.record_partial_transfer(
-                        backend_id,
-                        request.request_wire_len().as_u64(),
-                        crate::session::response_transfer::TransferProgress::new(
-                            crate::session::response_transfer::BackendBytesRead::new(bytes_written),
-                            crate::session::response_transfer::ClientBytesWritten::new(
-                                bytes_written,
-                            ),
-                        ),
-                    );
-                    return Ok(Err(self.handle_response_transfer_error_for_status(
-                        conn,
-                        backend_id,
-                        request,
-                        ResponseTransferError::from_client_write(io_err),
-                        PipelineReusePolicy::SingleInFlight,
-                        Some(status_code),
-                    )));
-                }
-                if let (Some(start), Some(after_send), Some(first_read_at)) =
-                    (start, after_send, first_read_at)
-                {
-                    let (ttfb, send, recv) = compute_timings(start, after_send, first_read_at);
-                    self.record_timing_metrics(backend_id, ttfb, send, recv);
-                }
-
-                let metadata = self.record_passthrough_response_completion(
-                    backend_id,
-                    request,
-                    status_code,
-                    bytes_written,
-                );
-                self.record_user_command();
-                self.release_or_reuse_connection_for_status(
-                    conn,
-                    backend_id,
-                    request,
-                    status_code,
-                    Some(backend_connection),
-                );
-
-                Ok(Ok(PassthroughAttemptResult::Forwarded {
-                    response: metadata,
-                    service_duration: service_start.elapsed(),
-                }))
-            }
-            Ok(TlsForwardOutcome::ArticleNotFound {
-                conn,
-                status_code,
-                bytes_read,
-            }) => {
-                if let (Some(start), Some(after_send)) = (start, after_send) {
-                    let (ttfb, send, recv) =
-                        compute_timings(start, after_send, std::time::Instant::now());
-                    self.record_timing_metrics(backend_id, ttfb, send, recv);
-                }
-                self.metrics.record_backend_transfer_bytes(
-                    backend_id,
-                    request.request_wire_len().as_u64(),
-                    bytes_read,
-                );
-                if let Some(conn) = conn {
-                    self.release_or_reuse_connection_for_status(
-                        conn,
-                        backend_id,
-                        request,
-                        status_code,
-                        Some(backend_connection),
-                    );
-                }
-                Ok(Ok(PassthroughAttemptResult::ArticleNotFound(status_code)))
-            }
-            Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
-                let timings = start.zip(after_send).map(|(start, after_send)| {
-                    compute_timings(start, after_send, std::time::Instant::now())
-                });
-                Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
-                    PreparedBackendAttempt {
-                        exchange,
-                        timings,
-                        service_start,
-                    },
-                ))))
-            }
-            Err(err) => match *err {
-                TlsForwardError::BeforeClientDelivery {
-                    conn,
-                    error,
-                    progress,
-                } => {
-                    self.metrics.record_backend_transfer_bytes(
-                        backend_id,
-                        request.request_wire_len().as_u64(),
-                        progress.backend_bytes_read.as_u64(),
-                    );
-                    if let Some(conn) = conn {
-                        conn.fail_backend();
-                    }
-                    Err(error)
-                }
-                TlsForwardError::AfterClientDelivery {
-                    conn,
-                    error,
-                    progress,
-                } => {
-                    self.record_partial_transfer(
-                        backend_id,
-                        request.request_wire_len().as_u64(),
-                        progress,
-                    );
-                    Ok(Err(self.handle_passthrough_response_transfer_error(
-                        conn,
-                        backend_id,
-                        request,
-                        error,
-                        PipelineReusePolicy::SingleInFlight,
-                    )))
-                }
-            },
         }
     }
 
@@ -2012,22 +1745,6 @@ impl ClientSession {
         metadata
     }
 
-    fn record_passthrough_response_completion(
-        &self,
-        backend_id: BackendId,
-        request: &RequestContext,
-        status_code: StatusCode,
-        bytes_written: u64,
-    ) -> RequestResponseMetadata {
-        self.record_passthrough_response_completion_with_backend_bytes(
-            backend_id,
-            request,
-            status_code,
-            crate::session::response_transfer::BackendBytesRead::new(bytes_written),
-            crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
-        )
-    }
-
     fn record_already_sent_passthrough_completion_with_backend_bytes(
         &self,
         backend_id: BackendId,
@@ -2046,24 +1763,6 @@ impl ClientSession {
         );
         request.record_backend_response(backend_id, metadata);
         *backend_to_client_bytes = backend_to_client_bytes.add(metadata.wire_len().get());
-    }
-
-    fn record_already_sent_passthrough_completion(
-        &self,
-        backend_id: BackendId,
-        request: &mut RequestContext,
-        status_code: StatusCode,
-        bytes_written: u64,
-        backend_to_client_bytes: &mut BackendToClientBytes,
-    ) {
-        self.record_already_sent_passthrough_completion_with_backend_bytes(
-            backend_id,
-            request,
-            status_code,
-            crate::session::response_transfer::BackendBytesRead::new(bytes_written),
-            crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
-            backend_to_client_bytes,
-        );
     }
 
     /// Record cache updates, response metadata, and batched metrics for a packed window.
@@ -3370,138 +3069,6 @@ impl ClientSession {
         W: AsyncWrite + Unpin,
     {
         let backend_id = context.backend.backend_id();
-        if !self.cache.stores_payload_responses()
-            && conn.get().as_tls_stream().is_some()
-            && !conn.has_pending_bytes()
-            && !conn.is_borrowed_stateful()
-        {
-            use crate::session::multiline_framing::{
-                StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
-                forward_tls_passthrough_response,
-            };
-
-            let reuse_policy = context.reuse_policy;
-            return match forward_tls_passthrough_response(TlsForwardRequest {
-                conn,
-                writer: client_write,
-                request: context.request,
-                pool: &self.buffer_pool,
-                backend_id,
-                sample_timing: false,
-                status_deadline: StatusLineDeadline::default_backend_read(),
-            })
-            .await
-            {
-                Ok(TlsForwardOutcome::Forwarded {
-                    conn,
-                    status_code,
-                    bytes_written,
-                    ..
-                }) => {
-                    self.record_already_sent_passthrough_completion(
-                        backend_id,
-                        context.request,
-                        status_code,
-                        bytes_written,
-                        context.backend_to_client_bytes,
-                    );
-                    Ok(Some(conn))
-                }
-                Ok(TlsForwardOutcome::ArticleNotFound {
-                    conn,
-                    status_code,
-                    bytes_read,
-                }) => {
-                    self.metrics.record_backend_transfer_bytes(
-                        backend_id,
-                        context.request.request_wire_len().as_u64(),
-                        bytes_read,
-                    );
-                    if let Ok(missing) =
-                        AuthoritativeArticleMissing::from_status_code(*context.backend, status_code)
-                    {
-                        self.record_authoritative_missing_for_request(
-                            &missing,
-                            context.request,
-                            context.availability,
-                        )
-                        .await;
-                    }
-                    let write_result = match self
-                        .send_430_to_client(client_write, context.backend_to_client_bytes)
-                        .await
-                    {
-                        Ok(()) => client_write.flush().await,
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = write_result {
-                        let transfer_error = ResponseTransferError::from_client_write(error);
-                        if let Some(conn) = conn {
-                            return Err(self.already_sent_transfer_error(
-                                conn,
-                                backend_id,
-                                context.request,
-                                transfer_error,
-                                reuse_policy,
-                            ));
-                        }
-                        return Err(AlreadySentResponseError::Transfer(SessionError::from(
-                            transfer_error,
-                        )));
-                    }
-                    self.record_user_bytes_transferred(
-                        context.request.request_wire_len().as_u64(),
-                        crate::protocol::NO_SUCH_ARTICLE.len() as u64,
-                    );
-                    Ok(conn)
-                }
-                Ok(TlsForwardOutcome::FallbackExchange(exchange)) => self
-                    .complete_already_sent_exchange(exchange, client_write, context)
-                    .await
-                    .map(Some),
-                Err(err) => match *err {
-                    TlsForwardError::BeforeClientDelivery {
-                        conn,
-                        error,
-                        progress,
-                    } => {
-                        // `cmd_bytes` is charged once by `retry_window_sequentially_from`.
-                        if progress.backend_bytes_read.as_u64() > 0 {
-                            self.metrics.record_backend_transfer_bytes(
-                                backend_id,
-                                0,
-                                progress.backend_bytes_read.as_u64(),
-                            );
-                        }
-                        if let Some(conn) = conn {
-                            conn.fail_backend();
-                        }
-                        Err(AlreadySentResponseError::Read(error))
-                    }
-                    TlsForwardError::AfterClientDelivery {
-                        conn,
-                        error,
-                        progress,
-                    } => {
-                        self.record_partial_transfer(
-                            backend_id,
-                            context.request.request_wire_len().as_u64(),
-                            progress,
-                        );
-                        Err(AlreadySentResponseError::Transfer(
-                            self.handle_passthrough_response_transfer_error(
-                                conn,
-                                backend_id,
-                                context.request,
-                                error,
-                                reuse_policy,
-                            ),
-                        ))
-                    }
-                },
-            };
-        }
-
         let exchange = backend::read_exchange_for_already_sent_request(
             conn,
             context.request,

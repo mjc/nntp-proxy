@@ -24,14 +24,11 @@ use crate::session::backend::BackendResponseExchange;
 use crate::session::handlers::PassthroughTransferMode;
 use crate::session::handlers::cache_operations::{CacheActionTarget, apply_article_cache_action};
 use crate::session::handlers::record_backend_response_metrics;
+use crate::session::multiline_framing::take_queued_input_or_acquire_empty;
 #[cfg(target_os = "linux")]
 use crate::session::multiline_framing::{
     SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
-    forward_spliced_with_policy,
-};
-use crate::session::multiline_framing::{
-    StatusLineDeadline, TlsForwardError, TlsForwardOutcome, TlsForwardRequest,
-    forward_tls_passthrough_response, take_queued_input_or_acquire_empty,
+    StatusLineDeadline, forward_spliced_with_policy,
 };
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
@@ -438,12 +435,6 @@ async fn run_active_burst(
             }
         }
 
-        let tls_passthrough_eligible = !ctx.cache.stores_payload_responses()
-            && front.queued.is_client_waiting()
-            && conn.get().as_tls_stream().is_some()
-            && conn.pending_bytes_len() == 0
-            && !conn.is_borrowed_stateful();
-
         #[cfg(target_os = "linux")]
         let next_conn = {
             let splice_eligible = *state.transfer_mode
@@ -487,20 +478,12 @@ async fn run_active_burst(
                         return None;
                     }
                 }
-                if tls_passthrough_eligible {
-                    complete_tls_in_flight_response(&mut state, conn, front).await
-                } else {
-                    complete_buffered_in_flight_response(&mut state, conn, front).await
-                }
+                complete_buffered_in_flight_response(&mut state, conn, front).await
             }
         };
 
         #[cfg(not(target_os = "linux"))]
-        let next_conn = if tls_passthrough_eligible {
-            complete_tls_in_flight_response(&mut state, conn, front).await
-        } else {
-            complete_buffered_in_flight_response(&mut state, conn, front).await
-        };
+        let next_conn = complete_buffered_in_flight_response(&mut state, conn, front).await;
 
         conn = match next_conn {
             Some(next_conn) => next_conn,
@@ -760,155 +743,6 @@ fn finalize_passthrough_forwarded_response(
         None,
     );
     finish_delivered_response(state, front, status_code, bytes_received, bytes_written);
-}
-
-async fn complete_tls_in_flight_response(
-    state: &mut ActiveBurstState<'_>,
-    mut conn: ConnectionGuard,
-    mut front: InFlightPipelineRequest,
-) -> Option<ConnectionGuard> {
-    let mut status_deadline =
-        StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
-    if let Err(failure) = wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await
-    {
-        state.fail_before_response(conn, front, failure);
-        return None;
-    }
-
-    let backend_id = state.ctx.backend_id;
-    let mut writer = PipelineWriter::new(front.queued.client_writer.get_mut());
-    let outcome = forward_tls_passthrough_response(TlsForwardRequest {
-        conn,
-        writer: &mut writer,
-        request: &front.queued.lookup.request,
-        pool: &state.ctx.buffer_pool,
-        backend_id,
-        sample_timing: false,
-        status_deadline,
-    })
-    .await;
-
-    match outcome {
-        Ok(TlsForwardOutcome::Forwarded {
-            conn: next_conn,
-            status_code,
-            bytes_written,
-            ..
-        }) => {
-            if let Err(io_err) = writer.flush().await {
-                state.ctx.metrics.record_backend_transfer_bytes(
-                    backend_id,
-                    front.sent_wire_len,
-                    bytes_written,
-                );
-                state.in_flight_counter.resolve(1);
-                state.ctx.metrics.record_pipeline_complete();
-                state.burst_pipelined_responses += 1;
-                front.queued.complete_transfer_error(
-                    ResponseTransferError::from_client_write(io_err),
-                    front.sent_wire_len,
-                    crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
-                );
-                return retire_if_session_fatal(next_conn, status_code);
-            }
-            finalize_passthrough_forwarded_response(
-                state,
-                front,
-                status_code,
-                crate::session::response_transfer::BackendBytesRead::new(bytes_written),
-                crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
-            );
-            retire_if_session_fatal(next_conn, status_code)
-        }
-        Ok(TlsForwardOutcome::ArticleNotFound {
-            conn: next_conn,
-            status_code,
-            bytes_read,
-        }) => {
-            state.last_activity_at = std::time::Instant::now();
-            state.ctx.metrics.record_backend_transfer_bytes(
-                backend_id,
-                front.sent_wire_len,
-                bytes_read,
-            );
-            record_pipeline_article_not_found(state.ctx, &front.queued.lookup.request).await;
-            state.in_flight_counter.resolve(1);
-            state.ctx.metrics.record_pipeline_complete();
-            state.burst_pipelined_responses += 1;
-            front
-                .queued
-                .complete_article_not_found(status_code, front.sent_wire_len);
-            next_conn.and_then(|conn| retire_if_session_fatal(conn, status_code))
-        }
-        Ok(TlsForwardOutcome::FallbackExchange(exchange)) => {
-            complete_in_flight_response(state, front, exchange).await
-        }
-        Err(err) => match *err {
-            TlsForwardError::BeforeClientDelivery {
-                conn,
-                error,
-                progress,
-            } => {
-                debug!(
-                    backend = backend_id.as_index(),
-                    error = %error,
-                    "Backend pipeline TLS passthrough failed before client delivery"
-                );
-                state.ctx.metrics.record_backend_transfer_bytes(
-                    backend_id,
-                    front.sent_wire_len,
-                    progress.backend_bytes_read.as_u64(),
-                );
-                if let Some(conn) = conn {
-                    conn.fail_backend();
-                }
-                state.in_flight_counter.resolve(1);
-                front.queued.fail_backend_retryable(
-                    front.sent_wire_len,
-                    "backend pipeline TLS read failed",
-                );
-                None
-            }
-            TlsForwardError::AfterClientDelivery {
-                conn,
-                error,
-                progress,
-            } => {
-                state.ctx.metrics.record_backend_transfer_bytes(
-                    backend_id,
-                    front.sent_wire_len,
-                    progress.backend_bytes_read.as_u64(),
-                );
-                let is_client_error = error.is_client_write_error();
-                let keep_conn = match &error {
-                    ResponseTransferError::ClientDisconnect(_)
-                    | ResponseTransferError::ClientWrite(_) => conn.response_is_complete(),
-                    ResponseTransferError::ClientWriteUnpreserved(_)
-                    | ResponseTransferError::DeliveredPrefix(_)
-                    | ResponseTransferError::BackendEof { .. }
-                    | ResponseTransferError::LocalPipe(_)
-                    | ResponseTransferError::Io(_) => false,
-                };
-                state.in_flight_counter.resolve(1);
-                front.queued.complete_transfer_error(
-                    error,
-                    front.sent_wire_len,
-                    progress.client_bytes_written,
-                );
-                if keep_conn {
-                    state.ctx.metrics.record_pipeline_complete();
-                    state.burst_pipelined_responses += 1;
-                    return Some(conn);
-                }
-                if is_client_error {
-                    state.retire_for_client(conn);
-                } else {
-                    conn.fail_backend();
-                }
-                None
-            }
-        },
-    }
 }
 
 #[cfg(target_os = "linux")]
