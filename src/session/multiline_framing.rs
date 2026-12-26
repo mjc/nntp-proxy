@@ -1048,10 +1048,30 @@ where
                             && let Some(permit) = buffer.retained_append_permit()
                         {
                             retained_append_attempted = true;
-                            let appended = match permit.read(conn.stream_mut()).await? {
-                                crate::pool::AppendOutcome::Data(appended) => appended,
-                                crate::pool::AppendOutcome::Eof(_) => {
+                            let mut body_progress = BodyReadProgress::default();
+                            #[cfg(test)]
+                            let mut body_timing = BodyTransferTiming::default();
+                            let appended = match body_progress
+                                .read_with_timeout(
+                                    #[cfg(test)]
+                                    &mut body_timing,
+                                    permit.read(conn.stream_mut()),
+                                    backend_id,
+                                    filled as u64,
+                                )
+                                .await
+                            {
+                                Ok(crate::pool::AppendOutcome::Data(appended)) => appended,
+                                Ok(crate::pool::AppendOutcome::Eof(_)) => {
                                     anyhow::bail!("Backend connection closed unexpectedly");
+                                }
+                                Err(
+                                    crate::session::response_transfer::ResponseTransferError::Io(
+                                        err,
+                                    ),
+                                ) => return Err(err),
+                                Err(other) => {
+                                    anyhow::bail!("Backend packed append failed: {other:?}");
                                 }
                             };
                             framer
@@ -1546,6 +1566,15 @@ impl BackendResponseOrder {
         self.ordered
             .iter()
             .any(|reply| matches!(reply, OrderedResponse::Backend))
+    }
+
+    /// Number of registered backend replies still awaiting completion.
+    #[inline]
+    pub(crate) fn pending_backend_reply_count(&self) -> usize {
+        self.ordered
+            .iter()
+            .filter(|reply| matches!(reply, OrderedResponse::Backend))
+            .count()
     }
 
     /// Queue a local reply that must be written only after earlier backend
@@ -2146,15 +2175,40 @@ impl<'pool> BackendResponseExchange<'pool> {
         backend_id: crate::types::BackendId,
         status_deadline: &mut StatusLineDeadline,
     ) -> anyhow::Result<Self> {
-        Self::read_with_deadline(
+        Self::read_with_status_deadline_preserving_guard(
             conn,
             request,
             buffer,
             pool,
             backend_id,
+            status_deadline,
+        )
+        .await
+        .map_err(|boxed| boxed.1)
+    }
+
+    /// Receive a pipelined response while returning ownership of `conn` on
+    /// framing or deadline errors so callers can choose backend cooldown vs
+    /// client-side retirement.
+    pub(crate) async fn read_with_status_deadline_preserving_guard(
+        mut conn: crate::pool::ConnectionGuard,
+        request: &crate::protocol::RequestContext,
+        buffer: crate::pool::PooledBuffer,
+        pool: &'pool crate::pool::BufferPool,
+        backend_id: crate::types::BackendId,
+        status_deadline: &mut StatusLineDeadline,
+    ) -> Result<Self, Box<(crate::pool::ConnectionGuard, anyhow::Error)>> {
+        match ClassifiedResponse::read_for_guard_with_deadline(
+            &mut conn,
+            request,
+            buffer,
             status_deadline.as_mut_option(),
         )
         .await
+        {
+            Ok(response) => Ok(Self::new(conn, response, pool, backend_id)),
+            Err(err) => Err(Box::new((conn, err))),
+        }
     }
 
     async fn read_with_deadline(
@@ -6767,6 +6821,10 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
         )
     };
 
+    let mut body_progress = BodyReadProgress::default();
+    #[cfg(test)]
+    let mut body_timing = BodyTransferTiming::default();
+
     loop {
         let (to_send, is_complete) = pending_send;
         if is_complete {
@@ -6859,17 +6917,19 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                         ),
                     }));
                 };
-                match cursor
-                    .splice_from_backend_if_empty(backend_tcp, pool.buffer_size_bytes())
+                match body_progress
+                    .read_with_timeout(
+                        #[cfg(test)]
+                        &mut body_timing,
+                        cursor.splice_from_backend_if_empty(backend_tcp, pool.buffer_size_bytes()),
+                        backend_id,
+                        bytes_received,
+                    )
                     .await
                 {
                     Ok(n) => n,
-                    Err(err) => {
+                    Err(error) => {
                         let buffered = cursor.pipe.buffered() as u64;
-                        let error = crate::session::response_transfer::ResponseTransferError::Io(
-                            anyhow::Error::from(err)
-                                .context("failed to read remaining response body via splice"),
-                        );
                         return Err(Box::new(SplicedForwardError::AfterClientDelivery {
                             conn,
                             error: if write_stats.bytes_written > 0 {
@@ -6903,6 +6963,27 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                     },
                     progress: crate::session::response_transfer::TransferProgress::new(
                         crate::session::response_transfer::BackendBytesRead::new(bytes_received),
+                        crate::session::response_transfer::ClientBytesWritten::new(
+                            write_stats.bytes_written_u64(),
+                        ),
+                    ),
+                }));
+            }
+            if let Err(error) =
+                body_progress.record_chunk_progress(read, false, backend_id, bytes_received)
+            {
+                let buffered = cursor.pipe.buffered() as u64;
+                return Err(Box::new(SplicedForwardError::AfterClientDelivery {
+                    conn,
+                    error: if write_stats.bytes_written > 0 {
+                        error.after_client_delivery()
+                    } else {
+                        error
+                    },
+                    progress: crate::session::response_transfer::TransferProgress::new(
+                        crate::session::response_transfer::BackendBytesRead::new(
+                            bytes_received.saturating_add(buffered),
+                        ),
                         crate::session::response_transfer::ClientBytesWritten::new(
                             write_stats.bytes_written_u64(),
                         ),
@@ -14181,10 +14262,16 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (first_sent_tx, first_sent_rx) = tokio::sync::oneshot::channel::<()>();
+            let (send_mid_tx, send_mid_rx) = tokio::sync::oneshot::channel::<()>();
             let (send_second_tx, send_second_rx) = tokio::sync::oneshot::channel::<()>();
             let first_chunk = b"220 0 <slowbody-splice@test>\r\nfirst line\r\n".to_vec();
-            let second_chunk = b"late body line\r\n.\r\n".to_vec();
+            let min_bytes =
+                usize::try_from(crate::constants::timeout::BACKEND_BODY_MIN_PROGRESS_BYTES)
+                    .unwrap();
+            let mid_chunk = vec![b'a'; min_bytes];
+            let second_chunk = b"\r\nlate body line\r\n.\r\n".to_vec();
             let first_for_server = first_chunk.clone();
+            let mid_for_server = mid_chunk.clone();
             let second_for_server = second_chunk.clone();
 
             let server_task = tokio::spawn(async move {
@@ -14206,6 +14293,9 @@ mod tests {
                                 w.write_all(&first_for_server).await.unwrap();
                                 w.flush().await.unwrap();
                                 let _ = first_sent_tx.send(());
+                                let _ = send_mid_rx.await;
+                                w.write_all(&mid_for_server).await.unwrap();
+                                w.flush().await.unwrap();
                                 let _ = send_second_rx.await;
                                 w.write_all(&second_for_server).await.unwrap();
                                 w.flush().await.unwrap();
@@ -14251,7 +14341,7 @@ mod tests {
                     status_deadline: StatusLineDeadline::default_backend_read(),
                 })
                 .await
-                .expect("slow body after valid spliced status must not hit status timeout");
+                .expect("slow body with progress after valid spliced status must not time out");
                 let SplicedForwardOutcome::Forwarded {
                     conn,
                     cursor,
@@ -14270,11 +14360,20 @@ mod tests {
             client_peer.read_exact(&mut got_first).await.unwrap();
             assert_eq!(got_first, first_chunk);
 
-            // Advance virtual time past BACKEND_READ during body transfer.
-            tokio::time::sleep(
-                crate::constants::timeout::BACKEND_READ + std::time::Duration::from_secs(5),
-            )
-            .await;
+            // Advance past BACKEND_READ in total while meeting the body progress window.
+            // Resume virtual time around real loopback TCP I/O so Tokio does not
+            // auto-advance the paused clock to the 30s body timeout during epoll waits.
+            let gap = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW * 2 / 3;
+            tokio::time::sleep(gap).await;
+            tokio::time::resume();
+            let _ = send_mid_tx.send(());
+            let mut got_mid = vec![0u8; mid_chunk.len()];
+            client_peer.read_exact(&mut got_mid).await.unwrap();
+            assert_eq!(got_mid, mid_chunk);
+
+            tokio::time::pause();
+            tokio::time::sleep(gap).await;
+            tokio::time::resume();
             let _ = send_second_tx.send(());
 
             let mut got_second = vec![0u8; second_chunk.len()];

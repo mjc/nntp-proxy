@@ -1989,11 +1989,28 @@ impl ClientSession {
                             finished_conn.complete_success();
                         }
                     }
-                    self.send_430_to_client(
-                        params.client_writer.get_mut(),
-                        &mut params.state.backend_to_client_bytes,
-                    )
-                    .await?;
+                    if let Err(err) = self
+                        .send_430_to_client(
+                            params.client_writer.get_mut(),
+                            &mut params.state.backend_to_client_bytes,
+                        )
+                        .await
+                    {
+                        self.charge_sent_unanswered_requests(
+                            backend_id,
+                            &mut requests,
+                            params.batch,
+                            i + 1,
+                        );
+                        #[cfg(target_os = "linux")]
+                        if let Some(cursor) = splice_cursor.take() {
+                            drop(cursor);
+                        }
+                        if let Some(live_conn) = conn.take() {
+                            live_conn.fail_client();
+                        }
+                        return Err(crate::session::SessionError::ClientDisconnect(err));
+                    }
                     self.record_user_command();
                     self.record_user_bytes_transferred(
                         params

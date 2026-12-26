@@ -316,7 +316,9 @@ pub(crate) struct CapacityGateSnapshot {
 #[derive(Debug)]
 struct CapacityLimitState {
     blocked_until: Option<tokio::time::Instant>,
-    canary_in_flight: bool,
+    canary_token: Option<u64>,
+    next_canary_token: u64,
+    refusal_gen: u64,
     last_response: String,
 }
 
@@ -337,7 +339,9 @@ impl CapacityLimitGate {
             cooldown,
             state: Mutex::new(CapacityLimitState {
                 blocked_until: None,
-                canary_in_flight: false,
+                canary_token: None,
+                next_canary_token: 0,
+                refusal_gen: 0,
                 last_response: String::new(),
             }),
             notify: tokio::sync::Notify::new(),
@@ -370,7 +374,7 @@ impl CapacityLimitGate {
         CapacityGateSnapshot {
             active: self.active.load(Ordering::Acquire),
             blocked_until: state.blocked_until,
-            canary_in_flight: state.canary_in_flight,
+            canary_in_flight: state.canary_token.is_some(),
         }
     }
 
@@ -387,15 +391,20 @@ impl CapacityLimitGate {
         if !self.active.load(Ordering::Acquire) {
             return Ok(None);
         }
-        if state.canary_in_flight || state.blocked_until.is_some_and(|until| now < until) {
+        if state.canary_token.is_some() || state.blocked_until.is_some_and(|until| now < until) {
             return Err(ConnectionError::ConnectionLimitExceeded {
                 backend: backend.to_string(),
                 response: state.last_response.clone(),
             });
         }
-        state.canary_in_flight = true;
+        let token = state.next_canary_token;
+        state.next_canary_token = state.next_canary_token.wrapping_add(1);
+        state.canary_token = Some(token);
+        let refusal_gen = state.refusal_gen;
         Ok(Some(CapacityCanaryGuard {
             gate: Arc::clone(self),
+            token,
+            refusal_gen,
             armed: true,
         }))
     }
@@ -405,7 +414,7 @@ impl CapacityLimitGate {
         {
             let mut state = self.lock_state();
             state.blocked_until = Some(now + self.cooldown);
-            state.canary_in_flight = false;
+            state.refusal_gen = state.refusal_gen.wrapping_add(1);
             state.last_response = response;
             self.active.store(true, Ordering::Release);
         }
@@ -416,36 +425,69 @@ impl CapacityLimitGate {
 #[derive(Debug)]
 pub(crate) struct CapacityCanaryGuard {
     gate: Arc<CapacityLimitGate>,
+    token: u64,
+    refusal_gen: u64,
     armed: bool,
 }
 
 impl CapacityCanaryGuard {
     fn succeed(mut self) {
         self.armed = false;
-        {
+        let changed = {
             let mut state = self.gate.lock_state();
-            state.blocked_until = None;
-            state.canary_in_flight = false;
-            state.last_response.clear();
-            self.gate.active.store(false, Ordering::Release);
+            let cleared_canary = if state.canary_token == Some(self.token) {
+                state.canary_token = None;
+                true
+            } else {
+                false
+            };
+            let cleared_refusal = if state.refusal_gen == self.refusal_gen {
+                state.blocked_until = None;
+                state.last_response.clear();
+                self.gate.active.store(false, Ordering::Release);
+                true
+            } else {
+                false
+            };
+            cleared_canary || cleared_refusal
+        };
+        if changed {
+            self.gate.notify.notify_waiters();
         }
-        self.gate.notify.notify_waiters();
     }
 
     fn fail_limit_exceeded(mut self, response: String) {
         self.armed = false;
-        self.gate.record_limit_exceeded(response);
+        let now = tokio::time::Instant::now();
+        {
+            let mut state = self.gate.lock_state();
+            if state.canary_token == Some(self.token) {
+                state.canary_token = None;
+            }
+            state.blocked_until = Some(now + self.gate.cooldown);
+            state.refusal_gen = state.refusal_gen.wrapping_add(1);
+            state.last_response = response;
+            self.gate.active.store(true, Ordering::Release);
+        }
+        self.gate.notify.notify_waiters();
     }
 }
 
 impl Drop for CapacityCanaryGuard {
     fn drop(&mut self) {
         if self.armed {
-            {
+            let cleared = {
                 let mut state = self.gate.lock_state();
-                state.canary_in_flight = false;
+                if state.canary_token == Some(self.token) {
+                    state.canary_token = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                self.gate.notify.notify_waiters();
             }
-            self.gate.notify.notify_waiters();
         }
     }
 }
@@ -557,7 +599,9 @@ impl SetupRefusalSummary {
 struct SetupRefusalState {
     blocked_until: Option<tokio::time::Instant>,
     consecutive_failures: u32,
-    canary_in_flight: bool,
+    canary_token: Option<u64>,
+    next_canary_token: u64,
+    refusal_gen: u64,
     last_summary: Option<SetupRefusalSummary>,
 }
 
@@ -581,7 +625,9 @@ impl SetupRefusalGate {
             state: Mutex::new(SetupRefusalState {
                 blocked_until: None,
                 consecutive_failures: 0,
-                canary_in_flight: false,
+                canary_token: None,
+                next_canary_token: 0,
+                refusal_gen: 0,
                 last_summary: None,
             }),
         }
@@ -630,7 +676,7 @@ impl SetupRefusalGate {
         CapacityGateSnapshot {
             active: self.active.load(Ordering::Acquire),
             blocked_until: state.blocked_until,
-            canary_in_flight: state.canary_in_flight,
+            canary_in_flight: state.canary_token.is_some(),
         }
     }
 
@@ -646,7 +692,7 @@ impl SetupRefusalGate {
         if !self.active.load(Ordering::Acquire) {
             return Ok(None);
         }
-        if state.canary_in_flight || state.blocked_until.is_some_and(|until| now < until) {
+        if state.canary_token.is_some() || state.blocked_until.is_some_and(|until| now < until) {
             let err = state.last_summary.as_ref().map_or_else(
                 || ConnectionError::ServiceUnavailable {
                     backend: backend.to_string(),
@@ -657,9 +703,14 @@ impl SetupRefusalGate {
             );
             return Err(err);
         }
-        state.canary_in_flight = true;
+        let token = state.next_canary_token;
+        state.next_canary_token = state.next_canary_token.wrapping_add(1);
+        state.canary_token = Some(token);
+        let refusal_gen = state.refusal_gen;
         Ok(Some(SetupRefusalCanaryGuard {
             gate: Arc::clone(self),
+            token,
+            refusal_gen,
             armed: true,
         }))
     }
@@ -670,7 +721,7 @@ impl SetupRefusalGate {
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         let delay = self.backoff_for_failures(state.consecutive_failures);
         state.blocked_until = Some(now + delay);
-        state.canary_in_flight = false;
+        state.refusal_gen = state.refusal_gen.wrapping_add(1);
         state.last_summary = Some(summary);
         self.active.store(true, Ordering::Release);
     }
@@ -679,6 +730,8 @@ impl SetupRefusalGate {
 #[derive(Debug)]
 struct SetupRefusalCanaryGuard {
     gate: Arc<SetupRefusalGate>,
+    token: u64,
+    refusal_gen: u64,
     armed: bool,
 }
 
@@ -686,16 +739,30 @@ impl SetupRefusalCanaryGuard {
     fn succeed(mut self) {
         self.armed = false;
         let mut state = self.gate.lock_state();
-        state.blocked_until = None;
-        state.consecutive_failures = 0;
-        state.canary_in_flight = false;
-        state.last_summary = None;
-        self.gate.active.store(false, Ordering::Release);
+        if state.canary_token == Some(self.token) {
+            state.canary_token = None;
+        }
+        if state.refusal_gen == self.refusal_gen {
+            state.blocked_until = None;
+            state.consecutive_failures = 0;
+            state.last_summary = None;
+            self.gate.active.store(false, Ordering::Release);
+        }
     }
 
     fn fail_refusal(mut self, summary: SetupRefusalSummary) {
         self.armed = false;
-        self.gate.record_refusal(summary);
+        let now = tokio::time::Instant::now();
+        let mut state = self.gate.lock_state();
+        if state.canary_token == Some(self.token) {
+            state.canary_token = None;
+        }
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let delay = self.gate.backoff_for_failures(state.consecutive_failures);
+        state.blocked_until = Some(now + delay);
+        state.refusal_gen = state.refusal_gen.wrapping_add(1);
+        state.last_summary = Some(summary);
+        self.gate.active.store(true, Ordering::Release);
     }
 }
 
@@ -703,7 +770,9 @@ impl Drop for SetupRefusalCanaryGuard {
     fn drop(&mut self) {
         if self.armed {
             let mut state = self.gate.lock_state();
-            state.canary_in_flight = false;
+            if state.canary_token == Some(self.token) {
+                state.canary_token = None;
+            }
         }
     }
 }
@@ -2229,8 +2298,8 @@ impl TcpManager {
             return Ok(());
         };
 
-        authinfo_user(username).write_wire_to(stream).await?;
         let user_request = authinfo_user(username);
+        user_request.send_to(stream).await?;
         let response = self
             .read_backend_setup_reply(
                 stream,
@@ -2258,8 +2327,8 @@ impl TcpManager {
                 });
             };
 
-            authinfo_pass(password).write_wire_to(stream).await?;
             let pass_request = authinfo_pass(password);
+            pass_request.send_to(stream).await?;
             let response = self
                 .read_backend_setup_reply(
                     stream,
@@ -4265,21 +4334,20 @@ mod tests {
                 let gate = Arc::new(CapacityLimitGate::new(cooldown));
                 let mut active = false;
                 let mut blocked_until: Option<tokio::time::Instant> = None;
-                let mut held_canary: Option<CapacityCanaryGuard> = None;
+                let mut refusal_gen: u64 = 0;
+                let mut held_canary: Option<(CapacityCanaryGuard, u64)> = None;
 
                 for (op, advance_ms) in ops {
                     match op {
                         // Record a fresh 482 refusal directly on the gate.
+                        // An unowned late refusal must advance refusal_gen without
+                        // clearing an active canary token.
                         0 => {
                             let now = tokio::time::Instant::now();
                             gate.record_limit_exceeded("482 limit".to_string());
                             active = true;
                             blocked_until = Some(now + cooldown);
-                            // If a canary was somehow held outside fail_limit_exceeded, drop it cleanly
-                            // before checking model equivalence since real callers resolve via the guard.
-                            if let Some(canary) = held_canary.take() {
-                                drop(canary);
-                            }
+                            refusal_gen = refusal_gen.wrapping_add(1);
                         }
                         // Attempt begin_setup and verify exact admission/refusal behavior.
                         1 => {
@@ -4299,33 +4367,36 @@ mod tests {
                                 let guard = res
                                     .expect("expired cooldown with no in-flight canary must admit one canary")
                                     .expect("admitted canary must carry guard");
-                                held_canary = Some(guard);
+                                held_canary = Some((guard, refusal_gen));
                             }
                         }
                         // Advance paused Tokio clock.
                         2 => {
                             tokio::time::advance(Duration::from_millis(advance_ms)).await;
                         }
-                        // Canary succeeds -> gate reopens immediately.
+                        // Canary succeeds -> gate reopens only if no newer refusal landed.
                         3 => {
-                            if let Some(canary) = held_canary.take() {
+                            if let Some((canary, guard_gen)) = held_canary.take() {
                                 canary.succeed();
-                                active = false;
-                                blocked_until = None;
+                                if guard_gen == refusal_gen {
+                                    active = false;
+                                    blocked_until = None;
+                                }
                             }
                         }
                         // Canary hits 482 again -> extends cooldown and clears in-flight flag.
                         4 => {
-                            if let Some(canary) = held_canary.take() {
+                            if let Some((canary, _)) = held_canary.take() {
                                 let now = tokio::time::Instant::now();
                                 canary.fail_limit_exceeded("482 still full".to_string());
                                 active = true;
                                 blocked_until = Some(now + cooldown);
+                                refusal_gen = refusal_gen.wrapping_add(1);
                             }
                         }
                         // Canary aborted/dropped (e.g. non-482 transient error or cancellation).
                         _ => {
-                            if let Some(canary) = held_canary.take() {
+                            if let Some((canary, _)) = held_canary.take() {
                                 drop(canary);
                             }
                         }
@@ -4678,5 +4749,51 @@ mod tests {
                 .iter()
                 .all(|d| *d >= Duration::from_millis(500) && *d <= Duration::from_secs(1))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_refusal_does_not_clear_canary_and_stale_success_preserves_new_refusal() {
+        let cap_gate = Arc::new(CapacityLimitGate::new(Duration::from_secs(5)));
+        cap_gate.record_limit_exceeded("482 initial".to_string());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let cap_canary = cap_gate
+            .begin_setup("b")
+            .unwrap()
+            .expect("capacity canary admitted");
+        cap_gate.record_limit_exceeded("482 late".to_string());
+        assert!(cap_gate.snapshot().canary_in_flight);
+        assert!(cap_gate.begin_setup("b").is_err());
+        cap_canary.succeed();
+        let cap_snap = cap_gate.snapshot();
+        assert!(!cap_snap.canary_in_flight);
+        assert!(cap_snap.active);
+        assert!(cap_gate.begin_setup("b").is_err());
+
+        let ref_gate = Arc::new(SetupRefusalGate::new(
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        ));
+        let summary = SetupRefusalSummary::AuthenticationFailed {
+            response: "481 initial".to_string(),
+        };
+        ref_gate.record_refusal(summary.clone());
+        let first_delay = ref_gate
+            .snapshot()
+            .blocked_until
+            .expect("blocked_until")
+            .duration_since(tokio::time::Instant::now());
+        tokio::time::advance(first_delay).await;
+        let ref_canary = ref_gate
+            .begin_setup("b")
+            .unwrap()
+            .expect("refusal canary admitted");
+        ref_gate.record_refusal(summary);
+        assert!(ref_gate.snapshot().canary_in_flight);
+        assert!(ref_gate.begin_setup("b").is_err());
+        ref_canary.succeed();
+        let ref_snap = ref_gate.snapshot();
+        assert!(!ref_snap.canary_in_flight);
+        assert!(ref_snap.active);
+        assert!(ref_gate.begin_setup("b").is_err());
     }
 }

@@ -607,8 +607,9 @@ async fn query_all_backends_racing(
         let tier_results_start = results.len();
 
         while let Some(result) = pending.next().await {
-            let Ok(result) = result else {
-                continue;
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => QueryResult::Error,
             };
             match result {
                 QueryResult::Found(id, response) => {

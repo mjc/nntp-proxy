@@ -9,7 +9,6 @@ use rustix::pipe::{
     PipeFlags, SpliceFlags, fcntl_getpipe_size, fcntl_setpipe_size, pipe_with, splice, tee,
 };
 use std::io;
-use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use tokio::io::Interest;
@@ -437,16 +436,11 @@ impl SplicePipePair {
 
     #[cfg(test)]
     fn read_via_uninit(&mut self, dst: &mut [u8], op: TestPipeReadOp) -> io::Result<usize> {
-        let mut uninit = vec![MaybeUninit::uninit(); dst.len()];
-        let n = match op {
-            TestPipeReadOp::Tee => self.tee_and_read_into_uninit(&mut uninit)?,
-            TestPipeReadOp::Drain => self.read_from_p1_into_uninit(&mut uninit)?,
-        };
-        for (slot, byte) in dst[..n].iter_mut().zip(&uninit[..n]) {
-            // SAFETY: `*_uninit` guarantees the returned `..n` prefix was initialized.
-            *slot = unsafe { byte.assume_init() };
+        let mut cursor = dst;
+        match op {
+            TestPipeReadOp::Tee => self.tee_and_read_into_buf(&mut cursor),
+            TestPipeReadOp::Drain => self.read_from_p1_into_buf(&mut cursor),
         }
-        Ok(n)
     }
 
     #[cfg(test)]
@@ -538,32 +532,55 @@ impl SplicePipePair {
         Ok(())
     }
 
-    /// Duplicate up to `min(p1_buffered, dst.len())` bytes via `tee` into `p2`
-    /// and drain all `tee`'d bytes into uninitialized buffer storage without consuming `p1`.
-    pub(crate) fn tee_and_read_into_uninit(
+    /// Duplicate up to `min(p1_buffered, dst.remaining_mut())` bytes via `tee`
+    /// into `p2` and drain all `tee`'d bytes into `dst` without consuming `p1`.
+    ///
+    /// Keeps `advance_mut` adjacent to `rustix::io::read`'s initialized prefix
+    /// slice so callers never touch uninitialized storage or `unsafe`.
+    pub(crate) fn tee_and_read_into_buf<B: bytes::BufMut>(
         &mut self,
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut B,
     ) -> io::Result<usize> {
-        let t = self.tee_to_p2(dst.len())?;
+        let max_len = dst.remaining_mut();
+        if max_len == 0 {
+            return Ok(0);
+        }
+        let t = self.tee_to_p2(max_len)?;
         if t == 0 {
             return Ok(0);
         }
 
         let mut got = 0;
         while got < t {
-            match rustix::io::read(&self.p2_read, &mut dst[got..t]) {
-                Ok(([], _)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "pipe p2 returned unexpected EOF after tee",
-                    ));
-                }
-                Ok((init, _)) => got += init.len(),
-                Err(err) if err == Errno::INTR => continue,
-                Err(err) => return Err(io::Error::from(err)),
+            let chunk = dst.chunk_mut();
+            let chunk_len = chunk.len().min(t - got);
+            if chunk_len == 0 {
+                break;
             }
+            // SAFETY: `chunk.as_uninit_slice_mut()` exposes `chunk_len` valid uninit
+            // bytes owned by `dst`; `rustix::io::read` returns `init`, proving the
+            // leading `init.len()` bytes were initialized.
+            let n = {
+                let slice = unsafe { &mut chunk.as_uninit_slice_mut()[..chunk_len] };
+                match rustix::io::read(&self.p2_read, slice) {
+                    Ok(([], _)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "pipe p2 returned unexpected EOF after tee",
+                        ));
+                    }
+                    Ok((init, _)) => init.len(),
+                    Err(err) if err == Errno::INTR => continue,
+                    Err(err) => return Err(io::Error::from(err)),
+                }
+            };
+            // SAFETY: `rustix::io::read` initialized the leading `n` bytes of `chunk`.
+            unsafe {
+                dst.advance_mut(n);
+            }
+            got += n;
         }
-        Ok(t)
+        Ok(got)
     }
 
     /// Splice exactly `len` buffered bytes from `p1` into `tcp`.
@@ -658,28 +675,44 @@ impl SplicePipePair {
         self.read_via_uninit(dst, TestPipeReadOp::Drain)
     }
 
-    /// Drain up to `min(p1_buffered, dst.len())` bytes from `p1` into uninitialized storage.
-    pub(crate) fn read_from_p1_into_uninit(
+    /// Drain up to `min(p1_buffered, dst.remaining_mut())` bytes from `p1` into `dst`.
+    ///
+    /// Keeps `advance_mut` adjacent to `rustix::io::read`'s initialized prefix
+    /// slice so callers never touch uninitialized storage or `unsafe`.
+    pub(crate) fn read_from_p1_into_buf<B: bytes::BufMut>(
         &mut self,
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut B,
     ) -> io::Result<usize> {
-        let want = self.p1_buffered.min(dst.len());
+        let want = self.p1_buffered.min(dst.remaining_mut());
         if want == 0 {
             return Ok(0);
         }
         let mut got = 0;
         while got < want {
-            match rustix::io::read(&self.p1_read, &mut dst[got..want]) {
-                Ok(([], _)) => break,
-                Ok((init, _)) => {
-                    let n = init.len();
-                    self.p1_buffered -= n;
-                    self.scanned_in_p1 = self.scanned_in_p1.saturating_sub(n);
-                    got += n;
-                }
-                Err(err) if err == Errno::INTR => continue,
-                Err(err) => return Err(io::Error::from(err)),
+            let chunk = dst.chunk_mut();
+            let chunk_len = chunk.len().min(want - got);
+            if chunk_len == 0 {
+                break;
             }
+            // SAFETY: `chunk.as_uninit_slice_mut()` exposes `chunk_len` valid uninit
+            // bytes owned by `dst`; `rustix::io::read` returns `init`, proving the
+            // leading `init.len()` bytes were initialized.
+            let n = {
+                let slice = unsafe { &mut chunk.as_uninit_slice_mut()[..chunk_len] };
+                match rustix::io::read(&self.p1_read, slice) {
+                    Ok(([], _)) => break,
+                    Ok((init, _)) => init.len(),
+                    Err(err) if err == Errno::INTR => continue,
+                    Err(err) => return Err(io::Error::from(err)),
+                }
+            };
+            // SAFETY: `rustix::io::read` initialized the leading `n` bytes of `chunk`.
+            unsafe {
+                dst.advance_mut(n);
+            }
+            self.p1_buffered -= n;
+            self.scanned_in_p1 = self.scanned_in_p1.saturating_sub(n);
+            got += n;
         }
         Ok(got)
     }

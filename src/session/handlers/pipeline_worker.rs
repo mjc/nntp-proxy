@@ -24,12 +24,12 @@ use crate::session::backend::BackendResponseExchange;
 use crate::session::handlers::PassthroughTransferMode;
 use crate::session::handlers::cache_operations::{CacheActionTarget, apply_article_cache_action};
 use crate::session::handlers::record_backend_response_metrics;
-use crate::session::multiline_framing::take_queued_input_or_acquire_empty;
 #[cfg(target_os = "linux")]
 use crate::session::multiline_framing::{
     SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
-    StatusLineDeadline, forward_spliced_with_policy,
+    forward_spliced_with_policy,
 };
+use crate::session::multiline_framing::{StatusLineDeadline, take_queued_input_or_acquire_empty};
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
 use crate::stream::write_idle::PipelineWriter;
@@ -506,26 +506,44 @@ async fn run_active_burst(
         }
 
         // If this burst drained its in-flight window and more work is already queued,
-        // keep using this warm connection without a deadpool round-trip.
-        if state.in_flight.is_empty()
-            && !conn.is_borrowed_stateful()
-            && !ctx.queue.is_shutdown()
-            && let Some(next_req) = pop_next_live_request(&ctx.queue)
-        {
-            state.record_batch_if_pipelined();
-            match write_initial_requests(&mut state, &mut conn, next_req).await {
-                WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => {}
-                WriteRequestsOutcome::Deadline => {
-                    #[cfg(target_os = "linux")]
-                    state.release_empty_splice_cursor();
-                    conn.fail_client();
-                    return None;
+        // verify the connection is clean before reusing it without a deadpool round-trip.
+        if state.in_flight.is_empty() && !conn.is_borrowed_stateful() && !ctx.queue.is_shutdown() {
+            #[cfg(target_os = "linux")]
+            let cursor_dirty = state
+                .splice_cursor
+                .as_ref()
+                .is_some_and(|cursor| !cursor.is_empty());
+            #[cfg(not(target_os = "linux"))]
+            let cursor_dirty = false;
+            if cursor_dirty || conn.pending_bytes_len() > 0 || conn.has_tls_buffered_plaintext() {
+                #[cfg(target_os = "linux")]
+                if let Some(cursor) = state.splice_cursor.take() {
+                    drop(cursor);
                 }
-                WriteRequestsOutcome::Failed => {
-                    #[cfg(target_os = "linux")]
-                    state.release_empty_splice_cursor();
-                    state.fail_all_in_flight("backend pipeline continuation write failed");
-                    return None;
+                warn!(
+                    backend = ctx.backend_id.as_index(),
+                    "Backend pipeline burst left trailing buffered bytes before next dequeue; retiring connection"
+                );
+                conn.fail_client();
+                state.record_batch_if_pipelined();
+                return None;
+            }
+            if let Some(next_req) = pop_next_live_request(&ctx.queue) {
+                state.record_batch_if_pipelined();
+                match write_initial_requests(&mut state, &mut conn, next_req).await {
+                    WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => {}
+                    WriteRequestsOutcome::Deadline => {
+                        #[cfg(target_os = "linux")]
+                        state.release_empty_splice_cursor();
+                        conn.fail_client();
+                        return None;
+                    }
+                    WriteRequestsOutcome::Failed => {
+                        #[cfg(target_os = "linux")]
+                        state.release_empty_splice_cursor();
+                        state.fail_all_in_flight("backend pipeline continuation write failed");
+                        return None;
+                    }
                 }
             }
         }
@@ -572,7 +590,7 @@ async fn complete_buffered_in_flight_response(
         return None;
     }
 
-    let exchange = match BackendResponseExchange::read_with_status_deadline(
+    let exchange = match BackendResponseExchange::read_with_status_deadline_preserving_guard(
         conn,
         &front.queued.lookup.request,
         buffer,
@@ -583,16 +601,37 @@ async fn complete_buffered_in_flight_response(
     .await
     {
         Ok(exchange) => exchange,
-        Err(error) => {
+        Err(boxed) => {
+            let (conn, error) = *boxed;
+            let bytes_read = crate::session::multiline_framing::status_line_bytes_read(&error);
+            if front.sent_wire_len > 0 || bytes_read > 0 {
+                state.ctx.metrics.record_backend_transfer_bytes(
+                    state.ctx.backend_id,
+                    front.sent_wire_len,
+                    bytes_read,
+                );
+            }
             debug!(
                 backend = state.ctx.backend_id.as_index(),
+                bytes_read,
                 error = %error,
                 "Backend pipeline response framing failed"
             );
             state.in_flight_counter.resolve(1);
-            front
-                .queued
-                .fail_backend_retryable(front.sent_wire_len, "backend pipeline read failed");
+            if status_deadline.is_limited_by_outer_deadline()
+                && crate::session::multiline_framing::find_status_line_timeout(&error).is_some()
+            {
+                front.queued.fail_backend_retryable(
+                    front.sent_wire_len,
+                    "pipeline lookup expired while reading fragmented status line",
+                );
+                state.retire_for_client(conn);
+            } else {
+                conn.fail_backend();
+                front
+                    .queued
+                    .fail_backend_retryable(front.sent_wire_len, "backend pipeline read failed");
+            }
             return None;
         }
     };
@@ -1160,6 +1199,22 @@ async fn complete_in_flight_response(
 
     let article_request = CommandHandler::article_lookup_request(&front.queued.lookup.request);
 
+    if article_request.is_some() && status_code.is_continuation() {
+        let initial_bytes = exchange.received_len() as u64;
+        state.ctx.metrics.record_backend_transfer_bytes(
+            backend_id,
+            front.sent_wire_len,
+            initial_bytes,
+        );
+        exchange.fail_backend();
+        state.in_flight_counter.resolve(1);
+        front.queued.fail_backend_retryable(
+            front.sent_wire_len,
+            "backend returned unexpected continuation status",
+        );
+        return None;
+    }
+
     // Well-formed non-430 4xx/5xx refusal on a message-ID lookup: consume from
     // backend without writing to client_writer so the client session suppresses
     // only this backend and fails over within the tier (or replies 503).
@@ -1184,7 +1239,7 @@ async fn complete_in_flight_response(
                 front.sent_wire_len,
                 initial_bytes,
             );
-            exchange.into_connection_after_failure().fail_backend();
+            exchange.fail_backend();
             state.in_flight_counter.resolve(1);
             front.queued.fail_backend_retryable(
                 front.sent_wire_len,

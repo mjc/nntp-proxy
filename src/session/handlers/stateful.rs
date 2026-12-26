@@ -1889,6 +1889,13 @@ impl ClientSession {
                 BackendSelectReady::Buffered(read_res)
             };
 
+            let can_read_client =
+                ctx.state.pending_backend_reply_count() < MAX_UPSTREAM_PIPELINE_DEPTH;
+            if !can_read_client && !ctx.backend_write_buf.is_empty() {
+                self.flush_pending_backend_writes(ctx, backend_write, &mut pending_backend_writes)
+                    .await?;
+            }
+
             tokio::select! {
                 () = borrower_arrived, if loan_target.is_some() => {
                     debug_assert!(ctx.backend_write_buf.is_empty());
@@ -1896,7 +1903,7 @@ impl ClientSession {
                 }
 
                 // Client → Backend
-                result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
+                result = ctx.command_reader.read_next(&mut ctx.client_stream), if can_read_client => {
                     if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started) {
                         status_budget.record_wait_elapsed(reply_id, started.elapsed());
                     }
