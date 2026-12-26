@@ -665,8 +665,8 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            err.to_string()
-                .contains("Backend closed connection before complete"),
+            matches!(err.downcast_ref::<crate::session::response_transfer::ResponseTransferError>(),
+                Some(crate::session::response_transfer::ResponseTransferError::BackendEof { bytes_received, .. }) if *bytes_received == article_prefix.len() as u64),
             "unexpected error: {err:#}"
         );
     }

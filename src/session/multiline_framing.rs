@@ -539,10 +539,6 @@ impl CompleteResponseWindow {
         Ok(stats)
     }
 
-    fn extend_capture_from(&self, source: &[u8], capture: &mut crate::pool::PooledBuffer) {
-        capture.extend_from_slice(&source[self.response.clone()]);
-    }
-
     fn push_isolated_buffer_to(
         &self,
         response: &mut crate::pool::ChunkedResponse,
@@ -1140,10 +1136,6 @@ struct IncompleteResponseWindow {
 }
 
 impl IncompleteResponseWindow {
-    fn extend_capture_from(&self, source: &[u8], capture: &mut crate::pool::PooledBuffer) {
-        capture.extend_from_slice(&source[self.response.clone()]);
-    }
-
     fn push_buffer_to(
         &self,
         response: &mut crate::pool::ChunkedResponse,
@@ -1246,6 +1238,7 @@ struct ResponseCursor<'a> {
 }
 
 impl<'a> ResponseCursor<'a> {
+    #[cfg(test)]
     fn begin(
         conn: &'a mut crate::stream::ConnectionStream,
         io_buffer: &'a mut crate::pool::PooledBuffer,
@@ -1734,8 +1727,6 @@ struct MultilineFramer {
 pub(crate) enum FramingError {
     UnexpectedTrailingResponseBytes,
     InvalidFrameMetadata,
-    BackendEof,
-    Io,
     CapturedResponseTooLarge { bytes: usize, max: usize },
 }
 
@@ -2179,134 +2170,6 @@ impl ClassifiedResponse {
         self.buffer.len()
     }
 
-    async fn capture_isolated(
-        self,
-        conn: &mut crate::pool::ConnectionGuard,
-        pool: &crate::pool::BufferPool,
-    ) -> anyhow::Result<CapturedResponse> {
-        let ClassifiedResponse {
-            buffer,
-            frame,
-            kind,
-            ..
-        } = self;
-        match frame {
-            Ok(ResponseFrame::SingleLine {
-                status,
-                status_line_end,
-                framed,
-            }) => {
-                framed.require_isolated()?;
-                conn.mark_response_complete();
-                let content_end = crate::protocol::ContentEnd::new(framed.response.end);
-                Ok(crate::protocol::ArticleState::new(
-                    crate::protocol::FramedArticleState::new(
-                        buffer,
-                        kind,
-                        status,
-                        status_line_end,
-                        content_end,
-                    ),
-                ))
-            }
-            Ok(
-                ResponseFrame::Multiline {
-                    status,
-                    status_line_end,
-                }
-                | ResponseFrame::PreframedMultiline {
-                    status,
-                    status_line_end,
-                    ..
-                },
-            ) => {
-                let mut buffer = buffer;
-                let mut capture = pool.acquire_capture();
-                IsolatedMultilineResponse::begin(conn.stream_mut(), &mut buffer)
-                    .map_err(isolated_multiline_error)?
-                    .capture_payload_into(&mut capture, kind, status_line_end)
-                    .await?;
-                conn.mark_response_complete();
-                let content_end = crate::protocol::ContentEnd::new(capture.initialized());
-                Ok(crate::protocol::ArticleState::new(
-                    crate::protocol::FramedArticleState::new(
-                        capture,
-                        kind,
-                        status,
-                        status_line_end,
-                        content_end,
-                    ),
-                ))
-            }
-            Err(error) => anyhow::bail!("cannot capture invalid backend response: {error:?}"),
-        }
-    }
-
-    async fn capture_isolated_chunked_optional(
-        mut self,
-        conn: &mut crate::pool::ConnectionGuard,
-        pool: &crate::pool::BufferPool,
-        captured: &mut crate::pool::ChunkedResponse,
-    ) -> anyhow::Result<(u64, Option<CapturedChunkedResponse>)> {
-        let (kind, status, status_line_end) = match self.frame {
-            Ok(
-                ResponseFrame::Multiline {
-                    status,
-                    status_line_end,
-                }
-                | ResponseFrame::PreframedMultiline {
-                    status,
-                    status_line_end,
-                    ..
-                },
-            ) => (self.kind, status, status_line_end),
-            _ => anyhow::bail!("isolated multiline capture requires a multiline response"),
-        };
-        let (wire_len, retained) = capture_isolated_multiline_response_chunked_optional(
-            conn.stream_mut(),
-            &mut self.buffer,
-            pool,
-            captured,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("backend multiline response capture failed: {error:?}"))?;
-        conn.mark_response_complete();
-        Ok((
-            wire_len,
-            retained.map(|payload_end| {
-                CapturedChunkedResponse::from_capture(
-                    kind,
-                    status,
-                    status_line_end,
-                    std::mem::take(captured),
-                    payload_end,
-                )
-            }),
-        ))
-    }
-
-    async fn observe_isolated(
-        mut self,
-        conn: &mut crate::pool::ConnectionGuard,
-    ) -> anyhow::Result<u64> {
-        let wire_len = match self.frame {
-            Ok(ResponseFrame::SingleLine { framed, .. }) => {
-                framed.require_isolated()?;
-                framed.response.len() as u64
-            }
-            Ok(ResponseFrame::Multiline { .. } | ResponseFrame::PreframedMultiline { .. }) => {
-                observe_isolated_multiline_response(conn.stream_mut(), &mut self.buffer)
-                    .await
-                    .map_err(|error| {
-                        anyhow::anyhow!("backend multiline response drain failed: {error:?}")
-                    })?
-            }
-            Err(error) => anyhow::bail!("cannot observe invalid backend response: {error:?}"),
-        };
-        conn.mark_response_complete();
-        Ok(wire_len)
-    }
-
     fn finalize_borrowed_stateful(&mut self, request: &crate::protocol::RequestContext) {
         let (status, status_line_end) = match &self.frame {
             Ok(ResponseFrame::SingleLine {
@@ -2502,34 +2365,73 @@ impl Receiving<'_> {
         self.response.status_code()
     }
 
-    pub(crate) async fn capture_isolated(self) -> anyhow::Result<CapturedResponse> {
-        let Self {
-            response,
-            conn,
-            pool,
-            ..
-        } = self;
-        response.capture_isolated(conn, pool).await
+    fn isolated(&mut self) -> anyhow::Result<StreamingResponse<'_>> {
+        if let Ok(ResponseFrame::SingleLine { framed, .. }) = &self.response.frame {
+            framed.require_isolated()?;
+        }
+        let mut stream = self.stream()?;
+        if let ResponseWindow::Complete(chunk) = &stream.cursor.frame
+            && !chunk.next_response_input.is_empty()
+        {
+            return Err(isolated_multiline_error(
+                FramingError::UnexpectedTrailingResponseBytes,
+            ));
+        }
+        stream.cursor.packed_policy = PackedPendingBytesPolicy::Reject;
+        Ok(stream)
+    }
+
+    pub(crate) async fn capture_isolated(mut self) -> anyhow::Result<CapturedResponse> {
+        let mut stream = self.isolated()?;
+        let ResponseMetadata {
+            kind,
+            status,
+            status_line_end,
+        } = stream.metadata;
+        let capture = match stream.shape {
+            ResponseShape::SingleLine => self.response.buffer,
+            ResponseShape::Multiline => {
+                let mut capture = stream.pool.acquire_capture();
+                stream
+                    .capture_payload_into(&mut capture, kind, status_line_end)
+                    .await?;
+                capture
+            }
+        };
+        self.conn.mark_response_complete();
+        let content_end = crate::protocol::ContentEnd::new(capture.initialized());
+        Ok(crate::protocol::ArticleState::new(
+            crate::protocol::FramedArticleState::new(
+                capture,
+                kind,
+                status,
+                status_line_end,
+                content_end,
+            ),
+        ))
     }
 
     pub(crate) async fn capture_isolated_chunked_optional(
-        self,
+        mut self,
         captured: &mut crate::pool::ChunkedResponse,
     ) -> anyhow::Result<(u64, Option<CapturedChunkedResponse>)> {
-        let Self {
-            response,
-            conn,
-            pool,
-            ..
-        } = self;
-        response
-            .capture_isolated_chunked_optional(conn, pool, captured)
-            .await
+        let mut stream = self.isolated()?;
+        anyhow::ensure!(
+            matches!(stream.shape, ResponseShape::Multiline),
+            "isolated multiline capture requires a multiline response"
+        );
+        let (wire_len, retained) = stream
+            .capture_chunked_optional(captured, MAX_CAPTURED_MULTILINE_RESPONSE_BYTES)
+            .await?;
+        let captured = retained.map(|end| stream.captured(captured, end));
+        self.conn.mark_response_complete();
+        Ok((wire_len, captured))
     }
 
-    pub(crate) async fn observe_isolated(self) -> anyhow::Result<u64> {
-        let Self { response, conn, .. } = self;
-        response.observe_isolated(conn).await
+    pub(crate) async fn observe_isolated(mut self) -> anyhow::Result<u64> {
+        let wire_len = self.isolated()?.observe().await?;
+        self.conn.mark_response_complete();
+        Ok(wire_len)
     }
 
     pub(crate) fn complete_single_line(self) -> anyhow::Result<u64> {
@@ -2625,50 +2527,40 @@ pub(crate) async fn capture_isolated_multiline_response(
     io_buffer: &mut crate::pool::PooledBuffer,
     capture: &mut crate::pool::PooledBuffer,
 ) -> anyhow::Result<()> {
-    IsolatedMultilineResponse::begin(conn, io_buffer)
+    let pool = crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 1);
+    StreamingResponse::isolated_for_test(conn, io_buffer, &pool)
         .map_err(isolated_multiline_error)?
         .capture_into(capture)
         .await
 }
 
-pub(crate) async fn observe_isolated_multiline_response(
-    conn: &mut crate::stream::ConnectionStream,
-    io_buffer: &mut crate::pool::PooledBuffer,
-) -> Result<u64, FramingError> {
-    IsolatedMultilineResponse::begin(conn, io_buffer)?
-        .observe()
-        .await
-}
-
-pub(crate) async fn capture_isolated_multiline_response_chunked_optional(
-    conn: &mut crate::stream::ConnectionStream,
-    io_buffer: &mut crate::pool::PooledBuffer,
-    pool: &crate::pool::BufferPool,
-    response: &mut crate::pool::ChunkedResponse,
-) -> Result<(u64, Option<crate::cache::CachePayloadEnd>), FramingError> {
-    IsolatedMultilineResponse::begin(conn, io_buffer)?
-        .capture_chunked_optional(pool, response, MAX_CAPTURED_MULTILINE_RESPONSE_BYTES)
-        .await
-}
-
-/// The isolated operation rejects packed suffixes and owns its continuation.
-/// A read can only advance the scanner belonging to this borrowed input window.
-struct IsolatedMultilineResponse<'a> {
-    cursor: ResponseCursor<'a>,
-}
-
-impl<'a> IsolatedMultilineResponse<'a> {
-    fn begin(
+impl<'a> StreamingResponse<'a> {
+    // Split-point tests can start before even one byte of the status is available.
+    #[cfg(test)]
+    fn isolated_for_test(
         conn: &'a mut crate::stream::ConnectionStream,
         io_buffer: &'a mut crate::pool::PooledBuffer,
+        pool: &'a crate::pool::BufferPool,
     ) -> Result<Self, FramingError> {
         Ok(Self {
+            bytes_received: io_buffer.initialized() as u64,
             cursor: ResponseCursor::begin(conn, io_buffer, PackedPendingBytesPolicy::Reject)?,
+            pool,
+            backend_id: crate::types::BackendId::from_index(0),
+            metadata: ResponseMetadata {
+                kind: crate::protocol::RequestKind::Article,
+                status: crate::protocol::StatusCode::new(220),
+                status_line_end: crate::protocol::StatusLineEnd::new(0),
+            },
+            shape: ResponseShape::Multiline,
+            retained_append_attempted: false,
+            timing: BodyTransferTiming::default(),
+            progress: BodyReadProgress::default(),
         })
     }
 
     async fn capture_payload_into(
-        self,
+        &mut self,
         capture: &mut crate::pool::PooledBuffer,
         kind: crate::protocol::RequestKind,
         status_line_end: crate::protocol::StatusLineEnd,
@@ -2700,99 +2592,52 @@ impl<'a> IsolatedMultilineResponse<'a> {
         Ok(())
     }
 
-    async fn capture_into(mut self, capture: &mut crate::pool::PooledBuffer) -> anyhow::Result<()> {
-        loop {
-            match &self.cursor.frame {
-                ResponseWindow::Complete(chunk) => {
-                    chunk.extend_capture_from(self.cursor.io_buffer, capture);
-                    return Ok(());
-                }
-                ResponseWindow::Incomplete(chunk) => {
-                    chunk.extend_capture_from(self.cursor.io_buffer, capture);
-                }
-            }
-            // Preserve the underlying I/O error in the fallible capture API.
-            let read = self
-                .cursor
-                .io_buffer
-                .read_from(self.cursor.conn)
-                .await
-                .context("Failed to read multiline response from backend")?;
-            if read == 0 {
-                return Err(isolated_multiline_error(FramingError::BackendEof));
-            }
-            self.cursor
-                .frame_next_chunk()
-                .map_err(isolated_multiline_error)?;
-        }
-    }
-
-    async fn read_next_chunk(&mut self) -> Result<(), FramingError> {
-        let read = self
-            .cursor
-            .io_buffer
-            .read_from(self.cursor.conn)
-            .await
-            .map_err(|_| FramingError::Io)?;
-        if read == 0 {
-            return Err(FramingError::BackendEof);
-        }
-        self.cursor.frame_next_chunk()
-    }
-
-    async fn observe(mut self) -> Result<u64, FramingError> {
-        let mut total_bytes = 0u64;
-        loop {
-            match &self.cursor.frame {
-                ResponseWindow::Complete(chunk) => {
-                    total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
-                    return Ok(total_bytes);
-                }
-                ResponseWindow::Incomplete(chunk) => {
-                    total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
-                    self.read_next_chunk().await?;
-                }
-            }
-        }
+    async fn capture_into(
+        &mut self,
+        capture: &mut crate::pool::PooledBuffer,
+    ) -> anyhow::Result<()> {
+        self.transfer(
+            Delivery::<tokio::io::Sink>::Contiguous(capture),
+            &mut Default::default(),
+        )
+        .await
+        .map_err(|err| match err {
+            TransferError::Io(error) => error,
+            other => other.into(),
+        })?;
+        Ok(())
     }
 
     async fn capture_chunked_optional(
-        mut self,
-        pool: &crate::pool::BufferPool,
+        &mut self,
         response: &mut crate::pool::ChunkedResponse,
-        retention_limit: usize,
-    ) -> Result<(u64, Option<crate::cache::CachePayloadEnd>), FramingError> {
-        loop {
-            let chunk_len = match &self.cursor.frame {
-                ResponseWindow::Complete(chunk) => chunk.response.len(),
-                ResponseWindow::Incomplete(chunk) => chunk.response.len(),
-            };
-            if capture_would_exceed_limit(response.len(), chunk_len, retention_limit) {
-                let retained_before_overflow = response.len() as u64;
-                response.clear();
-                let remaining = self.observe().await?;
-                return Ok((retained_before_overflow.saturating_add(remaining), None));
-            }
-            match &self.cursor.frame {
-                ResponseWindow::Complete(chunk) => {
-                    chunk.push_isolated_buffer_to(response, pool, self.cursor.io_buffer);
-                    let wire_len = response.len() as u64;
-                    let payload_end = response
-                        .len()
-                        .checked_sub(DOT_TERMINATOR.len())
-                        .expect("a complete multiline capture includes its terminator");
-                    return Ok((
-                        wire_len,
-                        crate::cache::CachePayloadEnd::new(payload_end, response.len()),
-                    ));
-                }
-                ResponseWindow::Incomplete(chunk) => {
-                    chunk.push_buffer_to(response, pool, self.cursor.io_buffer);
-                    self.read_next_chunk().await?;
-                }
-            }
-        }
+        limit: usize,
+    ) -> anyhow::Result<(u64, Option<crate::cache::CachePayloadEnd>)> {
+        response.clear();
+        self.transfer(
+            Delivery::<tokio::io::Sink>::Retain {
+                response,
+                limit,
+                writer: None,
+            },
+            &mut Default::default(),
+        )
+        .await?;
+        Ok((self.bytes_received, self.payload_end(response)))
     }
+}
+
+use crate::session::response_transfer::{ResponseTransferError as TransferError, TransferProgress};
+
+enum Delivery<'a, W> {
+    Forward(&'a mut W),
+    Discard,
+    Contiguous(&'a mut crate::pool::PooledBuffer),
+    Retain {
+        response: &'a mut crate::pool::ChunkedResponse,
+        limit: usize,
+        writer: Option<&'a mut W>,
+    },
 }
 
 #[cfg(test)]
@@ -3079,18 +2924,13 @@ impl<'a> StreamingResponse<'a> {
         Ok(())
     }
 
-    async fn observe(
-        &mut self,
-    ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
-        loop {
-            match &mut self.cursor.frame {
-                ResponseWindow::Complete(chunk) => {
-                    chunk.finish(self.cursor.io_buffer, self.cursor.conn, self.pool, None)?;
-                    return Ok(self.bytes_received);
-                }
-                ResponseWindow::Incomplete(_) => self.read_next_chunk().await?,
-            }
-        }
+    async fn observe(&mut self) -> Result<u64, TransferError> {
+        self.transfer(
+            Delivery::<tokio::io::Sink>::Discard,
+            &mut Default::default(),
+        )
+        .await?;
+        Ok(self.bytes_received)
     }
 
     #[cfg(test)]
@@ -3110,79 +2950,156 @@ impl<'a> StreamingResponse<'a> {
         let res = self.append_to_retained_prefix_if_writable().await;
         progress.set_backend_read(self.bytes_received);
         res?;
-        self.write_current_and_remaining_chunks(writer, progress)
-            .await
+        self.transfer(Delivery::Forward(writer), progress).await
     }
 
-    async fn write_current_and_remaining_chunks<W: AsyncWrite + Unpin>(
+    /// Every buffered response has one continuation. A retention overflow changes
+    /// the destination, and a failed client write drains the same frame in place.
+    async fn transfer<W: AsyncWrite + Unpin>(
         &mut self,
-        writer: &mut W,
-        progress: &mut crate::session::response_transfer::TransferProgress,
-    ) -> Result<ResponseWriteStats, crate::session::response_transfer::ResponseTransferError> {
+        mut delivery: Delivery<'_, W>,
+        progress: &mut TransferProgress,
+    ) -> Result<ResponseWriteStats, TransferError> {
         let mut stats = ResponseWriteStats::default();
-        loop {
+        let mut client_error = None;
+        let result = loop {
             progress.set_backend_read(self.bytes_received);
-            match &mut self.cursor.frame {
-                ResponseWindow::Complete(chunk) => {
-                    #[cfg(test)]
-                    let write_started = tokio::time::Instant::now();
-                    let chunk_stats = chunk
-                        .write_from(
-                            writer,
-                            self.cursor.io_buffer,
-                            self.cursor.conn,
-                            self.pool,
-                            progress,
-                        )
-                        .await?;
-                    #[cfg(test)]
-                    {
-                        self.timing.client_write_wait += write_started.elapsed();
-                    }
-                    stats += chunk_stats;
-                    #[cfg(test)]
-                    {
-                        stats.timing = self.timing;
-                    }
-                    return Ok(stats);
-                }
-                ResponseWindow::Incomplete(chunk) => {
-                    let bytes = &self.cursor.io_buffer[chunk.response.clone()];
-                    #[cfg(test)]
-                    let write_started = tokio::time::Instant::now();
-                    let write_result =
-                        crate::session::response_transfer::write_all_counting(writer, bytes).await;
-                    #[cfg(test)]
-                    {
-                        self.timing.client_write_wait += write_started.elapsed();
-                    }
-                    if let Err((written, error)) = write_result {
-                        progress.add_client_written(written as u64);
-                        if crate::stream::write_idle::is_pipeline_stall(&error) {
-                            return Err(crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(error));
+            let range = match &self.cursor.frame {
+                ResponseWindow::Complete(chunk) => chunk.response.clone(),
+                ResponseWindow::Incomplete(chunk) => chunk.response.clone(),
+            };
+            if let Delivery::Retain {
+                response,
+                limit,
+                writer,
+            } = &mut delivery
+                && matches!(self.shape, ResponseShape::Multiline)
+                && capture_would_exceed_limit(response.len(), range.len(), *limit)
+            {
+                let mut next = Delivery::Discard;
+                if let Some(writer) = writer.take() {
+                    stats.add_buffered_response(response);
+                    match response.write_all_to_recording_counting(writer).await {
+                        Ok(_) => {
+                            progress.add_client_written(response.len() as u64);
+                            next = Delivery::Forward(writer);
                         }
-                        let cleanup = self.observe().await.map(|_| ());
-                        progress.set_backend_read(self.bytes_received);
-                        return Err(
-                            crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
-                                error, cleanup,
-                            ),
-                        );
+                        Err((written, error)) => {
+                            progress.add_client_written(written as u64);
+                            client_error = Some(error);
+                        }
                     }
-                    progress.add_client_written(bytes.len() as u64);
-                    stats.add_chunk(bytes.len());
-                    let read_res = self.read_next_chunk().await;
-                    progress.set_backend_read(self.bytes_received);
-                    if let Err(error) = read_res {
-                        return Err(if stats.bytes_written > 0 {
-                            error.after_client_delivery()
-                        } else {
-                            error
-                        });
+                }
+                response.clear();
+                delivery = next;
+            }
+
+            let buffer = &mut *self.cursor.io_buffer;
+            let mut retain = None;
+            match &mut delivery {
+                Delivery::Discard => {}
+                Delivery::Contiguous(capture) => capture.extend_from_slice(&buffer[range]),
+                Delivery::Retain { response, .. } => retain = Some(&mut **response),
+                Delivery::Forward(writer) => {
+                    #[cfg(test)]
+                    let started = tokio::time::Instant::now();
+                    if let ResponseWindow::Complete(chunk) = &mut self.cursor.frame {
+                        stats += chunk
+                            .write_from(*writer, buffer, self.cursor.conn, self.pool, progress)
+                            .await?;
+                        #[cfg(test)]
+                        {
+                            self.timing.client_write_wait += started.elapsed();
+                            stats.timing = self.timing;
+                        }
+                        return Ok(stats);
+                    }
+                    let write = crate::session::response_transfer::write_all_counting(
+                        *writer,
+                        &buffer[range],
+                    )
+                    .await;
+                    #[cfg(test)]
+                    {
+                        self.timing.client_write_wait += started.elapsed();
+                    }
+                    match write {
+                        Ok(written) => {
+                            progress.add_client_written(written as u64);
+                            stats.add_chunk(written);
+                        }
+                        Err((written, error)) => {
+                            progress.add_client_written(written as u64);
+                            client_error = Some(error);
+                        }
                     }
                 }
             }
+            if client_error
+                .as_ref()
+                .is_some_and(crate::stream::write_idle::is_pipeline_stall)
+            {
+                return Err(TransferError::ClientWriteUnpreserved(client_error.unwrap()));
+            }
+            match &mut self.cursor.frame {
+                ResponseWindow::Complete(chunk) => {
+                    break chunk.finish(buffer, self.cursor.conn, self.pool, retain);
+                }
+                ResponseWindow::Incomplete(chunk) => {
+                    if let Some(response) = retain {
+                        chunk.push_buffer_to(response, self.pool, buffer);
+                    }
+                }
+            }
+            if client_error.is_some() {
+                delivery = Delivery::Discard;
+            }
+            if let Err(error) = self.read_next_chunk().await {
+                progress.set_backend_read(self.bytes_received);
+                break Err(error);
+            }
+        };
+        if let Some(error) = client_error {
+            return Err(TransferError::from_client_write_after_cleanup(
+                error, result,
+            ));
         }
+        result.map_err(|err| {
+            if stats.bytes_written > 0 {
+                err.after_client_delivery()
+            } else {
+                err
+            }
+        })?;
+        Ok(stats)
+    }
+
+    fn payload_end(
+        &self,
+        response: &crate::pool::ChunkedResponse,
+    ) -> Option<crate::cache::CachePayloadEnd> {
+        if response.is_empty() {
+            return None;
+        }
+        let end = match self.shape {
+            ResponseShape::SingleLine => response.len(),
+            ResponseShape::Multiline => response.len().checked_sub(DOT_TERMINATOR.len())?,
+        };
+        crate::cache::CachePayloadEnd::new(end, response.len())
+    }
+
+    fn captured(
+        &self,
+        response: &mut crate::pool::ChunkedResponse,
+        end: crate::cache::CachePayloadEnd,
+    ) -> CapturedChunkedResponse {
+        CapturedChunkedResponse::from_capture(
+            self.metadata.kind,
+            self.metadata.status,
+            self.metadata.status_line_end,
+            std::mem::take(response),
+            end,
+        )
     }
 
     #[cfg(test)]
@@ -3211,133 +3128,51 @@ impl<'a> StreamingResponse<'a> {
         crate::session::response_transfer::ResponseTransferError,
     > {
         response.clear();
-        loop {
-            progress.set_backend_read(self.bytes_received);
-            let chunk_len = match &self.cursor.frame {
-                ResponseWindow::Complete(chunk) => chunk.response.len(),
-                ResponseWindow::Incomplete(chunk) => chunk.response.len(),
-            };
-            let exceeds_limit = match self.shape {
-                ResponseShape::SingleLine => false,
-                ResponseShape::Multiline => {
-                    capture_would_exceed_limit(response.len(), chunk_len, retention_limit)
-                }
-            };
-            if exceeds_limit {
-                let mut stats = ResponseWriteStats::default();
-                stats.add_buffered_response(response);
-                if let Err((written, error)) =
-                    response.write_all_to_recording_counting(writer).await
-                {
-                    progress.add_client_written(written as u64);
-                    if crate::stream::write_idle::is_pipeline_stall(&error) {
-                        return Err(crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(error));
-                    }
-                    let cleanup = self.observe().await.map(|_| ());
-                    progress.set_backend_read(self.bytes_received);
-                    return Err(
-                        crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
-                            error, cleanup,
-                        ),
-                    );
-                }
-                progress.add_client_written(response.len() as u64);
-                response.clear();
-                stats += self
-                    .write_current_and_remaining_chunks(writer, progress)
-                    .await?;
-                stats.record();
-                return Ok((stats.bytes_written_u64(), None));
+        let mut stats = self
+            .transfer(
+                Delivery::Retain {
+                    response,
+                    limit: retention_limit,
+                    writer: Some(writer),
+                },
+                progress,
+            )
+            .await?;
+        let captured = if let Some(end) = self.payload_end(response) {
+            stats.add_buffered_response(response);
+            if let Err((written, error)) = response.write_all_to_recording_counting(writer).await {
+                progress.add_client_written(written as u64);
+                return Err(TransferError::from_client_write(error));
             }
-
-            match &mut self.cursor.frame {
-                ResponseWindow::Complete(chunk) => {
-                    chunk.finish(
-                        self.cursor.io_buffer,
-                        self.cursor.conn,
-                        self.pool,
-                        Some(response),
-                    )?;
-                    let mut stats = ResponseWriteStats::default();
-                    stats.add_buffered_response(response);
-                    if let Err((written, error)) =
-                        response.write_all_to_recording_counting(writer).await
-                    {
-                        progress.add_client_written(written as u64);
-                        return Err(
-                            crate::session::response_transfer::ResponseTransferError::from_client_write(
-                                error,
-                            ),
-                        );
-                    }
-                    progress.add_client_written(response.len() as u64);
-                    stats.record();
-                    let payload_end = match self.shape {
-                        ResponseShape::SingleLine => response.len(),
-                        ResponseShape::Multiline => response
-                            .len()
-                            .checked_sub(DOT_TERMINATOR.len())
-                            .expect("a complete multiline capture includes its terminator"),
-                    };
-                    let payload_end =
-                        crate::cache::CachePayloadEnd::new(payload_end, response.len())
-                            .expect("framer established a cache payload within the capture");
-                    let captured = CapturedChunkedResponse::from_capture(
-                        self.metadata.kind,
-                        self.metadata.status,
-                        self.metadata.status_line_end,
-                        std::mem::take(response),
-                        payload_end,
-                    );
-                    return Ok((stats.bytes_written_u64(), Some(captured)));
-                }
-                ResponseWindow::Incomplete(chunk) => {
-                    chunk.push_buffer_to(response, self.pool, self.cursor.io_buffer);
-                    let read_res = self.read_next_chunk().await;
-                    progress.set_backend_read(self.bytes_received);
-                    read_res?;
-                }
-            }
-        }
+            progress.add_client_written(response.len() as u64);
+            Some(self.captured(response, end))
+        } else {
+            None
+        };
+        stats.record();
+        Ok((stats.bytes_written_u64(), captured))
     }
 
     #[cfg(test)]
     async fn capture(
         mut self,
         response: &mut crate::pool::ChunkedResponse,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
+    ) -> Result<(), TransferError> {
         response.clear();
-        loop {
-            let complete = match &mut self.cursor.frame {
-                ResponseWindow::Complete(chunk) => {
-                    chunk.finish(
-                        self.cursor.io_buffer,
-                        self.cursor.conn,
-                        self.pool,
-                        Some(response),
-                    )?;
-                    true
-                }
-                ResponseWindow::Incomplete(chunk) => {
-                    chunk.push_buffer_to(response, self.pool, self.cursor.io_buffer);
-                    false
-                }
-            };
-            match self.shape {
-                ResponseShape::SingleLine => {}
-                ResponseShape::Multiline => {
-                    ensure_capture_len(response.len()).map_err(|error| {
-                        crate::session::response_transfer::ResponseTransferError::Io(
-                            isolated_multiline_error(error),
-                        )
-                    })?
-                }
-            }
-            if complete {
-                return Ok(());
-            }
-            self.read_next_chunk().await?;
+        self.transfer(
+            Delivery::<tokio::io::Sink>::Retain {
+                response,
+                limit: usize::MAX,
+                writer: None,
+            },
+            &mut Default::default(),
+        )
+        .await?;
+        if matches!(self.shape, ResponseShape::Multiline) {
+            ensure_capture_len(response.len())
+                .map_err(|err| TransferError::Io(isolated_multiline_error(err)))?;
         }
+        Ok(())
     }
 }
 
@@ -3515,10 +3350,6 @@ fn isolated_multiline_error(err: FramingError) -> anyhow::Error {
         FramingError::InvalidFrameMetadata => {
             anyhow::anyhow!("Framer received inconsistent response metadata")
         }
-        FramingError::BackendEof => {
-            anyhow::anyhow!("Backend closed connection before complete multiline response")
-        }
-        FramingError::Io => anyhow::anyhow!("Failed to read multiline response from backend"),
         FramingError::CapturedResponseTooLarge { bytes, max } => anyhow::anyhow!(
             "Captured multiline response exceeded retention limit ({bytes} bytes > {max} bytes)"
         ),
@@ -8349,7 +8180,7 @@ mod tests {
                         let mut conn = crate::stream::ConnectionStream::for_test(ScriptedBackend::new(&wire[first_len..], &[chunk]));
                         let mut buffer = pool.acquire(); buffer.copy_from_slice(&wire[..first_len]);
                         let mut captured = crate::pool::ChunkedResponse::default();
-                        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut buffer).unwrap().capture_chunked_optional(&pool, &mut captured, limit).await.unwrap();
+                        let (wire_len, retained) = StreamingResponse::isolated_for_test(&mut conn, &mut buffer, &pool).unwrap().capture_chunked_optional(&mut captured, limit).await.unwrap();
                         assert_eq!(wire_len as usize, wire.len());
                         assert_eq!(retained.is_some(), wire.len() <= limit);
                         if retained.is_some() { assert_eq!(captured.to_vec(), wire); } else { assert!(captured.is_empty()); }
@@ -9299,6 +9130,28 @@ mod tests {
         assert_eq!(output, response);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn isolated_body_capture_stops_when_the_backend_stalls() {
+        let pool = make_pool();
+        let (_peer, reader) = tokio::io::duplex(4096);
+        let mut conn = crate::stream::ConnectionStream::for_test(reader);
+        let mut buf = pool.acquire();
+        buf.copy_from_slice(b"222 0 <a@example>\r\npartial");
+        let mut capture = pool.acquire_capture();
+        let timeout = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW;
+        let result = tokio::time::timeout(
+            timeout + std::time::Duration::from_secs(1),
+            capture_isolated_multiline_response(&mut conn, &mut buf, &mut capture),
+        )
+        .await
+        .expect("capture never stopped")
+        .unwrap_err();
+        assert_eq!(
+            result.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
     #[tokio::test]
     async fn isolated_optional_chunked_capture_drains_after_limit_without_retention() {
         let first = b"220 Article follows\r\n1234567890\r\n";
@@ -9309,11 +9162,12 @@ mod tests {
         io_buffer.copy_from_slice(first);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
-            .expect("valid initial response")
-            .capture_chunked_optional(&pool, &mut captured, first.len() - 1)
-            .await
-            .expect("oversized isolated response should drain cleanly");
+        let (wire_len, retained) =
+            StreamingResponse::isolated_for_test(&mut conn, &mut io_buffer, &pool)
+                .expect("valid initial response")
+                .capture_chunked_optional(&mut captured, first.len() - 1)
+                .await
+                .expect("oversized isolated response should drain cleanly");
 
         assert_eq!(wire_len as usize, first.len() + rest.len());
         assert!(retained.is_none());
@@ -9330,7 +9184,7 @@ mod tests {
         io_buffer.copy_from_slice(packed);
 
         assert!(matches!(
-            IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer),
+            StreamingResponse::isolated_for_test(&mut conn, &mut io_buffer, &pool),
             Err(FramingError::UnexpectedTrailingResponseBytes)
         ));
     }
@@ -9344,11 +9198,12 @@ mod tests {
         io_buffer.copy_from_slice(response);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
-            .expect("valid initial response")
-            .capture_chunked_optional(&pool, &mut captured, response.len())
-            .await
-            .expect("boundary-sized isolated response should capture cleanly");
+        let (wire_len, retained) =
+            StreamingResponse::isolated_for_test(&mut conn, &mut io_buffer, &pool)
+                .expect("valid initial response")
+                .capture_chunked_optional(&mut captured, response.len())
+                .await
+                .expect("boundary-sized isolated response should capture cleanly");
 
         assert_eq!(wire_len as usize, response.len());
         assert!(retained.is_some());
@@ -9365,11 +9220,12 @@ mod tests {
         io_buffer.copy_from_slice(response);
         let mut captured = crate::pool::ChunkedResponse::default();
 
-        let (wire_len, retained) = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
-            .expect("valid initial response")
-            .capture_chunked_optional(&pool, &mut captured, response.len() - 1)
-            .await
-            .expect("complete oversized isolated response should drain cleanly");
+        let (wire_len, retained) =
+            StreamingResponse::isolated_for_test(&mut conn, &mut io_buffer, &pool)
+                .expect("valid initial response")
+                .capture_chunked_optional(&mut captured, response.len() - 1)
+                .await
+                .expect("complete oversized isolated response should drain cleanly");
 
         assert_eq!(wire_len as usize, response.len());
         assert!(retained.is_none());
@@ -9448,7 +9304,7 @@ mod tests {
         let mut capture = pool.acquire_capture();
         let mut conn = mock_backend_conn(vec![]).await;
 
-        let error = IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
+        let error = StreamingResponse::isolated_for_test(&mut conn, &mut io_buffer, &pool)
             .unwrap()
             .capture_payload_into(
                 &mut capture,
@@ -9473,7 +9329,7 @@ mod tests {
             let mut capture = pool.acquire_capture();
             let mut conn = mock_backend_conn(vec![response[split..].to_vec()]).await;
 
-            IsolatedMultilineResponse::begin(&mut conn, &mut io_buffer)
+            StreamingResponse::isolated_for_test(&mut conn, &mut io_buffer, &pool)
                 .unwrap()
                 .capture_payload_into(
                     &mut capture,
