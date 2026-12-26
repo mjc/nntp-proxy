@@ -5,7 +5,7 @@
 
 use crate::compression::DecompressStream;
 use crate::constants::buffer::MAX_PENDING_BACKEND_BYTES;
-use crate::tls::TlsStream;
+use crate::tls::{RecordTrackedTcp, TlsStream};
 use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::ops::Range;
@@ -19,11 +19,12 @@ use tokio::net::TcpStream;
 const TLS_MAX_READ_BYTES: usize = 64 * 1024;
 
 #[inline]
-fn tls_has_buffered_input(tls: &mut TlsStream<TcpStream>) -> bool {
-    let (_tcp, conn) = tls.get_mut();
-    conn.process_new_packets().map_or(true, |state| {
-        state.plaintext_bytes_to_read() > 0 || state.peer_has_closed()
-    })
+fn tls_has_buffered_input(tls: &mut TlsStream<RecordTrackedTcp>) -> bool {
+    let (io, conn) = tls.get_mut();
+    io.has_incomplete_record()
+        || conn.process_new_packets().map_or(true, |state| {
+            state.plaintext_bytes_to_read() > 0 || state.peer_has_closed()
+        })
 }
 
 fn poll_read_capped<S: AsyncRead>(
@@ -231,11 +232,11 @@ enum ConnectionTransport {
     /// Plain TCP connection
     Plain(TcpStream),
     /// TLS-encrypted connection
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream<RecordTrackedTcp>>),
     /// Compressed plain TCP connection (RFC 8054 / XFEATURE COMPRESS GZIP)
     CompressedPlain(Box<DecompressStream<TcpStream>>),
     /// Compressed TLS connection (RFC 8054 / XFEATURE COMPRESS GZIP)
-    CompressedTls(Box<DecompressStream<TlsStream<TcpStream>>>),
+    CompressedTls(Box<DecompressStream<TlsStream<RecordTrackedTcp>>>),
     #[cfg(test)]
     Test(TestStream),
 }
@@ -277,7 +278,7 @@ impl ConnectionStream {
     }
 
     /// Create a new TLS-encrypted connection stream
-    pub fn tls(stream: TlsStream<TcpStream>) -> Self {
+    pub fn tls(stream: TlsStream<RecordTrackedTcp>) -> Self {
         Self::new(ConnectionTransport::Tls(Box::new(stream)))
     }
 
@@ -289,7 +290,7 @@ impl ConnectionStream {
     }
 
     /// Create a compressed TLS connection stream
-    pub fn compressed_tls(stream: TlsStream<TcpStream>) -> Self {
+    pub fn compressed_tls(stream: TlsStream<RecordTrackedTcp>) -> Self {
         Self::new(ConnectionTransport::CompressedTls(Box::new(
             DecompressStream::new(stream),
         )))
@@ -407,7 +408,7 @@ impl ConnectionStream {
 
     /// Get a reference to the TLS stream (if uncompressed TLS connection)
     #[must_use]
-    pub fn as_tls_stream(&self) -> Option<&TlsStream<TcpStream>> {
+    pub fn as_tls_stream(&self) -> Option<&TlsStream<RecordTrackedTcp>> {
         match &self.transport {
             ConnectionTransport::Tls(tls) => Some(tls.as_ref()),
             _ => None,
@@ -415,7 +416,7 @@ impl ConnectionStream {
     }
 
     /// Get a mutable reference to the TLS stream (if uncompressed TLS connection)
-    pub fn as_tls_stream_mut(&mut self) -> Option<&mut TlsStream<TcpStream>> {
+    pub fn as_tls_stream_mut(&mut self) -> Option<&mut TlsStream<RecordTrackedTcp>> {
         match &mut self.transport {
             ConnectionTransport::Tls(tls) => Some(tls.as_mut()),
             _ => None,
@@ -454,9 +455,9 @@ impl ConnectionStream {
     pub fn underlying_tcp_stream(&self) -> &TcpStream {
         match &self.transport {
             ConnectionTransport::Plain(tcp) => tcp,
-            ConnectionTransport::Tls(tls) => tls.get_ref().0,
+            ConnectionTransport::Tls(tls) => tls.get_ref().0.get_ref(),
             ConnectionTransport::CompressedPlain(cs) => cs.get_ref(),
-            ConnectionTransport::CompressedTls(cs) => cs.get_ref().get_ref().0,
+            ConnectionTransport::CompressedTls(cs) => cs.get_ref().get_ref().0.get_ref(),
             #[cfg(test)]
             ConnectionTransport::Test(_) => panic!("test transport has no underlying TCP stream"),
         }
@@ -1478,6 +1479,138 @@ mod tests {
             conn.has_tls_buffered_plaintext(),
             "consumed TLS close_notify must mark connection non-reusable"
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_has_buffered_plaintext_reports_fragmented_ciphertext_record() {
+        struct CaptureWriter {
+            inner: TcpStream,
+            capturing: bool,
+            captured: Vec<u8>,
+        }
+
+        impl AsyncRead for CaptureWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for CaptureWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.get_mut();
+                if this.capturing {
+                    this.captured.extend_from_slice(buf);
+                    return Poll::Ready(Ok(buf.len()));
+                }
+                Pin::new(&mut this.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                if this.capturing {
+                    return Poll::Ready(Ok(()));
+                }
+                Pin::new(&mut this.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+            }
+        }
+
+        let acceptor = crate::session::multiline_framing::test_tls_acceptor();
+        let manager = crate::tls::TlsManager::new(
+            crate::tls::TlsConfig::builder()
+                .enabled(true)
+                .verify_cert(false)
+                .build(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready_read_tx, ready_read_rx) = tokio::sync::oneshot::channel::<()>();
+        let (fragment_sent_tx, fragment_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (send_rest_tx, send_rest_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor
+                .accept(CaptureWriter {
+                    inner: tcp,
+                    capturing: false,
+                    captured: Vec::new(),
+                })
+                .await
+                .unwrap();
+
+            // Flush any post-handshake records before capturing Record 1 and Record 2.
+            tls.write_all(b"200 Ready\r\n").await.unwrap();
+            tls.flush().await.unwrap();
+            ready_read_rx.await.unwrap();
+
+            tls.get_mut().0.capturing = true;
+            tls.write_all(b"223 0 <first@example>\r\n").await.unwrap();
+            tls.flush().await.unwrap();
+            let record1 = std::mem::take(&mut tls.get_mut().0.captured);
+
+            tls.write_all(b"223 0 <second@example>\r\n").await.unwrap();
+            tls.flush().await.unwrap();
+            let record2 = std::mem::take(&mut tls.get_mut().0.captured);
+            tls.get_mut().0.capturing = false;
+
+            assert!(record2.len() > 10);
+            let mut first_write = record1;
+            first_write.extend_from_slice(&record2[..10]);
+            tls.get_mut().0.inner.write_all(&first_write).await.unwrap();
+            tls.get_mut().0.inner.flush().await.unwrap();
+            let _ = fragment_sent_tx.send(());
+
+            send_rest_rx.await.unwrap();
+            tls.get_mut()
+                .0
+                .inner
+                .write_all(&record2[10..])
+                .await
+                .unwrap();
+            tls.get_mut().0.inner.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = manager.handshake(tcp, "localhost", "test").await.unwrap();
+        let mut conn = ConnectionStream::tls(tls);
+        let mut buf = [0u8; 64];
+
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"200 Ready\r\n");
+        assert!(!conn.has_tls_buffered_plaintext());
+        let _ = ready_read_tx.send(());
+
+        fragment_sent_rx.await.unwrap();
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"223 0 <first@example>\r\n");
+        assert!(
+            conn.has_tls_buffered_plaintext(),
+            "incomplete ciphertext retained in rustls deframer must mark connection non-reusable"
+        );
+
+        let _ = send_rest_tx.send(());
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"223 0 <second@example>\r\n");
+        assert!(
+            !conn.has_tls_buffered_plaintext(),
+            "completing the fragmented TLS record must restore clean record boundary"
+        );
+
         server.await.unwrap();
     }
 }

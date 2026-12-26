@@ -14,13 +14,170 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
 };
+use std::io::{self, IoSlice};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
 /// Backend TLS client stream backed by `tokio-rustls`.
 pub use tokio_rustls::client::TlsStream;
+
+/// Maximum TLS ciphertext record payload allowed by RFC 5246 §6.2.3.
+const MAX_TLS_RECORD_PAYLOAD_LEN: usize = 16_384 + 2_048;
+
+/// Tracks TLS wire record boundaries on ciphertext read into `rustls`.
+///
+/// `rustls::IoState` does not expose incomplete ciphertext retained inside
+/// `deframer_buffer`. Tracking the 5-byte record header and payload length
+/// lets connection-reuse checks reject TLS streams holding a partial record
+/// without replacing `tokio-rustls`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsRecordScan {
+    Header { have: usize, header: [u8; 5] },
+    Payload { remaining: usize },
+    Invalid,
+}
+
+impl Default for TlsRecordScan {
+    fn default() -> Self {
+        Self::Header {
+            have: 0,
+            header: [0; 5],
+        }
+    }
+}
+
+impl TlsRecordScan {
+    fn observe(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match self {
+                Self::Header { have, header } => {
+                    let need = (5 - *have).min(bytes.len());
+                    header[*have..*have + need].copy_from_slice(&bytes[..need]);
+                    *have += need;
+                    bytes = &bytes[need..];
+                    if *have == 5 {
+                        let content_type = header[0];
+                        let major = header[1];
+                        let minor = header[2];
+                        let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                        if !(20..=24).contains(&content_type)
+                            || major != 3
+                            || minor > 4
+                            || length > MAX_TLS_RECORD_PAYLOAD_LEN
+                        {
+                            *self = Self::Invalid;
+                            return;
+                        }
+                        *self = if length == 0 {
+                            Self::default()
+                        } else {
+                            Self::Payload { remaining: length }
+                        };
+                    }
+                }
+                Self::Payload { remaining } => {
+                    if bytes.len() >= *remaining {
+                        bytes = &bytes[*remaining..];
+                        *self = Self::default();
+                    } else {
+                        *remaining -= bytes.len();
+                        return;
+                    }
+                }
+                Self::Invalid => return,
+            }
+        }
+    }
+
+    #[inline]
+    const fn has_incomplete_record(self) -> bool {
+        !matches!(self, Self::Header { have: 0, .. })
+    }
+}
+
+/// `TcpStream` wrapper that records whether the last ciphertext read ended
+/// mid-TLS-record inside `rustls`'s deframer buffer.
+#[derive(Debug)]
+pub struct RecordTrackedTcp {
+    inner: TcpStream,
+    scan: TlsRecordScan,
+}
+
+impl RecordTrackedTcp {
+    #[must_use]
+    pub fn new(inner: TcpStream) -> Self {
+        Self {
+            inner,
+            scan: TlsRecordScan::default(),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn get_ref(&self) -> &TcpStream {
+        &self.inner
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn has_incomplete_record(&self) -> bool {
+        self.scan.has_incomplete_record()
+    }
+}
+
+impl AsyncRead for RecordTrackedTcp {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            let filled = buf.filled();
+            if filled.len() > before {
+                this.scan.observe(&filled[before..]);
+            }
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for RecordTrackedTcp {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TlsVerification {
@@ -335,7 +492,7 @@ impl TlsManager {
         stream: TcpStream,
         hostname: &str,
         backend_name: &str,
-    ) -> Result<TlsStream<TcpStream>, anyhow::Error> {
+    ) -> Result<TlsStream<RecordTrackedTcp>, anyhow::Error> {
         use anyhow::Context;
 
         debug!("TLS: Connecting to {} with cached config", hostname);
@@ -345,7 +502,7 @@ impl TlsManager {
             .to_owned();
 
         self.cached_connector
-            .connect(domain, stream)
+            .connect(domain, RecordTrackedTcp::new(stream))
             .await
             .map_err(|e| {
                 if crate::connection_error::is_connection_error_kind(e.kind())
@@ -863,5 +1020,41 @@ mod tests {
             builder_config.tls_verify_cert
         );
         assert_eq!(default_config.tls_cert_path, builder_config.tls_cert_path);
+    }
+
+    #[test]
+    fn tls_record_scan_tracks_fragmented_records_and_invalid_headers() {
+        let mut scan = TlsRecordScan::default();
+        assert!(!scan.has_incomplete_record());
+
+        // Split 5-byte header + 4-byte payload across reads.
+        scan.observe(&[23, 3, 3]);
+        assert!(scan.has_incomplete_record());
+        scan.observe(&[0, 4, 1, 2]);
+        assert!(scan.has_incomplete_record());
+        scan.observe(&[3, 4]);
+        assert!(!scan.has_incomplete_record());
+
+        // Two back-to-back records where the second is truncated.
+        scan.observe(&[23, 3, 3, 0, 2, 0xaa, 0xbb, 23, 3, 3, 0, 5, 1]);
+        assert!(scan.has_incomplete_record());
+        scan.observe(&[2, 3, 4, 5]);
+        assert!(!scan.has_incomplete_record());
+
+        // Zero-length record returns cleanly to header boundary.
+        scan.observe(&[23, 3, 3, 0, 0]);
+        assert!(!scan.has_incomplete_record());
+
+        // Invalid content type latches fail-closed.
+        scan.observe(&[99, 3, 3, 0, 1]);
+        assert!(scan.has_incomplete_record());
+        scan.observe(&[0]);
+        assert!(scan.has_incomplete_record());
+
+        // Oversized record payload latches fail-closed.
+        let mut oversized = TlsRecordScan::default();
+        let len = (MAX_TLS_RECORD_PAYLOAD_LEN + 1) as u16;
+        oversized.observe(&[23, 3, 3, (len >> 8) as u8, len as u8]);
+        assert!(oversized.has_incomplete_record());
     }
 }
