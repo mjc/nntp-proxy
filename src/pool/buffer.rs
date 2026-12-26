@@ -3,15 +3,13 @@ use bytes::{BufMut, Bytes, BytesMut};
 use crossbeam::utils::CachePadded;
 use smallvec::SmallVec;
 use std::cell::Cell;
-use std::future::poll_fn;
 use std::ops::{Deref, Range};
-use std::pin::Pin;
 #[cfg(not(test))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
-use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info, warn};
 
 /// A pooled buffer that automatically returns to the pool when dropped
@@ -362,32 +360,16 @@ impl BufferStorage {
     where
         R: AsyncRead + Unpin,
     {
+        let read_len = read_len.min(self.bytes.spare_capacity_mut().len());
         if read_len == 0 {
             return Ok(0);
         }
 
-        let spare = self.bytes.spare_capacity_mut();
-        let read_len = read_len.min(spare.len());
-        if read_len == 0 {
-            return Ok(0);
-        }
-
-        let orig_addr = spare.as_ptr().addr();
-        let mut read_buf = ReadBuf::uninit(&mut spare[..read_len]);
-        poll_fn(|cx| Pin::new(&mut *reader).poll_read(cx, &mut read_buf)).await?;
-        let filled = read_buf.filled();
-        let read = filled.len();
-        assert!(
-            filled.as_ptr().addr() == orig_addr && read <= read_len,
-            "AsyncRead::poll_read replaced or overflowed the provided ReadBuf backing slice"
-        );
-        // SAFETY: `orig_addr` and `read_len` came from `self.bytes.spare_capacity_mut()`,
-        // the assert above guarantees `filled` still points to that slice within
-        // `read_len`, and `ReadBuf::filled()` contains only initialized bytes.
-        unsafe {
-            self.bytes.advance_mut(read);
-        }
-        Ok(read)
+        // Clamping `read_len` to the existing spare capacity prevents `BytesMut`
+        // from reallocating and losing its page alignment; `read_buf` owns the
+        // `ReadBuf` pointer check and bounded `advance_mut`.
+        let mut limited = (&mut self.bytes).limit(read_len);
+        reader.read_buf(&mut limited).await
     }
 
     #[cfg(target_os = "linux")]
@@ -398,26 +380,16 @@ impl BufferStorage {
         op: SplicePipeReadOp,
     ) -> std::io::Result<usize> {
         self.clear();
+        let read_len = read_len.min(self.bytes.spare_capacity_mut().len());
         if read_len == 0 {
             return Ok(0);
         }
 
-        let spare = self.bytes.spare_capacity_mut();
-        let read_len = read_len.min(spare.len());
-        if read_len == 0 {
-            return Ok(0);
+        let mut limited = (&mut self.bytes).limit(read_len);
+        match op {
+            SplicePipeReadOp::Tee => pipe.tee_and_read_into_buf(&mut limited),
+            SplicePipeReadOp::Drain => pipe.read_from_p1_into_buf(&mut limited),
         }
-
-        let read = match op {
-            SplicePipeReadOp::Tee => pipe.tee_and_read_into_uninit(&mut spare[..read_len])?,
-            SplicePipeReadOp::Drain => pipe.read_from_p1_into_uninit(&mut spare[..read_len])?,
-        };
-        assert!(read <= read_len, "pipe read exceeded spare slice length");
-        // SAFETY: `SplicePipePair` initialized exactly `read` bytes in `spare`.
-        unsafe {
-            self.bytes.advance_mut(read);
-        }
-        Ok(read)
     }
 }
 
@@ -1819,7 +1791,9 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
     use std::sync::{Mutex, MutexGuard};
+    use tokio::io::ReadBuf;
 
     fn hot_path_metrics_test_guard() -> MutexGuard<'static, ()> {
         static GUARD: Mutex<()> = Mutex::new(());
