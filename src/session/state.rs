@@ -319,21 +319,8 @@ impl SessionLoopState {
         self.backend_replies.pending_backend_reply_count()
     }
 
-    /// Monotonic identifier of the front flushed backend reply awaiting a
-    /// complete status line, or `None` when idle, unflushed, or streaming a body.
-    #[inline]
-    #[must_use]
-    pub(in crate::session) fn awaiting_flushed_status_reply_id(
-        &self,
-        pending_unflushed_writes: usize,
-    ) -> Option<u64> {
-        let flushed_limit = self
-            .backend_replies
-            .total_backend_requests_pushed()
-            .saturating_sub(pending_unflushed_writes as u64);
-        self.backend_replies
-            .awaiting_status_reply_id()
-            .filter(|&reply_id| reply_id < flushed_limit)
+    pub(in crate::session) fn backend_read_progress(&self, unflushed: usize) -> Option<u64> {
+        self.backend_replies.read_progress(unflushed)
     }
 
     /// Return client writes made ready by a backend read.

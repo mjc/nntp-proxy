@@ -1430,17 +1430,9 @@ impl BackendResponseOrder {
         replies
     }
 
-    /// Monotonic identifier of the front backend reply while it is still
-    /// waiting for a complete status line, or `None` when idle or streaming a body.
-    #[inline]
-    pub(crate) fn awaiting_status_reply_id(&self) -> Option<u64> {
-        self.inner.awaiting_status_reply_id()
-    }
-
-    /// Total number of backend requests pushed onto this ordered tracker.
-    #[inline]
-    pub(crate) const fn total_backend_requests_pushed(&self) -> u64 {
-        self.inner.total_requests_pushed()
+    /// Unflushed requests have not started waiting for a reply yet.
+    pub(crate) fn read_progress(&self, unflushed: usize) -> Option<u64> {
+        (self.inner.pending.len() > unflushed).then_some(self.inner.progress)
     }
 
     /// Whether any tracked backend reply completed via malformed/overlong framing.
@@ -1691,11 +1683,11 @@ impl ResponseTally {
 
 #[derive(Default, Debug)]
 struct BackendReplyTracker {
-    pending: VecDeque<PendingRequest>,
+    pending: VecDeque<crate::protocol::RequestKind>,
     // Only the front request can be receiving bytes.
     line: SingleLineFramer,
     body: Option<ActiveBody>,
-    next_reply_id: u64,
+    progress: u64,
     framing_health: StreamFramingHealth,
     tally: ResponseTally,
 }
@@ -1707,25 +1699,9 @@ impl BackendReplyTracker {
     }
 
     #[inline]
-    const fn total_requests_pushed(&self) -> u64 {
-        self.next_reply_id
-    }
-
-    #[inline]
     fn take_reply_tally(&mut self) -> ResponseTally {
         std::mem::take(&mut self.tally)
     }
-
-    #[inline]
-    fn awaiting_status_reply_id(&self) -> Option<u64> {
-        self.body.is_none().then_some(self.pending.front()?.id)
-    }
-}
-
-#[derive(Debug)]
-struct PendingRequest {
-    id: u64,
-    kind: crate::protocol::RequestKind,
 }
 
 #[derive(Debug)]
@@ -3495,9 +3471,7 @@ impl MultilineFramer {
 
 impl BackendReplyTracker {
     fn push_request(&mut self, kind: crate::protocol::RequestKind) {
-        let id = self.next_reply_id;
-        self.next_reply_id = self.next_reply_id.saturating_add(1);
-        self.pending.push_back(PendingRequest { id, kind });
+        self.pending.push_back(kind);
     }
 
     fn accept_backend_bytes<'a>(
@@ -3506,11 +3480,10 @@ impl BackendReplyTracker {
     ) -> SmallVec<[BackendReplyBytes<'a>; 4]> {
         let mut output = SmallVec::new();
         while !chunk.is_empty() && self.framing_health == StreamFramingHealth::Clean {
-            let Some(front) = self.pending.front() else {
+            let Some(&kind) = self.pending.front() else {
                 self.framing_health = StreamFramingHealth::Malformed;
                 break;
             };
-            let kind = front.kind;
             let mut consumed = 0;
             if self.body.is_none() {
                 let (n, line) = self.line.feed(chunk);
@@ -3544,6 +3517,9 @@ impl BackendReplyTracker {
                     }
                 }
             }
+            // Only complete status lines and actual body reads renew the wait.
+            // A trickle of partial status bytes cannot extend its deadline.
+            self.progress = self.progress.wrapping_add(1);
             if let Some(body) = &mut self.body {
                 let bytes = &chunk[consumed..];
                 let Some(n) = body.framer.advance_to_next_terminator_end(bytes) else {
@@ -6751,7 +6727,7 @@ mod tests {
                 assert!(writes.iter().all(|write| matches!(write, BackendReplyBytes::ForwardUntracked(bytes) if *bytes == chunk)));
                 assert_eq!(tracker.pending.len(), 1);
                 assert!(tracker.line.has_pending_input());
-                assert_eq!(tracker.awaiting_status_reply_id(), Some(0));
+                assert_eq!(tracker.progress, 0);
             }
             assert!(matches!(
                 tracker.accept_backend_bytes(b"\r\n").as_slice(),

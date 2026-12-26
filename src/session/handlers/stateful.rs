@@ -147,19 +147,16 @@ enum QuitState {
     Requested,
 }
 
-/// Remaining backend status-line wait budget for the front in-flight stateful reply.
-///
-/// Only time spent awaiting backend bytes counts against this budget; idle
-/// sessions, multiline body transfers, and downstream client write backpressure
-/// never consume it.
+/// Count only time waiting on the backend. Completing a status line or
+/// receiving body data renews the budget. Client writes do not consume it.
 #[derive(Debug, Default)]
-struct StatefulStatusBudget {
+struct StatefulReplyBudget {
     active: Option<(u64, std::time::Duration)>,
 }
 
-impl StatefulStatusBudget {
-    fn sync_after_progress(&mut self, awaiting_reply_id: Option<u64>) {
-        match (self.active, awaiting_reply_id) {
+impl StatefulReplyBudget {
+    fn sync_after_progress(&mut self, progress: Option<u64>) {
+        match (self.active, progress) {
             (Some((active_id, _)), Some(current_id)) if active_id == current_id => {}
             _ => self.active = None,
         }
@@ -167,9 +164,9 @@ impl StatefulStatusBudget {
 
     fn deadline_for(
         &mut self,
-        awaiting_reply_id: Option<u64>,
+        progress: Option<u64>,
     ) -> Option<(u64, tokio::time::Instant, std::time::Duration)> {
-        let reply_id = awaiting_reply_id?;
+        let reply_id = progress?;
         let remaining = match self.active {
             Some((active_id, rem)) if active_id == reply_id => rem,
             _ => {
@@ -809,16 +806,6 @@ impl ClientSession {
         Ok(())
     }
 
-    fn stateful_status_timeout_io_error(timeout: std::time::Duration) -> std::io::Error {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            crate::session::multiline_framing::StatusLineTimeout {
-                buffered_bytes: 0,
-                timeout,
-            },
-        )
-    }
-
     async fn read_stateful_backend_bytes<BR>(
         &self,
         backend_read: &mut BR,
@@ -1121,39 +1108,6 @@ impl ClientSession {
                 Ok(Some(StatefulSessionExit::BackendReadError))
             }
         }
-    }
-
-    async fn read_and_handle_buffered_stateful_backend<R, W, BR>(
-        &self,
-        backend_read: &mut BR,
-        ctx: &mut StatefulLoopContext<R, W>,
-        status_deadline: Option<(u64, tokio::time::Instant, std::time::Duration)>,
-        status_budget: &mut StatefulStatusBudget,
-    ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-        W: StatefulClientWrite,
-        BR: StatefulBackendRead,
-    {
-        let wait_started = status_deadline.map(|_| tokio::time::Instant::now());
-        let read_result = match status_deadline {
-            Some((_, deadline, timeout)) => {
-                match tokio::time::timeout_at(
-                    deadline,
-                    self.read_stateful_backend_bytes(backend_read),
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(Self::stateful_status_timeout_io_error(timeout).into()),
-                }
-            }
-            None => self.read_stateful_backend_bytes(backend_read).await,
-        };
-        if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started) {
-            status_budget.record_wait_elapsed(reply_id, started.elapsed());
-        }
-        self.handle_stateful_backend_read(read_result, ctx).await
     }
 
     #[cfg(target_os = "linux")]
@@ -1610,7 +1564,7 @@ impl ClientSession {
         } else {
             0usize
         };
-        let mut status_budget = StatefulStatusBudget::default();
+        let mut reply_budget = StatefulReplyBudget::default();
 
         loop {
             // Periodic metrics flush
@@ -1652,71 +1606,11 @@ impl ClientSession {
                 && ctx.transfer_mode == super::PassthroughTransferMode::SpliceLargeBodies
                 && !self.buffer_pool.is_splice_unsupported();
 
-            if let StatefulReadMode::DrainBackendReplies = ctx.state.read_mode() {
-                if pending_backend_writes != 0 {
-                    self.flush_pending_backend_writes(
-                        ctx,
-                        backend_write,
-                        &mut pending_backend_writes,
-                    )
-                    .await?;
-                }
-                let awaiting_reply_id = ctx
-                    .state
-                    .awaiting_flushed_status_reply_id(pending_backend_writes);
-                status_budget.sync_after_progress(awaiting_reply_id);
-                let status_deadline = status_budget.deadline_for(awaiting_reply_id);
-                #[cfg(target_os = "linux")]
-                if can_splice {
-                    let wait_started = status_deadline.map(|_| tokio::time::Instant::now());
-                    let readable_res = {
-                        let backend_tcp = backend_read
-                            .as_plain_tcp()
-                            .expect("can_splice implies plain TCP backend stream");
-                        match status_deadline {
-                            Some((_, deadline, timeout)) => {
-                                match tokio::time::timeout_at(deadline, backend_tcp.readable())
-                                    .await
-                                {
-                                    Ok(res) => res,
-                                    Err(_) => Err(Self::stateful_status_timeout_io_error(timeout)),
-                                }
-                            }
-                            None => backend_tcp.readable().await,
-                        }
-                    };
-                    if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started)
-                    {
-                        status_budget.record_wait_elapsed(reply_id, started.elapsed());
-                    }
-                    if let Some(exit) = Box::pin(self.handle_spliced_stateful_backend_readable(
-                        backend_read,
-                        ctx,
-                        readable_res,
-                    ))
-                    .await?
-                    {
-                        return Ok(ActiveBurstExit::SessionExit(exit));
-                    }
-                    continue;
-                }
-                if let Some(exit) = self
-                    .read_and_handle_buffered_stateful_backend(
-                        backend_read,
-                        ctx,
-                        status_deadline,
-                        &mut status_budget,
-                    )
-                    .await?
-                {
-                    return Ok(ActiveBurstExit::SessionExit(exit));
-                }
-                continue;
-            }
-
-            // Flush the buffered window before waiting for more client bytes.
-            // A partial next command must not hold already complete requests.
-            if pending_backend_writes != 0 && !ctx.has_buffered_command() {
+            let can_read_client = ctx.state.read_mode() == StatefulReadMode::Bidirectional
+                && ctx.state.pending_backend_reply_count() < MAX_UPSTREAM_PIPELINE_DEPTH;
+            // A deferred local reply, a full window, or a partial next command
+            // must never hold already complete requests in the write buffer.
+            if pending_backend_writes != 0 && (!can_read_client || !ctx.has_buffered_command()) {
                 self.flush_pending_backend_writes(ctx, backend_write, &mut pending_backend_writes)
                     .await?;
             }
@@ -1729,16 +1623,10 @@ impl ClientSession {
                 }
                 IdleParking::Enabled { .. } | IdleParking::Disabled => None,
             };
-            let awaiting_reply_id = ctx
-                .state
-                .awaiting_flushed_status_reply_id(pending_backend_writes);
-            status_budget.sync_after_progress(awaiting_reply_id);
-            let status_deadline = if loan_target.is_none() {
-                status_budget.deadline_for(awaiting_reply_id)
-            } else {
-                None
-            };
-            let wait_started = status_deadline.map(|_| tokio::time::Instant::now());
+            let progress = ctx.state.backend_read_progress(pending_backend_writes);
+            reply_budget.sync_after_progress(progress);
+            let deadline = reply_budget.deadline_for(progress);
+            let wait_started = deadline.map(|_| tokio::time::Instant::now());
             let borrower_arrived = async {
                 if let Some((registry, provider)) = loan_target {
                     let notified = registry.borrower_arrived_notified();
@@ -1758,40 +1646,16 @@ impl ClientSession {
                     let backend_tcp = backend_read
                         .as_plain_tcp()
                         .expect("can_splice implies plain TCP backend stream");
-                    let readable_res = match status_deadline {
-                        Some((_, deadline, timeout)) => {
-                            match tokio::time::timeout_at(deadline, backend_tcp.readable()).await {
-                                Ok(res) => res,
-                                Err(_) => Err(Self::stateful_status_timeout_io_error(timeout)),
-                            }
-                        }
-                        None => backend_tcp.readable().await,
-                    };
-                    return BackendSelectReady::Spliced(readable_res);
+                    return BackendSelectReady::Spliced(backend_tcp.readable().await);
                 }
-                let read_res = match status_deadline {
-                    Some((_, deadline, timeout)) => {
-                        match tokio::time::timeout_at(
-                            deadline,
-                            self.read_stateful_backend_bytes(backend_read),
-                        )
-                        .await
-                        {
-                            Ok(res) => res,
-                            Err(_) => Err(Self::stateful_status_timeout_io_error(timeout).into()),
-                        }
-                    }
-                    None => self.read_stateful_backend_bytes(backend_read).await,
-                };
-                BackendSelectReady::Buffered(read_res)
+                BackendSelectReady::Buffered(self.read_stateful_backend_bytes(backend_read).await)
             };
-
-            let can_read_client =
-                ctx.state.pending_backend_reply_count() < MAX_UPSTREAM_PIPELINE_DEPTH;
-            if !can_read_client && !ctx.backend_write_buf.is_empty() {
-                self.flush_pending_backend_writes(ctx, backend_write, &mut pending_backend_writes)
-                    .await?;
-            }
+            let backend_wait = async {
+                match deadline {
+                    Some((_, end, _)) => tokio::time::timeout_at(end, backend_ready).await.ok(),
+                    None => Some(backend_ready.await),
+                }
+            };
 
             tokio::select! {
                 () = borrower_arrived, if loan_target.is_some() => {
@@ -1801,8 +1665,8 @@ impl ClientSession {
 
                 // Client → Backend
                 result = ctx.client_stream.read_command(&mut ctx.command_reader), if can_read_client => {
-                    if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started) {
-                        status_budget.record_wait_elapsed(reply_id, started.elapsed());
+                    if let (Some((reply_id, _, _)), Some(started)) = (deadline, wait_started) {
+                        reply_budget.record_wait_elapsed(reply_id, started.elapsed());
                     }
                     let can_probe_backend = !ctx.state.has_pending_backend_replies()
                         && ctx.backend_write_buf.is_empty()
@@ -1865,10 +1729,14 @@ impl ClientSession {
                 }
 
                 // Backend → Client
-                result = backend_ready, if loan_target.is_none() => {
-                    if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started) {
-                        status_budget.record_wait_elapsed(reply_id, started.elapsed());
+                result = backend_wait, if loan_target.is_none() => {
+                    if let (Some((reply_id, _, _)), Some(started)) = (deadline, wait_started) {
+                        reply_budget.record_wait_elapsed(reply_id, started.elapsed());
                     }
+                    let Some(result) = result else {
+                        warn!(client = %self.client_addr, "Backend stalled waiting for reply bytes");
+                        return Ok(ActiveBurstExit::SessionExit(StatefulSessionExit::BackendReadError));
+                    };
                     match result {
                         #[cfg(target_os = "linux")]
                         BackendSelectReady::Spliced(readable_res) => {
@@ -6130,6 +5998,59 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stalled_body_retires_the_backend_with_or_without_deferred_quit() {
+        use tokio::io::AsyncReadExt;
+        let limit = crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW;
+        for quit in [false, true] {
+            let (mut client, downstream) = tokio::io::duplex(4096);
+            let (mut backend, upstream) = tokio::io::duplex(4096);
+            let (reader, writer) = tokio::io::split(downstream);
+            let (backend_read, backend_write) = tokio::io::split(upstream);
+            let proxy = tokio::spawn(async move {
+                test_session()
+                    .run_stateful_proxy_loop(
+                        BufReader::new(reader),
+                        writer,
+                        backend_read,
+                        backend_write,
+                        SessionLoopState::new(false),
+                        BackendId::from_index(0),
+                    )
+                    .await
+            });
+            let request = b"BODY <stall@example.com>\r\n";
+            client.write_all(request).await.unwrap();
+            if quit {
+                client.write_all(b"QUIT\r\n").await.unwrap();
+            }
+            let mut sent = vec![0; request.len()];
+            backend.read_exact(&mut sent).await.unwrap();
+            assert_eq!(&sent, request);
+            for part in [
+                b"222 0 <stall@example.com>\r\n".as_slice(),
+                b"still downloading",
+            ] {
+                tokio::time::sleep(limit * 2 / 3).await;
+                backend.write_all(part).await.unwrap();
+                let mut got = vec![0; part.len()];
+                client.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, part);
+            }
+            let start = tokio::time::Instant::now();
+            let exit = tokio::time::timeout(limit + std::time::Duration::from_secs(1), proxy)
+                .await
+                .expect("stalled body left the session hanging")
+                .unwrap()
+                .unwrap();
+            assert!(start.elapsed() >= limit);
+            assert_eq!(
+                exit.disposition(),
+                super::StatefulExitDisposition::RetireBackend
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stateful_loop_times_out_silent_backend_with_pending_request_and_retires_backend() {
         let session = test_session();
         let backend_id = BackendId::from_index(0);
@@ -6632,7 +6553,7 @@ mod tests {
 
             rt.block_on(async move {
                 let full = crate::constants::timeout::BACKEND_READ;
-                let mut budget = super::StatefulStatusBudget::default();
+                let mut budget = super::StatefulReplyBudget::default();
                 let mut model: Option<(u64, std::time::Duration)> = None;
 
                 for (op, reply_id, wait_ms) in ops {
