@@ -402,12 +402,9 @@ impl<'a> RequestLine<'a> {
     /// Parse a line from the command reader, requiring its final CRLF.
     #[must_use]
     pub(crate) fn parse_wire(line: &'a [u8]) -> Self {
-        let [bytes @ .., b'\r', b'\n'] = line else {
+        let Some(bytes) = super::single_line::line_content(line) else {
             return Self::empty();
         };
-        if line.len() > MAX_COMMAND_LINE_OCTETS {
-            return Self::empty();
-        }
         Self::parse_body(bytes)
     }
 
@@ -562,13 +559,6 @@ impl RequestContext {
     #[must_use]
     pub fn parse(line: &[u8]) -> Option<Self> {
         let line = RequestLine::parse(line);
-        (!line.verb().is_empty()).then(|| Self::from_request_line(line))
-    }
-
-    /// Parse one wire command line already split at its first `\n`.
-    #[must_use]
-    pub(crate) fn parse_wire(line: &[u8]) -> Option<Self> {
-        let line = RequestLine::parse_wire(line);
         (!line.verb().is_empty()).then(|| Self::from_request_line(line))
     }
 

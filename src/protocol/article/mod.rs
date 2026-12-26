@@ -139,7 +139,7 @@ impl ArticleLayout {
         if !matches!(status_code, 220..=223) {
             return Err(ParseError::InvalidStatusCode(status_code));
         }
-        let first_line_end = crate::session::multiline_framing::status_line_len(buf)
+        let first_line_end = crate::protocol::single_line::status_line_len(buf)
             .ok_or(ParseError::BufferTooShort)?
             - crate::protocol::CRLF.len();
         let (message_id, article_number) = parse_first_line_layout(&buf[..first_line_end])?;

@@ -998,7 +998,7 @@ impl ClientSession {
         mut client_writer: crate::session::ClientWriter,
     ) -> Result<TransferMetrics, SessionError> {
         debug!("Client {} entering command loop", self.client_addr);
-        let mut command_buf = [0u8; crate::protocol::MAX_COMMAND_LINE_OCTETS];
+        let mut command_buf = crate::protocol::single_line::SingleLineFramer::default();
         let mut state = PerCommandLoopState::new(AuthenticationAccess::from_auth_enabled(
             self.auth_handler.is_enabled(),
         ));
@@ -1187,7 +1187,7 @@ impl ClientSession {
     async fn read_next_batch(
         &self,
         client_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-        command_buf: &mut [u8; crate::protocol::MAX_COMMAND_LINE_OCTETS],
+        command_buf: &mut crate::protocol::single_line::SingleLineFramer,
         batch: &mut crate::session::handlers::pipeline::RequestBatch,
         metrics: TransferMetrics,
         backend_connection: &mut BatchBackendConnection,

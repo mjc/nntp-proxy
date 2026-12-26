@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, error, warn};
 
 use crate::constants::buffer::READER_CAPACITY;
+use crate::protocol::single_line::{Command, SingleLineFramer};
 
 const MAX_UPSTREAM_PIPELINE_DEPTH: usize = 16;
 
@@ -211,19 +212,7 @@ impl StatefulSessionExit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineAccumulation {
-    Buffering { len: usize },
-    DrainingOversized { len: usize },
-}
-
-#[allow(clippy::large_enum_variant)] // Avoid boxing RequestContext on the per-command path.
-enum StatefulClientLine {
-    Eof,
-    Oversized { wire_len: usize },
-    Invalid { wire_len: usize },
-    Ready(RequestContext),
-}
+type StatefulClientLine = Command<RequestContext>;
 
 /// Client read buffer paired with any pipelined bytes drained while waiting on reclaim.
 struct BufferedClientStream<R> {
@@ -243,9 +232,11 @@ impl<R: tokio::io::AsyncRead> BufferedClientStream<R> {
         self.reclaim_readahead.is_empty() && self.reader.buffer().is_empty()
     }
 
-    fn has_buffered_newline(&self) -> bool {
-        (!self.reclaim_readahead.is_empty() && self.reclaim_readahead.contains(&b'\n'))
-            || memchr::memchr(b'\n', self.reader.buffer()).is_some()
+    fn has_buffered_command(&self) -> bool {
+        let (a, b) = self.reclaim_readahead.as_slices();
+        SingleLineFramer::has_line(a)
+            || SingleLineFramer::has_line(b)
+            || SingleLineFramer::has_line(self.reader.buffer())
     }
 }
 
@@ -258,117 +249,23 @@ impl<R: tokio::io::AsyncRead + Unpin> BufferedClientStream<R> {
             self.reader.consume(consumed);
         }
     }
-}
 
-#[derive(Debug)]
-struct StatefulCommandReader {
-    line_buf: [u8; crate::protocol::MAX_COMMAND_LINE_OCTETS],
-    accumulation: LineAccumulation,
-}
-
-impl StatefulCommandReader {
-    const fn new() -> Self {
-        Self {
-            line_buf: [0; crate::protocol::MAX_COMMAND_LINE_OCTETS],
-            accumulation: LineAccumulation::Buffering { len: 0 },
-        }
-    }
-
-    const fn has_pending_input(&self) -> bool {
-        !matches!(self.accumulation, LineAccumulation::Buffering { len: 0 })
-    }
-
-    fn parse_buffered_line(&mut self, len: usize) -> StatefulClientLine {
-        self.accumulation = LineAccumulation::Buffering { len: 0 };
-        match RequestContext::parse_wire(&self.line_buf[..len]) {
-            Some(request) => StatefulClientLine::Ready(request),
-            None => StatefulClientLine::Invalid { wire_len: len },
-        }
-    }
-
-    fn consume_chunk(&mut self, available: &[u8]) -> (usize, Option<StatefulClientLine>) {
-        let newline = memchr::memchr(b'\n', available);
-        let take = newline.map_or(available.len(), |pos| pos + 1);
-
-        match &mut self.accumulation {
-            LineAccumulation::DrainingOversized { len } => {
-                let wire_len = len.saturating_add(take);
-                if newline.is_some() {
-                    self.accumulation = LineAccumulation::Buffering { len: 0 };
-                    (take, Some(StatefulClientLine::Oversized { wire_len }))
-                } else {
-                    *len = wire_len;
-                    (take, None)
-                }
-            }
-            LineAccumulation::Buffering { len } => {
-                let total_len = *len + take;
-                if total_len > crate::protocol::MAX_COMMAND_LINE_OCTETS {
-                    if newline.is_some() {
-                        self.accumulation = LineAccumulation::Buffering { len: 0 };
-                        (
-                            take,
-                            Some(StatefulClientLine::Oversized {
-                                wire_len: total_len,
-                            }),
-                        )
-                    } else {
-                        self.accumulation = LineAccumulation::DrainingOversized { len: total_len };
-                        (take, None)
-                    }
-                } else {
-                    self.line_buf[*len..total_len].copy_from_slice(&available[..take]);
-                    *len = total_len;
-                    if newline.is_some() {
-                        let line_len = *len;
-                        (take, Some(self.parse_buffered_line(line_len)))
-                    } else {
-                        (take, None)
-                    }
-                }
-            }
-        }
-    }
-
-    async fn read_next<R>(
+    async fn read_command(
         &mut self,
-        stream: &mut BufferedClientStream<R>,
-    ) -> std::io::Result<StatefulClientLine>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-    {
-        loop {
-            if !stream.reclaim_readahead.is_empty() {
-                let (first, second) = stream.reclaim_readahead.as_slices();
-                let available = if first.is_empty() { second } else { first };
-                let (consumed, line) = self.consume_chunk(available);
-                stream.reclaim_readahead.drain(..consumed);
-                if let Some(line) = line {
-                    return Ok(line);
-                }
-                continue;
-            }
-
-            let available = stream.reader.fill_buf().await?;
-            if available.is_empty() {
-                return Ok(match self.accumulation {
-                    LineAccumulation::DrainingOversized { len } => {
-                        self.accumulation = LineAccumulation::Buffering { len: 0 };
-                        StatefulClientLine::Oversized { wire_len: len }
-                    }
-                    LineAccumulation::Buffering { .. } => {
-                        self.accumulation = LineAccumulation::Buffering { len: 0 };
-                        StatefulClientLine::Eof
-                    }
-                });
-            }
-
-            let (consumed, line) = self.consume_chunk(available);
-            stream.reader.consume(consumed);
-            if let Some(line) = line {
-                return Ok(line);
+        framer: &mut SingleLineFramer,
+    ) -> std::io::Result<StatefulClientLine> {
+        while !self.reclaim_readahead.is_empty() {
+            let (first, second) = self.reclaim_readahead.as_slices();
+            let (n, line) = framer.feed(if first.is_empty() { second } else { first });
+            let command = line.map(|line| line.command(RequestContext::from_request_line));
+            self.reclaim_readahead.drain(..n);
+            if let Some(command) = command {
+                return Ok(command);
             }
         }
+        framer
+            .read_command(&mut self.reader, RequestContext::from_request_line)
+            .await
     }
 }
 
@@ -465,7 +362,7 @@ enum IdleParking<'a> {
 struct StatefulLoopContext<R, W> {
     client_stream: BufferedClientStream<R>,
     client_write: W,
-    command_reader: StatefulCommandReader,
+    command_reader: SingleLineFramer,
     backend_write_buf: Vec<u8>,
     state: crate::session::state::SessionLoopState,
     backend_id: crate::types::BackendId,
@@ -485,8 +382,8 @@ impl<R: tokio::io::AsyncRead, W> StatefulLoopContext<R, W> {
             && !self.command_reader.has_pending_input()
     }
 
-    fn has_buffered_newline(&self) -> bool {
-        self.client_stream.has_buffered_newline()
+    fn has_buffered_command(&self) -> bool {
+        self.client_stream.has_buffered_command()
     }
 
     fn is_quit_drained(&self) -> bool {
@@ -1145,7 +1042,7 @@ impl ClientSession {
         let action = loop {
             self.maybe_flush_stateful_metrics(&mut ctx.state, ctx.backend_id);
             tokio::select! {
-                result = ctx.command_reader.read_next(&mut ctx.client_stream) => {
+                result = ctx.client_stream.read_command(&mut ctx.command_reader) => {
                     match self
                         .dispatch_stateful_client_line(
                             result,
@@ -1603,7 +1500,7 @@ impl ClientSession {
             ctx: Some(StatefulLoopContext {
                 client_stream: BufferedClientStream::new(client_reader),
                 client_write,
-                command_reader: StatefulCommandReader::new(),
+                command_reader: SingleLineFramer::default(),
                 backend_write_buf: Vec::with_capacity(4096),
                 state,
                 backend_id,
@@ -1819,7 +1716,7 @@ impl ClientSession {
 
             // Flush the buffered window before waiting for more client bytes.
             // A partial next command must not hold already complete requests.
-            if pending_backend_writes != 0 && !ctx.has_buffered_newline() {
+            if pending_backend_writes != 0 && !ctx.has_buffered_command() {
                 self.flush_pending_backend_writes(ctx, backend_write, &mut pending_backend_writes)
                     .await?;
             }
@@ -1903,7 +1800,7 @@ impl ClientSession {
                 }
 
                 // Client → Backend
-                result = ctx.command_reader.read_next(&mut ctx.client_stream), if can_read_client => {
+                result = ctx.client_stream.read_command(&mut ctx.command_reader), if can_read_client => {
                     if let (Some((reply_id, _, _)), Some(started)) = (status_deadline, wait_started) {
                         status_budget.record_wait_elapsed(reply_id, started.elapsed());
                     }
@@ -2066,7 +1963,7 @@ mod tests {
             let mut ctx = super::StatefulLoopContext {
                 client_stream: super::BufferedClientStream::new(client_reader),
                 client_write,
-                command_reader: super::StatefulCommandReader::new(),
+                command_reader: super::SingleLineFramer::default(),
                 backend_write_buf: Vec::with_capacity(4096),
                 state,
                 backend_id,
@@ -3111,7 +3008,7 @@ mod tests {
     #[tokio::test]
     async fn exhaustive_command_partitions_and_eof_agree_across_both_readers() {
         use super::super::pipeline::RequestBatch;
-        use super::{BufferedClientStream, StatefulClientLine, StatefulCommandReader};
+        use super::{BufferedClientStream, SingleLineFramer, StatefulClientLine};
 
         // Each set bit ends a transport read. No command parsing in the reader.
         #[derive(Clone, Copy)]
@@ -3138,7 +3035,7 @@ mod tests {
 
         let session = test_session();
         let mut batch = RequestBatch::new();
-        let mut scratch = [0; 512];
+        let mut scratch = SingleLineFramer::default();
         let mut checked = 0;
         // RFC 3977 section 3.1 defines a command line. Rejecting one
         // must preserve the next command. A partial last line is EOF.
@@ -3159,7 +3056,7 @@ mod tests {
                     };
                     let mut buffered = BufReader::new(source);
                     let mut input = BufferedClientStream::new(BufReader::new(source));
-                    let mut stateful = StatefulCommandReader::new();
+                    let mut stateful = SingleLineFramer::default();
                     let expected = [(first.len(), verb), (wire.len(), Some(b"QUIT".as_slice()))]
                         .into_iter()
                         .filter(|(len, _)| *len <= end)
@@ -3191,7 +3088,7 @@ mod tests {
                         "first={first:?} end={end} cuts={cuts}"
                     );
                     for want in expected {
-                        let line = stateful.read_next(&mut input).await.unwrap();
+                        let line = input.read_command(&mut stateful).await.unwrap();
                         match (line, want) {
                             (StatefulClientLine::Ready(request), Some(verb)) => {
                                 assert_eq!(request.verb(), verb)
@@ -3203,7 +3100,7 @@ mod tests {
                         }
                     }
                     assert!(matches!(
-                        stateful.read_next(&mut input).await.unwrap(),
+                        input.read_command(&mut stateful).await.unwrap(),
                         StatefulClientLine::Eof
                     ));
                     checked += 1;
@@ -3216,11 +3113,11 @@ mod tests {
     #[tokio::test]
     async fn both_command_readers_preserve_the_next_request_at_the_wire_limit() {
         use super::super::pipeline::RequestBatch;
-        use super::{BufferedClientStream, StatefulClientLine, StatefulCommandReader};
+        use super::{BufferedClientStream, SingleLineFramer, StatefulClientLine};
         use crate::protocol::RequestKind;
         let session = test_session();
         let mut batch = RequestBatch::new();
-        let mut scratch = [0; 512];
+        let mut scratch = SingleLineFramer::default();
         // RFC 3977 §3.1 permits 497 argument octets and 512 octets in all.
         for len in [511, 512, 513, 1025] {
             let mut line = b"XARTICLEINFO ".to_vec();
@@ -3236,8 +3133,8 @@ mod tests {
                 let mut input =
                     BufferedClientStream::new(BufReader::with_capacity(split, &wire[split..]));
                 input.reclaim_readahead.extend(&wire[..split]);
-                let mut stateful = StatefulCommandReader::new();
-                let first = stateful.read_next(&mut input).await.unwrap();
+                let mut stateful = SingleLineFramer::default();
+                let first = input.read_command(&mut stateful).await.unwrap();
                 if len <= 512 {
                     let StatefulClientLine::Ready(request) = first else {
                         panic!("len={len} split={split}")
@@ -3258,7 +3155,8 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(batch.len(), 1);
-                let StatefulClientLine::Ready(next) = stateful.read_next(&mut input).await.unwrap()
+                let StatefulClientLine::Ready(next) =
+                    input.read_command(&mut stateful).await.unwrap()
                 else {
                     panic!("lost next command")
                 };
@@ -3280,14 +3178,14 @@ mod tests {
         client.write_all(b"\nDATE\r\n").await.unwrap();
 
         let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
-        let mut command_reader = super::StatefulCommandReader::new();
+        let mut command_reader = super::SingleLineFramer::default();
 
         assert!(matches!(
-            command_reader.read_next(&mut reader).await.unwrap(),
+            reader.read_command(&mut command_reader).await.unwrap(),
             super::StatefulClientLine::Oversized { .. }
         ));
 
-        let line = command_reader.read_next(&mut reader).await.unwrap();
+        let line = reader.read_command(&mut command_reader).await.unwrap();
         let super::StatefulClientLine::Ready(request) = line else {
             panic!("expected DATE request after oversized line");
         };
@@ -3298,7 +3196,7 @@ mod tests {
     async fn stateful_command_reader_drains_oversized_line_across_reads() {
         let (mut client, proxy_client) = tokio::io::duplex(64);
         let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
-        let mut command_reader = super::StatefulCommandReader::new();
+        let mut command_reader = super::SingleLineFramer::default();
 
         let writer = tokio::spawn(async move {
             client
@@ -3310,11 +3208,11 @@ mod tests {
         });
 
         assert!(matches!(
-            command_reader.read_next(&mut reader).await.unwrap(),
+            reader.read_command(&mut command_reader).await.unwrap(),
             super::StatefulClientLine::Oversized { .. }
         ));
 
-        let line = command_reader.read_next(&mut reader).await.unwrap();
+        let line = reader.read_command(&mut command_reader).await.unwrap();
         let super::StatefulClientLine::Ready(request) = line else {
             panic!("expected HELP request after drained oversized line");
         };
@@ -3332,26 +3230,26 @@ mod tests {
         drop(client);
 
         let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
-        let mut command_reader = super::StatefulCommandReader::new();
+        let mut command_reader = super::SingleLineFramer::default();
 
         for expected in ["bare LF", "embedded CR", "embedded NUL"] {
             assert!(
                 matches!(
-                    command_reader.read_next(&mut reader).await.unwrap(),
+                    reader.read_command(&mut command_reader).await.unwrap(),
                     super::StatefulClientLine::Invalid { .. }
                 ),
                 "expected invalid line for {expected}"
             );
         }
 
-        let line = command_reader.read_next(&mut reader).await.unwrap();
+        let line = reader.read_command(&mut command_reader).await.unwrap();
         let super::StatefulClientLine::Ready(request) = line else {
             panic!("expected HELP request after malformed lines");
         };
         assert_eq!(request.kind(), crate::protocol::RequestKind::Help);
 
         assert!(matches!(
-            command_reader.read_next(&mut reader).await.unwrap(),
+            reader.read_command(&mut command_reader).await.unwrap(),
             super::StatefulClientLine::Eof
         ));
     }
@@ -5070,7 +4968,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod splice_delivery {
         use super::super::{
-            ActiveBurstExit, BufferedClientStream, IdleParking, QuitState, StatefulCommandReader,
+            ActiveBurstExit, BufferedClientStream, IdleParking, QuitState, SingleLineFramer,
             StatefulLoopContext, StatefulSessionExit,
         };
         use super::*;
@@ -5094,7 +4992,7 @@ mod tests {
             StatefulLoopContext {
                 client_stream: BufferedClientStream::new(BufReader::new(tokio::io::empty())),
                 client_write: writer,
-                command_reader: StatefulCommandReader::new(),
+                command_reader: SingleLineFramer::default(),
                 backend_write_buf: Vec::new(),
                 state: SessionLoopState::new(false),
                 backend_id: BackendId::from_index(0),
@@ -5443,7 +5341,7 @@ mod tests {
         let mut ctx = super::StatefulLoopContext {
             client_stream: super::BufferedClientStream::new(BufReader::new(proxy_client_read)),
             client_write: proxy_client_write,
-            command_reader: super::StatefulCommandReader::new(),
+            command_reader: super::SingleLineFramer::default(),
             backend_write_buf: Vec::with_capacity(4096),
             state,
             backend_id: BackendId::from_index(0),

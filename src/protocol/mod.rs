@@ -19,6 +19,7 @@ mod commands;
 mod request;
 mod response;
 mod responses;
+pub(crate) mod single_line;
 
 // Re-export article parsing types
 pub(crate) use article::state::{

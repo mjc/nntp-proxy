@@ -12,9 +12,8 @@
 //! should not rebuild command strings after request validation.
 
 use anyhow::Result;
-use tokio::io::AsyncReadExt;
 #[cfg(test)]
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::pool::PooledBuffer;
 use crate::protocol::RequestContext;
@@ -80,60 +79,7 @@ impl ExtensionCaps {
     }
 }
 
-/// Failure while reading a complete single-line backend reply into caller-owned
-/// scratch storage.
-#[derive(Debug)]
-pub(crate) enum SingleLineReplyReadError {
-    /// The scratch buffer filled before the framer accepted a complete reply.
-    Full { bytes_read: usize },
-    /// The underlying connection returned an I/O error.
-    Io(std::io::Error),
-    /// The backend closed before a complete reply was accepted.
-    Closed,
-    /// The bytes read so far cannot be a valid reply for the request.
-    Invalid { bytes_read: usize },
-}
-
-pub(crate) async fn read_single_line_reply<C>(
-    conn: &mut C,
-    request: &RequestContext,
-    scratch: &mut [u8],
-) -> Result<String, SingleLineReplyReadError>
-where
-    C: tokio::io::AsyncRead + Unpin,
-{
-    let mut total = 0usize;
-
-    loop {
-        if total == scratch.len() {
-            return Err(SingleLineReplyReadError::Full { bytes_read: total });
-        }
-
-        let n = conn
-            .read(&mut scratch[total..])
-            .await
-            .map_err(SingleLineReplyReadError::Io)?;
-
-        if n == 0 {
-            return Err(SingleLineReplyReadError::Closed);
-        }
-
-        total += n;
-
-        match crate::session::multiline_framing::unpacked_single_line_response(
-            request,
-            &scratch[..total],
-        ) {
-            Ok(bytes) => {
-                return Ok(String::from_utf8_lossy(bytes).into_owned());
-            }
-            Err(crate::session::multiline_framing::ResponseReadError::Incomplete) => {}
-            Err(crate::session::multiline_framing::ResponseReadError::Invalid(_)) => {
-                return Err(SingleLineReplyReadError::Invalid { bytes_read: total });
-            }
-        }
-    }
-}
+pub(crate) use crate::protocol::single_line::{SingleLineReplyReadError, read_single_line_reply};
 
 /// Capabilities response for the local proxy capability command using
 /// lazily probed upstream extension capabilities.

@@ -5,6 +5,7 @@
 //!
 //! Single-command batches fall through to the existing sequential path with zero overhead.
 
+use crate::protocol::single_line::{Command, SingleLineFramer};
 use crate::protocol::{RequestContext, RequestLine};
 use crate::session::ClientSession;
 use anyhow::Result;
@@ -13,7 +14,6 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 /// Maximum pipeline depth (number of commands read from client buffer at once)
 const MAX_PIPELINE_DEPTH: usize = 32;
-const COMMAND_LINE_CAPACITY: usize = crate::protocol::MAX_COMMAND_LINE_OCTETS;
 
 /// A request admitted to a pipelined batch.
 ///
@@ -43,15 +43,6 @@ impl PipelineableRequest {
     pub(super) const fn request_mut(&mut self) -> &mut RequestContext {
         &mut self.0
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadLineOutcome {
-    Eof,
-    Pipelineable,
-    Trailing,
-    Invalid,
-    Oversized { wire_len: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,28 +99,7 @@ impl RequestBatch {
         self.trailing = BatchTail::None;
     }
 
-    fn set_first_oversized(&mut self, wire_len: usize) {
-        debug_assert_eq!(self.len, 0);
-        self.first_rejection = Some(RequestRejection::Oversized { wire_len });
-    }
-
-    fn set_first_invalid(&mut self) {
-        debug_assert_eq!(self.len, 0);
-        self.first_rejection = Some(RequestRejection::Invalid);
-    }
-
-    fn push_raw_line(&mut self, line: &[u8]) -> ReadLineOutcome {
-        if line.len() > COMMAND_LINE_CAPACITY {
-            return ReadLineOutcome::Oversized {
-                wire_len: line.len(),
-            };
-        }
-
-        let parsed = RequestLine::parse_wire(line);
-        if parsed.verb().is_empty() {
-            return ReadLineOutcome::Invalid;
-        }
-
+    fn push(&mut self, parsed: RequestLine<'_>) {
         debug_assert!(self.first_rejection.is_none());
         if parsed.is_pipelineable() {
             if self.len < self.contexts.len() {
@@ -141,21 +111,9 @@ impl RequestBatch {
                     )));
             }
             self.len += 1;
-            ReadLineOutcome::Pipelineable
         } else {
             self.trailing = BatchTail::Context(RequestContext::from_request_line(parsed));
-            ReadLineOutcome::Trailing
         }
-    }
-
-    fn set_trailing_oversized(&mut self, wire_len: usize) {
-        debug_assert!(self.first_rejection.is_none());
-        self.trailing = BatchTail::Rejection(RequestRejection::Oversized { wire_len });
-    }
-
-    fn set_trailing_invalid(&mut self) {
-        debug_assert!(self.first_rejection.is_none());
-        self.trailing = BatchTail::Rejection(RequestRejection::Invalid);
     }
 
     /// Whether this batch is empty (client disconnected)
@@ -259,88 +217,11 @@ impl RequestBatch {
 }
 
 impl ClientSession {
-    async fn read_command_line_into_batch<R>(
-        reader: &mut tokio::io::BufReader<R>,
-        line_buf: &mut [u8; COMMAND_LINE_CAPACITY],
-        batch: &mut RequestBatch,
-    ) -> std::io::Result<ReadLineOutcome>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-    {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(ReadLineOutcome::Eof);
-        }
-        if let Some(pos) = memchr::memchr(b'\n', available) {
-            let wire_len = pos + 1;
-            if wire_len > crate::protocol::MAX_COMMAND_LINE_OCTETS {
-                reader.consume(wire_len);
-                return Ok(ReadLineOutcome::Oversized { wire_len });
-            }
-            let outcome = batch.push_raw_line(&available[..wire_len]);
-            reader.consume(wire_len);
-            return Ok(outcome);
-        }
-
-        let mut len = 0usize;
-        loop {
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                // RFC 3977 §3.1: discard incomplete unterminated commands at EOF.
-                return Ok(ReadLineOutcome::Eof);
-            }
-
-            let newline = memchr::memchr(b'\n', available);
-            let take = newline.map_or(available.len(), |pos| pos + 1);
-            if len + take > crate::protocol::MAX_COMMAND_LINE_OCTETS {
-                reader.consume(take);
-                if newline.is_some() {
-                    return Ok(ReadLineOutcome::Oversized {
-                        wire_len: len + take,
-                    });
-                }
-                return Self::drain_oversized_command_line(reader, len + take).await;
-            }
-
-            line_buf[len..len + take].copy_from_slice(&available[..take]);
-            reader.consume(take);
-            len += take;
-
-            if newline.is_some() {
-                return Ok(batch.push_raw_line(&line_buf[..len]));
-            }
-        }
-    }
-
-    async fn drain_oversized_command_line<R>(
-        reader: &mut tokio::io::BufReader<R>,
-        mut wire_len: usize,
-    ) -> std::io::Result<ReadLineOutcome>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-    {
-        loop {
-            let available = reader.fill_buf().await?;
-            if available.is_empty() {
-                return Ok(ReadLineOutcome::Oversized { wire_len });
-            }
-
-            let newline = memchr::memchr(b'\n', available);
-            let take = newline.map_or(available.len(), |pos| pos + 1);
-            reader.consume(take);
-            wire_len += take;
-
-            if newline.is_some() {
-                return Ok(ReadLineOutcome::Oversized { wire_len });
-            }
-        }
-    }
-
     pub(super) fn queued_complete_command_line<R>(reader: &tokio::io::BufReader<R>) -> bool
     where
         R: tokio::io::AsyncRead + Unpin,
     {
-        memchr::memchr(b'\n', reader.buffer()).is_some()
+        SingleLineFramer::has_line(reader.buffer())
     }
 
     pub(super) fn refill_available_client_bytes<R>(
@@ -375,7 +256,7 @@ impl ClientSession {
     pub(super) async fn read_command_batch<R>(
         &self,
         reader: &mut tokio::io::BufReader<R>,
-        line_buf: &mut [u8; COMMAND_LINE_CAPACITY],
+        framer: &mut SingleLineFramer,
         batch: &mut RequestBatch,
     ) -> Result<()>
     where
@@ -383,49 +264,33 @@ impl ClientSession {
     {
         batch.clear();
 
-        // First command: blocking read (must wait for client)
-        match Self::read_command_line_into_batch(reader, line_buf, batch).await? {
-            ReadLineOutcome::Eof | ReadLineOutcome::Trailing => return Ok(()),
-            ReadLineOutcome::Pipelineable => {}
-            ReadLineOutcome::Invalid => {
-                batch.set_first_invalid();
-                return Ok(());
-            }
-            ReadLineOutcome::Oversized { wire_len } => {
-                batch.set_first_oversized(wire_len);
-                return Ok(());
-            }
-        }
-
-        // Read more commands from the buffer (non-blocking)
         while batch.len() < MAX_PIPELINE_DEPTH {
-            if !Self::queued_complete_command_line(reader)
-                && !Self::refill_available_client_bytes(reader)?
-            {
-                break;
-            }
-            // Only proceed if the buffer has a complete line. If a nonblocking
-            // refill found only a partial command, stop the batch so the next
-            // outer-loop read can wait for the command to complete.
-            if !Self::queued_complete_command_line(reader) {
-                break;
-            }
-
-            match Self::read_command_line_into_batch(reader, line_buf, batch).await? {
-                ReadLineOutcome::Eof => break,
-                ReadLineOutcome::Pipelineable => {}
-                ReadLineOutcome::Trailing => return Ok(()),
-                ReadLineOutcome::Oversized { wire_len } => {
-                    batch.set_trailing_oversized(wire_len);
-                    return Ok(());
+            let outcome = if batch.is_empty() {
+                framer.read_command(reader, |line| batch.push(line)).await?
+            } else {
+                if reader.buffer().is_empty() && !Self::refill_available_client_bytes(reader)? {
+                    break;
                 }
-                ReadLineOutcome::Invalid => {
-                    batch.set_trailing_invalid();
-                    return Ok(());
-                }
+                let Some((n, line)) = SingleLineFramer::buffered(reader.buffer()) else {
+                    break;
+                };
+                let command = line.command(|line| batch.push(line));
+                reader.consume(n);
+                command
+            };
+            let rejection = match outcome {
+                Command::Ready(()) if matches!(batch.trailing, BatchTail::None) => continue,
+                Command::Ready(()) | Command::Eof => break,
+                Command::Oversized { wire_len } => RequestRejection::Oversized { wire_len },
+                Command::Invalid { .. } => RequestRejection::Invalid,
+            };
+            if batch.is_empty() {
+                batch.first_rejection = Some(rejection);
+            } else {
+                batch.trailing = BatchTail::Rejection(rejection);
             }
+            break;
         }
-
         Ok(())
     }
 }
@@ -434,19 +299,13 @@ impl ClientSession {
 mod tests {
     #[tokio::test]
     async fn oversized_drain_at_eof_cannot_replay_a_previous_request() {
-        use super::{COMMAND_LINE_CAPACITY, PipelineableRequest, ReadLineOutcome, RequestContext};
+        use super::{PipelineableRequest, RequestContext};
         let mut batch = RequestBatch::new();
         let group = RequestContext::parse(b"GROUP example\r\n").unwrap();
         assert!(PipelineableRequest::partition(group).is_err());
         batch.push_for_test(RequestContext::parse(b"BODY <old@example>\r\n").unwrap());
         batch.clear();
-        let oversized = [b'x'; COMMAND_LINE_CAPACITY + 17];
-        assert_eq!(
-            batch.push_raw_line(&oversized),
-            ReadLineOutcome::Oversized {
-                wire_len: oversized.len()
-            }
-        );
+        let oversized = [b'x'; crate::protocol::MAX_COMMAND_LINE_OCTETS + 17];
         let mut reader = BufReader::with_capacity(7, oversized.as_slice());
         let session = test_session();
         let mut scratch = command_line_buf();
@@ -470,27 +329,23 @@ mod tests {
 
     #[tokio::test]
     async fn fragmented_oversize_drains_exactly_one_command() {
-        use super::{COMMAND_LINE_CAPACITY, ReadLineOutcome};
+        use super::Command;
         for capacity in [1, 7, 256, 511, 512, 1024] {
             for size in [513, 1025, 2048] {
                 let mut commands = vec![b'x'; size - 2];
                 commands.extend_from_slice(b"\r\nBODY <next@example>\r\n");
                 let mut reader = BufReader::with_capacity(capacity, commands.as_slice());
-                let mut scratch = [0; COMMAND_LINE_CAPACITY];
-                let mut batch = RequestBatch::new();
+                let mut framer = command_line_buf();
                 for expected in [
-                    ReadLineOutcome::Oversized { wire_len: size },
-                    ReadLineOutcome::Pipelineable,
-                    ReadLineOutcome::Eof,
+                    Command::Oversized { wire_len: size },
+                    Command::Ready(true),
+                    Command::Eof,
                 ] {
                     assert_eq!(
-                        ClientSession::read_command_line_into_batch(
-                            &mut reader,
-                            &mut scratch,
-                            &mut batch
-                        )
-                        .await
-                        .unwrap(),
+                        framer
+                            .read_command(&mut reader, |line| line.is_pipelineable())
+                            .await
+                            .unwrap(),
                         expected
                     );
                 }
@@ -524,8 +379,8 @@ mod tests {
         .build()
     }
 
-    const fn command_line_buf() -> [u8; super::COMMAND_LINE_CAPACITY] {
-        [0; super::COMMAND_LINE_CAPACITY]
+    fn command_line_buf() -> super::SingleLineFramer {
+        super::SingleLineFramer::default()
     }
 
     #[tokio::test]
