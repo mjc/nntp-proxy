@@ -432,6 +432,36 @@ impl ClientSession {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn fragmented_oversize_drains_exactly_one_command() {
+        use super::{COMMAND_LINE_CAPACITY, ReadLineOutcome};
+        for capacity in [1, 7, 256, 511, 512, 1024] {
+            for size in [513, 1025, 2048] {
+                let mut commands = vec![b'x'; size - 2];
+                commands.extend_from_slice(b"\r\nBODY <next@example>\r\n");
+                let mut reader = BufReader::with_capacity(capacity, commands.as_slice());
+                let mut scratch = [0; COMMAND_LINE_CAPACITY];
+                let mut batch = RequestBatch::new();
+                for expected in [
+                    ReadLineOutcome::Oversized { wire_len: size },
+                    ReadLineOutcome::Pipelineable,
+                    ReadLineOutcome::Eof,
+                ] {
+                    assert_eq!(
+                        ClientSession::read_command_line_into_batch(
+                            &mut reader,
+                            &mut scratch,
+                            &mut batch
+                        )
+                        .await
+                        .unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
     use std::sync::Arc;
 
     use super::{BatchTail, MAX_PIPELINE_DEPTH, RequestBatch};
@@ -460,6 +490,44 @@ mod tests {
 
     const fn command_line_buf() -> [u8; super::COMMAND_LINE_CAPACITY] {
         [0; super::COMMAND_LINE_CAPACITY]
+    }
+
+    #[tokio::test]
+    async fn nonblocking_refill_defers_only_the_incomplete_command() {
+        let session = test_session();
+        let first = b"BODY <one@example>\r\n";
+        let second = b"HEAD <two@example>\r\n";
+        for split in 1..=second.len() {
+            let mut batch = RequestBatch::new();
+            let mut scratch = command_line_buf();
+            // A read boundary falls exactly after the first request.
+            let (mut tx, rx) = tokio::io::duplex(first.len() + second.len());
+            tx.write_all(first).await.unwrap();
+            tx.write_all(&second[..split]).await.unwrap();
+            let mut fragmented = BufReader::with_capacity(first.len(), rx);
+            session
+                .read_command_batch(&mut fragmented, &mut scratch, &mut batch)
+                .await
+                .unwrap();
+            let complete = split == second.len();
+            assert_eq!(batch.len(), if complete { 2 } else { 1 });
+            assert_eq!(
+                batch.context(0).request().message_id(),
+                Some("<one@example>")
+            );
+            if !complete {
+                tx.write_all(&second[split..]).await.unwrap();
+                session
+                    .read_command_batch(&mut fragmented, &mut scratch, &mut batch)
+                    .await
+                    .unwrap();
+                assert_eq!(batch.len(), 1);
+            }
+            assert_eq!(
+                batch.context(usize::from(complete)).request().message_id(),
+                Some("<two@example>")
+            );
+        }
     }
 
     #[tokio::test]

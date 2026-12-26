@@ -2332,6 +2332,56 @@ mod tests {
     }
 
     #[test]
+    fn article_and_group_body_transitions_are_request_scoped() {
+        // Only the corresponding success admits a block. This does not
+        // classify a mismatched success as an acceptable single-line reply.
+        for (command, success) in [
+            ("ARTICLE <a@example>", Some(220)),
+            ("HEAD <a@example>", Some(221)),
+            ("BODY <a@example>", Some(222)),
+            ("STAT <a@example>", None),
+            ("LISTGROUP example", Some(211)),
+            ("GROUP example", None),
+            ("OVER 1-3", Some(224)),
+            ("HDR Subject 1-3", Some(225)),
+            ("HELP", Some(100)),
+            ("CAPABILITIES", Some(101)),
+            ("LIST", Some(215)),
+            ("NEWNEWS * 20260101 000000 GMT", Some(230)),
+            ("NEWGROUPS 20260101 000000 GMT", Some(231)),
+        ] {
+            let request = request_context(format!("{command}\r\n").as_bytes());
+            for code in 100..=599 {
+                assert_eq!(
+                    request.has_response_body(StatusCode::new(code)),
+                    success == Some(code),
+                    "{command} {code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn request_debug_redacts_opaque_auth_arguments_before_and_after_ownership() {
+        for command in [
+            b"AUTHINFO PASS sample\r\n".as_slice(),
+            b"XFEATURE\t  COMPRESS DEFLATE\r\n",
+            b"XFEATURE\r\n",
+        ] {
+            let line = RequestLine::parse_wire(command);
+            let request = request_context(command);
+            for debug in [format!("{line:?}"), format!("{request:?}")] {
+                if request.kind() == RequestKind::AuthInfo {
+                    assert!(debug.contains("[redacted]"));
+                    assert!(!debug.contains(&format!("{:?}", request.args())));
+                } else {
+                    assert!(debug.contains(&format!("{:?}", request.args())));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn request_context_derives_response_body_expectation() {
         let group = request_context(b"GROUP alt.test\r\n");
         let listgroup = request_context(b"LISTGROUP alt.test\r\n");

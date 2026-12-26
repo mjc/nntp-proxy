@@ -478,6 +478,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_replay_requires_the_requested_sections_and_counts_only_written_bytes() {
+        use crate::session::multiline_framing::framing_pipeline_fixture;
+
+        let session = test_session();
+        let router = Arc::new(BackendSelector::new());
+        for size in [0, 129, 8193] {
+            let article = framing_pipeline_fixture(0, size);
+            let body = framing_pipeline_fixture(1, size);
+            let head = framing_pipeline_fixture(2, 0);
+            let stat = (
+                b"STAT <test@example.com>\r\n".to_vec(),
+                b"223 0 <test@example.com>\r\n".to_vec(),
+            );
+            for (source, available) in [
+                (&article, &[220, 221, 222, 223][..]),
+                (&head, &[221, 223]),
+                (&body, &[222, 223]),
+                (&stat, &[223]),
+            ] {
+                let entry = crate::cache::CachedArticle::from_unframed_ingest_for_test(
+                    source.1.clone(),
+                    crate::cache::ttl::CacheTier::new(0),
+                );
+                for (code, (command, expected)) in
+                    [(220, &article), (221, &head), (222, &body), (223, &stat)]
+                {
+                    let mut request = request_context(command);
+                    let mut bytes = BackendToClientBytes::zero();
+                    let mut output = Vec::new();
+                    let result = session
+                        .try_serve_from_cached(
+                            &mut request,
+                            &router,
+                            &mut output,
+                            &mut bytes,
+                            Some(entry.clone()),
+                            &mut None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(request.cache_availability().is_some());
+                    if available.contains(&code) {
+                        assert!(
+                            matches!(result, CacheLookupResult::Hit),
+                            "cached {available:?}, requested {code}, size {size}"
+                        );
+                        assert_eq!(&output, expected);
+                        assert_eq!(request.cache_status(), Some(RequestCacheStatus::Hit));
+                        assert_eq!(request.response_status(), Some(StatusCode::new(code)));
+                        assert_eq!(
+                            request.response_wire_len(),
+                            Some(ResponseWireLen::new(expected.len()))
+                        );
+                        assert_eq!(bytes, BackendToClientBytes::zero().add(expected.len()));
+                    } else {
+                        assert!(matches!(result, CacheLookupResult::PartialHit));
+                        assert_eq!(request.cache_status(), Some(RequestCacheStatus::PartialHit));
+                        assert_eq!(request.response_status(), None);
+                        assert_eq!(request.response_wire_len(), None);
+                        assert!(output.is_empty());
+                        assert_eq!(bytes, BackendToClientBytes::zero());
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn cache_hit_records_response_metadata_on_request_context() {
         let session = test_session();
         let msg_id = MessageId::new("<hit@example>".to_string()).expect("valid message id");

@@ -681,6 +681,45 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_part_metadata_cannot_override_the_declared_range() {
+        let data = b"=ybegin part=1 total=2 line=128 size=3 name=f.bin\r\n=ypart begin=1 end=2\r\n=ypart begin=1 end=1\r\n*\r\n=yend size=1 part=1\r\n";
+        assert!(
+            matches!(validate_yenc_structure(data), Err(ParseError::InvalidYenc(reason)) if reason.contains("Unexpected =ypart"))
+        );
+    }
+
+    #[test]
+    fn decoded_lines_flush_exact_chunks_and_remainders_without_loss() {
+        for size in [511, 512, 513, 1024, 1025] {
+            let mut plain = vec![4];
+            plain.extend(
+                [0, 214, 224, 227, 19, 255]
+                    .into_iter()
+                    .cycle()
+                    .take(size - 1),
+            );
+            let line = encode_wire_yenc_line(&plain);
+            let mut decoded = Vec::new();
+            let count = decode_wire_line(&line, |chunk| decoded.extend_from_slice(chunk)).unwrap();
+            assert_eq!(count, size);
+            assert_eq!(decoded, plain);
+        }
+    }
+
+    #[test]
+    fn invalid_yenc_sizes_cannot_be_repaired_by_filename_tokens() {
+        for size in ["", "+1", "-1", "1x", "18446744073709551616"] {
+            let data =
+                format!("=ybegin line=128 size={size} name=x size=1\r\n*\r\n=yend size=1\r\n");
+            assert!(validate_yenc_structure(data.as_bytes()).is_err());
+        }
+        assert_eq!(
+            find_param(b"line=128  size=1 name=x part=2", "size"),
+            Some(b"1".as_slice())
+        );
+    }
+
+    #[test]
     fn multipart_yenc_validates_part_sizes_and_checksums() {
         let crc = crc32fast::hash(b"ABCDEF");
         for (part, begin, end) in [(1, 1, 6), (2, 7, 12), (3, 13, 18)] {

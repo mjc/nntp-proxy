@@ -419,14 +419,14 @@ mod tests {
 
     async fn spawn_fetch_test_server(
         expected_command: &'static str,
-        response: &'static [u8],
+        response: &[u8],
     ) -> std::net::SocketAddr {
         spawn_fetch_test_server_with_chunk_size(expected_command, response, response.len()).await
     }
 
     async fn spawn_fetch_test_server_with_chunk_size(
         expected_command: &'static str,
-        response: &'static [u8],
+        response: &[u8],
         chunk_size: usize,
     ) -> std::net::SocketAddr {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -435,9 +435,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        let response = std::sync::Arc::<[u8]>::from(response);
         tokio::spawn(async move {
             loop {
                 if let Ok((mut stream, _)) = listener.accept().await {
+                    let response = response.clone();
                     tokio::spawn(async move {
                         let _ = stream.write_all(b"200 mock\r\n").await;
                         let mut cmd_buf = [0u8; 1024];
@@ -738,6 +740,45 @@ mod tests {
             framed.as_bytes(),
             b"221 0 <test@example.com>\r\nSubject: test\r\nFrom: tester\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn empty_article_body_still_validates_after_fragmented_capture() {
+        let (_, reply) = crate::session::multiline_framing::framing_pipeline_fixture(0, 0);
+        let id = crate::types::MessageId::new("<test@example.com>".to_string()).unwrap();
+        for chunk in [1, reply.len()] {
+            let addr = spawn_fetch_test_server_with_chunk_size(
+                "ARTICLE <test@example.com>",
+                &reply,
+                chunk,
+            )
+            .await;
+            let article = make_test_client(addr)
+                .fetch_article(&id)
+                .await
+                .unwrap()
+                .validate_with_yenc(YencValidation::Disabled)
+                .unwrap();
+            assert_eq!(article.article().body, Some(b"".as_slice()));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_and_terminal_statuses_are_never_successful_downloads_or_missing_facts() {
+        let id = crate::types::MessageId::new("<test@example.com>".to_string()).unwrap();
+        for (reply, expected) in [
+            (b"bad status\r\n".as_slice(), "Invalid"),
+            (b"400 service discontinued\r\n", "400"),
+            (b"403 internal fault\r\n", "403"),
+            (b"340 unexpected continuation\r\n", "340"),
+        ] {
+            let addr = spawn_fetch_test_server("BODY <test@example.com>", reply).await;
+            let error = make_test_client(addr).fetch_body(&id).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            let addr = spawn_fetch_test_server("STAT <test@example.com>", reply).await;
+            let error = make_test_client(addr).stat(&id).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
     }
 
     #[tokio::test]

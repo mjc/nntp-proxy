@@ -798,6 +798,49 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn partial_or_stalled_probe_never_establishes_capabilities() {
+        let pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 1);
+        for prefix in [None, Some(0), Some(5)] {
+            let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", 119)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let metrics = crate::metrics::MetricsCollector::new(1);
+            let (mut writer, mut peer) = tokio::io::duplex(1);
+            let close = async move {
+                if let Some(n) = prefix {
+                    let mut received = vec![0; n];
+                    peer.read_exact(&mut received).await.unwrap();
+                    assert_eq!(received, &b"CAPABILITIES\r\n"[..n]);
+                } else {
+                    // Let the write deadline expire while the other endpoint stays open.
+                    tokio::time::sleep(crate::constants::timeout::BACKEND_READ * 2).await;
+                }
+                drop(peer);
+            };
+            let mut reader = tokio::io::empty();
+            let probe = probe_backend_extension_caps_on_stream_with_metrics(
+                &mut reader,
+                &mut writer,
+                &pool,
+                Some(&provider),
+                Some((&metrics, crate::types::BackendId::from_index(0))),
+            );
+            let ((), result) = tokio::join!(biased; close, probe);
+            assert!(result.is_err());
+            assert!(!provider.should_probe_extension_caps());
+            assert!(provider.cached_extension_caps().is_none());
+            if let Some(n) = prefix {
+                assert_eq!(
+                    metrics.snapshot(None).backend_stats[0].bytes_sent.as_u64(),
+                    n as u64
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn probe_backend_extension_caps_records_cooldown_on_io_and_session_fatal_errors() {
         let pool =

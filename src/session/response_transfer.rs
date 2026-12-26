@@ -378,6 +378,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progress_never_loses_backend_bytes_when_a_transfer_changes_paths() {
+        for (a, b) in [(0, 23), (23, 0), (23, 23), (u64::MAX, 23)] {
+            assert_eq!(
+                BackendBytesRead::new(a)
+                    .max(BackendBytesRead::new(b))
+                    .as_u64(),
+                a.max(b)
+            );
+        }
+    }
+
+    #[test]
     fn response_transfer_error_pool_fate_matches_disconnect_semantics() {
         let disconnect = ResponseTransferError::ClientDisconnect(std::io::Error::from(
             std::io::ErrorKind::BrokenPipe,
@@ -486,6 +498,9 @@ mod tests {
                 if self.step == 0 {
                     self.step = 1;
                     Poll::Ready(Ok(buf.len().min(3)))
+                } else if self.step == 1 {
+                    self.step += 1;
+                    Poll::Ready(Err(std::io::ErrorKind::Interrupted.into()))
                 } else if self.write_zero {
                     Poll::Ready(Ok(0))
                 } else {

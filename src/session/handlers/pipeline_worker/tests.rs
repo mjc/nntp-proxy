@@ -276,6 +276,172 @@ fn pipeline_test_ctx(
 }
 
 #[tokio::test]
+async fn buffered_burst_keeps_clients_aligned_across_errors_and_cancellation() {
+    for case in [
+        FrontReply::Delivered,
+        FrontReply::Cancelled,
+        FrontReply::Missing,
+        FrontReply::Refused,
+        FrontReply::Malformed,
+        FrontReply::Continuation,
+        FrontReply::Shutdown,
+    ] {
+        timeout(Duration::from_secs(5), check_buffered_burst(case))
+            .await
+            .unwrap_or_else(|_| panic!("stalled burst for {case:?}"));
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FrontReply {
+    Delivered,
+    Cancelled,
+    Missing,
+    Refused,
+    Malformed,
+    Continuation,
+    Shutdown,
+}
+
+async fn check_buffered_burst(case: FrontReply) {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider =
+        DeadpoolConnectionProvider::builder("127.0.0.1", listener.local_addr().unwrap().port())
+            .max_connections(1)
+            .build()
+            .unwrap();
+    let (mut ctx, slot) = pipeline_test_ctx(provider);
+    ctx.cache = Arc::new(UnifiedCache::memory(1024 * 1024, Duration::from_secs(60)));
+    let queue = Arc::clone(&ctx.queue);
+    let (first_writer, mut first_peer) = client().await;
+    let (second_writer, mut second_peer) = client().await;
+    let request = |command: &[u8], writer, peer: &TcpStream| {
+        let (tx, rx) = oneshot::channel();
+        let queued = QueuedPipelineRequest::with_deadline(
+            RequestContext::parse(command).unwrap(),
+            writer,
+            ClientAddress::new(peer.peer_addr().unwrap()),
+            tx,
+            Instant::now() + Duration::from_secs(5),
+        );
+        (queued, rx)
+    };
+    let (first, first_result) = request(b"BODY <first@example.com>\r\n", first_writer, &first_peer);
+    let (second, second_result) = request(
+        b"BODY <second@example.com>\r\n",
+        second_writer,
+        &second_peer,
+    );
+    let worker = async {
+        let mut scratch = WorkerScratch {
+            in_flight: VecDeque::new(),
+            write_buf: SmallVec::new(),
+            transfer_mode: PassthroughTransferMode::Buffered,
+        };
+        let conn = ctx
+            .provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let _busy = queue.enter_busy();
+        run_active_burst(&ctx, conn, first, 2, &mut scratch).await
+    };
+    let expected = build_test_multiline_response("222 0 <second@example.com>\r\n", 257);
+    let reply = match case {
+        FrontReply::Delivered | FrontReply::Cancelled => {
+            build_test_multiline_response("222 0 <first@example.com>\r\n", 16385)
+        }
+        FrontReply::Missing => b"430 Missing\r\n".to_vec(),
+        FrontReply::Refused => b"403 Temporary failure\r\n".to_vec(),
+        FrontReply::Malformed => b"invalid status\r\n".to_vec(),
+        FrontReply::Continuation => b"340 Send article\r\n".to_vec(),
+        FrontReply::Shutdown => b"400 Closing\r\n".to_vec(),
+    };
+    let reusable = !matches!(
+        case,
+        FrontReply::Malformed | FrontReply::Continuation | FrontReply::Shutdown
+    );
+    let server = async {
+        let mut server = accept_backend(&listener).await;
+        read_body(&mut server, "<first@example.com>").await;
+        assert!(matches!(
+            queue.try_enqueue(second),
+            EnqueueOutcome::Enqueued { .. }
+        ));
+        read_body(&mut server, "<second@example.com>").await;
+        // Cancel only after both commands are on the wire.
+        let waiting = (!matches!(case, FrontReply::Cancelled)).then_some(first_result);
+        if reusable {
+            server
+                .write_all(&[reply.as_slice(), &expected].concat())
+                .await
+                .unwrap();
+        } else {
+            server.write_all(&reply).await.unwrap();
+        }
+        (waiting, server)
+    };
+    let (conn, (first_result, _server)) = tokio::join!(worker, server);
+    assert_eq!(conn.is_some(), reusable, "{case:?}");
+    if let Some(conn) = conn {
+        conn.complete_success();
+    }
+    if let Some(result) = first_result {
+        match (case, result.await.unwrap()) {
+            (FrontReply::Delivered, PipelineRequestOutcome::Completed { wire_len, .. }) => {
+                assert_eq!(wire_len, reply.len())
+            }
+            (FrontReply::Missing, PipelineRequestOutcome::ArticleNotFound { .. })
+            | (
+                FrontReply::Malformed | FrontReply::Continuation,
+                PipelineRequestOutcome::BackendRetryable { .. },
+            ) => {}
+            (
+                FrontReply::Refused | FrontReply::Shutdown,
+                PipelineRequestOutcome::LookupRefused { status_code, .. },
+            ) => {
+                assert_eq!(status_code.as_u16(), if reusable { 403 } else { 400 });
+            }
+            _ => panic!("unexpected front outcome for {case:?}"),
+        }
+    }
+    match second_result.await.unwrap() {
+        PipelineRequestOutcome::Completed { wire_len, .. } if reusable => {
+            assert_eq!(wire_len, expected.len())
+        }
+        PipelineRequestOutcome::BackendRetryable { .. } if !reusable => {}
+        _ => panic!("unexpected sibling outcome for {case:?}"),
+    }
+    for (peer, delivered) in [
+        (
+            &mut first_peer,
+            matches!(case, FrontReply::Delivered).then_some(&reply),
+        ),
+        (&mut second_peer, reusable.then_some(&expected)),
+    ] {
+        if let Some(wire) = delivered {
+            let received = TestResponseReader::new()
+                .read_response(peer, RequestKind::Body)
+                .await
+                .unwrap();
+            assert_eq!(received.as_bytes(), wire);
+        }
+        assert_eq!(
+            peer.read(&mut [0]).await.unwrap(),
+            0,
+            "extra client data for {case:?}"
+        );
+    }
+    let missing = ctx
+        .cache
+        .availability_for_request_message_id("<first@example.com>")
+        .is_some_and(|a| a.is_missing_slot(slot));
+    assert_eq!(missing, matches!(case, FrontReply::Missing));
+}
+
+#[tokio::test]
 async fn buffered_430_records_cache_availability_when_client_stopped_waiting() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider =

@@ -2758,6 +2758,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completed_batch_with_unclaimed_input_cannot_leak_into_the_next_checkout() {
+        let (port, accepts) = spawn_greeting_server().await;
+        let provider = make_provider(port);
+        let mut conn = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        let (_, unexpected) = crate::session::multiline_framing::framing_pipeline_fixture(1, 1);
+        conn.stream_mut().queue_pending_bytes(&unexpected).unwrap();
+        conn.mark_response_complete();
+        drop(super::BatchBackendConnection {
+            conn: Some(super::BackendLease::new(BackendId::from_index(0), conn)),
+        });
+        let next = provider.checkout_connection_guard().await.unwrap();
+        next.release();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.slot_accounting().cooling, 0);
+    }
+
+    #[tokio::test]
     async fn batch_connection_drop_returns_clean_parked_lease_to_pool() {
         let (port, accept_count) = spawn_greeting_server().await;
         let provider = make_provider(port);

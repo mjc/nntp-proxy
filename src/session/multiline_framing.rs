@@ -2504,7 +2504,7 @@ impl ClassifiedResponse {
                 let mut capture = pool.acquire_capture();
                 IsolatedMultilineResponse::begin(conn.stream_mut(), &mut buffer)
                     .map_err(isolated_multiline_error)?
-                    .capture_payload_into(&mut capture, status_line_end)
+                    .capture_payload_into(&mut capture, kind, status_line_end)
                     .await?;
                 conn.mark_response_complete();
                 let content_end = crate::protocol::ContentEnd::new(capture.initialized());
@@ -3032,22 +3032,33 @@ impl<'a> IsolatedMultilineResponse<'a> {
     async fn capture_payload_into(
         self,
         capture: &mut crate::pool::PooledBuffer,
+        kind: crate::protocol::RequestKind,
         status_line_end: crate::protocol::StatusLineEnd,
     ) -> anyhow::Result<()> {
         self.capture_into(capture).await?;
-        // Trim once after completion so a split terminator can overlap earlier
-        // reads, while an empty body keeps the status line's shared CRLF.
-        let content_end = capture
+        // RFC 3977 §§3.1.1 and 9.7. The dot line is framing. The empty
+        // line between headers and body belongs to ARTICLE, even when
+        // no body lines follow. Keep the client's existing convention of
+        // omitting the final line ending on nonempty content.
+        let payload_end = capture
             .initialized()
-            .checked_sub(TERMINATOR.len())
-            .map(|end| end.max(status_line_end.get()))
-            .filter(|end| *end <= capture.initialized())
+            .checked_sub(DOT_TERMINATOR.len())
             .ok_or_else(|| isolated_multiline_error(FramingError::InvalidFrameMetadata))?;
-        if content_end == 0 {
-            capture.clear();
+        let payload = capture
+            .get(status_line_end.get()..payload_end)
+            .ok_or_else(|| isolated_multiline_error(FramingError::InvalidFrameMetadata))?;
+        let empty_article = kind == crate::protocol::RequestKind::Article
+            && (payload == b"\r\n" || payload.ends_with(b"\r\n\r\n"))
+            && captured_article_payload_sections(payload).is_some_and(|(_, body)| body.is_empty());
+        let content_end = if payload.is_empty() || empty_article {
+            payload_end
         } else {
-            capture.expose_initialized_range_without_copying(0..content_end);
-        }
+            payload_end
+                .checked_sub(crate::protocol::CRLF.len())
+                .filter(|end| *end >= status_line_end.get())
+                .ok_or_else(|| isolated_multiline_error(FramingError::InvalidFrameMetadata))?
+        };
+        capture.expose_initialized_range_without_copying(0..content_end);
         Ok(())
     }
 
@@ -7867,6 +7878,570 @@ mod tests {
             assert_eq!(pool.capture_buffers_in_use(), 0);
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn pipeline_backpressure_preserves_only_fully_read_replies() {
+            use crate::session::response_transfer::TransferProgress;
+            use crate::stream::write_idle::{PipelineWriter, is_pipeline_stall};
+
+            let reply = Reply::body(&[b"first".to_vec(), b".last".to_vec()]);
+            let next = Reply::single(b"STAT <b@example>\r\n", b"223 0 <b@example>\r\n");
+            let prefix = reply.wire.len() - 8;
+            let tail = [&reply.wire[prefix..], &next.wire].concat();
+            let request = crate::protocol::RequestContext::parse(reply.command).unwrap();
+            let pool = pool(512);
+            // Fail while streaming the prefix, flushing a retained prefix,
+            // or writing a completely captured response with a queued suffix.
+            for (limit, received) in [
+                (0, prefix),
+                (prefix, prefix + 2),
+                (reply.wire.len(), reply.wire.len()),
+            ] {
+                let mut input = pool.acquire();
+                input.copy_from_slice(&reply.wire[..prefix]);
+                let backend = ScriptedBackend::new(&tail, &[2, tail.len()]);
+                let mut conn = crate::stream::ConnectionStream::for_test(backend);
+                let mut classified = ClassifiedResponse::read_for_test(&mut conn, &request, input)
+                    .await
+                    .unwrap();
+                let mut stream = classified
+                    .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                    .unwrap();
+                let (mut client, mut reader) = tokio::io::duplex(1);
+                let mut progress = TransferProgress::default();
+                let mut capture = crate::pool::ChunkedResponse::default();
+                let started = tokio::time::Instant::now();
+                let error = stream
+                    .capture_and_write_with_progress(
+                        &mut PipelineWriter::new(&mut client),
+                        &mut capture,
+                        limit,
+                        &mut progress,
+                    )
+                    .await
+                    .expect_err("one byte of client capacity");
+                assert_eq!(
+                    started.elapsed(),
+                    crate::constants::timeout::PIPELINE_WRITE_IDLE
+                );
+                assert_eq!(reader.read_u8().await.unwrap(), reply.wire[0]);
+                assert_eq!(progress.client_bytes_written.as_u64(), 1);
+                assert_eq!(progress.backend_bytes_read.as_u64(), received as u64);
+                if received == reply.wire.len() {
+                    assert!(
+                        matches!(error, ResponseTransferError::ClientWrite(ref e) if is_pipeline_stall(e))
+                    );
+                    assert_eq!(conn.pending_bytes_len(), next.wire.len());
+                    let input = take_queued_input_or_acquire_empty(&mut conn, &pool);
+                    consume(Consumer::Write, &next, &mut conn, &pool, input)
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(
+                        matches!(error, ResponseTransferError::ClientWriteUnpreserved(ref e) if is_pipeline_stall(e))
+                    );
+                    // A stalled shared pipeline must retire immediately, without
+                    // spending additional backend read time on a drain.
+                    let expected = &tail[received - prefix..];
+                    let mut unread = vec![0; expected.len()];
+                    conn.read_exact(&mut unread).await.unwrap();
+                    assert_eq!(unread, expected);
+                    assert_backend_eof(&mut conn).await;
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn capabilities_probe_counts_fragmented_errors_and_expires_once() {
+            let pool = pool(1024);
+            let valid = b"101 list\r\nVERSION 2\r\nREADER\r\nLIST ACTIVE NEWSGROUPS HEADERS OVERVIEW.FMT\r\nOVER\r\nHDR\r\n.\r\n";
+            for split in 1..=valid.len() {
+                let mut reader = ScriptedBackend::new(valid, &[split, 1]);
+                let mut count = 0;
+                let result =
+                    read_backend_capabilities_reply_counting(&mut reader, &pool, &mut count)
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    result,
+                    BackendCapabilitiesProbeOutcome::Definitive {
+                        over: true,
+                        hdr: true
+                    }
+                );
+                assert_eq!(count, valid.len() as u64);
+            }
+            for (wire, first, reason) in [
+                (b"101 bad\n".as_slice(), 1, "invalid CAPABILITIES status"),
+                (b"XYZ bad\r\n", 1, "invalid status code"),
+                (b"101 list\r\nVERSION 2\r\n.\r", 1, "closed connection"),
+                (b"101 list\r\nVERSION 2\r\n.\r\nextra", 10, "trailing bytes"),
+                (
+                    b"101 list\r\nVERSION 2\r\nbad\0label\r\n.\r\n",
+                    10,
+                    "malformed 101",
+                ),
+                (
+                    b"101 list\r\nVERSION 2\r\nbad\0label\r\n.\r\n",
+                    128,
+                    "malformed 101",
+                ),
+            ] {
+                let mut reader = ScriptedBackend::new(wire, &[first, wire.len()]);
+                let mut count = 0;
+                let err = read_backend_capabilities_reply_counting(&mut reader, &pool, &mut count)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains(reason), "{err}");
+                assert_eq!(count, wire.len() as u64);
+            }
+            let mut wire = b"101 list\r\nVERSION 2\r\n".to_vec();
+            wire.resize(MAX_BACKEND_CAPABILITIES_REPLY_BYTES + 1, b'x');
+            let mut count = 0;
+            let error =
+                read_backend_capabilities_reply_counting(&mut wire.as_slice(), &pool, &mut count)
+                    .await
+                    .unwrap_err();
+            assert!(error.to_string().contains("exceeded"));
+            assert_eq!(count, wire.len() as u64);
+
+            let (mut writer, mut reader) = tokio::io::duplex(256);
+            let partial = &valid[..valid.len() - 1];
+            writer.write_all(partial).await.unwrap();
+            let err = read_backend_capabilities_reply(&mut reader, &pool)
+                .await
+                .unwrap_err();
+            assert_eq!(status_line_bytes_read(&err), partial.len() as u64);
+            assert_eq!(
+                find_status_line_timeout(&err).unwrap().timeout,
+                crate::constants::timeout::BACKEND_READ
+            );
+        }
+
+        #[tokio::test]
+        async fn partial_status_failures_retain_the_exact_byte_count() {
+            let reply = Reply::single(b"STAT <a@example>\r\n", b"223 0 <a@example>\r\n");
+            let request = crate::protocol::RequestContext::parse(reply.command).unwrap();
+            let pool = pool(512);
+            for split in 0..reply.wire.len() {
+                for failure in [None, Some(io::ErrorKind::ConnectionReset)] {
+                    let mut reader = ScriptedBackend::new(&reply.wire[..split], &[1, 3]);
+                    reader.error = failure;
+                    let err =
+                        ClassifiedResponse::read_for_test(&mut reader, &request, pool.acquire())
+                            .await
+                            .err()
+                            .expect("truncated status")
+                            .context("backend");
+                    assert_eq!(status_line_bytes_read(&err), split as u64);
+                    assert_eq!(
+                        err.downcast_ref::<crate::session::response_transfer::StatusLineReadError>(
+                        )
+                        .unwrap()
+                        .source
+                        .downcast_ref::<io::Error>()
+                        .map(io::Error::kind),
+                        failure
+                    );
+                    assert!(find_status_line_timeout(&err).is_none());
+                }
+            }
+            let mut blocked = b"223 0 <a@example> ".to_vec();
+            blocked.resize(511, b'x');
+            let err = ClassifiedResponse::read_for_test(
+                &mut blocked.as_slice(),
+                &request,
+                self::pool(256).acquire(),
+            )
+            .await
+            .err()
+            .expect("configured read capacity exhausted");
+            assert_eq!(status_line_bytes_read(&err), 256);
+            assert!(err.root_cause().to_string().contains("capacity"));
+        }
+
+        #[tokio::test]
+        async fn retained_prefix_eof_and_large_tail_preserve_delivery_progress() {
+            use crate::session::response_transfer::TransferProgress;
+            let reply = large_body();
+            let request = crate::protocol::RequestContext::parse(reply.command).unwrap();
+            let pool = pool(32768);
+            for len in [16384, 16385] {
+                let mut input = pool.acquire();
+                let end = input.capacity();
+                let mut bytes = vec![b'x'; end - len];
+                bytes.extend_from_slice(&reply.wire[..len]);
+                input.copy_from_slice(&bytes);
+                input.expose_initialized_range_without_copying(end - len..end);
+                let mut conn =
+                    crate::stream::ConnectionStream::for_test(ScriptedBackend::new(&[], &[]));
+                let mut classified = ClassifiedResponse::read_for_test(&mut conn, &request, input)
+                    .await
+                    .unwrap();
+                let mut stream = classified
+                    .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                    .unwrap();
+                let mut writer = RecordingWriter::default();
+                let mut progress = TransferProgress::default();
+                let err = stream
+                    .write_with_progress(&mut writer, &mut progress)
+                    .await
+                    .unwrap_err();
+                assert_eq!(progress.backend_bytes_read.as_u64(), len as u64);
+                let eof = match err {
+                    ResponseTransferError::DeliveredPrefix(source) => {
+                        assert_eq!(len, 16385);
+                        assert_eq!(writer.bytes, reply.wire[..len]);
+                        *source
+                    }
+                    other => {
+                        assert_eq!(len, 16384);
+                        assert!(writer.bytes.is_empty());
+                        other
+                    }
+                };
+                assert_eq!(
+                    progress.client_bytes_written.as_u64(),
+                    writer.bytes.len() as u64
+                );
+                assert!(
+                    matches!(eof, ResponseTransferError::BackendEof { bytes_received, .. } if bytes_received == len as u64)
+                );
+            }
+        }
+
+        #[test]
+        fn progress_at_the_deadline_depends_on_completion_and_bytes_received() {
+            use crate::constants::timeout::{
+                BACKEND_BODY_MIN_PROGRESS_BYTES, BACKEND_BODY_PROGRESS_WINDOW,
+            };
+            let id = crate::types::BackendId::from_index(0);
+            for completed in [false, true] {
+                for bytes in [
+                    BACKEND_BODY_MIN_PROGRESS_BYTES - 1,
+                    BACKEND_BODY_MIN_PROGRESS_BYTES,
+                ] {
+                    let mut progress = BodyReadProgress {
+                        active_read_wait_in_window: BACKEND_BODY_PROGRESS_WINDOW,
+                        bytes_in_window: bytes - 1,
+                    };
+                    let result = progress.record_chunk_progress(1, completed, id, bytes);
+                    assert_eq!(
+                        result.is_ok(),
+                        completed || bytes == BACKEND_BODY_MIN_PROGRESS_BYTES
+                    );
+                    assert_eq!(
+                        progress.bytes_in_window,
+                        bytes % BACKEND_BODY_MIN_PROGRESS_BYTES
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn malformed_status_and_invalid_metadata_do_not_establish_a_frame() {
+            let request = crate::protocol::RequestContext::parse(b"BODY <a@example>\r\n").unwrap();
+            for line in [
+                b"\r\n".as_slice(),
+                b"000 invalid\r\n",
+                b"600 invalid\r\n",
+                b"99X invalid\r\n",
+            ] {
+                assert!(matches!(
+                    ResponseFrame::parse_bytes(&request, line),
+                    Err(ResponseReadError::Invalid(_))
+                ));
+            }
+            assert_eq!(
+                borrowed_nonzero_article_number_span(b"222 missing <a@example>\r\n"),
+                None
+            );
+            let mut overlong = b"222 0 <a@example> ".to_vec();
+            overlong.resize(511, b'x');
+            overlong.extend_from_slice(b"\r\n");
+            assert!(!valid_status_line(&overlong));
+            let mut conn =
+                crate::stream::ConnectionStream::for_test(ScriptedBackend::new(&[], &[]));
+            let mut input = pool(512).acquire();
+            input.copy_from_slice(b"222 0 <a@example>\r\n");
+            let invalid = crate::protocol::StatusLineEnd::new(input.initialized() + 1);
+            assert!(matches!(
+                ResponseCursor::begin_after_status_line(
+                    &mut conn,
+                    &mut input,
+                    invalid,
+                    PackedPendingBytesPolicy::Allow
+                ),
+                Err(FramingError::InvalidFrameMetadata)
+            ));
+        }
+
+        // Keep the real TCP transport required by pool retirement. Staging
+        // the read separately makes the packet layout deterministic.
+        async fn guarded(
+            provider: &crate::pool::DeadpoolConnectionProvider,
+            input: &[u8],
+        ) -> crate::pool::ConnectionGuard {
+            let mut conn = provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            *conn.stream_mut() = loopback_connection_stream().await;
+            conn.stream_mut().queue_pending_bytes(input).unwrap();
+            conn
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn splice_fallback_preserves_pending_input_in_order() {
+            use tokio::io::AsyncReadExt;
+            let (port, server) = spawn_packed_test_backend().await;
+            let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let pool = pool(512);
+            let body = Reply::body(&[b"first".to_vec()]);
+            let request = crate::protocol::RequestContext::parse(body.command).unwrap();
+            for (pooled, copied) in [
+                (&[][..], body.wire.as_slice()),
+                (&body.wire[..8], &body.wire[8..]),
+                (b"222", &[]),
+                (b"bad status\r\n", &[]),
+                (b"430 Missing\r\n", &[]),
+                (b"223 0 <a@example>\r\n", &[]),
+                (body.wire.as_slice(), &[]),
+            ] {
+                let mut conn = guarded(&provider, copied).await;
+                if !pooled.is_empty() {
+                    seed_packed_input(&mut conn, &pool, pooled);
+                }
+                assert!(matches!(
+                    take_incomplete_pending_prefix_for_splice(&mut conn, &request),
+                    PendingSplicePrefix::Fallback
+                ));
+                let expected = [pooled, copied].concat();
+                let mut actual = vec![0; expected.len()];
+                conn.stream_mut().read_exact(&mut actual).await.unwrap();
+                assert_eq!(actual, expected);
+                conn.fail_client();
+            }
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn isolated_exchange_finishes_only_for_one_complete_reply() {
+            use crate::session::response_transfer::{
+                ResponseConnectionReuse, connection_reuse_after_response,
+            };
+            let (port, server) = spawn_packed_test_backend().await;
+            let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let pool = pool(512);
+            let id = crate::types::BackendId::from_index(0);
+            let reply = Reply::body(&[b".first".to_vec(), b"last".to_vec()]);
+            let single = Reply::single(b"STAT <a@example>\r\n", b"223 0 <a@example>\r\n");
+            let packed = [reply.wire.as_slice(), &single.wire].concat();
+            let packed_single = [single.wire.as_slice(), &reply.wire].concat();
+            for (record, bytes, valid) in [
+                (&reply, reply.wire.as_slice(), true),
+                (&single, single.wire.as_slice(), true),
+                (&reply, &reply.wire[..reply.wire.len() - 1], false),
+                (&reply, &packed, false),
+                (&single, &packed_single, false),
+                (&reply, b"bad status\r\n", false),
+            ] {
+                for op in [
+                    Consumer::Observe,
+                    Consumer::Capture,
+                    Consumer::CaptureAndWrite,
+                ] {
+                    let request = crate::protocol::RequestContext::parse(record.command).unwrap();
+                    let conn = guarded(&provider, bytes).await;
+                    let mut exchange =
+                        read_exchange_for_already_sent_request(conn, &request, &pool, id)
+                            .await
+                            .unwrap();
+                    exchange.log_warnings("test");
+                    let receiving = exchange.receiving().unwrap();
+                    let result = match op {
+                        Consumer::Observe => receiving.observe_isolated().await,
+                        Consumer::Capture => {
+                            let mut capture = crate::pool::ChunkedResponse::default();
+                            receiving
+                                .capture_isolated_chunked_optional(&mut capture)
+                                .await
+                                .map(|(n, retained)| {
+                                    let retained = retained.unwrap();
+                                    assert_eq!(retained.bytes().to_vec(), record.wire);
+                                    assert_eq!(retained.content_end().get(), record.content_end);
+                                    n
+                                })
+                        }
+                        Consumer::CaptureAndWrite => {
+                            let mut capture = crate::pool::ChunkedResponse::default();
+                            let mut progress =
+                                crate::session::response_transfer::TransferProgress::default();
+                            let mut writer = RecordingWriter::default();
+                            let result = receiving
+                                .capture_and_write_with_progress(
+                                    &mut writer,
+                                    &mut capture,
+                                    &mut progress,
+                                )
+                                .await;
+                            if result.is_ok() {
+                                assert_eq!(writer.bytes, record.wire);
+                                assert_eq!(
+                                    progress.backend_bytes_read.as_u64(),
+                                    record.wire.len() as u64
+                                );
+                            } else {
+                                assert!(writer.bytes.is_empty());
+                            }
+                            result.map(|(n, _)| n).map_err(anyhow::Error::new)
+                        }
+                        _ => unreachable!(),
+                    };
+                    exchange.log_warnings("test");
+                    assert!(exchange.receiving().is_err());
+                    let pipelined =
+                        matches!(op, Consumer::CaptureAndWrite) && bytes.len() > record.wire.len();
+                    let supported =
+                        !matches!(op, Consumer::Capture) || record.content_end != record.wire.len();
+                    if (valid && supported) || pipelined {
+                        assert_eq!(result.unwrap(), record.wire.len() as u64);
+                        let conn = exchange.into_connection();
+                        let reuse = connection_reuse_after_response(&conn);
+                        if pipelined {
+                            assert!(
+                                matches!(reuse, ResponseConnectionReuse::QueuedBytes {len} if len == bytes.len()-record.wire.len())
+                            );
+                        } else {
+                            assert!(matches!(reuse, ResponseConnectionReuse::Reusable));
+                        }
+                        conn.fail_client();
+                    } else {
+                        assert!(result.is_err(), "{op:?} {bytes:?}");
+                        let conn = exchange.into_connection_after_failure();
+                        assert!(matches!(
+                            connection_reuse_after_response(&conn),
+                            ResponseConnectionReuse::Incomplete
+                        ));
+                        conn.fail_client();
+                    }
+                }
+            }
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn packed_window_stops_before_unclassified_or_single_line_input() {
+            let (port, server) = spawn_packed_test_backend().await;
+            let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let pool = pool(512);
+            let id = crate::types::BackendId::from_index(0);
+            let first = Reply::body(&[b".".to_vec()]);
+            let second = Reply::block(b"BODY <b@example>\r\n", b"222 0 <b@example>\r\n", &[]);
+            let body = crate::protocol::RequestContext::parse(first.command).unwrap();
+            let following = crate::protocol::RequestContext::parse(second.command).unwrap();
+            let stat = crate::protocol::RequestContext::parse(b"STAT <c@example>\r\n").unwrap();
+            for malformed in [b"bad status\r\n".as_slice(), b"222 invalid\n"] {
+                let conn = guarded(&provider, malformed).await;
+                let PackedWindowReadOutcome::SingleExchange(exchange) =
+                    read_packed_window_responses(conn, 2, |_| &body, &pool, id)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("malformed front must not be batched")
+                };
+                assert!(exchange.status_code().is_none());
+                exchange.fail_backend();
+            }
+            let batch = [first.wire.as_slice(), &second.wire].concat();
+            for tail in [
+                b"22".as_slice(),
+                b"bad\r\n",
+                b"223 0 <c@example>\r\n",
+                b"223 0 <c@example>\r\nextra",
+            ] {
+                let wire = [batch.as_slice(), tail].concat();
+                for split in [0, 1, 4, wire.len()] {
+                    let mut conn = guarded(&provider, &wire[split..]).await;
+                    if split > 0 {
+                        seed_packed_input(&mut conn, &pool, &wire[..split]);
+                    }
+                    let requests = [&body, &following, &stat];
+                    let result = read_packed_window_responses(conn, 3, |i| requests[i], &pool, id)
+                        .await
+                        .unwrap();
+                    let PackedWindowReadOutcome::PackedBatch(packed) = result else {
+                        panic!("split {split}")
+                    };
+                    assert_eq!(packed.len(), 2);
+                    assert_eq!(packed.write_bytes(), batch);
+                    assert_eq!(packed.leftover_bytes(), tail);
+                    packed.fail_client();
+                }
+            }
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn packed_read_eof_and_reset_never_complete_a_truncated_reply() {
+            let (port, server) = spawn_packed_test_backend().await;
+            let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let pool = pool(512);
+            let id = crate::types::BackendId::from_index(0);
+            let reply = Reply::body(&[b"last".to_vec()]);
+            let request = crate::protocol::RequestContext::parse(reply.command).unwrap();
+            for split in [0, 2, reply.wire.len() - 1] {
+                for failure in [None, Some(io::ErrorKind::ConnectionReset)] {
+                    let mut conn = guarded(&provider, &[]).await;
+                    if failure.is_some() {
+                        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                            .await
+                            .unwrap();
+                        let (peer, _) = listener.accept().await.unwrap();
+                        socket2::SockRef::from(&peer)
+                            .set_linger(Some(std::time::Duration::ZERO))
+                            .unwrap();
+                        drop(peer);
+                        *conn.stream_mut() = crate::stream::ConnectionStream::plain(client);
+                    }
+                    if split > 0 {
+                        seed_packed_input(&mut conn, &pool, &reply.wire[..split]);
+                    }
+                    let result =
+                        read_packed_window_responses(conn, 2, |_| &request, &pool, id).await;
+                    let Err(error) = result else {
+                        panic!("incomplete packed read at {split}")
+                    };
+                    if let Some(kind) = failure {
+                        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+                    } else {
+                        assert!(error.to_string().contains("closed unexpectedly"));
+                    }
+                }
+            }
+            let conn = guarded(&provider, &[]).await;
+            assert!(
+                read_exchange_for_already_sent_request(conn, &request, &pool, id)
+                    .await
+                    .is_err()
+            );
+            server.abort();
+        }
+
         #[tokio::test]
         async fn nonconforming_nul_in_body_does_not_hide_the_next_reply() {
             // A transparent proxy still needs to preserve synchronization
@@ -9310,18 +9885,48 @@ mod tests {
 
     #[tokio::test]
     async fn isolated_payload_capture_excludes_terminator_at_every_split() {
-        let response = b"220 Article follows\r\nSubject: test\r\n\r\nbody\r\n.\r\n";
-        let expected = &response[..response.len() - TERMINATOR.len()];
-        assert_isolated_payload_capture_at_every_split(response, expected).await;
-    }
-
-    #[tokio::test]
-    async fn isolated_empty_payload_capture_preserves_status_line_at_every_split() {
-        assert_isolated_payload_capture_at_every_split(
-            b"222 Body follows\r\n.\r\n",
-            b"222 Body follows\r\n",
-        )
-        .await;
+        use crate::protocol::RequestKind;
+        for (kind, content, expected) in [
+            // Compatibility with headerless input, separate from the RFC corpus.
+            (
+                RequestKind::Article,
+                "220 0 <a@example>\r\n\r\n",
+                "220 0 <a@example>\r\n\r\n",
+            ),
+            (
+                RequestKind::Article,
+                "220 0 <a@example>\r\nSubject: test\r\n\r\nbody\r\n",
+                "220 0 <a@example>\r\nSubject: test\r\n\r\nbody",
+            ),
+            (
+                RequestKind::Article,
+                "220 0 <a@example>\r\nSubject: test\r\n\r\n",
+                "220 0 <a@example>\r\nSubject: test\r\n\r\n",
+            ),
+            (
+                RequestKind::Article,
+                "220 0 <a@example>\r\nSubject: test\r\n\r\nbody\r\n\r\n",
+                "220 0 <a@example>\r\nSubject: test\r\n\r\nbody\r\n",
+            ),
+            (
+                RequestKind::Body,
+                "222 0 <a@example>\r\n",
+                "222 0 <a@example>\r\n",
+            ),
+            (
+                RequestKind::Head,
+                "221 0 <a@example>\r\nSubject: test\r\n",
+                "221 0 <a@example>\r\nSubject: test",
+            ),
+        ] {
+            let wire = format!("{content}.\r\n");
+            assert_isolated_payload_capture_at_every_split(
+                kind,
+                wire.as_bytes(),
+                expected.as_bytes(),
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
@@ -9337,6 +9942,7 @@ mod tests {
             .unwrap()
             .capture_payload_into(
                 &mut capture,
+                crate::protocol::RequestKind::Body,
                 crate::protocol::StatusLineEnd::new(response.len() + 1),
             )
             .await
@@ -9345,7 +9951,11 @@ mod tests {
         assert!(error.to_string().contains("metadata"));
     }
 
-    async fn assert_isolated_payload_capture_at_every_split(response: &[u8], expected: &[u8]) {
+    async fn assert_isolated_payload_capture_at_every_split(
+        kind: crate::protocol::RequestKind,
+        response: &[u8],
+        expected: &[u8],
+    ) {
         for split in 0..=response.len() {
             let pool = make_pool();
             let mut io_buffer = pool.acquire();
@@ -9357,6 +9967,7 @@ mod tests {
                 .unwrap()
                 .capture_payload_into(
                     &mut capture,
+                    kind,
                     crate::protocol::StatusLineEnd::new(status_line_len(response).unwrap()),
                 )
                 .await
@@ -11608,6 +12219,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_reply_at_eof_invalidates_the_reader() {
+        let (_, wire) = framing_pipeline_fixture(1, 1);
+        for split in 0..wire.len() {
+            let mut reader = TestResponseReader::new();
+            let kind = crate::protocol::RequestKind::Body;
+            let error = reader
+                .read_response(&mut &wire[..split], kind)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("Unexpected EOF"),
+                "{split}: {error}"
+            );
+            assert!(
+                reader
+                    .read_response(&mut wire.as_slice(), kind)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_response_reader_rejects_unsolicited_trailing_bytes() {
         use tokio::io::AsyncWriteExt;
 
@@ -12088,6 +12722,12 @@ mod tests {
                 &pool,
                 &[resp0.as_slice(), resp1.as_slice()].concat(),
             );
+
+            #[cfg(target_os = "linux")]
+            assert!(matches!(
+                take_incomplete_pending_prefix_for_splice(&mut conn, &requests[0]),
+                PendingSplicePrefix::Fallback
+            ));
 
             let PackedWindowReadOutcome::SingleExchange(mut exchange) =
                 read_packed_window_responses(
@@ -12591,6 +13231,58 @@ mod tests {
 
         pub(super) fn test_pool(size: usize) -> BufferPool {
             BufferPool::new(BufferSize::try_new(size).unwrap(), 8)
+        }
+
+        #[tokio::test]
+        async fn splice_drain_keeps_only_unmirrored_bytes_ahead_of_queued_input() {
+            let pool = test_pool(512);
+            let Some(pipe) = pool.acquire_splice_pipe() else {
+                return;
+            };
+            let mut cursor = SplicedBackendCursor::new(pipe);
+            let (tcp, mut peer) = loopback_pair().await;
+            let wire = framing_pipeline_fixture(1, 2048).1;
+            peer.write_all(&wire).await.unwrap();
+            cursor.injected_initial_refill_error = Some(std::io::ErrorKind::Interrupted.into());
+            assert_eq!(
+                cursor
+                    .splice_from_backend_if_empty(&tcp, wire.len())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::Interrupted
+            );
+            let read = cursor
+                .splice_from_backend_if_empty(&tcp, wire.len())
+                .await
+                .unwrap();
+            assert!(read > 0);
+            assert_eq!(
+                cursor
+                    .splice_from_backend_if_empty(&tcp, wire.len())
+                    .await
+                    .unwrap(),
+                read
+            );
+            let mut conn = crate::stream::ConnectionStream::plain(tcp);
+            let next = b"430 Missing\r\n";
+            peer.write_all(next).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut later = vec![0; wire.len() - read + next.len()];
+            conn.read_exact(&mut later).await.unwrap();
+            conn.queue_pending_bytes(&later).unwrap();
+            let mirrored = read.min(3);
+            SplicedBackendCursor::drain_pipe_into_pending_tail(
+                cursor.pipe,
+                mirrored,
+                &mut conn,
+                &pool,
+            )
+            .unwrap();
+            let mut rest = vec![0; wire.len() - mirrored + next.len()];
+            conn.read_exact(&mut rest).await.unwrap();
+            assert_eq!(rest, [&wire[mirrored..], next].concat());
+            assert!(!conn.has_pending_bytes());
         }
 
         #[tokio::test]

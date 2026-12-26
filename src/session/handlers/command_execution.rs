@@ -6766,6 +6766,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn already_sent_failures_distinguish_retry_from_client_disconnect() {
+        use super::{AlreadySentRequestContext, PipelineReusePolicy};
+        use crate::session::multiline_framing::framing_pipeline_fixture;
+
+        let (command, success) = framing_pipeline_fixture(1, 513);
+        for (reply, delivered) in [
+            (b"invalid status\r\n".as_slice(), false),
+            (b"340 Send article\r\n", false),
+            (&success, true),
+        ] {
+            for policy in [
+                PipelineReusePolicy::SingleInFlight,
+                PipelineReusePolicy::MultipleInFlight,
+            ] {
+                let session = test_session();
+                let (port, _) = spawn_greeting_server().await;
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let mut conn = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                conn.stream_mut().queue_pending_bytes(reply).unwrap();
+                let mut writer = FlushFailWriter::new();
+                let mut availability = ArticleAvailability::new();
+                let mut bytes = BackendToClientBytes::zero();
+                let result = session
+                    .forward_response_for_already_sent_request(
+                        conn,
+                        &mut writer,
+                        AlreadySentRequestContext {
+                            backend: &eligible(BackendId::from_index(0)),
+                            request: &mut request_context(&command),
+                            availability: &mut availability,
+                            backend_to_client_bytes: &mut bytes,
+                            reuse_policy: policy,
+                        },
+                    )
+                    .await;
+                if delivered {
+                    assert!(matches!(
+                        result,
+                        Err(AlreadySentResponseError::Transfer(
+                            SessionError::ClientDisconnect(_)
+                        ))
+                    ));
+                    assert_eq!(writer.writes, success);
+                    assert_eq!(
+                        provider.status_counts().available,
+                        usize::from(matches!(policy, PipelineReusePolicy::SingleInFlight))
+                    );
+                } else {
+                    assert!(matches!(result, Err(AlreadySentResponseError::Read(_))));
+                    assert!(writer.writes.is_empty());
+                    assert_eq!(provider.status_counts().available, 0);
+                }
+                assert_eq!(availability.missing_bits(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn packed_window_responses_batch_metrics_match_exact_totals() {
         let session = test_session();
         let (port, _accept_count) = spawn_greeting_server().await;

@@ -3109,6 +3109,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_command_readers_preserve_the_next_request_at_the_wire_limit() {
+        use super::super::pipeline::RequestBatch;
+        use super::{BufferedClientStream, StatefulClientLine, StatefulCommandReader};
+        use crate::protocol::RequestKind;
+        let session = test_session();
+        let mut batch = RequestBatch::new();
+        let mut scratch = [0; 512];
+        // RFC 3977 §3.1 permits 497 argument octets and 512 octets in all.
+        for len in [511, 512, 513, 1025] {
+            let mut line = b"XARTICLEINFO ".to_vec();
+            line.resize(len - 2, b'x');
+            line.extend_from_slice(b"\r\n");
+            let wire = [line.as_slice(), b"BODY <next@example>\r\n"].concat();
+            for split in 1..=len {
+                let mut reader = BufReader::with_capacity(split, wire.as_slice());
+                session
+                    .read_command_batch(&mut reader, &mut scratch, &mut batch)
+                    .await
+                    .unwrap();
+                let mut input =
+                    BufferedClientStream::new(BufReader::with_capacity(split, &wire[split..]));
+                input.reclaim_readahead.extend(&wire[..split]);
+                let mut stateful = StatefulCommandReader::new();
+                let first = stateful.read_next(&mut input).await.unwrap();
+                if len <= 512 {
+                    let StatefulClientLine::Ready(request) = first else {
+                        panic!("len={len} split={split}")
+                    };
+                    let trailing = batch.trailing_context().unwrap();
+                    assert_eq!(request.verb(), b"XARTICLEINFO");
+                    assert_eq!(request.args(), vec![b'x'; len - 15]);
+                    assert_eq!(trailing.verb(), request.verb());
+                    assert_eq!(trailing.args(), request.args());
+                } else {
+                    assert!(batch.is_first_oversized());
+                    assert!(
+                        matches!(first, StatefulClientLine::Oversized { wire_len } if wire_len == len)
+                    );
+                }
+                session
+                    .read_command_batch(&mut reader, &mut scratch, &mut batch)
+                    .await
+                    .unwrap();
+                assert_eq!(batch.len(), 1);
+                let StatefulClientLine::Ready(next) = stateful.read_next(&mut input).await.unwrap()
+                else {
+                    panic!("lost next command")
+                };
+                for request in [&next, batch.context(0).request()] {
+                    assert_eq!(request.kind(), RequestKind::Body);
+                    assert_eq!(request.args(), b"<next@example>");
+                }
+                assert!(!stateful.has_pending_input());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stateful_command_reader_rejects_oversized_line_without_buffer_growth() {
         let (mut client, proxy_client) = tokio::io::duplex(2048);
         let oversized = vec![b'x'; crate::protocol::MAX_COMMAND_LINE_OCTETS + 100];

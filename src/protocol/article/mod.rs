@@ -555,6 +555,36 @@ mod tests {
     }
 
     #[test]
+    fn framed_article_checks_metadata_before_validating_the_body() {
+        let status = b"220 0 <a@example>\r\n";
+        let data = [status.as_slice(), b"Subject: test\r\n\r\na\0b"].concat();
+        let parse = |line, end| {
+            ArticleLayout::parse_framed(
+                &data,
+                crate::protocol::StatusCode::new(220),
+                state::StatusLineEnd::new(line),
+                state::ContentEnd::new(end),
+            )
+        };
+        for (line, end) in [
+            (1, data.len()),
+            (status.len(), status.len() - 1),
+            (status.len(), data.len() + 1),
+        ] {
+            assert_eq!(parse(line, end), Err(ParseError::BufferTooShort));
+        }
+        assert_eq!(
+            parse(status.len(), data.len()),
+            Err(ParseError::InvalidBody)
+        );
+        // A decoder must never leave data from a previous article on failure.
+        let head = Article::parse(b"221 0 <a@example>\r\nSubject: test\r\n", false).unwrap();
+        let mut output = vec![0xff; 8];
+        assert!(!head.decode_into(&mut output));
+        assert!(output.is_empty());
+    }
+
+    #[test]
     fn framed_layout_reuses_the_proven_status_line_end() {
         let buf = b"222 100 <test@example.com> body\r\nBody content\r\n";
         let status_line_end = b"222 100 <test@example.com> body\r\n".len();

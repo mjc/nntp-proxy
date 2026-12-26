@@ -332,6 +332,26 @@ mod tests {
     }
 
     #[test]
+    fn header_lookup_and_iteration_reach_fields_after_folds() {
+        let data =
+            b"Subject: hello\r\n continued\r\n\tmore\r\nX-Empty: \t\r\nFrom:\tuser@example.com";
+        let headers = Headers::parse(data).unwrap();
+        assert_eq!(headers.get("x-empty"), Some(b"".as_slice()));
+        assert_eq!(headers.get("from"), Some(b"user@example.com".as_slice()));
+        assert!(headers.get("continued").is_none());
+        let fields = headers.iter().collect::<Vec<_>>();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[1], (b"X-Empty".as_slice(), b"".as_slice()));
+        assert_eq!(
+            fields[2],
+            (b"From".as_slice(), b"user@example.com".as_slice())
+        );
+        for invalid in [b' ', b'\t', 0, 31, 127, 255] {
+            assert!(Headers::parse(&[b'X', invalid, b':', b' ', b'v']).is_err());
+        }
+    }
+
+    #[test]
     fn test_missing_colon() {
         let data = b"Invalid Header\r\n";
         assert!(matches!(

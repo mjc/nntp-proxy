@@ -699,6 +699,7 @@ mod tests {
         },
         Read(usize),
         TakePooled,
+        Clear,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -724,7 +725,7 @@ mod tests {
         let copied = prop::collection::vec(any::<u8>(), 0..20);
         let pooled = (
             prop::collection::vec(any::<u8>(), 1..5),
-            prop::collection::vec(any::<u8>(), 1..20),
+            prop::collection::vec(any::<u8>(), 0..20),
             prop::collection::vec(any::<u8>(), 0..5),
         );
         prop::collection::vec(
@@ -738,6 +739,7 @@ mod tests {
                 }),
                 4 => (0usize..9).prop_map(PendingQueueOp::Read),
                 2 => Just(PendingQueueOp::TakePooled),
+                1 => Just(PendingQueueOp::Clear),
             ],
             0..80,
         )
@@ -775,11 +777,16 @@ mod tests {
             PendingQueueOp::TakePooled,
             PendingQueueOp::TakePooled,
             PendingQueueOp::Read(0),
+            PendingQueueOp::Clear,
         ];
         scripted.extend(operations);
 
         for operation in scripted {
             match operation {
+                PendingQueueOp::Clear => {
+                    conn.clear_pending_bytes();
+                    model.clear();
+                }
                 PendingQueueOp::CopyFront(bytes) => {
                     conn.queue_pending_bytes_first(&bytes).unwrap();
                     if !bytes.is_empty() {
@@ -813,11 +820,13 @@ mod tests {
                     backing.extend_from_slice(&suffix);
                     conn.queue_pooled_pending_bytes_first(backing, start..end)
                         .unwrap();
-                    model.push_front(PendingSegmentModel {
-                        bytes,
-                        pos: 0,
-                        kind: PendingSegmentKind::Pooled { range_start: start },
-                    });
+                    if !bytes.is_empty() {
+                        model.push_front(PendingSegmentModel {
+                            bytes,
+                            pos: 0,
+                            kind: PendingSegmentKind::Pooled { range_start: start },
+                        });
+                    }
                 }
                 PendingQueueOp::Read(size) => {
                     if size == 0 {
