@@ -2146,15 +2146,40 @@ impl<'pool> BackendResponseExchange<'pool> {
         backend_id: crate::types::BackendId,
         status_deadline: &mut StatusLineDeadline,
     ) -> anyhow::Result<Self> {
-        Self::read_with_deadline(
+        Self::read_with_status_deadline_preserving_guard(
             conn,
             request,
             buffer,
             pool,
             backend_id,
+            status_deadline,
+        )
+        .await
+        .map_err(|boxed| boxed.1)
+    }
+
+    /// Receive a pipelined response while returning ownership of `conn` on
+    /// framing or deadline errors so callers can choose backend cooldown vs
+    /// client-side retirement.
+    pub(crate) async fn read_with_status_deadline_preserving_guard(
+        mut conn: crate::pool::ConnectionGuard,
+        request: &crate::protocol::RequestContext,
+        buffer: crate::pool::PooledBuffer,
+        pool: &'pool crate::pool::BufferPool,
+        backend_id: crate::types::BackendId,
+        status_deadline: &mut StatusLineDeadline,
+    ) -> Result<Self, Box<(crate::pool::ConnectionGuard, anyhow::Error)>> {
+        match ClassifiedResponse::read_for_guard_with_deadline(
+            &mut conn,
+            request,
+            buffer,
             status_deadline.as_mut_option(),
         )
         .await
+        {
+            Ok(response) => Ok(Self::new(conn, response, pool, backend_id)),
+            Err(err) => Err(Box::new((conn, err))),
+        }
     }
 
     async fn read_with_deadline(

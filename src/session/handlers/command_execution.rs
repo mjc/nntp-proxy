@@ -998,6 +998,34 @@ impl ClientSession {
         }
 
         if crate::command::CommandHandler::article_lookup_request(request).is_some()
+            && status_code.is_continuation()
+        {
+            debug!(
+                client = %self.client_addr,
+                backend = backend_id.as_index(),
+                command_verb = ?request.verb(),
+                msg_id = ?request.message_id_value(),
+                status_code = status_code.as_u16(),
+                "Direct message-ID lookup received unexpected continuation status; retiring connection"
+            );
+            state.unavailable_backends.suppress(backend_id);
+            let received_len = attempt.exchange.received_len() as u64;
+            super::record_backend_response_metrics(
+                &self.metrics,
+                backend_id,
+                request,
+                status_code,
+                request.request_wire_len().as_u64(),
+                received_len,
+            );
+            attempt
+                .exchange
+                .into_connection_after_failure()
+                .fail_backend();
+            return Ok(BackendAttemptResult::BackendUnavailable);
+        }
+
+        if crate::command::CommandHandler::article_lookup_request(request).is_some()
             && status_code.is_lookup_refusal()
         {
             debug!(
@@ -3264,6 +3292,25 @@ impl ClientSession {
                 crate::protocol::NO_SUCH_ARTICLE.len() as u64,
             );
             return Ok(conn);
+        }
+
+        if crate::command::CommandHandler::article_lookup_request(request).is_some()
+            && status_code.is_continuation()
+        {
+            let received_len = exchange.received_len() as u64;
+            super::record_backend_response_metrics(
+                &self.metrics,
+                backend_id,
+                request,
+                status_code,
+                request.request_wire_len().as_u64(),
+                received_len,
+            );
+            exchange.into_connection_after_failure().fail_backend();
+            return Err(AlreadySentResponseError::Read(anyhow::anyhow!(
+                "backend returned unexpected continuation status {} for message-ID lookup",
+                status_code.as_u16()
+            )));
         }
 
         if crate::command::CommandHandler::article_lookup_request(request).is_some()
