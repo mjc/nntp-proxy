@@ -188,8 +188,23 @@ description documents how to run measurements.
 When you want fresh numbers:
 
 - microbenchmarks live under `benches/`
-- end-to-end cache-miss benchmarking uses `scripts/bench-release-cache-miss-e2e.sh`
+- end-to-end cache-miss benchmarking uses `cargo bench-e2e`
 - profiling uses Hot Lap (`hotlap` / `cargo hotlap`) with `perf` and `heaptrack` on `PATH`
+
+### End-to-end cache-miss benchmarking
+
+`cargo bench-e2e` runs the pure-Rust `xtask` harness in release mode. Built-in
+suites are `quick`, `standard`, `full`, `plain`, and `tls`. Reports are written
+under `target/bench-results/<run-id>/report.html` alongside the saved JSON and
+Markdown outputs.
+
+```bash
+cargo bench-e2e compare main HEAD --suite standard
+cargo bench-e2e run HEAD --suite quick
+cargo bench-e2e run --direct --suite plain
+cargo bench-e2e report target/bench-results/<run-id>/summary.json --markdown
+cargo bench-e2e clean
+```
 
 ### Profiling with Hot Lap
 
@@ -204,8 +219,6 @@ hotlap analyze hotlap-runs/before summary --json
 ```
 
 Compare matched captures with `hotlap analyze hotlap-runs/before diff hotlap-runs/after --self --json` (deltas are percentage-point share shifts, not speedups; verify wall-time changes with unprofiled runs). Use `cargo hotlap memory`, `latency`, `offcpu`, or `async` for follow-up measurements, and `hotlap plumbing fold` / `flamegraph` / `parse perf summary` to replay existing `perf.data` files.
-
-In `scripts/bench-release-cache-miss-e2e.sh`, `PROFILE_MEASURED=1`, `PROFILE_UPSTREAM=1`, and `PROFILE_MEASURED_HEAP=1` record Hot Lap runs under `$WORK_DIR/hotlap/`. `PROFILE_EVENT` (default `cpu-clock`), `PROFILE_FREQ` (default `997`), and `PROFILE_CALL_GRAPH` (default `dwarf`) control CPU captures.
 
 Do not treat old README benchmark values as current project guarantees.
 
