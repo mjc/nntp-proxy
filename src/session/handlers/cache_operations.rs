@@ -19,7 +19,7 @@ use crate::types::{BackendId, BackendToClientBytes, MessageId};
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Result of a cache lookup attempt in `try_serve_from_cache`.
 ///
@@ -306,12 +306,24 @@ pub(super) fn apply_article_cache_action(
     captured: Option<CapturedChunkedResponse>,
 ) {
     let msg_id = article_request.map(|lookup| lookup.message_id());
+    let captured = captured.map(CapturedChunkedResponse::into_cache_ingest);
+    if let (Some(msg_id), Some(response)) = (msg_id.as_ref(), captured.as_ref())
+        && let Err(actual) = response.status_line_matches_message_id(msg_id)
+    {
+        warn!(
+            requested = %msg_id,
+            response = ?actual,
+            status = status_code.as_u16(),
+            "Refusing to cache response with mismatched or missing status-line message-ID"
+        );
+        return;
+    }
     match (cache_action, msg_id.as_ref(), captured) {
         (CacheAction::CaptureArticle, Some(msg_id), Some(response)) => {
             spawn_cache_upsert_framed_on(
                 target.cache,
                 msg_id,
-                response.into_cache_ingest(),
+                response,
                 target.backend_id,
                 target.tier,
             );
@@ -750,5 +762,116 @@ mod tests {
             Some((0b0000_0001, false))
         );
         assert_eq!(metrics, BackendToClientBytes::zero());
+    }
+
+    #[tokio::test]
+    async fn apply_article_cache_action_rejects_mismatched_message_id_and_corrupt_yenc() {
+        let pool = BufferPool::new(BufferSize::try_new(1024).unwrap(), 1).with_capture_pool(8, 4);
+        let cache = Arc::new(UnifiedCache::memory(1024 * 1024, Duration::from_secs(60)));
+        let backend_id = BackendId::from_index(0);
+        let tier = CacheTier::new(0);
+
+        let make_captured = |kind: RequestKind, status: u16, wire: &[u8]| {
+            let status_line_end =
+                crate::protocol::single_line::status_line_len(wire).expect("status line");
+            let payload_end = wire.strip_suffix(b".\r\n").map_or(wire.len(), <[u8]>::len);
+            let mut chunked = crate::pool::ChunkedResponse::default();
+            chunked.extend_from_slice(&pool, wire);
+            CapturedChunkedResponse::from_capture(
+                kind,
+                StatusCode::new(status),
+                crate::protocol::StatusLineEnd::new(status_line_end),
+                chunked,
+                crate::cache::CachePayloadEnd::new(payload_end, wire.len()).unwrap(),
+            )
+        };
+
+        // 1. Mismatched BODY response must not be cached under requested message-ID.
+        let req = request_context(b"BODY <req-body@example.com>\r\n");
+        let lookup = crate::command::CommandHandler::article_lookup_request(&req);
+        let wrong_body = make_captured(
+            RequestKind::Body,
+            222,
+            b"222 0 <wrong-body@example.com>\r\nBody\r\n.\r\n",
+        );
+        apply_article_cache_action(
+            CacheActionTarget {
+                cache: &cache,
+                backend_id,
+                tier,
+            },
+            CacheAction::CaptureArticle,
+            &req,
+            lookup,
+            StatusCode::new(222),
+            Some(wrong_body),
+        );
+        cache.close().await.unwrap();
+        assert!(
+            cache
+                .get_request_message_id("<req-body@example.com>")
+                .await
+                .is_none()
+        );
+
+        // 2. Mismatched captured STAT response must not record STAT under requested ID.
+        let stat_req = request_context(b"STAT <req-stat@example.com>\r\n");
+        let stat_lookup = crate::command::CommandHandler::article_lookup_request(&stat_req);
+        let wrong_stat = make_captured(
+            RequestKind::Stat,
+            223,
+            b"223 0 <wrong-stat@example.com>\r\n",
+        );
+        apply_article_cache_action(
+            CacheActionTarget {
+                cache: &cache,
+                backend_id,
+                tier,
+            },
+            CacheAction::TrackStat,
+            &stat_req,
+            stat_lookup,
+            StatusCode::new(223),
+            Some(wrong_stat),
+        );
+        cache.close().await.unwrap();
+        assert!(
+            cache
+                .get_request_message_id("<req-stat@example.com>")
+                .await
+                .is_none()
+        );
+
+        // 3. Corrupt yEnc BODY must not be cached when validate_yenc is enabled.
+        let yenc_req = request_context(b"BODY <corrupt-yenc@example.com>\r\n");
+        let yenc_lookup = crate::command::CommandHandler::article_lookup_request(&yenc_req);
+        let corrupt_yenc = make_captured(
+            RequestKind::Body,
+            222,
+            b"222 0 <corrupt-yenc@example.com>\r\n\
+=ybegin line=128 size=12 name=test.txt\r\n\
+r\x8f\x96\x96\x99VJ\xa3o\x98\x8dK\r\n\
+=yend size=12 crc32=deadbeef\r\n\
+.\r\n",
+        );
+        apply_article_cache_action(
+            CacheActionTarget {
+                cache: &cache,
+                backend_id,
+                tier,
+            },
+            CacheAction::CaptureArticle,
+            &yenc_req,
+            yenc_lookup,
+            StatusCode::new(222),
+            Some(corrupt_yenc),
+        );
+        cache.close().await.unwrap();
+        assert!(
+            cache
+                .get_request_message_id("<corrupt-yenc@example.com>")
+                .await
+                .is_none()
+        );
     }
 }

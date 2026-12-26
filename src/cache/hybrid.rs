@@ -45,7 +45,7 @@
 //! - Compression: Reduces disk usage (LZ4: ~60%, Zstd: ~65%+ for typical NNTP articles)
 
 use crate::config::CompressionCodec;
-use crate::protocol::StatusCode;
+use crate::protocol::{StatusCode, YencValidation};
 use crate::types::{BackendId, MessageId};
 use foyer::{
     BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
@@ -252,6 +252,7 @@ pub struct HybridArticleCache {
     ttl_millis: ttl::CacheTtlMillis,
     availability_epoch: u64,
     layout: AvailabilityLayout,
+    yenc_validation: YencValidation,
     mutation_locks: KeyedMutationLocks,
 }
 
@@ -439,8 +440,22 @@ impl HybridArticleCache {
             ttl_millis,
             availability_epoch: availability_layout.availability_epoch(),
             layout: availability_layout,
+            yenc_validation: YencValidation::Enabled,
             mutation_locks: KeyedMutationLocks::new(),
         })
+    }
+
+    /// Configure whether yEnc payloads are validated before cache insertion.
+    #[must_use]
+    pub fn with_yenc_validation(mut self, validation: YencValidation) -> Self {
+        self.yenc_validation = validation;
+        self
+    }
+
+    /// Return the active yEnc validation policy for cache insertion.
+    #[must_use]
+    pub const fn yenc_validation(&self) -> YencValidation {
+        self.yenc_validation
     }
 
     async fn get_fresh_entry_for_mutation(&self, key: &str) -> Option<DiskCachedArticle> {
@@ -554,13 +569,30 @@ impl HybridArticleCache {
         slot: AvailabilitySlot,
         tier: super::ttl::CacheTier,
     ) {
+        if let Err(actual) = buffer.status_line_matches_message_id(&message_id) {
+            warn!(
+                requested = %message_id,
+                response = ?actual,
+                status = buffer.status().as_u16(),
+                "Refusing to cache framed response with mismatched or missing message-ID"
+            );
+            return;
+        }
         let key = message_id.without_brackets().to_string();
-        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let buffer_len = buffer.len();
         let Some(entry) = DiskCachedArticle::from_framed_chunked_with_tier(buffer, tier) else {
             warn!(msg_id = %key, buffer_len, "Cannot cache: invalid framed status code");
             return;
         };
+        if let Err(err) = entry.validate_yenc(self.yenc_validation) {
+            warn!(
+                msg_id = %key,
+                error = %err,
+                "Refusing to cache framed response with invalid yEnc payload"
+            );
+            return;
+        }
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let _ = self
             .upsert_entry_for_slot(key, entry, slot, tier, UpsertReturnMode::Discard)
             .await;
@@ -573,13 +605,30 @@ impl HybridArticleCache {
         slot: AvailabilitySlot,
         tier: super::ttl::CacheTier,
     ) -> Option<DiskCachedArticle> {
+        if let Err(actual) = buffer.status_line_matches_message_id(&message_id) {
+            warn!(
+                requested = %message_id,
+                response = ?actual,
+                status = buffer.status().as_u16(),
+                "Refusing to cache framed response with mismatched or missing message-ID"
+            );
+            return None;
+        }
         let key = message_id.without_brackets().to_string();
-        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let buffer_len = buffer.len();
         let Some(entry) = DiskCachedArticle::from_framed_chunked_with_tier(buffer, tier) else {
             warn!(msg_id = %key, buffer_len, "Cannot cache: invalid framed status code");
             return None;
         };
+        if let Err(err) = entry.validate_yenc(self.yenc_validation) {
+            warn!(
+                msg_id = %key,
+                error = %err,
+                "Refusing to cache framed response with invalid yEnc payload"
+            );
+            return None;
+        }
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
         self.upsert_entry_for_slot(key, entry, slot, tier, UpsertReturnMode::ReturnStored)
             .await
             .filter(|stored| !stored.is_expired(self.ttl_millis))
@@ -611,13 +660,29 @@ impl HybridArticleCache {
         tier: super::ttl::CacheTier,
     ) {
         let buffer = buffer.into();
+        if let Err(actual) = buffer.status_line_matches_message_id(&message_id) {
+            warn!(
+                requested = %message_id,
+                response = ?actual,
+                "Refusing to cache response with mismatched or missing message-ID"
+            );
+            return;
+        }
         let key = message_id.without_brackets().to_string();
-        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let buffer_len = buffer.len();
         let Some(entry) = DiskCachedArticle::from_unframed_ingest_for_test(buffer, tier) else {
             warn!(msg_id = %key, buffer_len, "Cannot cache: invalid status code");
             return;
         };
+        if let Err(err) = entry.validate_yenc(self.yenc_validation) {
+            warn!(
+                msg_id = %key,
+                error = %err,
+                "Refusing to cache response with invalid yEnc payload"
+            );
+            return;
+        }
+        let _mutation_guard = self.mutation_locks.lock(&key).await;
         let _ = self
             .upsert_entry_for_slot(key, entry, slot, tier, UpsertReturnMode::Discard)
             .await;
@@ -940,6 +1005,7 @@ impl HybridArticleCache {
             availability_epoch: AvailabilityLayout::synthetic(crate::cache::MAX_BACKENDS)
                 .availability_epoch(),
             layout: AvailabilityLayout::synthetic(crate::cache::MAX_BACKENDS),
+            yenc_validation: YencValidation::Enabled,
             mutation_locks: KeyedMutationLocks::new(),
         })
     }
@@ -995,6 +1061,7 @@ impl HybridArticleCache {
             ttl_millis,
             availability_epoch: availability_layout.availability_epoch(),
             layout: availability_layout,
+            yenc_validation: YencValidation::Enabled,
             mutation_locks: KeyedMutationLocks::new(),
         })
     }
@@ -1631,6 +1698,81 @@ mod tests {
         let entry = cache.get(&msg_b).await.expect("key_b missing fact stored");
         assert!(!entry.should_try_slot(slot0));
 
+        cache.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hybrid_rejects_mismatched_message_id_and_corrupt_yenc() {
+        let cache = HybridArticleCache::new_memory_only(1024 * 1024)
+            .await
+            .unwrap();
+        let requested = MessageId::from_borrowed("<hybrid-req@example.com>").unwrap();
+        let backend = BackendId::from_index(0);
+
+        cache
+            .upsert_unframed_ingest(
+                requested,
+                b"222 0 <hybrid-other@example.com>\r\nWrong\r\n.\r\n".to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        let requested = MessageId::from_borrowed("<hybrid-req@example.com>").unwrap();
+        assert!(cache.get(&requested).await.is_none());
+
+        let bad_yenc_id = MessageId::from_borrowed("<hybrid-bad-yenc@example.com>").unwrap();
+        let bad_yenc = b"222 0 <hybrid-bad-yenc@example.com>\r\n\
+=ybegin line=128 size=12 name=test.txt\r\n\
+r\x8f\x96\x96\x99VJ\xa3o\x98\x8dK\r\n\
+=yend size=12 crc32=deadbeef\r\n\
+.\r\n";
+        cache
+            .upsert_unframed_ingest(bad_yenc_id, bad_yenc.to_vec(), backend, 0.into())
+            .await;
+        let bad_yenc_id = MessageId::from_borrowed("<hybrid-bad-yenc@example.com>").unwrap();
+        assert!(cache.get(&bad_yenc_id).await.is_none());
+
+        // Valid HEAD + mismatched BODY must not merge into ARTICLE.
+        let merge_id = MessageId::from_borrowed("<hybrid-merge@example.com>").unwrap();
+        cache
+            .upsert_unframed_ingest(
+                merge_id,
+                b"221 0 <hybrid-merge@example.com>\r\nSubject: H\r\n.\r\n".to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        let merge_id = MessageId::from_borrowed("<hybrid-merge@example.com>").unwrap();
+        cache
+            .upsert_unframed_ingest(
+                merge_id,
+                b"222 0 <hybrid-wrong@example.com>\r\nWrong body\r\n.\r\n".to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        let merge_id = MessageId::from_borrowed("<hybrid-merge@example.com>").unwrap();
+        let entry = cache.get(&merge_id).await.expect("HEAD stays cached");
+        assert!(!entry.is_complete_article());
+        assert!(
+            entry
+                .cached_response_for(crate::protocol::RequestKind::Body, merge_id.as_str())
+                .is_none()
+        );
+
+        // When yEnc validation is disabled, corrupt yEnc is allowed.
+        let lenient = HybridArticleCache::new_memory_only(1024 * 1024)
+            .await
+            .unwrap()
+            .with_yenc_validation(YencValidation::Disabled);
+        let lenient_id = MessageId::from_borrowed("<hybrid-bad-yenc@example.com>").unwrap();
+        lenient
+            .upsert_unframed_ingest(lenient_id, bad_yenc.to_vec(), backend, 0.into())
+            .await;
+        let lenient_id = MessageId::from_borrowed("<hybrid-bad-yenc@example.com>").unwrap();
+        assert!(lenient.get(&lenient_id).await.is_some());
+
+        lenient.close().await.unwrap();
         cache.close().await.unwrap();
     }
 }

@@ -78,7 +78,7 @@ async fn test_multiple_cache_entries() -> Result<()> {
     for i in 1..=5 {
         let msg_str = format!("<test{i}@example.com>");
         let msgid = MessageId::from_borrowed(&msg_str).unwrap();
-        let buffer = format!("220 Body {i}\r\n.\r\n").into_bytes();
+        let buffer = format!("220 0 {msg_str}\r\nSubject: T\r\n\r\nBody {i}\r\n.\r\n").into_bytes();
         cache
             .upsert_test_response(msgid, buffer, BackendId::from_index(0), 0.into())
             .await;
@@ -130,7 +130,7 @@ async fn test_cache_capacity_limit() -> Result<()> {
     for i in 1..=3 {
         let msg_str = format!("<test{i}@example.com>");
         let msgid = MessageId::from_borrowed(&msg_str).unwrap();
-        let buffer = format!("220 Body {i}\r\n.\r\n").into_bytes();
+        let buffer = format!("220 0 {msg_str}\r\nSubject: T\r\n\r\nBody {i}\r\n.\r\n").into_bytes();
         cache
             .upsert_test_response(msgid, buffer, BackendId::from_index(0), 0.into())
             .await;
@@ -163,7 +163,7 @@ async fn test_cache_different_message_id_formats() -> Result<()> {
 
     for msg_str in test_cases {
         let msgid = MessageId::from_borrowed(msg_str).unwrap();
-        let buffer = format!("220 {msg_str}\r\n.\r\n").into_bytes();
+        let buffer = format!("220 0 {msg_str}\r\nSubject: T\r\n\r\nBody\r\n.\r\n").into_bytes();
         cache
             .upsert_test_response(msgid.clone(), buffer, BackendId::from_index(0), 0.into())
             .await;
@@ -191,9 +191,10 @@ async fn test_cache_stats() -> Result<()> {
     for i in 1..=10 {
         let msg_str = format!("<test{i}@example.com>");
         let msgid = MessageId::from_borrowed(&msg_str).unwrap();
-        let mut buffer = vec![0u8; 1024];
-        // Put valid status code at start
-        buffer[0..3].copy_from_slice(b"220");
+        let prefix = format!("220 0 {msg_str}\r\nSubject: T\r\n\r\n");
+        let mut buffer = prefix.into_bytes();
+        buffer.resize(1024, b'x');
+        buffer.extend_from_slice(b"\r\n.\r\n");
         cache
             .upsert_test_response(msgid, buffer, BackendId::from_index(0), 0.into())
             .await;
@@ -215,7 +216,7 @@ async fn test_zero_allocation_lookup() -> Result<()> {
     let cache = Arc::new(ArticleCache::new(20000, Duration::from_secs(300)));
 
     let msgid1 = MessageId::from_borrowed("<test@example.com>").unwrap();
-    let buffer = b"220 Body\r\n.\r\n".to_vec();
+    let buffer = b"220 0 <test@example.com>\r\nSubject: T\r\n\r\nBody\r\n.\r\n".to_vec();
 
     cache
         .upsert_test_response(msgid1, buffer, BackendId::from_index(0), 0.into())

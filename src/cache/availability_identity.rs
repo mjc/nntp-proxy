@@ -1,7 +1,7 @@
 //! Stable article-availability identities, separate from transport endpoints.
 
 use crate::config::Server;
-use crate::types::{BackendId, HostName};
+use crate::types::BackendId;
 use anyhow::{Context, Result};
 use std::fmt;
 use std::fs;
@@ -10,7 +10,8 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use twox_hash::XxHash64;
 
-const REGISTRY_MAGIC: &[u8; 8] = b"ANEGREG2";
+const REGISTRY_MAGIC: &[u8; 8] = b"ANEGREG3";
+const LEGACY_REGISTRY_MAGIC_V2: &[u8; 8] = b"ANEGREG2";
 const MAX_REGISTRY_FIELD_BYTES: usize = 1024 * 1024;
 
 /// A registry generation cannot use the legacy/unscoped zero value.
@@ -36,29 +37,97 @@ enum LayoutEpoch {
     Registered(RegistryEpoch),
 }
 
-/// A configured backend host whose authoritative article facts may be shared.
+/// A configured backend identity whose authoritative article facts may be shared.
+///
+/// Distinct ports, usernames/accounts, or tiers on the same hostname can have
+/// different retention or entitlements, so they never share negative `430`
+/// suppression slots.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct AvailabilityIdentity(String);
+pub(crate) struct AvailabilityIdentity {
+    host: String,
+    port: u16,
+    username: Option<String>,
+    tier: u8,
+}
 
-impl From<&HostName> for AvailabilityIdentity {
-    fn from(host: &HostName) -> Self {
-        Self(canonicalize_host(host.as_ref()))
+impl From<&Server> for AvailabilityIdentity {
+    fn from(server: &Server) -> Self {
+        Self {
+            host: canonicalize_host(server.host.as_ref()),
+            port: server.port.get(),
+            username: server.username.clone(),
+            tier: server.tier,
+        }
     }
 }
 
 impl AvailabilityIdentity {
     /// Persistence preserves the configured hostname identity without DNS
-    /// resolution, applying hostname case and trailing-dot canonicalization.
-    pub(crate) fn from_persisted_host(host: String) -> Result<Self> {
+    /// resolution, applying hostname case and trailing-dot canonicalization,
+    /// together with port, optional username (never password), and tier.
+    pub(crate) fn from_persisted(
+        host: String,
+        port: u16,
+        username: Option<String>,
+        tier: u8,
+    ) -> Result<Self> {
         let host = canonicalize_host(&host);
         if host.is_empty() || host.len() > MAX_REGISTRY_FIELD_BYTES {
             anyhow::bail!("invalid availability host length");
         }
-        Ok(Self(host))
+        if let Some(ref user) = username
+            && user.len() > MAX_REGISTRY_FIELD_BYTES
+        {
+            anyhow::bail!("invalid availability username length");
+        }
+        Ok(Self {
+            host,
+            port,
+            username,
+            tier,
+        })
     }
 
-    pub(crate) fn as_host(&self) -> &str {
-        &self.0
+    pub(crate) fn write_persisted(&self, data: &mut Vec<u8>) -> Result<()> {
+        write_string(data, &self.host)?;
+        data.extend_from_slice(&self.port.to_le_bytes());
+        match &self.username {
+            None => data.push(0),
+            Some(username) => {
+                data.push(1);
+                write_optional_string(data, username)?;
+            }
+        }
+        data.push(self.tier);
+        Ok(())
+    }
+
+    pub(crate) fn read_persisted(data: &[u8], cursor: &mut usize) -> Result<Self> {
+        let host = read_string(data, cursor, "host")?;
+        let port = read_u16(data, cursor)?;
+        let username = match read_u8(data, cursor)? {
+            0 => None,
+            1 => Some(read_optional_string(data, cursor, "username")?),
+            other => anyhow::bail!("invalid hybrid availability username tag: {other}"),
+        };
+        let tier = read_u8(data, cursor)?;
+        Self::from_persisted(host, port, username, tier)
+    }
+
+    pub(crate) fn hash_into(&self, hasher: &mut XxHash64) {
+        hasher.write_u64(self.host.len() as u64);
+        hasher.write(self.host.as_bytes());
+        hasher.write_u8(0);
+        hasher.write_u16(self.port);
+        match &self.username {
+            None => hasher.write_u8(0),
+            Some(username) => {
+                hasher.write_u8(1);
+                hasher.write_u64(username.len() as u64);
+                hasher.write(username.as_bytes());
+            }
+        }
+        hasher.write_u8(self.tier);
     }
 }
 
@@ -143,7 +212,12 @@ impl AvailabilityLayout {
     #[must_use]
     pub(crate) fn synthetic(count: usize) -> Self {
         let identities = (0..count)
-            .map(|index| AvailabilityIdentity(format!("backend-{index}")))
+            .map(|index| AvailabilityIdentity {
+                host: format!("backend-{index}"),
+                port: 0,
+                username: None,
+                tier: 0,
+            })
             .collect::<Vec<_>>();
         let backend_slots = (0..count)
             .map(|index| AvailabilitySlot::new(index).expect("synthetic count fits bitmap"))
@@ -160,19 +234,19 @@ impl AvailabilityLayout {
         }
     }
 
-    /// Build the compact current-process layout, deduplicating configured hosts.
+    /// Build the compact current-process layout, deduplicating identical backend identities.
     pub(crate) fn from_servers(servers: &[Server]) -> Result<Self, AvailabilityLayoutError> {
         let mut identities = Vec::new();
 
         for server in servers {
-            let identity = AvailabilityIdentity::from(&server.host);
+            let identity = AvailabilityIdentity::from(server);
             if !identities.contains(&identity) {
                 identities.push(identity);
             }
         }
         let mut backend_slots = Vec::with_capacity(servers.len());
         for server in servers {
-            let identity = AvailabilityIdentity::from(&server.host);
+            let identity = AvailabilityIdentity::from(server);
             let slot = identities
                 .iter()
                 .position(|existing| existing == &identity)
@@ -201,7 +275,7 @@ impl AvailabilityLayout {
             .with_context(|| format!("create hybrid cache directory {}", cache_path.display()))?;
         let mut active_identities = Vec::new();
         for server in servers {
-            let identity = AvailabilityIdentity::from(&server.host);
+            let identity = AvailabilityIdentity::from(server);
             if !active_identities.contains(&identity) {
                 active_identities.push(identity);
             }
@@ -219,7 +293,12 @@ impl AvailabilityLayout {
 
         let (identities, epoch, changed) = match loaded {
             None => (active_identities, RegistryEpoch::fresh(None), true),
-            Some((mut identities, prior_epoch)) => {
+            Some(LoadedRegistry::Legacy { prior_epoch }) => {
+                // Legacy host-only registry cannot safely map distinct port/account/tier
+                // configs; rotate away from its epoch and republish the v3 layout.
+                (active_identities, RegistryEpoch::fresh(prior_epoch), true)
+            }
+            Some(LoadedRegistry::Current(mut identities, prior_epoch)) => {
                 let new_count = active_identities
                     .iter()
                     .filter(|identity| !identities.contains(identity))
@@ -234,7 +313,7 @@ impl AvailabilityLayout {
                     }
                     (identities, prior_epoch, changed)
                 } else {
-                    // Cumulative distinct hosts exceeded 64: compact to currently
+                    // Cumulative distinct identities exceeded 64: compact to currently
                     // active identities and rotate to a fresh epoch so stale
                     // persisted 430 bits cannot alias newly assigned slots.
                     (
@@ -252,7 +331,7 @@ impl AvailabilityLayout {
         let mut backend_slots = Vec::with_capacity(servers.len());
         let mut configured_mask = AvailabilityMask::empty();
         for server in servers {
-            let identity = AvailabilityIdentity::from(&server.host);
+            let identity = AvailabilityIdentity::from(server);
             let index = identities
                 .iter()
                 .position(|candidate| candidate == &identity)
@@ -302,8 +381,7 @@ impl AvailabilityLayout {
         let mut identities = self.identities.to_vec();
         identities.sort_unstable();
         for identity in &identities {
-            hasher.write(identity.as_host().as_bytes());
-            hasher.write_u8(0);
+            identity.hash_into(&mut hasher);
         }
         hasher.finish().max(1)
     }
@@ -332,7 +410,20 @@ impl fmt::Display for AvailabilityLayoutError {
 
 impl std::error::Error for AvailabilityLayoutError {}
 
-fn parse_registry(data: &[u8]) -> Result<(Vec<AvailabilityIdentity>, RegistryEpoch)> {
+enum LoadedRegistry {
+    Current(Vec<AvailabilityIdentity>, RegistryEpoch),
+    Legacy { prior_epoch: Option<RegistryEpoch> },
+}
+
+fn parse_registry(data: &[u8]) -> Result<LoadedRegistry> {
+    if data.get(..LEGACY_REGISTRY_MAGIC_V2.len()) == Some(LEGACY_REGISTRY_MAGIC_V2.as_slice()) {
+        let mut cursor = LEGACY_REGISTRY_MAGIC_V2.len();
+        let prior_epoch = read_u64(data, &mut cursor)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .map(RegistryEpoch);
+        return Ok(LoadedRegistry::Legacy { prior_epoch });
+    }
     if data.len() < REGISTRY_MAGIC.len() + 2 * size_of::<u64>()
         || &data[..REGISTRY_MAGIC.len()] != REGISTRY_MAGIC
     {
@@ -349,8 +440,7 @@ fn parse_registry(data: &[u8]) -> Result<(Vec<AvailabilityIdentity>, RegistryEpo
     }
     let mut identities = Vec::with_capacity(count);
     for _ in 0..count {
-        let host = read_string(data, &mut cursor, "host")?;
-        let identity = AvailabilityIdentity::from_persisted_host(host)?;
+        let identity = AvailabilityIdentity::read_persisted(data, &mut cursor)?;
         if identities.contains(&identity) {
             anyhow::bail!("duplicate hybrid availability identity");
         }
@@ -359,7 +449,7 @@ fn parse_registry(data: &[u8]) -> Result<(Vec<AvailabilityIdentity>, RegistryEpo
     if cursor != data.len() {
         anyhow::bail!("trailing hybrid availability registry bytes");
     }
-    Ok((identities, epoch))
+    Ok(LoadedRegistry::Current(identities, epoch))
 }
 
 fn publish_registry(
@@ -372,7 +462,7 @@ fn publish_registry(
     data.extend_from_slice(&epoch.0.get().to_le_bytes());
     data.extend_from_slice(&(identities.len() as u64).to_le_bytes());
     for identity in identities {
-        write_string(&mut data, identity.as_host())?;
+        identity.write_persisted(&mut data)?;
     }
     let temporary = path.with_extension("registry.tmp");
     fs::write(&temporary, data).with_context(|| format!("write {}", temporary.display()))?;
@@ -384,6 +474,13 @@ fn publish_registry(
 }
 
 fn write_string(data: &mut Vec<u8>, value: &str) -> Result<()> {
+    if value.is_empty() {
+        anyhow::bail!("hybrid availability identity field is empty");
+    }
+    write_optional_string(data, value)
+}
+
+fn write_optional_string(data: &mut Vec<u8>, value: &str) -> Result<()> {
     let bytes = value.as_bytes();
     if bytes.len() > MAX_REGISTRY_FIELD_BYTES {
         anyhow::bail!("hybrid availability identity field is too long");
@@ -394,8 +491,16 @@ fn write_string(data: &mut Vec<u8>, value: &str) -> Result<()> {
 }
 
 fn read_string(data: &[u8], cursor: &mut usize, field: &str) -> Result<String> {
+    let value = read_optional_string(data, cursor, field)?;
+    if value.is_empty() {
+        anyhow::bail!("invalid hybrid availability {field} length");
+    }
+    Ok(value)
+}
+
+fn read_optional_string(data: &[u8], cursor: &mut usize, field: &str) -> Result<String> {
     let length = usize::try_from(read_u32(data, cursor)?)?;
-    if length == 0 || length > MAX_REGISTRY_FIELD_BYTES {
+    if length > MAX_REGISTRY_FIELD_BYTES {
         anyhow::bail!("invalid hybrid availability {field} length");
     }
     let end = cursor
@@ -406,6 +511,22 @@ fn read_string(data: &[u8], cursor: &mut usize, field: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("truncated hybrid availability {field}"))?;
     *cursor = end;
     Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+fn read_u8(data: &[u8], cursor: &mut usize) -> Result<u8> {
+    let byte = *data
+        .get(*cursor)
+        .ok_or_else(|| anyhow::anyhow!("truncated hybrid availability u8"))?;
+    *cursor += 1;
+    Ok(byte)
+}
+
+fn read_u16(data: &[u8], cursor: &mut usize) -> Result<u16> {
+    let bytes = data
+        .get(*cursor..cursor.saturating_add(size_of::<u16>()))
+        .ok_or_else(|| anyhow::anyhow!("truncated hybrid availability u16"))?;
+    *cursor += size_of::<u16>();
+    Ok(u16::from_le_bytes(bytes.try_into()?))
 }
 
 fn read_u32(data: &[u8], cursor: &mut usize) -> Result<u32> {
@@ -442,30 +563,30 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
         #[test]
-        fn prop_availability_layout_deduplicates_hosts_and_fingerprint_is_permutation_invariant(
+        fn prop_availability_layout_deduplicates_identities_and_fingerprint_is_permutation_invariant(
             specs in proptest::collection::vec(
                 (
-                    0usize..6usize,
+                    0usize..4usize,
                     any::<bool>(),
                     any::<bool>(),
-                    prop_oneof![Just(119u16), Just(563u16), Just(443u16)],
+                    prop_oneof![Just(119u16), Just(563u16)],
+                    prop_oneof![Just(None), Just(Some("alice")), Just(Some("bob"))],
+                    0u8..=1u8,
                 ),
                 1..=16,
             ),
         ) {
-            const BASE_HOSTS: [&str; 6] = [
+            const BASE_HOSTS: [&str; 4] = [
                 "news.alpha.example",
                 "news.beta.example",
                 "news.gamma.example",
-                "news.delta.example",
-                "news.epsilon.example",
                 "192.0.2.10",
             ];
 
             let servers: Vec<Server> = specs
                 .iter()
                 .enumerate()
-                .map(|(idx, &(host_idx, uppercase, trailing_dot, port))| {
+                .map(|(idx, &(host_idx, uppercase, trailing_dot, port, user, tier))| {
                     let mut host = BASE_HOSTS[host_idx].to_string();
                     if uppercase {
                         host = host.to_ascii_uppercase();
@@ -473,24 +594,34 @@ mod tests {
                     if trailing_dot {
                         host.push('.');
                     }
-                    make_server(&host, port, idx)
+                    let mut builder = Server::builder(&host, Port::try_new(port).unwrap())
+                        .name(format!("srv-{idx}"))
+                        .tier(tier);
+                    if let Some(username) = user {
+                        builder = builder.username(username).password(format!("pass-{idx}"));
+                    }
+                    builder.build().unwrap()
                 })
                 .collect();
 
             let layout = AvailabilityLayout::from_servers(&servers).expect("layout fits 64 slots");
-            let expected_unique: HashSet<String> = specs
+            let expected_unique: HashSet<(String, u16, Option<&str>, u8)> = specs
                 .iter()
-                .map(|&(host_idx, ..)| BASE_HOSTS[host_idx].to_string())
+                .map(|&(host_idx, _, _, port, user, tier)| {
+                    (BASE_HOSTS[host_idx].to_string(), port, user, tier)
+                })
                 .collect();
             prop_assert_eq!(layout.identity_count(), expected_unique.len());
             prop_assert!(layout.fingerprint() >= 1);
 
-            // Case/trailing-dot/port variants of the same canonical host must share one slot.
-            for (i, &(host_i, ..)) in specs.iter().enumerate() {
+            // Only identical (canonical host, port, username, tier) tuples share one slot.
+            for (i, &(host_i, _, _, port_i, user_i, tier_i)) in specs.iter().enumerate() {
                 let slot_i = layout.slot_for_backend(BackendId::from_index(i));
-                for (j, &(host_j, ..)) in specs.iter().enumerate() {
+                for (j, &(host_j, _, _, port_j, user_j, tier_j)) in specs.iter().enumerate() {
                     let slot_j = layout.slot_for_backend(BackendId::from_index(j));
-                    prop_assert_eq!(host_i == host_j, slot_i == slot_j);
+                    let same_identity =
+                        (host_i, port_i, user_i, tier_i) == (host_j, port_j, user_j, tier_j);
+                    prop_assert_eq!(same_identity, slot_i == slot_j);
                 }
             }
 
@@ -511,7 +642,7 @@ mod tests {
             prop_assert_eq!(reg1.availability_epoch(), reg2.availability_epoch());
             prop_assert_eq!(reg1.identities(), reg2.identities());
             for (i, server) in servers.iter().enumerate() {
-                let identity = AvailabilityIdentity::from(&server.host);
+                let identity = AvailabilityIdentity::from(server);
                 prop_assert_eq!(
                     reg1.slot_for_identity(&identity),
                     reg2.slot_for_identity(&identity)

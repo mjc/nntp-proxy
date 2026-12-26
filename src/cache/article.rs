@@ -5,7 +5,7 @@
 
 use crate::protocol::{
     RequestCacheAvailability, RequestCacheEntryMetadata, RequestCachePayloadKind, RequestCacheTier,
-    RequestCacheTimestampMillis, RequestKind, StatusCode,
+    RequestCacheTimestampMillis, RequestKind, StatusCode, YencValidation,
 };
 use crate::types::{BackendId, MessageId};
 use moka::Entry;
@@ -14,6 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tracing::warn;
 
 use super::availability::ArticleAvailability;
 use super::availability_index::RecentMissingAvailability;
@@ -289,6 +290,18 @@ impl CachedPayload {
         CachedPayloadLen::new(len)
     }
 
+    pub(crate) fn validate_yenc(
+        &self,
+        policy: YencValidation,
+    ) -> Result<(), crate::protocol::ParseError> {
+        match self {
+            Self::Article { body, .. } | Self::Body { body } => {
+                crate::session::routing::validate_cached_body_yenc(body, policy)
+            }
+            Self::Head { .. } | Self::Stat | Self::Missing | Self::AvailabilityOnly => Ok(()),
+        }
+    }
+
     const fn request_payload_kind(&self) -> RequestCachePayloadKind {
         match self {
             Self::Missing => RequestCachePayloadKind::Missing,
@@ -455,7 +468,11 @@ impl CachedArticle {
         response: super::FramedChunkedResponse,
         tier: ttl::CacheTier,
     ) -> Self {
-        let super::FramedChunkedResponse { state, payload_end } = response;
+        let super::FramedChunkedResponse {
+            state,
+            status_line_end: _,
+            payload_end,
+        } = response;
         let framed = state.into_inner();
         let status = framed.status();
         let status_line_end = framed.status_line_end();
@@ -705,6 +722,66 @@ pub(crate) fn cached_response_for_payload<'a>(
     }
 }
 
+/// Extract the RFC 3977 status-line message-ID from a `220`–`223` status line
+/// without its trailing CRLF (`<code> <article-number> <message-id>[ <comment>]`).
+pub(crate) fn extract_status_line_message_id(status_line_without_crlf: &[u8]) -> Option<&str> {
+    let first_space = memchr::memchr(b' ', status_line_without_crlf)?;
+    let second_space = memchr::memchr(b' ', &status_line_without_crlf[first_space + 1..])
+        .map(|pos| first_space + 1 + pos)?;
+    let msg_id_start = second_space + 1;
+    if status_line_without_crlf.get(msg_id_start) != Some(&b'<') {
+        return None;
+    }
+    let msg_id_end = memchr::memchr(b'>', &status_line_without_crlf[msg_id_start..])
+        .map(|pos| msg_id_start + pos + 1)?;
+    match status_line_without_crlf.get(msg_id_end..) {
+        Some([]) | Some([b' ', ..]) => {}
+        _ => return None,
+    }
+    let msg_id_str =
+        std::str::from_utf8(&status_line_without_crlf[msg_id_start..msg_id_end]).ok()?;
+    MessageId::from_borrowed(msg_id_str).ok()?;
+    Some(msg_id_str)
+}
+
+/// Verify that a `220`–`223` status line (including its trailing CRLF) matches
+/// the requested message-ID.
+pub(crate) fn verify_status_line_message_id(
+    status_line: &[u8],
+    status: StatusCode,
+    requested: &MessageId<'_>,
+) -> Result<(), Option<String>> {
+    if !matches!(status.as_u16(), 220..=223) {
+        return Ok(());
+    }
+    let Some(without_crlf) = status_line.strip_suffix(crate::protocol::CRLF) else {
+        return Err(None);
+    };
+    match extract_status_line_message_id(without_crlf) {
+        Some(actual) if actual == requested.as_str() => Ok(()),
+        Some(actual) => Err(Some(actual.to_owned())),
+        None => Err(None),
+    }
+}
+
+/// Verify that a raw NNTP response buffer's status-line message-ID matches the
+/// requested message-ID for `220`–`223` responses.
+pub(crate) fn verify_response_message_id(
+    buffer: &[u8],
+    requested: &MessageId<'_>,
+) -> Result<(), Option<String>> {
+    let Some(status) = StatusCode::parse(buffer) else {
+        return Ok(());
+    };
+    if !matches!(status.as_u16(), 220..=223) {
+        return Ok(());
+    }
+    let Some(status_end) = crate::protocol::single_line::status_line_len(buffer) else {
+        return Err(None);
+    };
+    verify_status_line_message_id(&buffer[..status_end], status, requested)
+}
+
 pub(crate) fn parse_payload(status_code: StatusCode, buffer: &[u8]) -> CachedPayload {
     let code = status_code.as_u16();
     if status_code == StatusCode::new(430) {
@@ -870,6 +947,7 @@ pub struct ArticleCache {
     /// Base TTL in milliseconds (used for tier-aware expiration via `effective_ttl`)
     ttl_millis: ttl::CacheTtlMillis,
     layout: AvailabilityLayout,
+    yenc_validation: YencValidation,
 }
 
 impl ArticleCache {
@@ -960,12 +1038,26 @@ impl ArticleCache {
             capacity: max_capacity,
             ttl_millis: ttl::CacheTtlMillis::from_duration(ttl),
             layout: AvailabilityLayout::synthetic(super::MAX_BACKENDS),
+            yenc_validation: YencValidation::Enabled,
         }
     }
 
     pub(crate) fn with_layout(mut self, layout: AvailabilityLayout) -> Self {
         self.layout = layout;
         self
+    }
+
+    /// Configure whether yEnc payloads are validated before cache insertion.
+    #[must_use]
+    pub fn with_yenc_validation(mut self, validation: YencValidation) -> Self {
+        self.yenc_validation = validation;
+        self
+    }
+
+    /// Return the active yEnc validation policy for cache insertion.
+    #[must_use]
+    pub const fn yenc_validation(&self) -> YencValidation {
+        self.yenc_validation
     }
 
     pub(crate) fn availability_slot(&self, backend: BackendId) -> AvailabilitySlot {
@@ -1195,7 +1287,27 @@ impl ArticleCache {
         slot: AvailabilitySlot,
         tier: ttl::CacheTier,
     ) -> Option<CachedArticle> {
+        if let Err(actual) = buffer.status_line_matches_message_id(&message_id) {
+            warn!(
+                requested = %message_id,
+                response = ?actual,
+                status = buffer.status().as_u16(),
+                "Refusing to cache framed response with mismatched or missing message-ID"
+            );
+            return None;
+        }
         let new_entry_template = CachedArticle::from_framed_chunked_with_tier(buffer, tier);
+        if let Err(err) = new_entry_template
+            .payload
+            .validate_yenc(self.yenc_validation)
+        {
+            warn!(
+                msg_id = %message_id,
+                error = %err,
+                "Refusing to cache framed response with invalid yEnc payload"
+            );
+            return None;
+        }
         let entry = self
             .upsert_cached_entry_for_slot_returning(message_id, new_entry_template, slot)
             .await;
@@ -1227,7 +1339,26 @@ impl ArticleCache {
         tier: ttl::CacheTier,
     ) {
         let buffer = buffer.into();
+        if let Err(actual) = buffer.status_line_matches_message_id(&message_id) {
+            warn!(
+                requested = %message_id,
+                response = ?actual,
+                "Refusing to cache response with mismatched or missing message-ID"
+            );
+            return;
+        }
         let new_entry_template = CachedArticle::from_unframed_ingest_for_test(buffer, tier);
+        if let Err(err) = new_entry_template
+            .payload
+            .validate_yenc(self.yenc_validation)
+        {
+            warn!(
+                msg_id = %message_id,
+                error = %err,
+                "Refusing to cache response with invalid yEnc payload"
+            );
+            return;
+        }
         self.upsert_cached_entry_for_slot(message_id, new_entry_template, slot)
             .await;
     }
@@ -3551,5 +3682,141 @@ mod tests {
         // Retrieve with borrowed MessageId
         let borrowed_msgid = MessageId::from_borrowed("<owned@example.com>").unwrap();
         assert!(cache.get(&borrowed_msgid).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn mismatched_response_message_id_is_not_cached_or_merged() {
+        let cache = ArticleCache::new(1024 * 1024, Duration::from_secs(300));
+        let requested = MessageId::from_borrowed("<requested@example.com>").unwrap();
+        let backend = BackendId::from_index(0);
+
+        // Mismatched BODY must not be cached under requested ID.
+        cache
+            .upsert_unframed_ingest(
+                requested.clone(),
+                b"222 0 <other@example.com>\r\nWrong body\r\n.\r\n".to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        assert!(cache.get(&requested).await.is_none());
+
+        // Mismatched STAT must not be cached under requested ID.
+        cache
+            .upsert_unframed_ingest(
+                requested.clone(),
+                b"223 0 <other@example.com>\r\n".to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        assert!(cache.get(&requested).await.is_none());
+
+        // Valid HEAD followed by mismatched BODY must not merge into ARTICLE.
+        cache
+            .upsert_unframed_ingest(
+                requested.clone(),
+                b"221 0 <requested@example.com>\r\nSubject: Right\r\n.\r\n".to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        cache
+            .upsert_unframed_ingest(
+                requested.clone(),
+                b"222 0 <other@example.com>\r\nWrong body\r\n.\r\n".to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        let entry = cache.get(&requested).await.expect("valid HEAD remains");
+        assert!(
+            entry
+                .cached_response_for(RequestKind::Head, requested.as_str())
+                .is_some()
+        );
+        assert!(
+            entry
+                .cached_response_for(RequestKind::Body, requested.as_str())
+                .is_none()
+        );
+        assert!(
+            entry
+                .cached_response_for(RequestKind::Article, requested.as_str())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_yenc_is_rejected_by_default_while_valid_yenc_and_non_yenc_cache() {
+        let cache = ArticleCache::new(1024 * 1024, Duration::from_secs(300));
+        let backend = BackendId::from_index(0);
+
+        // Corrupt yEnc BODY (bad CRC32 / truncated) must be rejected.
+        let bad_body_id = MessageId::from_borrowed("<bad-yenc-body@example.com>").unwrap();
+        let bad_yenc_body = b"222 0 <bad-yenc-body@example.com>\r\n\
+=ybegin line=128 size=12 name=test.txt\r\n\
+r\x8f\x96\x96\x99VJ\xa3o\x98\x8dK\r\n\
+=yend size=12 crc32=deadbeef\r\n\
+.\r\n";
+        cache
+            .upsert_unframed_ingest(
+                bad_body_id.clone(),
+                bad_yenc_body.to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        assert!(cache.get(&bad_body_id).await.is_none());
+
+        // Corrupt yEnc ARTICLE (missing =yend) must be rejected.
+        let bad_art_id = MessageId::from_borrowed("<bad-yenc-art@example.com>").unwrap();
+        let bad_yenc_art = b"220 0 <bad-yenc-art@example.com>\r\n\
+Subject: corrupt\r\n\
+\r\n\
+=ybegin line=128 size=12 name=test.txt\r\n\
+truncated\r\n\
+.\r\n";
+        cache
+            .upsert_unframed_ingest(bad_art_id.clone(), bad_yenc_art.to_vec(), backend, 0.into())
+            .await;
+        assert!(cache.get(&bad_art_id).await.is_none());
+
+        // Valid yEnc BODY must be cached.
+        let good_id = MessageId::from_borrowed("<good-yenc@example.com>").unwrap();
+        let good_yenc = b"222 0 <good-yenc@example.com>\r\n\
+=ybegin line=128 size=12 name=test.txt\r\n\
+r\x8f\x96\x96\x99VJ\xa3o\x98\x8dK\r\n\
+=yend size=12 crc32=0337ab3d\r\n\
+.\r\n";
+        cache
+            .upsert_unframed_ingest(good_id.clone(), good_yenc.to_vec(), backend, 0.into())
+            .await;
+        assert!(cache.get(&good_id).await.is_some());
+
+        // Plain text and raw binary (with NUL) remain cacheable.
+        let bin_id = MessageId::from_borrowed("<binary@example.com>").unwrap();
+        cache
+            .upsert_unframed_ingest(
+                bin_id.clone(),
+                b"222 0 <binary@example.com>\r\nraw\0binary\xffdata\r\n.\r\n".to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        assert!(cache.get(&bin_id).await.is_some());
+
+        // When yEnc validation is disabled, corrupt yEnc is cacheable.
+        let disabled = ArticleCache::new(1024 * 1024, Duration::from_secs(300))
+            .with_yenc_validation(YencValidation::Disabled);
+        disabled
+            .upsert_unframed_ingest(
+                bad_body_id.clone(),
+                bad_yenc_body.to_vec(),
+                backend,
+                0.into(),
+            )
+            .await;
+        assert!(disabled.get(&bad_body_id).await.is_some());
     }
 }

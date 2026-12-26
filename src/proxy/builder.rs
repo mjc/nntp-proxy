@@ -46,7 +46,14 @@ impl SharedProxyState {
 
         let availability_layout =
             build_availability_layout(&config.servers, config.cache.as_ref())?;
-        let cache = build_cache(config.cache.as_ref(), availability_layout.clone()).await?;
+        let yenc_validation =
+            crate::session::routing::yenc_validation_policy(config.proxy.validate_yenc);
+        let cache = build_cache(
+            config.cache.as_ref(),
+            availability_layout.clone(),
+            yenc_validation,
+        )
+        .await?;
         let metrics = match metrics_store {
             Some(store) => MetricsCollector::with_store(store),
             None => MetricsCollector::new(config.servers.len()),
@@ -124,6 +131,7 @@ fn build_auth_handler(config: &Config) -> Result<Arc<AuthHandler>> {
 async fn build_cache(
     cache_config: Option<&crate::config::Cache>,
     availability_layout: crate::cache::AvailabilityLayout,
+    yenc_validation: crate::protocol::YencValidation,
 ) -> Result<Arc<UnifiedCache>> {
     if let Some(cache_config) = cache_config {
         let capacity = cache_config.article_cache_capacity.as_u64();
@@ -154,14 +162,18 @@ async fn build_cache(
             Arc::new(
                 UnifiedCache::hybrid_with_layout(hybrid_config, availability_layout)
                     .await
-                    .context("Failed to initialize hybrid disk cache")?,
+                    .context("Failed to initialize hybrid disk cache")?
+                    .with_yenc_validation(yenc_validation),
             )
         } else {
-            Arc::new(UnifiedCache::memory_with_layout(
-                capacity,
-                cache_config.article_cache_ttl_secs,
-                availability_layout,
-            ))
+            Arc::new(
+                UnifiedCache::memory_with_layout(
+                    capacity,
+                    cache_config.article_cache_ttl_secs,
+                    availability_layout,
+                )
+                .with_yenc_validation(yenc_validation),
+            )
         };
 
         NntpProxyBuilder::warn_if_disk_cache_inactive(cache_config, &cache);
@@ -363,6 +375,8 @@ impl NntpProxyBuilder {
         };
 
         let adaptive_precheck = self.config.routing.adaptive_precheck;
+        let yenc_validation =
+            crate::session::routing::yenc_validation_policy(self.config.proxy.validate_yenc);
         let queue_backpressure = self.config.routing.queue.backpressure.clone();
 
         let backend_strategy = self.config.routing.backend_selection;
@@ -463,6 +477,7 @@ impl NntpProxyBuilder {
             router,
             auth_handler,
             adaptive_precheck,
+            yenc_validation,
             routing_mode: self.routing_mode,
             memory,
             availability_layout,
@@ -513,7 +528,14 @@ impl NntpProxyBuilder {
         let (mut ctx, cache_config) = self.build_infrastructure()?;
         let cache = match ctx.shared_cache.take() {
             Some(shared_cache) => shared_cache,
-            None => build_cache(cache_config.as_ref(), ctx.availability_layout.clone()).await?,
+            None => {
+                build_cache(
+                    cache_config.as_ref(),
+                    ctx.availability_layout.clone(),
+                    ctx.yenc_validation,
+                )
+                .await?
+            }
         };
 
         Ok(ctx.into_proxy(cache))
@@ -550,11 +572,14 @@ impl NntpProxyBuilder {
 
             let cache = if store_article_bodies {
                 let capacity = cache_config.article_cache_capacity.as_u64();
-                Arc::new(UnifiedCache::memory_with_layout(
-                    capacity,
-                    cache_config.article_cache_ttl_secs,
-                    availability_layout,
-                ))
+                Arc::new(
+                    UnifiedCache::memory_with_layout(
+                        capacity,
+                        cache_config.article_cache_ttl_secs,
+                        availability_layout,
+                    )
+                    .with_yenc_validation(ctx.yenc_validation),
+                )
             } else {
                 Arc::new(UnifiedCache::availability_with_layout(
                     cache_config.article_cache_ttl_secs,
@@ -590,6 +615,7 @@ pub(super) struct BuildContext {
     router: Arc<router::BackendSelector>,
     auth_handler: Arc<AuthHandler>,
     adaptive_precheck: bool,
+    yenc_validation: crate::protocol::YencValidation,
     routing_mode: RoutingMode,
     memory: Memory,
     availability_layout: crate::cache::AvailabilityLayout,
@@ -880,6 +906,34 @@ mod tests {
                 .expect("valid config must build proxy");
             proptest::prop_assert_eq!(proxy.routing_mode, mode);
             proptest::prop_assert_eq!(proxy.router().backend_count().get(), server_specs.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_threads_validate_yenc_into_cache_policy() {
+        for (enabled, expected) in [
+            (true, crate::protocol::YencValidation::Enabled),
+            (false, crate::protocol::YencValidation::Disabled),
+        ] {
+            let mut config = create_test_config();
+            config.proxy.validate_yenc = enabled;
+            config.cache = Some(Cache {
+                article_cache_capacity: CacheCapacity::try_new(1024 * 1024).unwrap(),
+                article_cache_ttl_secs: Duration::from_secs(60),
+                store_article_bodies: true,
+                adaptive_precheck: false,
+                disk: None,
+                availability_index_path: None,
+            });
+
+            let sync_proxy = NntpProxyBuilder::new(config.clone()).build_sync().unwrap();
+            assert_eq!(sync_proxy.cache().yenc_validation(), expected);
+
+            let async_proxy = NntpProxyBuilder::new(config.clone()).build().await.unwrap();
+            assert_eq!(async_proxy.cache().yenc_validation(), expected);
+
+            let shared = SharedProxyState::build(&config, None).await.unwrap();
+            assert_eq!(shared.cache().yenc_validation(), expected);
         }
     }
 }

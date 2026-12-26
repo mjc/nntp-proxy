@@ -43,7 +43,7 @@ const DEFAULT_SHARDS: usize = 32;
 const BLOCK_SLOTS: usize = 2;
 const FIXED_ARTICLE_CAPACITY: usize = 256 * 1024;
 const ALL_BACKEND_BITS: usize = usize::MAX;
-const PERSISTENCE_MAGIC: &[u8; 8] = b"ANEGSIM7";
+const PERSISTENCE_MAGIC: &[u8; 8] = b"ANEGSIM8";
 const LEGACY_PERSISTENCE_MAGIC_V1: &[u8; 8] = b"ANEGIDX1";
 const LEGACY_PERSISTENCE_MAGIC_V2: &[u8; 8] = b"ANEGIDX2";
 const LEGACY_PERSISTENCE_MAGIC_V3: &[u8; 8] = b"ANEGSIM1";
@@ -52,7 +52,7 @@ const LEGACY_PERSISTENCE_MAGIC_V5: &[u8; 8] = b"ANEGSIM3";
 const LEGACY_PERSISTENCE_MAGIC_V6: &[u8; 8] = b"ANEGSIM4";
 const LEGACY_PERSISTENCE_MAGIC_V7: &[u8; 8] = b"ANEGSIM5";
 const LEGACY_PERSISTENCE_MAGIC_V8: &[u8; 8] = b"ANEGSIM6";
-const MAX_IDENTITY_FIELD_BYTES: usize = 1024 * 1024;
+const LEGACY_PERSISTENCE_MAGIC_V9: &[u8; 8] = b"ANEGSIM7";
 const MAX_MESSAGE_ID_BYTES: usize = 250;
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -1070,6 +1070,7 @@ fn parse_snapshot(data: &[u8]) -> Result<Option<StoredAvailabilitySnapshot>> {
         || magic == LEGACY_PERSISTENCE_MAGIC_V6
         || magic == LEGACY_PERSISTENCE_MAGIC_V7
         || magic == LEGACY_PERSISTENCE_MAGIC_V8
+        || magic == LEGACY_PERSISTENCE_MAGIC_V9
     {
         return Ok(None);
     }
@@ -1136,11 +1137,7 @@ fn parse_snapshot(data: &[u8]) -> Result<Option<StoredAvailabilitySnapshot>> {
 }
 
 fn write_identity(bytes: &mut Vec<u8>, identity: &AvailabilityIdentity) -> Result<()> {
-    let host = identity.as_host().as_bytes();
-    let host_len = u32::try_from(host.len()).context("availability host too long")?;
-    bytes.extend_from_slice(&host_len.to_le_bytes());
-    bytes.extend_from_slice(host);
-    Ok(())
+    identity.write_persisted(bytes)
 }
 
 fn write_message_key(bytes: &mut Vec<u8>, key: &str) -> Result<()> {
@@ -1158,27 +1155,7 @@ fn write_message_key(bytes: &mut Vec<u8>, key: &str) -> Result<()> {
 }
 
 fn read_identity(data: &[u8], cursor: &mut usize) -> Result<AvailabilityIdentity> {
-    AvailabilityIdentity::from_persisted_host(read_string(data, cursor, "host")?)
-}
-
-fn read_string(data: &[u8], cursor: &mut usize, field: &str) -> Result<String> {
-    let length = usize::try_from(read_u32(data, cursor)?)?;
-    if length > MAX_IDENTITY_FIELD_BYTES {
-        anyhow::bail!("availability {field} is too long");
-    }
-    let end = cursor
-        .checked_add(length)
-        .ok_or_else(|| anyhow::anyhow!("availability {field} length overflow"))?;
-    let bytes = data
-        .get(*cursor..end)
-        .ok_or_else(|| anyhow::anyhow!("truncated availability {field}"))?;
-    *cursor = end;
-    let value = String::from_utf8(bytes.to_vec())
-        .with_context(|| format!("invalid availability {field}"))?;
-    if value.is_empty() {
-        anyhow::bail!("empty availability {field}");
-    }
-    Ok(value)
+    AvailabilityIdentity::read_persisted(data, cursor)
 }
 
 fn read_message_key(data: &[u8], cursor: &mut usize) -> Result<String> {
@@ -1194,14 +1171,6 @@ fn read_message_key(data: &[u8], cursor: &mut usize) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("truncated availability message-id"))?;
     *cursor = end;
     String::from_utf8(bytes.to_vec()).context("invalid availability message-id")
-}
-
-fn read_u32(data: &[u8], cursor: &mut usize) -> Result<u32> {
-    let bytes = data
-        .get(*cursor..*cursor + size_of::<u32>())
-        .ok_or_else(|| anyhow::anyhow!("truncated u32 field"))?;
-    *cursor += size_of::<u32>();
-    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 fn read_u64(data: &[u8], cursor: &mut usize) -> Result<u64> {
@@ -1931,7 +1900,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_restore_discards_removed_providers_and_shares_accounts() {
+    fn snapshot_restore_discards_removed_providers_and_isolates_distinct_accounts() {
         let server = |host, username| {
             crate::config::Server::builder(host, crate::types::Port::try_new(119).unwrap())
                 .username(username)
@@ -1963,7 +1932,7 @@ mod tests {
             Duration::MAX,
             AvailabilityLayout::from_servers(&[
                 server("retained.example", "second"),
-                server("retained.example", "third"),
+                server("retained.example", "first"),
                 server("new.example", "first"),
             ])
             .unwrap(),
@@ -1972,9 +1941,10 @@ mod tests {
             .unwrap()
             .unwrap()
             .restore_into(&target);
+        // Only the exact matching (host, port, username, tier) entry at slot 1 restores its 430 bit.
         assert_eq!(
             target.get(&message).unwrap().availability().missing_bits(),
-            1
+            0b10
         );
     }
 

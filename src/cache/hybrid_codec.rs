@@ -374,22 +374,22 @@ fn decode_payload(
             if has_legacy_article_number {
                 skip_legacy_article_number(reader)?;
             }
-            let headers = normalize_section(read_section(reader)?, normalize_legacy_sections);
-            let body = normalize_section(read_section(reader)?, normalize_legacy_sections);
+            let headers = normalize_section(read_section(reader)?, normalize_legacy_sections)?;
+            let body = normalize_section(read_section(reader)?, normalize_legacy_sections)?;
             Ok(CachedPayload::Article { headers, body })
         }
         PAYLOAD_HEAD => {
             if has_legacy_article_number {
                 skip_legacy_article_number(reader)?;
             }
-            let headers = normalize_section(read_section(reader)?, normalize_legacy_sections);
+            let headers = normalize_section(read_section(reader)?, normalize_legacy_sections)?;
             Ok(CachedPayload::Head { headers })
         }
         PAYLOAD_BODY => {
             if has_legacy_article_number {
                 skip_legacy_article_number(reader)?;
             }
-            let body = normalize_section(read_section(reader)?, normalize_legacy_sections);
+            let body = normalize_section(read_section(reader)?, normalize_legacy_sections)?;
             Ok(CachedPayload::Body { body })
         }
         other => Err(foyer::Error::io_error(std::io::Error::new(
@@ -399,11 +399,21 @@ fn decode_payload(
     }
 }
 
-fn normalize_section(mut data: Vec<u8>, legacy: bool) -> std::sync::Arc<[u8]> {
-    if legacy && !data.is_empty() {
+fn normalize_section(mut data: Vec<u8>, legacy: bool) -> foyer::Result<std::sync::Arc<[u8]>> {
+    if legacy {
+        // Historical V6-V8 stripped the final CRLF, collapsing truly empty
+        // sections (`""`) and single-blank-line sections (`"\r\n"`) to the
+        // same 0-byte encoding. Reject ambiguous empty legacy sections cleanly
+        // so callers treat them as a miss rather than replaying corrupted data.
+        if data.is_empty() {
+            return Err(foyer::Error::io_error(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ambiguous empty legacy hybrid cache section",
+            )));
+        }
         data.extend(crate::protocol::CRLF.iter().copied());
     }
-    std::sync::Arc::from(data.into_boxed_slice())
+    Ok(std::sync::Arc::from(data.into_boxed_slice()))
 }
 
 fn skip_legacy_article_number(reader: &mut impl Read) -> foyer::Result<()> {
@@ -480,7 +490,11 @@ impl DiskCachedArticle {
         response: super::FramedChunkedResponse,
         tier: ttl::CacheTier,
     ) -> Option<Self> {
-        let super::FramedChunkedResponse { state, payload_end } = response;
+        let super::FramedChunkedResponse {
+            state,
+            status_line_end: _,
+            payload_end,
+        } = response;
         let framed = state.into_inner();
         let status = framed.status();
         let status_line_end = framed.status_line_end();
@@ -573,6 +587,13 @@ impl DiskCachedArticle {
         message_id: &str,
     ) -> Option<super::article::CachedResponseWire<'_>> {
         super::article::cached_response_for_payload(&self.payload, request_kind, message_id)
+    }
+
+    pub(crate) fn validate_yenc(
+        &self,
+        policy: crate::protocol::YencValidation,
+    ) -> Result<(), crate::protocol::ParseError> {
+        self.payload.validate_yenc(policy)
     }
 
     #[must_use]
@@ -1253,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_empty_sections_preserve_their_wire_boundary() {
+    fn legacy_empty_sections_are_rejected_while_v9_preserves_wire_boundary() {
         let article = b"220 0 <test@example.com>\r\n\r\n.\r\n";
         let head = crate::session::multiline_framing::empty_multiline_response_fixture(221);
         let body = crate::session::multiline_framing::empty_multiline_response_fixture(222);
@@ -1266,13 +1287,19 @@ mod tests {
         for (request_kind, expected) in cases {
             let entry = disk_cached_article_from_ingest_bytes(expected)
                 .expect("valid empty multiline response");
-            let mut encoded = Vec::new();
-            entry.encode(&mut encoded).unwrap();
-            encoded[..4].copy_from_slice(&DISK_ENTRY_MAGIC_V8.to_le_bytes());
+            let mut encoded_v8 = Vec::new();
+            entry.encode(&mut encoded_v8).unwrap();
+            encoded_v8[..4].copy_from_slice(&DISK_ENTRY_MAGIC_V8.to_le_bytes());
             let kind_pos = DISK_ENTRY_FIXED_SIZE;
-            encoded.splice(kind_pos + 1..kind_pos + 1, u64::MAX.to_le_bytes());
+            encoded_v8.splice(kind_pos + 1..kind_pos + 1, u64::MAX.to_le_bytes());
+            assert!(
+                DiskCachedArticle::decode(&mut encoded_v8.as_slice()).is_err(),
+                "V8 empty section for {request_kind:?} is ambiguous and must fail decode"
+            );
 
-            let decoded = DiskCachedArticle::decode(&mut encoded.as_slice()).unwrap();
+            let mut encoded_v9 = encoded_v8;
+            encoded_v9[..4].copy_from_slice(&DISK_ENTRY_MAGIC_V9.to_le_bytes());
+            let decoded = DiskCachedArticle::decode(&mut encoded_v9.as_slice()).unwrap();
             assert_eq!(
                 render_response(&decoded, request_kind, "<test@example.com>").unwrap(),
                 expected,
@@ -2102,5 +2129,103 @@ mod tests {
             decoded.availability.missing_bits(),
             "Missing bits mismatch"
         );
+    }
+
+    #[test]
+    fn legacy_v6_to_v8_rejects_ambiguous_empty_sections_while_v9_v10_stay_lossless() {
+        let encode_legacy_entry = |magic: u32, payload: &[u8]| -> Vec<u8> {
+            let entry = disk_cached_article_from_ingest_bytes(payload).expect("valid payload");
+            let mut v10 = Vec::new();
+            entry.encode(&mut v10).unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(&magic.to_le_bytes());
+            // status_code (2)
+            out.extend_from_slice(&v10[4..6]);
+            // availability_epoch (8) for V7/V8/V9
+            if magic != DISK_ENTRY_MAGIC_V6 {
+                out.extend_from_slice(&v10[6..14]);
+            }
+            // missing bits (8)
+            out.extend_from_slice(&v10[14..22]);
+            // negative_timestamps (8 * MAX_BACKENDS) for V8/V9
+            let neg_end = 22 + 8 * crate::cache::MAX_BACKENDS;
+            if magic == DISK_ENTRY_MAGIC_V8 || magic == DISK_ENTRY_MAGIC_V9 {
+                out.extend_from_slice(&v10[22..neg_end]);
+            }
+            // timestamp (8) + tier (1)
+            out.extend_from_slice(&v10[neg_end..neg_end + 9]);
+            // payload kind (1)
+            let kind_pos = DISK_ENTRY_FIXED_SIZE;
+            out.push(v10[kind_pos]);
+            // legacy article number (8)
+            out.extend_from_slice(&0u64.to_le_bytes());
+            // remaining section bytes
+            out.extend_from_slice(&v10[kind_pos + 1..]);
+            out
+        };
+
+        let ambiguous_payloads: &[&[u8]] = &[
+            b"222 0 <empty-body@example.com>\r\n.\r\n",
+            b"221 0 <empty-head@example.com>\r\n.\r\n",
+            b"220 0 <empty-art@example.com>\r\n\r\n.\r\n",
+            b"220 0 <empty-art-body@example.com>\r\nSubject: H\r\n\r\n.\r\n",
+            b"220 0 <empty-art-head@example.com>\r\n\r\nBody\r\n.\r\n",
+        ];
+
+        for magic in [
+            DISK_ENTRY_MAGIC_V6,
+            DISK_ENTRY_MAGIC_V7,
+            DISK_ENTRY_MAGIC_V8,
+        ] {
+            for payload in ambiguous_payloads {
+                let encoded = encode_legacy_entry(magic, payload);
+                assert!(
+                    DiskCachedArticle::decode(&mut encoded.as_slice()).is_err(),
+                    "legacy magic {magic:#x} must reject ambiguous empty section for {:?}",
+                    String::from_utf8_lossy(payload)
+                );
+            }
+        }
+
+        // V9 and V10 must losslessly distinguish empty vs blank-line bodies and articles.
+        let lossless_cases: &[(RequestKind, &str, &[u8])] = &[
+            (
+                RequestKind::Body,
+                "<empty-body@example.com>",
+                b"222 0 <empty-body@example.com>\r\n.\r\n",
+            ),
+            (
+                RequestKind::Body,
+                "<blank-body@example.com>",
+                b"222 0 <blank-body@example.com>\r\n\r\n.\r\n",
+            ),
+            (
+                RequestKind::Article,
+                "<empty-art@example.com>",
+                b"220 0 <empty-art@example.com>\r\n\r\n.\r\n",
+            ),
+            (
+                RequestKind::Article,
+                "<blank-art-body@example.com>",
+                b"220 0 <blank-art-body@example.com>\r\nSubject: H\r\n\r\n\r\n.\r\n",
+            ),
+        ];
+        for &(kind, msg_id, wire) in lossless_cases {
+            let entry = disk_cached_article_from_ingest_bytes(wire).unwrap();
+            let mut v10 = Vec::new();
+            entry.encode(&mut v10).unwrap();
+            let decoded_v10 = DiskCachedArticle::decode(&mut v10.as_slice()).unwrap();
+            assert_eq!(
+                render_response(&decoded_v10, kind, msg_id).as_deref(),
+                Some(wire)
+            );
+
+            let v9 = encode_legacy_entry(DISK_ENTRY_MAGIC_V9, wire);
+            let decoded_v9 = DiskCachedArticle::decode(&mut v9.as_slice()).unwrap();
+            assert_eq!(
+                render_response(&decoded_v9, kind, msg_id).as_deref(),
+                Some(wire)
+            );
+        }
     }
 }

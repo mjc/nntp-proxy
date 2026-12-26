@@ -79,6 +79,7 @@ pub struct FramedChunkedResponse {
     state: crate::protocol::ArticleState<
         crate::protocol::FramedArticleState<crate::pool::ChunkedResponse>,
     >,
+    status_line_end: crate::protocol::StatusLineEnd,
     payload_end: CachePayloadEnd,
 }
 
@@ -107,9 +108,32 @@ impl FramedChunkedResponse {
             crate::protocol::FramedArticleState<crate::pool::ChunkedResponse>,
         >,
     ) -> Self {
-        let payload_end = CachePayloadEnd::new(state.content_end().get(), state.bytes().len())
+        let framed = state.into_inner();
+        let status_line_end = framed.status_line_end();
+        let payload_end = CachePayloadEnd::new(framed.content_end().get(), framed.bytes().len())
             .expect("framer established an in-bounds cache payload boundary");
-        Self { state, payload_end }
+        Self {
+            state: crate::protocol::ArticleState::new(framed),
+            status_line_end,
+            payload_end,
+        }
+    }
+
+    pub(crate) const fn status(&self) -> StatusCode {
+        self.state.status()
+    }
+
+    pub(crate) fn status_line_matches_message_id(
+        &self,
+        requested: &MessageId<'_>,
+    ) -> Result<(), Option<String>> {
+        let status = self.state.status();
+        let line_end = self.state.bytes().len().min(self.status_line_end.get());
+        let mut status_line = SmallVec::<[u8; 128]>::new();
+        self.state
+            .bytes()
+            .copy_prefix_into(line_end, &mut status_line);
+        article::verify_status_line_message_id(&status_line, status, requested)
     }
 
     pub(crate) async fn write_to<W>(&self, writer: &mut W) -> std::io::Result<()>
@@ -130,6 +154,24 @@ impl FramedChunkedResponse {
 }
 
 impl CacheIngestResponse {
+    pub(crate) fn status_line_matches_message_id(
+        &self,
+        requested: &MessageId<'_>,
+    ) -> Result<(), Option<String>> {
+        match self {
+            Self::Owned(buf) => article::verify_response_message_id(buf, requested),
+            Self::Pooled(buf) => article::verify_response_message_id(buf.as_ref(), requested),
+            Self::Chunked(buf) => {
+                let mut prefix = SmallVec::<[u8; 128]>::new();
+                let probe_len = buf.len().min(crate::protocol::MAX_COMMAND_LINE_OCTETS);
+                buf.copy_prefix_into(probe_len, &mut prefix);
+                article::verify_response_message_id(&prefix, requested)
+            }
+            Self::FramedChunked(buf) => buf.status_line_matches_message_id(requested),
+            Self::Inline(buf) => article::verify_response_message_id(buf, requested),
+        }
+    }
+
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         match self {
@@ -373,6 +415,37 @@ mod tests {
                 .cached_response_for(crate::protocol::RequestKind::Stat, "<typed-stat@example>")
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn unified_cache_stat_from_status_line_rejects_mismatched_message_id() {
+        let cache = UnifiedCache::memory(1000, std::time::Duration::from_secs(60));
+        let requested = MessageId::new("<stat-req@example>".to_string()).unwrap();
+        let backend_id = BackendId::from_index(0);
+
+        assert!(
+            !cache
+                .record_backend_stat_from_status_line(
+                    requested.clone(),
+                    b"223 0 <stat-other@example>\r\n",
+                    backend_id,
+                    ttl::CacheTier::new(0),
+                )
+                .await
+        );
+        assert!(cache.get(&requested).await.is_none());
+
+        assert!(
+            cache
+                .record_backend_stat_from_status_line(
+                    requested.clone(),
+                    b"223 42 <stat-req@example> exists\r\n",
+                    backend_id,
+                    ttl::CacheTier::new(0),
+                )
+                .await
+        );
+        assert!(cache.get(&requested).await.is_some());
     }
 
     #[test]
@@ -745,6 +818,31 @@ impl UnifiedCache {
         }
     }
 
+    /// Configure yEnc structure/checksum validation applied before caching payloads.
+    #[must_use]
+    pub fn with_yenc_validation(mut self, validation: crate::protocol::YencValidation) -> Self {
+        self.kind = match self.kind {
+            UnifiedCacheKind::Availability(index) => UnifiedCacheKind::Availability(index),
+            UnifiedCacheKind::Memory(cache) => {
+                UnifiedCacheKind::Memory(cache.with_yenc_validation(validation))
+            }
+            UnifiedCacheKind::Hybrid(cache) => {
+                UnifiedCacheKind::Hybrid(cache.with_yenc_validation(validation))
+            }
+        };
+        self
+    }
+
+    /// Return the active yEnc validation policy for payload caching.
+    #[must_use]
+    pub const fn yenc_validation(&self) -> crate::protocol::YencValidation {
+        match &self.kind {
+            UnifiedCacheKind::Availability(_) => crate::protocol::YencValidation::Disabled,
+            UnifiedCacheKind::Memory(cache) => cache.yenc_validation(),
+            UnifiedCacheKind::Hybrid(cache) => cache.yenc_validation(),
+        }
+    }
+
     /// Reserve bounded capacity before a detached cache update owns response data.
     pub(crate) fn try_acquire_update(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.update_slots).try_acquire_owned().ok()
@@ -1024,6 +1122,29 @@ impl UnifiedCache {
                     .await;
             }
         }
+    }
+
+    /// Record a successful STAT response after verifying its status-line message-ID.
+    ///
+    /// Returns `false` and skips caching when the `223` status line reports a
+    /// different or missing message-ID.
+    pub async fn record_backend_stat_from_status_line(
+        &self,
+        message_id: MessageId<'_>,
+        status_line: &[u8],
+        backend: BackendId,
+        tier: ttl::CacheTier,
+    ) -> bool {
+        if let Err(actual) = article::verify_response_message_id(status_line, &message_id) {
+            tracing::warn!(
+                requested = %message_id,
+                response = ?actual,
+                "Refusing to cache STAT response with mismatched or missing message-ID"
+            );
+            return false;
+        }
+        self.record_backend_stat(message_id, backend, tier).await;
+        true
     }
 
     /// Record a successful STAT response as a typed cache payload.

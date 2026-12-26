@@ -8,6 +8,7 @@ mod decisions;
 mod metrics_policy;
 
 pub use cache_policy::{CacheAction, determine_cache_action_for_request};
+pub(crate) use cache_policy::{validate_cached_body_yenc, yenc_validation_policy};
 pub use metrics_policy::{
     MetricsAction, determine_metrics_action_for_kind, determine_metrics_action_for_request,
 };

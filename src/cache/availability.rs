@@ -235,16 +235,18 @@ mod tests {
     }
 
     #[test]
-    fn same_host_shares_an_availability_slot_across_ports_and_accounts() {
+    fn identical_host_port_account_and_tier_share_slot_ignoring_password() {
         let servers = [
             Server::builder("news.example", Port::try_new(119).unwrap())
                 .username("reader")
                 .password("one")
+                .tier(0)
                 .build()
                 .unwrap(),
-            Server::builder("news.example", Port::try_new(563).unwrap())
+            Server::builder("news.example", Port::try_new(119).unwrap())
                 .username("reader")
                 .password("two")
+                .tier(0)
                 .build()
                 .unwrap(),
         ];
@@ -263,7 +265,7 @@ mod tests {
             Server::builder("News.Example", Port::try_new(119).unwrap())
                 .build()
                 .unwrap(),
-            Server::builder("news.example.", Port::try_new(563).unwrap())
+            Server::builder("news.example.", Port::try_new(119).unwrap())
                 .build()
                 .unwrap(),
         ];
@@ -277,32 +279,42 @@ mod tests {
     }
 
     #[test]
-    fn availability_identity_ignores_account_and_port_but_not_host() {
+    fn availability_identity_distinguishes_host_port_account_and_tier() {
         let servers = [
             Server::builder("news.example", Port::try_new(119).unwrap())
                 .username("reader")
                 .password("first-secret")
+                .tier(0)
                 .build()
                 .unwrap(),
             Server::builder("news.example", Port::try_new(563).unwrap())
                 .username("writer")
                 .password("second-secret")
+                .tier(0)
                 .build()
                 .unwrap(),
             Server::builder("news.example", Port::try_new(119).unwrap())
+                .tier(0)
+                .build()
+                .unwrap(),
+            Server::builder("news.example", Port::try_new(119).unwrap())
+                .username("reader")
+                .password("first-secret")
+                .tier(1)
                 .build()
                 .unwrap(),
         ];
         let layout = AvailabilityLayout::from_servers(&servers).unwrap();
 
-        assert_eq!(
-            layout.slot_for_backend(BackendId::from_index(0)),
-            layout.slot_for_backend(BackendId::from_index(1))
-        );
-        assert_eq!(
-            layout.slot_for_backend(BackendId::from_index(0)),
-            layout.slot_for_backend(BackendId::from_index(2))
-        );
+        assert_eq!(layout.identity_count(), 4);
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(
+                    layout.slot_for_backend(BackendId::from_index(i)),
+                    layout.slot_for_backend(BackendId::from_index(j))
+                );
+            }
+        }
         let different_host = [
             Server::builder("other.example", Port::try_new(119).unwrap())
                 .username("reader")
@@ -366,7 +378,7 @@ mod tests {
         assert_eq!(
             first_slot,
             expanded_layout
-                .slot_for_identity(&AvailabilityIdentity::from(&first[0].host))
+                .slot_for_identity(&AvailabilityIdentity::from(&first[0]))
                 .unwrap()
         );
 
@@ -376,7 +388,7 @@ mod tests {
         assert_eq!(
             first_slot,
             reordered_layout
-                .slot_for_identity(&AvailabilityIdentity::from(&first[0].host))
+                .slot_for_identity(&AvailabilityIdentity::from(&first[0]))
                 .unwrap()
         );
         let registry = std::fs::read(directory.path().join("availability.registry")).unwrap();
@@ -405,6 +417,99 @@ mod tests {
         assert_eq!(
             recovered.slot_for_backend(BackendId::from_index(0)),
             AvailabilitySlot::new(0).unwrap()
+        );
+    }
+
+    #[test]
+    fn same_host_distinct_ports_usernames_and_tiers_get_distinct_slots() {
+        let servers = [
+            Server::builder("news.example", Port::try_new(119).unwrap())
+                .username("reader")
+                .password("one")
+                .tier(0)
+                .build()
+                .unwrap(),
+            Server::builder("news.example", Port::try_new(563).unwrap())
+                .username("reader")
+                .password("one")
+                .tier(0)
+                .build()
+                .unwrap(),
+            Server::builder("news.example", Port::try_new(119).unwrap())
+                .username("writer")
+                .password("two")
+                .tier(0)
+                .build()
+                .unwrap(),
+            Server::builder("news.example", Port::try_new(119).unwrap())
+                .tier(0)
+                .build()
+                .unwrap(),
+            Server::builder("news.example", Port::try_new(119).unwrap())
+                .username("reader")
+                .password("one")
+                .tier(1)
+                .build()
+                .unwrap(),
+            // Same canonical host, port, username, and tier -> shares slot with index 0.
+            Server::builder("News.Example.", Port::try_new(119).unwrap())
+                .username("reader")
+                .password("different-password")
+                .tier(0)
+                .build()
+                .unwrap(),
+        ];
+        let layout = AvailabilityLayout::from_servers(&servers).unwrap();
+
+        assert_eq!(layout.identity_count(), 5);
+        assert_eq!(
+            layout.slot_for_backend(BackendId::from_index(0)),
+            layout.slot_for_backend(BackendId::from_index(5))
+        );
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                assert_ne!(
+                    layout.slot_for_backend(BackendId::from_index(i)),
+                    layout.slot_for_backend(BackendId::from_index(j)),
+                    "backend {i} and backend {j} must not share a 430 slot"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_host_only_hybrid_registry_rotates_epoch_and_splits_distinct_configs() {
+        let directory = tempfile::tempdir().unwrap();
+        let legacy_epoch: u64 = 0x1234_5678_9abc_def0;
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"ANEGREG2");
+        legacy.extend_from_slice(&legacy_epoch.to_le_bytes());
+        legacy.extend_from_slice(&1u64.to_le_bytes());
+        legacy.extend_from_slice(&(b"news.example".len() as u32).to_le_bytes());
+        legacy.extend_from_slice(b"news.example");
+        std::fs::write(directory.path().join("availability.registry"), legacy).unwrap();
+
+        let servers = [
+            Server::builder("news.example", Port::try_new(119).unwrap())
+                .username("basic")
+                .password("basic-pass")
+                .tier(0)
+                .build()
+                .unwrap(),
+            Server::builder("news.example", Port::try_new(563).unwrap())
+                .username("premium")
+                .password("premium-pass")
+                .tier(1)
+                .build()
+                .unwrap(),
+        ];
+        let layout = AvailabilityLayout::from_hybrid_registry(&servers, directory.path()).unwrap();
+
+        assert_ne!(layout.availability_epoch(), legacy_epoch);
+        assert_eq!(layout.identity_count(), 2);
+        assert_ne!(
+            layout.slot_for_backend(BackendId::from_index(0)),
+            layout.slot_for_backend(BackendId::from_index(1))
         );
     }
 

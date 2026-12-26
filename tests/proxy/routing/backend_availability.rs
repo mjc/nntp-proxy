@@ -348,7 +348,7 @@ async fn test_partial_backend_availability() -> Result<()> {
 }
 
 #[tokio::test]
-async fn same_hostname_shares_missing_availability_across_ports() -> Result<()> {
+async fn same_hostname_does_not_share_missing_availability_across_ports() -> Result<()> {
     let (port0, backend0_requests, handle0) =
         spawn_counting_backend("SameHost-430", false, false).await?;
     let (port1, backend1_requests, handle1) =
@@ -389,9 +389,14 @@ async fn same_hostname_shares_missing_availability_across_ports() -> Result<()> 
     assert!(body.is_empty());
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        backend0_requests.load(Ordering::SeqCst) + backend1_requests.load(Ordering::SeqCst),
+        backend0_requests.load(Ordering::SeqCst),
         1,
-        "a provider-wide miss should be learned from one endpoint"
+        "first distinct backend config on same host must be queried"
+    );
+    assert_eq!(
+        backend1_requests.load(Ordering::SeqCst),
+        1,
+        "430 on port0 must not suppress distinct port1 config on same host"
     );
 
     backend0_requests.store(0, Ordering::SeqCst);
