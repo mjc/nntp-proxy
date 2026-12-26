@@ -745,6 +745,78 @@ async fn buffered_430_records_cache_availability_directly_when_receiver_dropped_
 }
 
 #[tokio::test]
+async fn a_worker_with_one_request_never_lends_an_unsolicited_reply_to_the_next_client() {
+    use tokio::io::AsyncReadExt;
+    for transfer_mode in [
+        PassthroughTransferMode::Buffered,
+        #[cfg(target_os = "linux")]
+        PassthroughTransferMode::SpliceLargeBodies,
+    ] {
+        for surplus in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = DeadpoolConnectionProvider::builder(
+                "127.0.0.1",
+                listener.local_addr().unwrap().port(),
+            )
+            .max_connections(1)
+            .build()
+            .unwrap();
+            let (ctx, _) = pipeline_test_ctx(provider);
+            let (writer, mut peer) = client().await;
+            let (tx, rx) = oneshot::channel();
+            let req = QueuedPipelineRequest::with_deadline(
+                RequestContext::parse(b"BODY <one@example.com>\r\n").unwrap(),
+                writer,
+                ClientAddress::new(peer.peer_addr().unwrap()),
+                tx,
+                Instant::now() + Duration::from_secs(5),
+            );
+            let expected = build_test_multiline_response("222 0 <one@example.com>\r\n", 17);
+            let server = async {
+                let mut server = accept_backend(&listener).await;
+                read_body(&mut server, "<one@example.com>").await;
+                let mut record = expected.clone();
+                if surplus {
+                    record.extend_from_slice(b"430 Unexpected\r\n");
+                }
+                server.write_all(&record).await.unwrap();
+                server
+            };
+            let worker = async {
+                let conn = ctx
+                    .provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let _busy = ctx.queue.enter_busy();
+                let mut scratch = WorkerScratch {
+                    in_flight: VecDeque::new(),
+                    write_buf: SmallVec::new(),
+                    transfer_mode,
+                };
+                run_active_burst(&ctx, conn, req, 1, &mut scratch).await
+            };
+            let (result, _server) = tokio::join!(worker, server);
+            assert_eq!(result.is_some(), !surplus);
+            if let Some(conn) = result {
+                conn.complete_success();
+            }
+            assert!(
+                matches!(rx.await.unwrap(), PipelineRequestOutcome::Completed {wire_len, ..} if wire_len == expected.len())
+            );
+            let received = TestResponseReader::new()
+                .read_response(&mut peer, RequestKind::Body)
+                .await
+                .unwrap();
+            assert_eq!(received.as_bytes(), expected);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(ctx.provider.slot_accounting().cooling, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn tls_430_records_availability_and_only_clean_bursts_can_be_reused() {
     use tokio::io::AsyncReadExt;
     // A record shorter than the buffer exposes the second reply in the

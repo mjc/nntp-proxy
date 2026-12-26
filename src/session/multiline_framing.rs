@@ -13564,6 +13564,35 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn denied_splice_fallback_reports_a_closed_client_before_any_bytes_are_sent() {
+            let pool = test_pool(512);
+            let Some(mut pipe) = pool.acquire_splice_pipe() else {
+                return;
+            };
+            let (command, wire) = framing_pipeline_fixture(1, 8);
+            let request = RequestContext::parse(&command).unwrap();
+            let (tcp, mut backend) = loopback_pair().await;
+            backend.write_all(&wire).await.unwrap();
+            let buffered = pipe.splice_from_tcp(&tcp, wire.len()).await.unwrap();
+            assert!(buffered > 0);
+            let (mut client, mut peer) = loopback_pair().await;
+            client.shutdown().await.unwrap();
+            let target = SplicedClientContext {
+                policy: crate::stream::write_idle::WritePolicy::Pipeline,
+                client_tcp: &client,
+                request: &request,
+                pool: &pool,
+                backend_id: BackendId::from_index(0),
+            };
+            let (sent, error) = write_pipe_prefix_fallback(&target, &mut pipe, buffered)
+                .await
+                .unwrap_err();
+            assert!(error.is_client_write_error());
+            assert_eq!(sent, 0);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        }
+
+        #[tokio::test]
         async fn splice_setup_failures_keep_delivery_and_retry_state_distinct() {
             use crate::stream::{ConnectionStream, PipeOp};
             use rustix::io::Errno;
