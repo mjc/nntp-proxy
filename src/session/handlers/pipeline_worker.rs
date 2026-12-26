@@ -796,7 +796,7 @@ async fn complete_spliced_in_flight_response(
     let outcome = forward_spliced_with_policy(
         SplicedForwardRequest {
             conn,
-            client_tcp: front.queued.client_writer.as_tcp_stream(),
+            client_tcp: front.queued.client_writer.splice_target(),
             request: &front.queued.lookup.request,
             pool: &state.ctx.buffer_pool,
             backend_id,

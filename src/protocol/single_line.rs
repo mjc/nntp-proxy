@@ -2,7 +2,8 @@
 //! line needs scratch space. An oversized line needs only a byte count.
 
 use super::{MAX_COMMAND_LINE_OCTETS as LIMIT, RequestLine, StatusCode};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use bytes::Buf;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 const _: () = assert!(LIMIT == crate::constants::buffer::COMMAND);
 
@@ -49,6 +50,82 @@ fn end(bytes: &[u8]) -> Option<usize> {
     memchr::memchr(b'\n', bytes).map(|i| i + 1)
 }
 
+/// The transport, retained prefix and reclaim queue always move together,
+/// including the per-command to stateful handoff. No raw reader is exposed.
+pub(crate) struct CommandReader<R> {
+    reader: BufReader<R>,
+    line: SingleLineFramer,
+    queued: std::io::Cursor<Vec<u8>>,
+}
+
+impl<R: AsyncRead> CommandReader<R> {
+    pub(crate) fn new(reader: BufReader<R>) -> Self {
+        Self {
+            reader,
+            line: SingleLineFramer::default(),
+            queued: std::io::Cursor::default(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.line.has_pending_input()
+            && !self.queued.has_remaining()
+            && self.reader.buffer().is_empty()
+    }
+
+    pub(crate) fn has_buffered_command(&self) -> bool {
+        SingleLineFramer::has_line(self.queued.chunk())
+            || SingleLineFramer::has_line(self.reader.buffer())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&mut self, bytes: &[u8]) {
+        self.queued.get_mut().extend_from_slice(bytes);
+    }
+}
+
+impl CommandReader<tokio::net::tcp::OwnedReadHalf> {
+    pub(crate) async fn readable(&self) -> std::io::Result<()> {
+        self.reader.get_ref().readable().await
+    }
+}
+
+impl<R: AsyncRead + Unpin> CommandReader<R> {
+    pub(crate) async fn wait_for_disconnect(&mut self) -> std::io::Result<()> {
+        wait_for_disconnect(&mut self.reader, &mut self.queued).await
+    }
+
+    pub(crate) fn refill(&mut self) -> std::io::Result<bool> {
+        SingleLineFramer::refill(&mut self.reader)
+    }
+
+    pub(crate) fn try_command<T>(
+        &mut self,
+        accept: impl FnOnce(RequestLine<'_>) -> T,
+    ) -> std::io::Result<Option<Command<T>>> {
+        if self.line.has_pending_input() || self.queued.has_remaining() {
+            return Ok(None);
+        }
+        SingleLineFramer::try_command(&mut self.reader, accept)
+    }
+
+    pub(crate) async fn read_command(&mut self) -> std::io::Result<Command<super::RequestContext>> {
+        self.next_command(super::RequestContext::from_request_line)
+            .await
+    }
+
+    pub(crate) async fn next_command<T>(
+        &mut self,
+        accept: impl FnMut(RequestLine<'_>) -> T,
+    ) -> std::io::Result<Command<T>> {
+        if self.queued.has_remaining() {
+            let mut reader = AsyncReadExt::chain(&mut self.queued, &mut self.reader);
+            return self.line.read_command(&mut reader, accept).await;
+        }
+        self.line.read_command(&mut self.reader, accept).await
+    }
+}
+
 impl Default for SingleLineFramer {
     fn default() -> Self {
         Self {
@@ -63,7 +140,7 @@ impl SingleLineFramer {
         self.len != 0
     }
 
-    pub(crate) fn has_line(bytes: &[u8]) -> bool {
+    fn has_line(bytes: &[u8]) -> bool {
         end(bytes).is_some()
     }
 
@@ -106,7 +183,7 @@ impl SingleLineFramer {
         (n, line)
     }
 
-    pub(crate) async fn read_command<T>(
+    async fn read_command<T>(
         &mut self,
         reader: &mut (impl AsyncBufRead + Unpin),
         mut accept: impl FnMut(RequestLine<'_>) -> T,
@@ -128,7 +205,7 @@ impl SingleLineFramer {
 
     /// Batching can only consume complete lines. A partial one belongs to
     /// the next blocking read, even if this batch changes routing mode.
-    pub(crate) fn try_command<T, R: tokio::io::AsyncRead + Unpin>(
+    fn try_command<T, R: tokio::io::AsyncRead + Unpin>(
         reader: &mut tokio::io::BufReader<R>,
         accept: impl FnOnce(RequestLine<'_>) -> T,
     ) -> std::io::Result<Option<Command<T>>> {
@@ -141,7 +218,7 @@ impl SingleLineFramer {
         Ok(Some(command))
     }
 
-    pub(crate) fn refill<R: tokio::io::AsyncRead + Unpin>(
+    fn refill<R: tokio::io::AsyncRead + Unpin>(
         reader: &mut tokio::io::BufReader<R>,
     ) -> std::io::Result<bool> {
         use futures::FutureExt;
@@ -175,7 +252,7 @@ async fn read_client<T>(
     }
 }
 
-pub(crate) async fn wait_for_disconnect(
+async fn wait_for_disconnect(
     reader: &mut (impl AsyncBufRead + Unpin),
     queued: &mut std::io::Cursor<Vec<u8>>,
 ) -> std::io::Result<()> {
@@ -277,6 +354,42 @@ mod tests {
             .unwrap();
         assert_eq!(&queued.get_ref()[READER_CAPACITY - 6..], b"bcdef");
         assert!(socket.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_command_survives_a_routing_handoff_at_every_split() {
+        use futures::FutureExt;
+        use tokio::io::AsyncWriteExt;
+
+        for len in [LIMIT - 1, LIMIT, LIMIT + 1] {
+            let mut wire = b"XARTICLEINFO ".to_vec();
+            wire.resize(len - 2, b'x');
+            wire.extend_from_slice(b"\r\nDATE\r\n");
+            for split in 1..len {
+                let (mut tx, rx) = tokio::io::duplex(wire.len());
+                let mut reader = CommandReader::new(BufReader::new(rx));
+                tx.write_all(&wire[..split]).await.unwrap();
+                assert!(reader.next_command(|_| ()).now_or_never().is_none());
+                assert!(!reader.is_empty());
+                tx.write_all(&wire[split..]).await.unwrap();
+                // A nonblocking batch must never parse the suffix on its own.
+                assert!(reader.try_command(|_| ()).unwrap().is_none());
+                let mut stateful = reader;
+                match stateful.read_command().await.unwrap() {
+                    Command::Ready(request) if len <= LIMIT => {
+                        assert_eq!(request.verb(), b"XARTICLEINFO");
+                        assert_eq!(request.args(), &wire[13..len - 2]);
+                    }
+                    Command::Oversized { wire_len } if len > LIMIT => assert_eq!(wire_len, len),
+                    other => panic!("len={len}, split={split}, command={other:?}"),
+                }
+                let Command::Ready(next) = stateful.read_command().await.unwrap() else {
+                    panic!("lost next command at split {split}");
+                };
+                assert_eq!(next.verb(), b"DATE");
+                assert!(stateful.is_empty());
+            }
+        }
     }
 
     #[test]

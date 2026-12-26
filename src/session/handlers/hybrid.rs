@@ -20,7 +20,7 @@
 use crate::session::ClientSession;
 use crate::types::TransferMetrics;
 use anyhow::{Context, Result};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tracing::info;
 
 /// Error context for hybrid mode operations
@@ -113,7 +113,7 @@ impl ClientSession {
     /// Returns error if router unavailable, backend unreachable, or connection fails
     pub(super) async fn switch_to_stateful_mode<R, W>(
         &mut self,
-        client_reader: BufReader<R>,
+        client_reader: crate::protocol::single_line::CommandReader<R>,
         mut client_write: W,
         initial_request: crate::command::StatefulHandoff,
         client_to_backend_bytes: u64,
@@ -493,7 +493,7 @@ mod tests {
 
         let result = session
             .switch_to_stateful_mode(
-                BufReader::new(client_read),
+                crate::protocol::single_line::CommandReader::new(BufReader::new(client_read)),
                 client_write,
                 stateful_request,
                 0,
@@ -561,7 +561,7 @@ mod tests {
                     let (proxy_read, proxy_write) = tokio::io::split(proxy_client);
                     let proxy = tokio::spawn(async move {
                         session.switch_to_stateful_mode(
-                            BufReader::with_capacity(reader_capacity, proxy_read),
+                            crate::protocol::single_line::CommandReader::new(BufReader::with_capacity(reader_capacity, proxy_read)),
                             proxy_write,
                             handoff,
                             0,
@@ -687,7 +687,13 @@ mod tests {
         let (proxy_read, proxy_write) = tokio::io::split(proxy_client);
         let first = tokio::spawn(async move {
             first_session
-                .switch_to_stateful_mode(BufReader::new(proxy_read), proxy_write, old_handoff, 0, 0)
+                .switch_to_stateful_mode(
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(proxy_read)),
+                    proxy_write,
+                    old_handoff,
+                    0,
+                    0,
+                )
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), first_seen_rx)
@@ -710,7 +716,13 @@ mod tests {
         let (proxy_read, proxy_write) = tokio::io::split(proxy_client);
         let second = tokio::spawn(async move {
             second_session
-                .switch_to_stateful_mode(BufReader::new(proxy_read), proxy_write, new_handoff, 0, 0)
+                .switch_to_stateful_mode(
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(proxy_read)),
+                    proxy_write,
+                    new_handoff,
+                    0,
+                    0,
+                )
                 .await
         });
         let mut actual = vec![0; expected_second_response.len()];
@@ -1077,7 +1089,7 @@ mod tests {
                 let (proxy_read, proxy_write) = tokio::io::split(proxy_client);
                 let res = session
                     .switch_to_stateful_mode(
-                        BufReader::new(proxy_read),
+                        crate::protocol::single_line::CommandReader::new(BufReader::new(proxy_read)),
                         proxy_write,
                         handoff,
                         pre_c2b,

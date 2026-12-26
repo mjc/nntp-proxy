@@ -11,54 +11,18 @@ use crate::session::state::StatefulReadMode;
 use crate::session::{ClientSession, common};
 use crate::types::TransferMetrics;
 use anyhow::Result;
-use bytes::Buf;
 use smallvec::SmallVec;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tracing::{debug, error, warn};
+use tokio::io::AsyncWriteExt;
+use tracing::warn;
 
-use crate::constants::buffer::READER_CAPACITY;
-use crate::protocol::single_line::{Command, SingleLineFramer};
+use crate::protocol::single_line::{Command, CommandReader};
 
 const MAX_UPSTREAM_PIPELINE_DEPTH: usize = 16;
-
-pub(in crate::session) trait StatefulClientWrite:
-    tokio::io::AsyncWrite + Unpin
-{
-    #[cfg(target_os = "linux")]
-    fn as_plain_tcp(&self) -> Option<&TcpStream> {
-        None
-    }
-}
-
-impl StatefulClientWrite for tokio::net::tcp::WriteHalf<'_> {
-    #[cfg(target_os = "linux")]
-    fn as_plain_tcp(&self) -> Option<&TcpStream> {
-        Some(self.as_ref())
-    }
-}
-
-impl StatefulClientWrite for tokio::net::tcp::OwnedWriteHalf {
-    #[cfg(target_os = "linux")]
-    fn as_plain_tcp(&self) -> Option<&TcpStream> {
-        Some(self.as_ref())
-    }
-}
-
-impl StatefulClientWrite for TcpStream {
-    #[cfg(target_os = "linux")]
-    fn as_plain_tcp(&self) -> Option<&TcpStream> {
-        Some(self)
-    }
-}
-
-impl<T: tokio::io::AsyncWrite> StatefulClientWrite for tokio::io::WriteHalf<T> {}
-impl StatefulClientWrite for tokio::io::DuplexStream {}
-impl StatefulClientWrite for Vec<u8> {}
 
 use crate::session::multiline_framing::{
     BurstTransport, StatefulBackendRead, StatefulPacket, StatefulReader,
 };
+pub(super) use crate::session::shared_client_writer::StatefulClientWrite;
 
 enum BackendSelectReady {
     #[cfg(target_os = "linux")]
@@ -185,47 +149,6 @@ impl StatefulSessionExit {
 
 type StatefulClientLine = Command<RequestContext>;
 
-/// Client read buffer paired with any pipelined bytes drained while waiting on reclaim.
-struct BufferedClientStream<R> {
-    reader: BufReader<R>,
-    reclaim_readahead: std::io::Cursor<Vec<u8>>,
-}
-
-impl<R: tokio::io::AsyncRead> BufferedClientStream<R> {
-    const fn new(reader: BufReader<R>) -> Self {
-        Self {
-            reader,
-            reclaim_readahead: std::io::Cursor::new(Vec::new()),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        !self.reclaim_readahead.has_remaining() && self.reader.buffer().is_empty()
-    }
-
-    fn has_buffered_command(&self) -> bool {
-        SingleLineFramer::has_line(self.reclaim_readahead.chunk())
-            || SingleLineFramer::has_line(self.reader.buffer())
-    }
-}
-
-impl<R: tokio::io::AsyncRead + Unpin> BufferedClientStream<R> {
-    async fn read_command(
-        &mut self,
-        framer: &mut SingleLineFramer,
-    ) -> std::io::Result<StatefulClientLine> {
-        if self.reclaim_readahead.has_remaining() {
-            let mut reader = AsyncReadExt::chain(&mut self.reclaim_readahead, &mut self.reader);
-            return framer
-                .read_command(&mut reader, RequestContext::from_request_line)
-                .await;
-        }
-        framer
-            .read_command(&mut self.reader, RequestContext::from_request_line)
-            .await
-    }
-}
-
 enum AuthenticatedStatefulAction<'a> {
     Forward,
     InterceptAuth(crate::command::AuthAction<'a>),
@@ -317,9 +240,8 @@ enum IdleParking<'a> {
 }
 
 struct StatefulLoopContext<R, W> {
-    client_stream: BufferedClientStream<R>,
+    client_stream: CommandReader<R>,
     client_write: W,
-    command_reader: SingleLineFramer,
     backend_write_buf: Vec<u8>,
     state: crate::session::state::SessionLoopState,
     backend_id: crate::types::BackendId,
@@ -336,7 +258,6 @@ impl<R: tokio::io::AsyncRead, W> StatefulLoopContext<R, W> {
             && !self.state.has_deferred_replies()
             && !self.state.has_malformed_backend_replies()
             && self.client_stream.is_empty()
-            && !self.command_reader.has_pending_input()
     }
 
     fn has_buffered_command(&self) -> bool {
@@ -863,84 +784,14 @@ impl ClientSession {
         }
     }
 
-    /// Handle stateful session - acquire backend and proxy bidirectionally
-    ///
-    /// # Errors
-    /// Returns an error if the proxy cannot acquire a backend connection, send an
-    /// initial backend-unavailable response, or proxy bytes in either direction.
-    pub async fn handle_stateful_session(
-        &self,
-        mut client_stream: TcpStream,
-        backend_id: crate::types::BackendId,
-        provider: &crate::pool::DeadpoolConnectionProvider,
-        server_name: &str,
-    ) -> Result<TransferMetrics, crate::session::SessionError> {
-        use crate::protocol::BACKEND_UNAVAILABLE;
-
-        // Acquire backend connection
-        let conn_guard = match provider.checkout_connection_guard().await {
-            Ok(conn_guard) => {
-                debug!(server = server_name, "Got pooled connection");
-                conn_guard.activate()
-            }
-            Err(e) => {
-                error!(server = server_name, client = %self.client_addr, error = %e, "Failed to get pooled connection");
-                client_stream
-                    .write_all(BACKEND_UNAVAILABLE)
-                    .await
-                    .map_err(crate::session::SessionError::from_client_io)?;
-                return Err(crate::session::SessionError::Backend(anyhow::anyhow!(
-                    "Failed to get pooled connection for '{server_name}': {e}"
-                )));
-            }
-        };
-
-        self.handle_stateful_session_with_guard(client_stream, backend_id, conn_guard)
-            .await
-    }
-
-    /// Handle stateful session using an already checked-out backend connection.
-    ///
-    /// # Errors
-    /// Returns an error if sending the proxy greeting or proxying bytes in
-    /// either direction fails.
-    pub async fn handle_stateful_session_with_guard(
-        &self,
-        mut client_stream: TcpStream,
-        backend_id: crate::types::BackendId,
-        conn_guard: crate::pool::ConnectionGuard,
-    ) -> Result<TransferMetrics, crate::session::SessionError> {
-        crate::protocol::send_proxy_greeting(&mut client_stream, self.client_addr)
-            .await
-            .map_err(crate::session::SessionError::from_client_error)?;
-        let (client_read, client_write) = client_stream.split();
-        let client_reader = BufReader::with_capacity(READER_CAPACITY, client_read);
-        let state = crate::session::state::SessionLoopState::new(self.auth_handler.is_enabled());
-
-        self.run_stateful_proxy_loop_with_guard(
-            client_reader,
-            client_write,
-            conn_guard,
-            state,
-            backend_id,
-        )
-        .await
-        .map_err(StatefulLoopError::into_session_error)
-    }
-
     async fn wait_for_client_disconnect_during_reclaim<R>(
         &self,
-        client_stream: &mut BufferedClientStream<R>,
+        client_stream: &mut CommandReader<R>,
     ) -> StatefulSessionExit
     where
         R: tokio::io::AsyncRead + Unpin,
     {
-        match crate::protocol::single_line::wait_for_disconnect(
-            &mut client_stream.reader,
-            &mut client_stream.reclaim_readahead,
-        )
-        .await
-        {
+        match client_stream.wait_for_disconnect().await {
             Ok(()) => StatefulSessionExit::ClientDisconnected,
             Err(e) => {
                 warn!(client = %self.client_addr, error = %e, "Client read error");
@@ -963,7 +814,7 @@ impl ClientSession {
         let action = loop {
             self.maybe_flush_stateful_metrics(&mut ctx.state, ctx.backend_id);
             tokio::select! {
-                result = ctx.client_stream.read_command(&mut ctx.command_reader) => {
+                result = ctx.client_stream.read_command() => {
                     match self
                         .dispatch_stateful_client_line(
                             result,
@@ -1046,23 +897,6 @@ impl ClientSession {
     }
 
     #[cfg(target_os = "linux")]
-    async fn write_and_discard_spliced_slice<W: StatefulClientWrite>(
-        client_write: &mut W,
-        pipe: &mut crate::session::multiline_framing::StatefulSplice,
-        slice: &[u8],
-    ) -> std::result::Result<(), (usize, StatefulLoopError)> {
-        if let Err((written, error)) =
-            crate::session::response_transfer::write_all_counting(client_write, slice).await
-        {
-            return Err((written, StatefulLoopError::client(error.into())));
-        }
-        if let Err(error) = pipe.discard_from_p1(slice.len()) {
-            return Err((slice.len(), StatefulLoopError::client(error.into())));
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
     async fn handle_spliced_stateful_backend_readable<R, W, BR>(
         &self,
         backend_read: &mut StatefulReader<BR>,
@@ -1074,7 +908,7 @@ impl ClientSession {
         W: StatefulClientWrite,
         BR: StatefulBackendRead,
     {
-        use crate::session::multiline_framing::OrderedClientWrite;
+        use crate::session::multiline_framing::SpliceProgress;
 
         if let Err(e) = readable_res {
             warn!(client = %self.client_addr, error = %e, "Backend read error");
@@ -1112,13 +946,12 @@ impl ClientSession {
         };
 
         let mut accounted_from_pipe = 0usize;
-        let mut client_splice_denied = false;
         let mut wrote_userspace = false;
         let mut local_reply_bytes = 0u64;
         let mut flushed_local_replies = 0usize;
         while !pipe.is_empty() {
-            let teed = match pipe.tee(&mut scan_buf) {
-                Ok(0) => {
+            let (teed, scan) = match pipe.tee(&mut scan_buf) {
+                Ok((0, _)) => {
                     ctx.state.add_backend_bytes_read(
                         crate::session::response_transfer::BackendBytesRead::new(
                             spliced.saturating_sub(accounted_from_pipe) as u64,
@@ -1191,123 +1024,55 @@ impl ClientSession {
                 }
             };
 
-            let writes = scan_buf.ordered(&mut ctx.state);
             ctx.state.add_backend_bytes_read(
                 crate::session::response_transfer::BackendBytesRead::new(teed as u64),
             );
             accounted_from_pipe = accounted_from_pipe.saturating_add(teed);
-            for write in writes {
-                match write {
-                    OrderedClientWrite::Local(bytes) => {
+            let mut writes = scan.ordered(&mut ctx.state);
+            while let Some(result) = writes
+                .send_next(&mut ctx.client_write, &self.buffer_pool)
+                .await
+            {
+                let (progress, error) = match result {
+                    Ok(progress) => (progress, None),
+                    Err((progress, error)) => (progress, Some(error)),
+                };
+                match progress {
+                    SpliceProgress::Local(n) => {
                         wrote_userspace = true;
-                        match crate::session::response_transfer::write_all_counting(
-                            &mut ctx.client_write,
-                            bytes,
-                        )
-                        .await
-                        {
-                            Ok(written) => {
-                                local_reply_bytes =
-                                    local_reply_bytes.saturating_add(written as u64);
-                                flushed_local_replies += 1;
-                            }
-                            Err((written, error)) => {
-                                self.record_user_bytes_transferred(
-                                    0,
-                                    local_reply_bytes.saturating_add(written as u64),
-                                );
-                                return Err(StatefulLoopError::client(error.into()));
-                            }
-                        }
+                        local_reply_bytes = local_reply_bytes.saturating_add(n as u64);
+                        flushed_local_replies += 1;
                     }
-                    OrderedClientWrite::Backend {
-                        bytes: slice,
+                    SpliceProgress::Backend {
+                        written,
                         completed,
+                        buffered,
                     } => {
-                        let unsent_slice = if client_splice_denied {
-                            Some(slice)
-                        } else {
-                            let before = pipe.buffered();
-                            let client_tcp = ctx
-                                .client_write
-                                .as_plain_tcp()
-                                .expect("spliced stateful path requires plain TCP client stream");
-                            match pipe.splice_to_tcp(client_tcp, slice.len()).await {
-                                Ok(_) => None,
-                                Err(err) if crate::stream::is_splice_syscall_unsupported(&err) => {
-                                    let sent =
-                                        before.saturating_sub(pipe.buffered()).min(slice.len());
-                                    ctx.state.add_client_backend_bytes(
-                                        crate::session::response_transfer::ClientBytesWritten::new(
-                                            sent as u64,
-                                        ),
-                                    );
-                                    self.buffer_pool.mark_splice_unsupported();
-                                    client_splice_denied = true;
-                                    Some(&slice[sent..])
-                                }
-                                Err(err) => {
-                                    let sent =
-                                        before.saturating_sub(pipe.buffered()).min(slice.len());
-                                    ctx.state.add_client_backend_bytes(
-                                        crate::session::response_transfer::ClientBytesWritten::new(
-                                            sent as u64,
-                                        ),
-                                    );
-                                    ctx.state.add_backend_bytes_read(
-                                        crate::session::response_transfer::BackendBytesRead::new(
-                                            spliced.saturating_sub(accounted_from_pipe) as u64,
-                                        ),
-                                    );
-                                    if local_reply_bytes > 0 {
-                                        self.record_user_bytes_transferred(0, local_reply_bytes);
-                                    }
-                                    return Err(StatefulLoopError::client(err.into()));
-                                }
-                            }
-                        };
-                        if let Some(remaining) = unsent_slice {
-                            wrote_userspace = true;
-                            if let Err((written, err)) = Self::write_and_discard_spliced_slice(
-                                &mut ctx.client_write,
-                                &mut pipe,
-                                remaining,
-                            )
-                            .await
-                            {
-                                ctx.state.add_client_backend_bytes(
-                                    crate::session::response_transfer::ClientBytesWritten::new(
-                                        written as u64,
-                                    ),
-                                );
-                                ctx.state.add_backend_bytes_read(
-                                    crate::session::response_transfer::BackendBytesRead::new(
-                                        spliced.saturating_sub(accounted_from_pipe) as u64,
-                                    ),
-                                );
-                                if local_reply_bytes > 0 {
-                                    self.record_user_bytes_transferred(0, local_reply_bytes);
-                                }
-                                return Err(err);
-                            }
-                            ctx.state.add_client_backend_bytes(
-                                crate::session::response_transfer::ClientBytesWritten::new(
-                                    remaining.len() as u64,
-                                ),
-                            );
-                        } else {
-                            ctx.state.add_client_backend_bytes(
-                                crate::session::response_transfer::ClientBytesWritten::new(
-                                    slice.len() as u64,
-                                ),
+                        wrote_userspace |= buffered;
+                        ctx.state.add_client_backend_bytes(
+                            crate::session::response_transfer::ClientBytesWritten::new(
+                                written as u64,
+                            ),
+                        );
+                        if error.is_none() {
+                            ctx.transfer_mode.observe_streaming_chunk(
+                                &mut ctx.current_reply_bytes,
+                                written as u64,
+                                completed,
                             );
                         }
-                        ctx.transfer_mode.observe_streaming_chunk(
-                            &mut ctx.current_reply_bytes,
-                            slice.len() as u64,
-                            completed,
-                        );
                     }
+                }
+                if let Some(err) = error {
+                    ctx.state.add_backend_bytes_read(
+                        crate::session::response_transfer::BackendBytesRead::new(
+                            spliced.saturating_sub(accounted_from_pipe) as u64,
+                        ),
+                    );
+                    if local_reply_bytes > 0 {
+                        self.record_user_bytes_transferred(0, local_reply_bytes);
+                    }
+                    return Err(StatefulLoopError::client(err.into()));
                 }
             }
             if ctx.state.backend_requires_close() {
@@ -1338,7 +1103,7 @@ impl ClientSession {
     /// Core bidirectional proxy loop for a lendable pooled backend guard.
     pub(in crate::session) async fn run_stateful_proxy_loop_with_guard<R, W>(
         &self,
-        client_reader: BufReader<R>,
+        client_reader: CommandReader<R>,
         client_write: W,
         conn_guard: crate::pool::ConnectionGuard,
         state: crate::session::state::SessionLoopState,
@@ -1383,9 +1148,8 @@ impl ClientSession {
         let mut ctx = StatefulMetricsFlushGuard {
             session: self,
             ctx: Some(StatefulLoopContext {
-                client_stream: BufferedClientStream::new(client_reader),
+                client_stream: client_reader,
                 client_write,
-                command_reader: SingleLineFramer::default(),
                 backend_write_buf: Vec::with_capacity(4096),
                 state,
                 backend_id,
@@ -1590,7 +1354,7 @@ impl ClientSession {
                 }
 
                 // Client → Backend
-                result = ctx.client_stream.read_command(&mut ctx.command_reader), if can_read_client => {
+                result = ctx.client_stream.read_command(), if can_read_client => {
                     if let (Some((reply_id, _, _)), Some(started)) = (deadline, wait_started) {
                         reply_budget.record_wait_elapsed(reply_id, started.elapsed());
                     }
@@ -1754,9 +1518,8 @@ mod tests {
             BW: tokio::io::AsyncWrite + Unpin,
         {
             let mut ctx = super::StatefulLoopContext {
-                client_stream: super::BufferedClientStream::new(client_reader),
+                client_stream: super::CommandReader::new(client_reader),
                 client_write,
-                command_reader: super::SingleLineFramer::default(),
                 backend_write_buf: Vec::with_capacity(4096),
                 state,
                 backend_id,
@@ -2801,7 +2564,7 @@ mod tests {
     #[tokio::test]
     async fn exhaustive_command_partitions_and_eof_agree_across_both_readers() {
         use super::super::pipeline::RequestBatch;
-        use super::{BufferedClientStream, SingleLineFramer, StatefulClientLine};
+        use super::{CommandReader, StatefulClientLine};
 
         // Each set bit ends a transport read. No command parsing in the reader.
         #[derive(Clone, Copy)]
@@ -2828,7 +2591,6 @@ mod tests {
 
         let session = test_session();
         let mut batch = RequestBatch::new();
-        let mut scratch = SingleLineFramer::default();
         let mut checked = 0;
         // RFC 3977 section 3.1 defines a command line. Rejecting one
         // must preserve the next command. A partial last line is EOF.
@@ -2847,9 +2609,8 @@ mod tests {
                         input: &wire[..end],
                         cuts,
                     };
-                    let mut buffered = BufReader::new(source);
-                    let mut input = BufferedClientStream::new(BufReader::new(source));
-                    let mut stateful = SingleLineFramer::default();
+                    let mut buffered = CommandReader::new(BufReader::new(source));
+                    let mut input = CommandReader::new(BufReader::new(source));
                     let expected = [(first.len(), verb), (wire.len(), Some(b"QUIT".as_slice()))]
                         .into_iter()
                         .filter(|(len, _)| *len <= end)
@@ -2858,7 +2619,7 @@ mod tests {
                     let mut got = Vec::new();
                     for _ in 0..=expected.len() {
                         session
-                            .read_command_batch(&mut buffered, &mut scratch, &mut batch)
+                            .read_command_batch(&mut buffered, &mut batch)
                             .await
                             .unwrap();
                         assert!(!batch.is_first_oversized() && !batch.is_trailing_oversized());
@@ -2881,7 +2642,7 @@ mod tests {
                         "first={first:?} end={end} cuts={cuts}"
                     );
                     for want in expected {
-                        let line = input.read_command(&mut stateful).await.unwrap();
+                        let line = input.read_command().await.unwrap();
                         match (line, want) {
                             (StatefulClientLine::Ready(request), Some(verb)) => {
                                 assert_eq!(request.verb(), verb)
@@ -2893,7 +2654,7 @@ mod tests {
                         }
                     }
                     assert!(matches!(
-                        input.read_command(&mut stateful).await.unwrap(),
+                        input.read_command().await.unwrap(),
                         StatefulClientLine::Eof
                     ));
                     checked += 1;
@@ -2906,11 +2667,10 @@ mod tests {
     #[tokio::test]
     async fn both_command_readers_preserve_the_next_request_at_the_wire_limit() {
         use super::super::pipeline::RequestBatch;
-        use super::{BufferedClientStream, SingleLineFramer, StatefulClientLine};
+        use super::{CommandReader, StatefulClientLine};
         use crate::protocol::RequestKind;
         let session = test_session();
         let mut batch = RequestBatch::new();
-        let mut scratch = SingleLineFramer::default();
         // RFC 3977 §3.1 permits 497 argument octets and 512 octets in all.
         for len in [511, 512, 513, 1025] {
             let mut line = b"XARTICLEINFO ".to_vec();
@@ -2918,16 +2678,15 @@ mod tests {
             line.extend_from_slice(b"\r\n");
             let wire = [line.as_slice(), b"BODY <next@example>\r\n"].concat();
             for split in 1..=len {
-                let mut reader = BufReader::with_capacity(split, wire.as_slice());
+                let mut reader =
+                    CommandReader::new(BufReader::with_capacity(split, wire.as_slice()));
                 session
-                    .read_command_batch(&mut reader, &mut scratch, &mut batch)
+                    .read_command_batch(&mut reader, &mut batch)
                     .await
                     .unwrap();
-                let mut input =
-                    BufferedClientStream::new(BufReader::with_capacity(split, &wire[split..]));
-                input.reclaim_readahead.get_mut().extend(&wire[..split]);
-                let mut stateful = SingleLineFramer::default();
-                let first = input.read_command(&mut stateful).await.unwrap();
+                let mut input = CommandReader::new(BufReader::with_capacity(split, &wire[split..]));
+                input.queue_for_test(&wire[..split]);
+                let first = input.read_command().await.unwrap();
                 if len <= 512 {
                     let StatefulClientLine::Ready(request) = first else {
                         panic!("len={len} split={split}")
@@ -2944,20 +2703,18 @@ mod tests {
                     );
                 }
                 session
-                    .read_command_batch(&mut reader, &mut scratch, &mut batch)
+                    .read_command_batch(&mut reader, &mut batch)
                     .await
                     .unwrap();
                 assert_eq!(batch.len(), 1);
-                let StatefulClientLine::Ready(next) =
-                    input.read_command(&mut stateful).await.unwrap()
-                else {
+                let StatefulClientLine::Ready(next) = input.read_command().await.unwrap() else {
                     panic!("lost next command")
                 };
                 for request in [&next, batch.context(0).request()] {
                     assert_eq!(request.kind(), RequestKind::Body);
                     assert_eq!(request.args(), b"<next@example>");
                 }
-                assert!(!stateful.has_pending_input());
+                assert!(input.is_empty());
             }
         }
     }
@@ -2970,15 +2727,14 @@ mod tests {
         client.write_all(&oversized).await.unwrap();
         client.write_all(b"\nDATE\r\n").await.unwrap();
 
-        let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
-        let mut command_reader = super::SingleLineFramer::default();
+        let mut reader = super::CommandReader::new(BufReader::new(proxy_client));
 
         assert!(matches!(
-            reader.read_command(&mut command_reader).await.unwrap(),
+            reader.read_command().await.unwrap(),
             super::StatefulClientLine::Oversized { .. }
         ));
 
-        let line = reader.read_command(&mut command_reader).await.unwrap();
+        let line = reader.read_command().await.unwrap();
         let super::StatefulClientLine::Ready(request) = line else {
             panic!("expected DATE request after oversized line");
         };
@@ -2988,8 +2744,7 @@ mod tests {
     #[tokio::test]
     async fn stateful_command_reader_drains_oversized_line_across_reads() {
         let (mut client, proxy_client) = tokio::io::duplex(64);
-        let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
-        let mut command_reader = super::SingleLineFramer::default();
+        let mut reader = super::CommandReader::new(BufReader::new(proxy_client));
 
         let writer = tokio::spawn(async move {
             client
@@ -3001,11 +2756,11 @@ mod tests {
         });
 
         assert!(matches!(
-            reader.read_command(&mut command_reader).await.unwrap(),
+            reader.read_command().await.unwrap(),
             super::StatefulClientLine::Oversized { .. }
         ));
 
-        let line = reader.read_command(&mut command_reader).await.unwrap();
+        let line = reader.read_command().await.unwrap();
         let super::StatefulClientLine::Ready(request) = line else {
             panic!("expected HELP request after drained oversized line");
         };
@@ -3022,27 +2777,26 @@ mod tests {
             .unwrap();
         drop(client);
 
-        let mut reader = super::BufferedClientStream::new(BufReader::new(proxy_client));
-        let mut command_reader = super::SingleLineFramer::default();
+        let mut reader = super::CommandReader::new(BufReader::new(proxy_client));
 
         for expected in ["bare LF", "embedded CR", "embedded NUL"] {
             assert!(
                 matches!(
-                    reader.read_command(&mut command_reader).await.unwrap(),
+                    reader.read_command().await.unwrap(),
                     super::StatefulClientLine::Invalid { .. }
                 ),
                 "expected invalid line for {expected}"
             );
         }
 
-        let line = reader.read_command(&mut command_reader).await.unwrap();
+        let line = reader.read_command().await.unwrap();
         let super::StatefulClientLine::Ready(request) = line else {
             panic!("expected HELP request after malformed lines");
         };
         assert_eq!(request.kind(), crate::protocol::RequestKind::Help);
 
         assert!(matches!(
-            reader.read_command(&mut command_reader).await.unwrap(),
+            reader.read_command().await.unwrap(),
             super::StatefulClientLine::Eof
         ));
     }
@@ -3523,7 +3277,9 @@ mod tests {
         let proxy = tokio::spawn(async move {
             session
                 .run_stateful_proxy_loop_with_guard(
-                    BufReader::new(proxy_client_read),
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(
+                        proxy_client_read,
+                    )),
                     proxy_client_write,
                     conn_guard,
                     SessionLoopState::new(false),
@@ -4258,7 +4014,9 @@ mod tests {
         let proxy = tokio::spawn(async move {
             session
                 .run_stateful_proxy_loop_with_guard(
-                    BufReader::new(proxy_client_read),
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(
+                        proxy_client_read,
+                    )),
                     proxy_client_write,
                     conn_guard,
                     SessionLoopState::new(false),
@@ -4379,7 +4137,9 @@ mod tests {
         let proxy = tokio::spawn(async move {
             session
                 .run_stateful_proxy_loop_with_guard(
-                    BufReader::new(proxy_client_read),
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(
+                        proxy_client_read,
+                    )),
                     proxy_client_write,
                     conn_guard,
                     SessionLoopState::new(false),
@@ -4505,7 +4265,9 @@ mod tests {
         let proxy = tokio::spawn(async move {
             session
                 .run_stateful_proxy_loop_with_guard(
-                    BufReader::new(proxy_client_read),
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(
+                        proxy_client_read,
+                    )),
                     proxy_client_write,
                     conn_guard,
                     SessionLoopState::new(false),
@@ -4612,7 +4374,9 @@ mod tests {
         let proxy = tokio::spawn(async move {
             session
                 .run_stateful_proxy_loop_with_guard(
-                    BufReader::new(proxy_client_read),
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(
+                        proxy_client_read,
+                    )),
                     proxy_client_write,
                     conn_guard,
                     SessionLoopState::new(false),
@@ -4710,7 +4474,9 @@ mod tests {
         let proxy = tokio::spawn(async move {
             session
                 .run_stateful_proxy_loop_with_guard(
-                    BufReader::new(proxy_client_read),
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(
+                        proxy_client_read,
+                    )),
                     proxy_client_write,
                     conn_guard,
                     SessionLoopState::new(false),
@@ -4761,8 +4527,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod splice_delivery {
         use super::super::{
-            ActiveBurstExit, BufferedClientStream, IdleParking, QuitState, SingleLineFramer,
-            StatefulLoopContext, StatefulSessionExit,
+            ActiveBurstExit, CommandReader, IdleParking, QuitState, StatefulLoopContext,
+            StatefulSessionExit,
         };
         use super::*;
         use crate::protocol::RequestKind;
@@ -4783,9 +4549,8 @@ mod tests {
 
         fn context(writer: TcpStream) -> StatefulLoopContext<tokio::io::Empty, TcpStream> {
             StatefulLoopContext {
-                client_stream: BufferedClientStream::new(BufReader::new(tokio::io::empty())),
+                client_stream: CommandReader::new(BufReader::new(tokio::io::empty())),
                 client_write: writer,
-                command_reader: SingleLineFramer::default(),
                 backend_write_buf: Vec::new(),
                 state: SessionLoopState::new(false),
                 backend_id: BackendId::from_index(0),
@@ -5162,9 +4927,8 @@ mod tests {
         state.mark_backend_request_sent(crate::protocol::RequestKind::Article);
 
         let mut ctx = super::StatefulLoopContext {
-            client_stream: super::BufferedClientStream::new(BufReader::new(proxy_client_read)),
-            client_write: proxy_client_write,
-            command_reader: super::SingleLineFramer::default(),
+            client_stream: super::CommandReader::new(BufReader::new(proxy_client_read)),
+            client_write: crate::session::ClientWriter::new(proxy_client_write).into_inner(),
             backend_write_buf: Vec::with_capacity(4096),
             state,
             backend_id: BackendId::from_index(0),
@@ -5319,8 +5083,10 @@ mod tests {
         let proxy = tokio::spawn(async move {
             session
                 .run_stateful_proxy_loop_with_guard(
-                    BufReader::new(proxy_client_read),
-                    proxy_client_write,
+                    crate::protocol::single_line::CommandReader::new(BufReader::new(
+                        proxy_client_read,
+                    )),
+                    crate::session::ClientWriter::new(proxy_client_write).into_inner(),
                     conn_guard,
                     SessionLoopState::new(false),
                     BackendId::from_index(0),

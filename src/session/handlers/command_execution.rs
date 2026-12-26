@@ -1507,7 +1507,7 @@ impl ClientSession {
     ) -> Result<PassthroughDirectOutcome<'_>, SessionError> {
         let backend_id = backend.backend_id();
         let lookup_budget = state.lookup_budget;
-        let client_tcp = client_writer.as_tcp_stream();
+        let client_tcp = client_writer.splice_target();
         let retry_result = retry_once_if!(
             self.execute_spliced_backend_attempt(
                 provider,
@@ -1531,7 +1531,7 @@ impl ClientSession {
         provider: &crate::pool::DeadpoolConnectionProvider,
         backend: &ArticleBackend,
         request: &RequestContext,
-        client_tcp: &tokio::net::TcpStream,
+        client_tcp: crate::session::multiline_framing::SpliceTarget<'_>,
         backend_connection: &mut Option<BackendLease>,
         lookup_budget: Option<ArticleLookupBudget>,
     ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
@@ -2957,7 +2957,7 @@ impl ClientSession {
 
         let backend_id = context.backend.backend_id();
         let reuse_policy = context.reuse_policy;
-        let client_tcp = client_writer.as_tcp_stream();
+        let client_tcp = client_writer.splice_target();
 
         match forward_spliced_passthrough_response(SplicedForwardRequest {
             conn,
@@ -6808,7 +6808,7 @@ mod tests {
                     &provider,
                     &eligible(id),
                     &request,
-                    writer.as_tcp_stream(),
+                    writer.splice_target(),
                     &mut lease,
                     None,
                 )

@@ -10,6 +10,7 @@
 
 use super::{BackendLease, release_backend_lease};
 
+use crate::protocol::single_line::CommandReader;
 use crate::protocol::{
     AUTH_REQUIRED_FOR_COMMAND, RequestCacheStatus, RequestContext, RequestKind,
     RequestResponseMetadata, StatusCode, codes,
@@ -19,12 +20,10 @@ use crate::session::{ClientAuthState, ClientSession, connection};
 use anyhow::Result;
 use smallvec::SmallVec;
 use std::sync::Arc;
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use crate::command::{AuthAction, AuthenticationAccess, CommandHandler, CommandPlan};
-use crate::constants::buffer::READER_CAPACITY;
 use crate::router::BackendSelector;
 use crate::session::SessionError;
 use crate::types::{BackendToClientBytes, ClientToBackendBytes, TransferMetrics};
@@ -964,40 +963,13 @@ impl ClientSession {
         }
     }
 
-    /// Handle a client connection with per-command routing.
-    ///
-    /// Each command is routed independently to potentially different backends.
-    ///
-    /// # Errors
-    /// Returns an error if the router is unavailable, a client write fails, or
-    /// switching into stateful mode fails.
-    pub async fn handle_per_command_routing(
-        &mut self,
-        client_stream: TcpStream,
-    ) -> Result<TransferMetrics, SessionError> {
-        let Some(router) = self.router.clone() else {
-            return Err(SessionError::Backend(anyhow::anyhow!(
-                "Per-command routing mode requires a router"
-            )));
-        };
-
-        let (client_read, client_write) = client_stream.into_split();
-        self.run_per_command_loop(
-            &router,
-            BufReader::with_capacity(READER_CAPACITY, client_read),
-            crate::session::ClientWriter::new(client_write),
-        )
-        .await
-    }
-
-    async fn run_per_command_loop(
+    pub(in crate::session) async fn run_per_command_loop(
         &mut self,
         router: &Arc<BackendSelector>,
-        mut client_reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+        mut client_reader: CommandReader<tokio::net::tcp::OwnedReadHalf>,
         mut client_writer: crate::session::ClientWriter,
     ) -> Result<TransferMetrics, SessionError> {
         debug!("Client {} entering command loop", self.client_addr);
-        let mut command_buf = crate::protocol::single_line::SingleLineFramer::default();
         let mut state = PerCommandLoopState::new(AuthenticationAccess::from_auth_enabled(
             self.auth_handler.is_enabled(),
         ));
@@ -1009,7 +981,6 @@ impl ClientSession {
             if !self
                 .read_next_batch(
                     &mut client_reader,
-                    &mut command_buf,
                     &mut batch,
                     state.transfer_metrics(),
                     &mut backend_connection,
@@ -1067,7 +1038,7 @@ impl ClientSession {
 
     async fn prepare_retained_lease_for_next_batch(
         &self,
-        client_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+        client_reader: &mut CommandReader<tokio::net::tcp::OwnedReadHalf>,
         metrics: TransferMetrics,
         backend_connection: &mut BatchBackendConnection,
         idle_timer: &mut IdleLeaseTimer,
@@ -1078,7 +1049,7 @@ impl ClientSession {
             return true;
         };
 
-        if Self::queued_complete_command_line(client_reader) {
+        if client_reader.has_buffered_command() {
             if lease.has_lease_waiters() {
                 backend_connection.complete_success();
                 tokio::task::yield_now().await;
@@ -1086,7 +1057,7 @@ impl ClientSession {
             return true;
         }
 
-        if !client_reader.buffer().is_empty() {
+        if !client_reader.is_empty() {
             let yield_to_waiters = lease.has_lease_waiters();
             backend_connection.complete_success();
             if yield_to_waiters {
@@ -1095,10 +1066,10 @@ impl ClientSession {
             return true;
         }
 
-        match Self::refill_available_client_bytes(client_reader) {
+        match client_reader.refill() {
             Ok(true) => {
                 let has_waiters = backend_connection.has_lease_waiters();
-                if !Self::queued_complete_command_line(client_reader) || has_waiters {
+                if !client_reader.has_buffered_command() || has_waiters {
                     backend_connection.complete_success();
                     if has_waiters {
                         tokio::task::yield_now().await;
@@ -1134,7 +1105,7 @@ impl ClientSession {
                     tokio::select! {
                         biased;
                         () = &mut waiter_notified => break true,
-                        ready = client_reader.get_ref().readable() => break ready.is_err(),
+                        ready = client_reader.readable() => break ready.is_err(),
                         () = std::future::poll_fn(|cx| idle_timer.poll_sleep(cx)) => {
                             if idle_timer.on_elapsed() {
                                 break true;
@@ -1154,8 +1125,8 @@ impl ClientSession {
             return true;
         }
 
-        match Self::refill_available_client_bytes(client_reader) {
-            Ok(true) if Self::queued_complete_command_line(client_reader) => {
+        match client_reader.refill() {
+            Ok(true) if client_reader.has_buffered_command() => {
                 if backend_connection.has_lease_waiters() {
                     backend_connection.complete_success();
                     tokio::task::yield_now().await;
@@ -1185,8 +1156,7 @@ impl ClientSession {
 
     async fn read_next_batch(
         &self,
-        client_reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-        command_buf: &mut crate::protocol::single_line::SingleLineFramer,
+        client_reader: &mut CommandReader<tokio::net::tcp::OwnedReadHalf>,
         batch: &mut crate::session::handlers::pipeline::RequestBatch,
         metrics: TransferMetrics,
         backend_connection: &mut BatchBackendConnection,
@@ -1204,10 +1174,7 @@ impl ClientSession {
             return false;
         }
 
-        match self
-            .read_command_batch(client_reader, command_buf, batch)
-            .await
-        {
+        match self.read_command_batch(client_reader, batch).await {
             Ok(()) => true,
             Err(e) => {
                 if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
@@ -2874,7 +2841,7 @@ mod tests {
         let _client_stream = client_stream.unwrap();
         let (server_stream, _) = server_stream.unwrap();
         let (read_half, _write_half) = server_stream.into_split();
-        let mut client_reader = BufReader::new(read_half);
+        let mut client_reader = super::CommandReader::new(BufReader::new(read_half));
 
         let session = crate::session::ClientSession::builder(
             crate::types::ClientAddress::from(client_addr),

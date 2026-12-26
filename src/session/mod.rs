@@ -173,6 +173,7 @@ pub(crate) mod common;
 pub(crate) mod connection;
 mod core;
 mod handlers;
+mod ingress;
 mod metrics_ext;
 mod mode_state;
 pub(crate) mod multiline_framing;

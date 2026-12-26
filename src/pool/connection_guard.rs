@@ -271,7 +271,7 @@ impl ConnectionGuard {
     /// # Panics
     ///
     /// Panics if the guard has already been consumed.
-    pub(super) fn get_mut(&mut self) -> &mut PooledConnection {
+    fn get_mut(&mut self) -> &mut PooledConnection {
         let was_idle = matches!(self.phase, ConnectionPhase::Idle);
         self.phase = ConnectionPhase::InFlight;
         let conn = self
@@ -382,7 +382,7 @@ impl ConnectionGuard {
     /// # Panics
     ///
     /// Panics if the guard has already been consumed.
-    pub(super) const fn get(&self) -> &PooledConnection {
+    const fn get(&self) -> &PooledConnection {
         self.state
             .as_ref()
             .expect("ConnectionGuard already consumed")

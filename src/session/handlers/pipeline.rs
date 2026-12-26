@@ -5,7 +5,7 @@
 //!
 //! Single-command batches fall through to the existing sequential path with zero overhead.
 
-use crate::protocol::single_line::{Command, SingleLineFramer};
+use crate::protocol::single_line::{Command, CommandReader};
 use crate::protocol::{RequestContext, RequestLine};
 use crate::session::ClientSession;
 use anyhow::Result;
@@ -215,22 +215,6 @@ impl RequestBatch {
 }
 
 impl ClientSession {
-    pub(super) fn queued_complete_command_line<R>(reader: &tokio::io::BufReader<R>) -> bool
-    where
-        R: tokio::io::AsyncRead + Unpin,
-    {
-        SingleLineFramer::has_line(reader.buffer())
-    }
-
-    pub(super) fn refill_available_client_bytes<R>(
-        reader: &mut tokio::io::BufReader<R>,
-    ) -> std::io::Result<bool>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-    {
-        SingleLineFramer::refill(reader)
-    }
-
     /// Read a batch of commands from the client's buffered reader.
     ///
     /// The first command always blocks (waiting for client input). Subsequent
@@ -241,8 +225,7 @@ impl ClientSession {
     ///
     pub(super) async fn read_command_batch<R>(
         &self,
-        reader: &mut tokio::io::BufReader<R>,
-        framer: &mut SingleLineFramer,
+        reader: &mut CommandReader<R>,
         batch: &mut RequestBatch,
     ) -> Result<()>
     where
@@ -252,10 +235,9 @@ impl ClientSession {
 
         while batch.len() < MAX_PIPELINE_DEPTH {
             let outcome = if batch.is_empty() {
-                framer.read_command(reader, |line| batch.push(line)).await?
+                reader.next_command(|line| batch.push(line)).await?
             } else {
-                let Some(command) = SingleLineFramer::try_command(reader, |line| batch.push(line))?
-                else {
+                let Some(command) = reader.try_command(|line| batch.push(line))? else {
                     break;
                 };
                 command
@@ -288,17 +270,17 @@ mod tests {
         batch.push_for_test(RequestContext::parse(b"BODY <old@example>\r\n").unwrap());
         batch.clear();
         let oversized = [b'x'; crate::protocol::MAX_COMMAND_LINE_OCTETS + 17];
-        let mut reader = BufReader::with_capacity(7, oversized.as_slice());
+        let mut reader =
+            super::CommandReader::new(BufReader::with_capacity(7, oversized.as_slice()));
         let session = test_session();
-        let mut scratch = command_line_buf();
         session
-            .read_command_batch(&mut reader, &mut scratch, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert!(batch.is_first_oversized());
         assert_eq!(batch.len(), 0);
         session
-            .read_command_batch(&mut reader, &mut scratch, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert!(batch.is_empty());
@@ -316,16 +298,18 @@ mod tests {
             for size in [513, 1025, 2048] {
                 let mut commands = vec![b'x'; size - 2];
                 commands.extend_from_slice(b"\r\nBODY <next@example>\r\n");
-                let mut reader = BufReader::with_capacity(capacity, commands.as_slice());
-                let mut framer = command_line_buf();
+                let mut reader = super::CommandReader::new(BufReader::with_capacity(
+                    capacity,
+                    commands.as_slice(),
+                ));
                 for expected in [
                     Command::Oversized { wire_len: size },
                     Command::Ready(true),
                     Command::Eof,
                 ] {
                     assert_eq!(
-                        framer
-                            .read_command(&mut reader, |line| line.is_pipelineable())
+                        reader
+                            .next_command(|line| line.is_pipelineable())
                             .await
                             .unwrap(),
                         expected
@@ -361,10 +345,6 @@ mod tests {
         .build()
     }
 
-    fn command_line_buf() -> super::SingleLineFramer {
-        super::SingleLineFramer::default()
-    }
-
     #[tokio::test]
     async fn nonblocking_refill_defers_only_the_incomplete_command() {
         let session = test_session();
@@ -372,14 +352,14 @@ mod tests {
         let second = b"HEAD <two@example>\r\n";
         for split in 1..=second.len() {
             let mut batch = RequestBatch::new();
-            let mut scratch = command_line_buf();
             // A read boundary falls exactly after the first request.
             let (mut tx, rx) = tokio::io::duplex(first.len() + second.len());
             tx.write_all(first).await.unwrap();
             tx.write_all(&second[..split]).await.unwrap();
-            let mut fragmented = BufReader::with_capacity(first.len(), rx);
+            let mut fragmented =
+                super::CommandReader::new(BufReader::with_capacity(first.len(), rx));
             session
-                .read_command_batch(&mut fragmented, &mut scratch, &mut batch)
+                .read_command_batch(&mut fragmented, &mut batch)
                 .await
                 .unwrap();
             let complete = split == second.len();
@@ -391,7 +371,7 @@ mod tests {
             if !complete {
                 tx.write_all(&second[split..]).await.unwrap();
                 session
-                    .read_command_batch(&mut fragmented, &mut scratch, &mut batch)
+                    .read_command_batch(&mut fragmented, &mut batch)
                     .await
                     .unwrap();
                 assert_eq!(batch.len(), 1);
@@ -413,12 +393,11 @@ mod tests {
             .unwrap();
         drop(client);
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
 
@@ -443,12 +422,11 @@ mod tests {
         client.write_all(b"\r\n").await.unwrap();
         drop(client);
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
 
@@ -466,12 +444,11 @@ mod tests {
         client.write_all(b"\r\n").await.unwrap();
         drop(client);
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
 
@@ -487,12 +464,11 @@ mod tests {
         client.write_all(b"STAT <a@b>\r\n\r\n").await.unwrap();
         drop(client);
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
 
@@ -509,12 +485,11 @@ mod tests {
         client.write_all(b"STAT <a@b>").await.unwrap();
         drop(client);
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
 
@@ -533,13 +508,12 @@ mod tests {
             .unwrap();
         drop(client);
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         for expected in ["bare LF", "embedded CR", "embedded NUL"] {
             session
-                .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+                .read_command_batch(&mut reader, &mut batch)
                 .await
                 .unwrap();
             assert!(
@@ -550,7 +524,7 @@ mod tests {
         }
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert_eq!(batch.len(), 1);
@@ -577,12 +551,11 @@ mod tests {
             .unwrap();
         drop(client);
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
 
@@ -615,14 +588,13 @@ mod tests {
             .await
             .unwrap();
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
         let initial_cap = batch.contexts.capacity();
         let initial_ptr = batch.contexts.as_ptr();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert_eq!(batch.len(), 4);
@@ -650,7 +622,7 @@ mod tests {
         drop(client);
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert_eq!(batch.contexts.capacity(), initial_cap);
@@ -684,12 +656,11 @@ mod tests {
             .await
             .unwrap();
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert_eq!(batch.len(), 4);
@@ -709,7 +680,7 @@ mod tests {
         drop(client);
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert_eq!(batch.len(), 1);
@@ -741,12 +712,11 @@ mod tests {
             .await
             .unwrap();
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert_eq!(batch.len(), 4);
@@ -775,7 +745,7 @@ mod tests {
         drop(client);
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert_eq!(batch.len(), 4);
@@ -838,12 +808,11 @@ mod tests {
             .await
             .unwrap();
 
-        let mut reader = BufReader::new(server);
-        let mut command_buf = command_line_buf();
+        let mut reader = super::CommandReader::new(BufReader::new(server));
         let mut batch = RequestBatch::new();
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
         assert_eq!(batch.len(), 3);
@@ -873,7 +842,7 @@ mod tests {
         drop(client);
 
         session
-            .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+            .read_command_batch(&mut reader, &mut batch)
             .await
             .unwrap();
 
@@ -991,14 +960,13 @@ mod tests {
                     drop(client);
                 });
 
-                let mut reader = BufReader::new(server);
-                let mut command_buf = command_line_buf();
+                let mut reader = super::CommandReader::new(BufReader::new(server));
                 let mut batch = RequestBatch::new();
                 let mut observed = Vec::new();
 
                 loop {
                     session
-                        .read_command_batch(&mut reader, &mut command_buf, &mut batch)
+                        .read_command_batch(&mut reader, &mut batch)
                         .await
                         .unwrap();
 

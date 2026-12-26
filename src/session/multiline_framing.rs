@@ -810,7 +810,7 @@ impl<R: StatefulBackendRead> StatefulReader<R> {
         pipe: &mut StatefulSplice,
         packet: &StatefulPacket,
     ) -> std::io::Result<usize> {
-        pipe.0.try_splice_from_tcp(
+        pipe.pipe.try_splice_from_tcp(
             self.0.as_plain_tcp().expect("plain backend selected"),
             packet.0.read_limit(),
         )
@@ -819,42 +819,127 @@ impl<R: StatefulBackendRead> StatefulReader<R> {
 
 /// Neither the pipe nor its scan buffer may escape to a separate reader.
 #[cfg(target_os = "linux")]
-pub(crate) struct StatefulSplice(crate::stream::SplicePipePair);
+pub(crate) struct StatefulSplice {
+    pipe: crate::stream::SplicePipePair,
+    buffered: bool,
+}
 
 #[cfg(target_os = "linux")]
 impl StatefulSplice {
     pub(crate) fn acquire(pool: &crate::pool::BufferPool) -> Option<(Self, StatefulPacket)> {
         Some((
-            Self(pool.acquire_splice_pipe()?),
+            Self {
+                pipe: pool.acquire_splice_pipe()?,
+                buffered: false,
+            },
             StatefulPacket(pool.acquire()),
         ))
     }
 
     pub(crate) fn release(self, pool: &crate::pool::BufferPool) {
-        pool.release_splice_pipe(self.0);
+        pool.release_splice_pipe(self.pipe);
     }
 
-    pub(crate) fn buffered(&self) -> usize {
-        self.0.buffered()
-    }
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.pipe.is_empty()
     }
-    pub(crate) fn tee(&mut self, packet: &mut StatefulPacket) -> std::io::Result<usize> {
-        packet.0.tee_from_pipe(&mut self.0)
+
+    pub(crate) fn tee<'a>(
+        &'a mut self,
+        packet: &'a mut StatefulPacket,
+    ) -> std::io::Result<(usize, SpliceScan<'a>)> {
+        let n = packet.0.tee_from_pipe(&mut self.pipe)?;
+        Ok((n, SpliceScan(self, packet)))
     }
+
     pub(crate) fn drain(&mut self, packet: &mut StatefulPacket) -> std::io::Result<usize> {
-        packet.0.read_from_splice_pipe(&mut self.0)
+        packet.0.read_from_splice_pipe(&mut self.pipe)
     }
-    pub(crate) fn discard_from_p1(&mut self, len: usize) -> std::io::Result<()> {
-        self.0.discard_from_p1(len)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct SpliceScan<'a>(&'a mut StatefulSplice, &'a StatefulPacket);
+
+#[cfg(target_os = "linux")]
+impl<'a> SpliceScan<'a> {
+    pub(crate) fn ordered(self, state: &mut super::state::SessionLoopState) -> SplicedWrites<'a> {
+        SplicedWrites {
+            source: self.0,
+            writes: self.1.ordered(state).into_iter(),
+        }
     }
-    pub(crate) async fn splice_to_tcp(
+}
+
+/// Only the ordered plan for this exact pipe can authorize a transfer.
+/// The caller supplies neither a length nor an offset.
+#[cfg(target_os = "linux")]
+pub(crate) struct SplicedWrites<'a> {
+    source: &'a mut StatefulSplice,
+    writes: smallvec::IntoIter<[OrderedClientWrite<'a>; 4]>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum SpliceProgress {
+    Local(usize),
+    Backend {
+        written: usize,
+        completed: bool,
+        buffered: bool,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl SplicedWrites<'_> {
+    pub(super) async fn send_next(
         &mut self,
-        client: &tokio::net::TcpStream,
-        len: usize,
-    ) -> std::io::Result<usize> {
-        self.0.splice_to_tcp(client, len).await
+        writer: &mut impl super::shared_client_writer::StatefulClientWrite,
+        pool: &crate::pool::BufferPool,
+    ) -> Option<Result<SpliceProgress, (SpliceProgress, std::io::Error)>> {
+        use super::response_transfer::write_all_counting;
+        let (bytes, completed) = match self.writes.next()? {
+            OrderedClientWrite::Local(bytes) => {
+                return Some(
+                    write_all_counting(writer, bytes)
+                        .await
+                        .map(SpliceProgress::Local)
+                        .map_err(|(n, err)| (SpliceProgress::Local(n), err)),
+                );
+            }
+            OrderedClientWrite::Backend { bytes, completed } => (bytes, completed),
+        };
+        let progress = |written, buffered| SpliceProgress::Backend {
+            written,
+            completed,
+            buffered,
+        };
+        let pipe = &mut self.source.pipe;
+        let mut sent = 0;
+        if !self.source.buffered {
+            let target = writer.as_plain_tcp().expect("plain TCP client selected");
+            let before = pipe.buffered();
+            match pipe.splice_to_tcp(target.0, bytes.len()).await {
+                Ok(n) => return Some(Ok(progress(n, false))),
+                Err(err) => {
+                    sent = before.saturating_sub(pipe.buffered()).min(bytes.len());
+                    if !crate::stream::is_splice_syscall_unsupported(&err) {
+                        return Some(Err((progress(sent, false), err)));
+                    }
+                    pool.mark_splice_unsupported();
+                    self.source.buffered = true;
+                }
+            }
+        }
+        // A failed splice may already have sent a prefix. Write only the
+        // unsent suffix and retire exactly those bytes from the pipe.
+        let rest = &bytes[sent..];
+        if let Err((n, err)) = write_all_counting(writer, rest).await {
+            return Some(Err((progress(sent + n, true), err)));
+        }
+        let delivered = progress(bytes.len(), true);
+        Some(match pipe.discard_from_p1(rest.len()) {
+            Ok(()) => Ok(delivered),
+            Err(err) => Err((delivered, err)),
+        })
     }
 }
 
@@ -5534,10 +5619,22 @@ impl SplicedBackendCursor {
     }
 }
 
+/// Only the splice implementation can turn an output target back into a socket.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct SpliceTarget<'a>(&'a tokio::net::TcpStream);
+
+#[cfg(target_os = "linux")]
+impl<'a> From<&'a tokio::net::TcpStream> for SpliceTarget<'a> {
+    fn from(socket: &'a tokio::net::TcpStream) -> Self {
+        Self(socket)
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct SplicedForwardRequest<'a, 'pool> {
     pub(crate) conn: crate::pool::ConnectionGuard,
-    pub(crate) client_tcp: &'a tokio::net::TcpStream,
+    pub(crate) client_tcp: SpliceTarget<'a>,
     pub(crate) request: &'a crate::protocol::RequestContext,
     pub(crate) pool: &'pool crate::pool::BufferPool,
     pub(crate) backend_id: crate::types::BackendId,
@@ -6015,7 +6112,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
 ) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
     let SplicedForwardRequest {
         mut conn,
-        client_tcp,
+        client_tcp: SpliceTarget(client_tcp),
         request,
         pool,
         backend_id,
@@ -13195,7 +13292,7 @@ mod tests {
                 }
                 let result = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client,
+                    client_tcp: (&client).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -13355,7 +13452,7 @@ mod tests {
                 let (mut client, mut peer) = loopback_pair().await;
                 let result = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client,
+                    client_tcp: (&client).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -13447,7 +13544,7 @@ mod tests {
                 let (mut client, mut peer) = loopback_pair().await;
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client,
+                    client_tcp: (&client).into(),
                     request: req,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -13571,7 +13668,7 @@ mod tests {
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -13644,7 +13741,7 @@ mod tests {
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -13725,7 +13822,7 @@ mod tests {
 
             let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &request,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -13851,7 +13948,7 @@ mod tests {
             // 1. Forward art1 via splice; cursor retains prefix of `430`.
             let outcome1 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req1,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -13877,7 +13974,7 @@ mod tests {
             // 2. Next response is 430: falls back via FallbackExchange while preserving art2!
             let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req2,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -13965,7 +14062,7 @@ mod tests {
 
             let res = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &request,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -14087,7 +14184,7 @@ mod tests {
 
             let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &request,
                 pool: &small_pool,
                 backend_id: BackendId::from_index(0),
@@ -14151,7 +14248,7 @@ mod tests {
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -14205,7 +14302,7 @@ mod tests {
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -14263,7 +14360,7 @@ mod tests {
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -14345,7 +14442,7 @@ mod tests {
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -14454,7 +14551,7 @@ mod tests {
             let forward_task = tokio::spawn(async move {
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &forward_pool,
                     backend_id: BackendId::from_index(0),
@@ -14580,7 +14677,7 @@ mod tests {
 
             let outcome1 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req1,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -14604,7 +14701,7 @@ mod tests {
 
             let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req2,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -14628,7 +14725,7 @@ mod tests {
 
             let outcome3 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req3,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -14737,7 +14834,7 @@ mod tests {
 
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &pool,
                     backend_id: BackendId::from_index(0),
@@ -14860,7 +14957,7 @@ mod tests {
 
             let outcome1 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req1,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -14883,7 +14980,7 @@ mod tests {
 
             let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req2,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -15082,7 +15179,7 @@ mod tests {
 
             let outcome1 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req1,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -15106,7 +15203,7 @@ mod tests {
 
             let outcome2 = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &req2,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -15182,7 +15279,7 @@ mod tests {
 
             let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &request,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -15251,7 +15348,7 @@ mod tests {
             let started = tokio::time::Instant::now();
             let err = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &request,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -15348,7 +15445,7 @@ mod tests {
             let started = tokio::time::Instant::now();
             let err = forward_spliced_passthrough_response(SplicedForwardRequest {
                 conn,
-                client_tcp: &client_proxy,
+                client_tcp: (&client_proxy).into(),
                 request: &request,
                 pool: &pool,
                 backend_id: BackendId::from_index(0),
@@ -15458,7 +15555,7 @@ mod tests {
             let forward_task = tokio::spawn(async move {
                 let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
                     conn,
-                    client_tcp: &client_proxy,
+                    client_tcp: (&client_proxy).into(),
                     request: &request,
                     pool: &pool_for_task,
                     backend_id: BackendId::from_index(0),
