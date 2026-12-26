@@ -312,6 +312,13 @@ impl SessionLoopState {
         self.backend_replies.has_pending_backend_replies()
     }
 
+    /// Number of forwarded backend replies still awaiting completion.
+    #[inline]
+    #[must_use]
+    pub fn pending_backend_reply_count(&self) -> usize {
+        self.backend_replies.pending_backend_reply_count()
+    }
+
     /// Monotonic identifier of the front flushed backend reply awaiting a
     /// complete status line, or `None` when idle, unflushed, or streaming a body.
     #[inline]
