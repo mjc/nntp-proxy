@@ -2332,29 +2332,55 @@ mod tests {
     }
 
     #[test]
-    fn article_and_group_body_transitions_are_request_scoped() {
-        // Only the corresponding success admits a block. This does not
-        // classify a mismatched success as an acceptable single-line reply.
-        for (command, success) in [
-            ("ARTICLE <a@example>", Some(220)),
-            ("HEAD <a@example>", Some(221)),
-            ("BODY <a@example>", Some(222)),
-            ("STAT <a@example>", None),
-            ("LISTGROUP example", Some(211)),
-            ("GROUP example", None),
-            ("OVER 1-3", Some(224)),
-            ("HDR Subject 1-3", Some(225)),
-            ("HELP", Some(100)),
-            ("CAPABILITIES", Some(101)),
-            ("LIST", Some(215)),
-            ("NEWNEWS * 20260101 000000 GMT", Some(230)),
-            ("NEWGROUPS 20260101 000000 GMT", Some(231)),
-        ] {
+    fn every_command_classifies_all_status_codes_by_request() {
+        // RFC 3977 §§6, 8, 9.4. Test extension compatibility separately from
+        // core response shapes. The table describes framing, not whether a
+        // server is permitted to send an arbitrary response to this command.
+        use RequestKind::*;
+        let cases: &[(&str, RequestKind, &[u16])] = &[
+            ("ARTICLE <a@example>", Article, &[220]),
+            ("HEAD <a@example>", Head, &[221]),
+            ("BODY <a@example>", Body, &[222]),
+            ("STAT <a@example>", Stat, &[]),
+            ("LISTGROUP example", ListGroup, &[211]),
+            ("GROUP example", Group, &[]),
+            ("OVER 1-3", Over, &[224]),
+            ("HDR Subject 1-3", Hdr, &[225]),
+            ("HELP", Help, &[100]),
+            ("CAPABILITIES", Capabilities, &[101]),
+            ("LIST", List, &[215]),
+            ("NEWNEWS * 20260101 000000 GMT", NewNews, &[230]),
+            ("NEWGROUPS 20260101 000000 GMT", NewGroups, &[231]),
+            ("NEXT", Next, &[]),
+            ("LAST", Last, &[]),
+            ("DATE", Date, &[]),
+            ("MODE READER", Mode, &[]),
+            ("QUIT", Quit, &[]),
+            ("POST", Post, &[]),
+            ("IHAVE <a@example>", Ihave, &[]),
+            // Extensions and fallback for unrecognized verbs.
+            ("XOVER 1-3", Xover, &[224]),
+            ("XHDR Subject 1-3", Xhdr, &[221, 225]),
+            ("CHECK <a@example>", Check, &[]),
+            ("TAKETHIS <a@example>", TakeThis, &[]),
+            ("AUTHINFO USER test", AuthInfo, &[]),
+            ("STARTTLS", StartTls, &[]),
+            ("COMPRESS DEFLATE", Compress, &[]),
+            (
+                "XUNKNOWN",
+                Unknown,
+                &[
+                    100, 101, 215, 218, 220, 221, 222, 224, 225, 230, 231, 282, 288,
+                ],
+            ),
+        ];
+        for &(command, kind, multiline) in cases {
             let request = request_context(format!("{command}\r\n").as_bytes());
+            assert_eq!(request.kind(), kind, "{command}");
             for code in 100..=599 {
                 assert_eq!(
                     request.has_response_body(StatusCode::new(code)),
-                    success == Some(code),
+                    multiline.contains(&code),
                     "{command} {code}"
                 );
             }

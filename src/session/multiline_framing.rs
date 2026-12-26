@@ -7215,6 +7215,106 @@ mod tests {
         }
 
         #[test]
+        fn exhaustive_short_transcripts_preserve_order_at_every_read_and_eof() {
+            use crate::protocol::RequestKind::{Body, Help};
+            // A bit at position n ends a read after byte n. All compositions
+            // of each transcript occur once. Check each prefix before the
+            // next read so an early completion cannot be hidden by later IO.
+            let missing = (Body, b"430\r\n".as_slice());
+            let help = (Help, b"100\r\n.\r\n".as_slice());
+            let dot = (Help, b"100\r\n..\r\n.\r\n".as_slice());
+            let blank = (Help, b"100\r\n\r\n.\r\n".as_slice());
+            let mut partitions = 0;
+            for (first, second) in [
+                (missing, missing),
+                (help, missing),
+                (missing, help),
+                (help, help),
+                (dot, missing),
+                (missing, dot),
+                (blank, missing),
+                (missing, blank),
+            ] {
+                let input = [first.1, second.1].concat();
+                let expected = [first.1, b"500 local\r\n", second.1, b"501 local\r\n"].concat();
+                for cuts in 0..1u32 << (input.len() - 1) {
+                    let mut state = crate::session::SessionLoopState::default();
+                    state.mark_backend_request_sent(first.0);
+                    state.push_deferred_reply(b"500 local\r\n");
+                    state.mark_backend_request_sent(second.0);
+                    state.push_deferred_reply(b"501 local\r\n");
+                    let mut start = 0;
+                    let mut emitted = 0;
+                    for end in 1..=input.len() {
+                        if end != input.len() && cuts & (1 << (end - 1)) == 0 {
+                            continue;
+                        }
+                        for write in state.client_writes_for_backend_read(&input[start..end]) {
+                            let bytes = write.as_bytes();
+                            assert_eq!(
+                                bytes,
+                                &expected[emitted..emitted + bytes.len()],
+                                "input={input:?} cuts={cuts:b} end={end}"
+                            );
+                            emitted += bytes.len();
+                        }
+                        let done =
+                            usize::from(end >= first.1.len()) + usize::from(end == input.len());
+                        assert_eq!(state.pending_backend_reply_count(), 2 - done);
+                        assert_eq!(state.has_deferred_replies(), done != 2);
+                        assert!(!state.backend_requires_close());
+                        assert_eq!(emitted, end + done * b"500 local\r\n".len());
+                        start = end;
+                    }
+                    partitions += 1;
+                }
+            }
+            assert_eq!(partitions, 205_312);
+        }
+
+        #[test]
+        fn exhaustive_status_octets_agree_between_classification_and_ordered_delivery() {
+            let request = crate::protocol::RequestContext::parse(b"BODY <a@example>\r\n").unwrap();
+            let check = |input: &[u8], valid: bool| {
+                assert_eq!(
+                    ResponseFrame::parse_bytes(&request, input).is_ok(),
+                    valid,
+                    "{input:?}"
+                );
+                for split in 0..=input.len() {
+                    let mut tracker = BackendReplyTracker::default();
+                    tracker.push_request(request.kind());
+                    for fragment in [&input[..split], &input[split..]] {
+                        for _ in tracker.accept_backend_bytes(fragment) {}
+                    }
+                    assert_eq!(
+                        tracker.has_malformed_reply(),
+                        !valid,
+                        "{input:?}, split={split}"
+                    );
+                }
+            };
+            for code in 0..=999 {
+                check(
+                    format!("{code:03}\r\n").as_bytes(),
+                    (100..600).contains(&code),
+                );
+            }
+            for octet in 0..=255u8 {
+                for pos in 0..=3 {
+                    let mut line = *b"430 x\r\n";
+                    line[pos] = octet;
+                    let valid = match pos {
+                        0 => (b'1'..=b'5').contains(&octet),
+                        1 | 2 => octet.is_ascii_digit(),
+                        _ => octet == b' ',
+                    };
+                    check(&line, valid);
+                }
+            }
+        }
+
+        #[test]
         fn packed_malformed_status_does_not_hide_the_previous_completion() {
             let mut state = crate::session::SessionLoopState::default();
             state.mark_backend_request_sent(crate::protocol::RequestKind::Body);
