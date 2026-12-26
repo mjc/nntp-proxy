@@ -43,7 +43,10 @@ THREADS_MATRIX=${THREADS_MATRIX:-"1 2 4 8"}
 CONNECTIONS_MATRIX=${CONNECTIONS_MATRIX:-"1 2 4 8 16 32 64"}
 CLIENTS_MATRIX=${CLIENTS_MATRIX:-"1 4 8 16"}
 CLIENT_PROCESSES=${CLIENT_PROCESSES:-1}
-CLIENT_THREADS=${CLIENT_THREADS:-4}
+UPSTREAM_THREADS=${UPSTREAM_THREADS:-8}
+CLIENT_THREADS=${CLIENT_THREADS:-8}
+UPSTREAM_NODELAY=${UPSTREAM_NODELAY:-1}
+CLIENT_NODELAY=${CLIENT_NODELAY:-1}
 CLIENT_PIPELINE_DEPTH=${CLIENT_PIPELINE_DEPTH:-32}
 CLIENT_COMMAND_MIX=${CLIENT_COMMAND_MIX:-article}
 NNTPBENCH_VERIFICATION_POLICY=${NNTPBENCH_VERIFICATION_POLICY:-full}
@@ -542,11 +545,15 @@ start_upstream() {
         --body-bytes "$NNTPBENCH_BODY_BYTES"
         --article-bytes "$NNTPBENCH_ARTICLE_BYTES"
         --max-connections "$NNTPBENCH_MAX_CONNECTIONS"
+        --threads "$UPSTREAM_THREADS"
         --max-pipeline-depth "$NNTPBENCH_MAX_PIPELINE_DEPTH"
         --socket-recv-buffer "$UPSTREAM_SOCKET_RECV_BUFFER"
         --socket-send-buffer "$UPSTREAM_SOCKET_SEND_BUFFER"
         --stats-interval-secs 0
     )
+    if [ "$UPSTREAM_NODELAY" = "1" ]; then
+        upstream_args+=(--nodelay)
+    fi
     if [ -n "$NNTPBENCH_ARTICLE_DIR" ]; then
         upstream_args+=(--article-dir "$NNTPBENCH_ARTICLE_DIR")
     fi
@@ -559,7 +566,7 @@ start_upstream() {
 
     wait_for_port "$HOST" "$UPSTREAM_PORT" 60
     echo "Using nntpbench backend on $HOST:$UPSTREAM_PORT"
-    echo "nntpbench_article_bytes=$NNTPBENCH_ARTICLE_BYTES nntpbench_max_connections=$NNTPBENCH_MAX_CONNECTIONS nntpbench_max_pipeline_depth=$NNTPBENCH_MAX_PIPELINE_DEPTH"
+    echo "nntpbench_article_bytes=$NNTPBENCH_ARTICLE_BYTES nntpbench_max_connections=$NNTPBENCH_MAX_CONNECTIONS nntpbench_max_pipeline_depth=$NNTPBENCH_MAX_PIPELINE_DEPTH upstream_threads=$UPSTREAM_THREADS upstream_nodelay=$UPSTREAM_NODELAY"
 }
 
 stop_measured_processes() {
@@ -771,6 +778,9 @@ run_client_load() {
             --stats-interval-secs 0
             --csv
         )
+        if [ "$CLIENT_NODELAY" = "1" ]; then
+            cmd+=(--nodelay)
+        fi
         if [ "$total_clients" -gt 0 ]; then
             cmd+=(--total-clients "$total_clients")
         fi
@@ -831,6 +841,9 @@ PY
             --stats-interval-secs 0
             --csv
         )
+        if [ "$CLIENT_NODELAY" = "1" ]; then
+            cmd+=(--nodelay)
+        fi
         run_with_optional_taskset_exec "$CLIENT_TASKSET" "${cmd[@]}" >"$run_dir/client-$process_idx.csv" &
         pids+=("$!")
         offset=$((offset + process_clients))
@@ -1878,7 +1891,10 @@ write_benchmark_metadata() {
         "$CONNECTIONS_MATRIX" \
         "$CLIENTS_MATRIX" \
         "$CLIENT_PROCESSES" \
+        "$UPSTREAM_THREADS" \
         "$CLIENT_THREADS" \
+        "$UPSTREAM_NODELAY" \
+        "$CLIENT_NODELAY" \
         "$CLIENT_PIPELINE_DEPTH" \
         "$CLIENT_COMMAND_MIX" \
         "$NNTPBENCH_ARTICLE_BYTES" \
@@ -1908,7 +1924,10 @@ import sys
     connections_matrix,
     clients_matrix,
     client_processes,
+    upstream_threads,
     client_threads,
+    upstream_nodelay,
+    client_nodelay,
     client_pipeline_depth,
     client_command_mix,
     article_bytes,
@@ -1947,7 +1966,10 @@ manifest = {
         "connections_matrix": connections_matrix,
         "clients_matrix": clients_matrix,
         "client_processes": int(client_processes),
+        "upstream_threads": int(upstream_threads),
         "client_threads": int(client_threads),
+        "upstream_nodelay": upstream_nodelay == "1",
+        "client_nodelay": client_nodelay == "1",
         "client_pipeline_depth": int(client_pipeline_depth),
         "client_command_mix": client_command_mix,
         "nntpbench_article_bytes": int(article_bytes),
@@ -1996,6 +2018,32 @@ main() {
         exit 1
     fi
 
+    if [ "$UPSTREAM_THREADS" -le 0 ]; then
+        echo "UPSTREAM_THREADS must be greater than zero" >&2
+        exit 1
+    fi
+
+    if [ "$CLIENT_THREADS" -le 0 ]; then
+        echo "CLIENT_THREADS must be greater than zero" >&2
+        exit 1
+    fi
+
+    case "$UPSTREAM_NODELAY" in
+        0|1) ;;
+        *)
+            echo "UPSTREAM_NODELAY must be 0 or 1" >&2
+            exit 1
+            ;;
+    esac
+
+    case "$CLIENT_NODELAY" in
+        0|1) ;;
+        *)
+            echo "CLIENT_NODELAY must be 0 or 1" >&2
+            exit 1
+            ;;
+    esac
+
     if [ "$PROFILE_UPSTREAM" = "1" ] || [ "$PROFILE_MEASURED" = "1" ] || [ "$PROFILE_MEASURED_HEAP" = "1" ]; then
         require_hotlap
     fi
@@ -2018,7 +2066,7 @@ main() {
     SCENARIO_TRANSFER_BYTES="$(resolve_transfer_bytes_per_scenario)"
 
     echo "Scenario target: requests=${REQUESTS_PER_SCENARIO:-0} transfer_bytes=$SCENARIO_TRANSFER_BYTES repeat_factor=$TRANSFER_REPEAT_FACTOR"
-    echo "nntpbench_verification_policy=$NNTPBENCH_VERIFICATION_POLICY client_pipeline_depth=$CLIENT_PIPELINE_DEPTH"
+    echo "nntpbench_verification_policy=$NNTPBENCH_VERIFICATION_POLICY client_pipeline_depth=$CLIENT_PIPELINE_DEPTH upstream_threads=$UPSTREAM_THREADS client_threads=$CLIENT_THREADS upstream_nodelay=$UPSTREAM_NODELAY client_nodelay=$CLIENT_NODELAY"
     write_benchmark_metadata "$METADATA_FILE" "$topology_json" "$kernel_json" "$sharing_json"
 
     build_proxy_binary
