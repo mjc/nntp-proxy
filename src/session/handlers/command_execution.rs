@@ -6801,16 +6801,142 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn direct_splice_fallback_sends_once_and_preserves_the_classified_response() {
+        use super::PassthroughAttemptResult;
+        use crate::session::multiline_framing::tls_connection_pair;
+        let request = request_context(b"BODY <item@example>\r\n");
+        let id = BackendId::from_index(0);
+        let response = b"430 Missing\r\n";
+        let (writer, mut peer, _keep_open) = client_writer_pair().await;
+        for tls in [false, true] {
+            let session = test_session();
+            let (provider, mut lease, server, counter) = if tls {
+                let (conn, mut tls) = tls_connection_pair().await;
+                let provider = conn.provider().clone();
+                let server = tokio::spawn(async move {
+                    let mut line = String::new();
+                    BufReader::new(&mut tls).read_line(&mut line).await.unwrap();
+                    assert_eq!(line, "BODY <item@example>\r\n");
+                    tls.write_all(response).await.unwrap();
+                    tls.flush().await.unwrap();
+                    tls
+                });
+                (
+                    provider,
+                    Some(BackendLease::new(id, conn)),
+                    Some(server),
+                    None,
+                )
+            } else {
+                let (port, count) = spawn_article_response_server(response).await;
+                session.buffer_pool.set_splice_acquire_denied_for_test(true);
+                (
+                    DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                        .max_connections(1)
+                        .build()
+                        .unwrap(),
+                    None,
+                    None,
+                    Some(count),
+                )
+            };
+            let result = session
+                .execute_spliced_backend_attempt(
+                    &provider,
+                    &eligible(id),
+                    &request,
+                    writer.as_tcp_stream(),
+                    &mut lease,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let PassthroughAttemptResult::FallbackAttempt(attempt) = result else {
+                panic!("a missing reply cannot be forwarded to the client before retry routing")
+            };
+            assert_eq!(attempt.status_code(), StatusCode::new(430));
+            let observed = attempt.observe().await.unwrap();
+            assert_eq!(observed.wire_len, response.len() as u64);
+            assert!(!observed.conn.has_pending_bytes());
+            observed.conn.complete_success();
+            if let Some(server) = server {
+                server.await.unwrap();
+            }
+            if let Some(count) = counter {
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+            }
+        }
+        drop(writer);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn window_refusal_only_keeps_buffered_tls_for_an_outstanding_request() {
+        use super::{AlreadySentRequestContext, PipelineReusePolicy};
+        use crate::session::multiline_framing::test_buffered_tls_exchange;
+        let session = test_session();
+        let id = BackendId::from_index(0);
+        let pool = BufferPool::new(BufferSize::try_new(512).unwrap(), 1);
+        for code in [400, 403] {
+            for policy in [
+                PipelineReusePolicy::SingleInFlight,
+                PipelineReusePolicy::MultipleInFlight,
+            ] {
+                let (exchange, provider, _tls) =
+                    test_buffered_tls_exchange(&pool, StatusCode::new(code)).await;
+                let mut client = Vec::new();
+                let mut availability = ArticleAvailability::new();
+                let result = session
+                    .complete_already_sent_exchange(
+                        exchange,
+                        &mut client,
+                        AlreadySentRequestContext {
+                            backend: &eligible(id),
+                            request: &mut request_context(b"STAT <a@example>\r\n"),
+                            availability: &mut availability,
+                            backend_to_client_bytes: &mut BackendToClientBytes::zero(),
+                            reuse_policy: policy,
+                        },
+                    )
+                    .await;
+                let Err(AlreadySentResponseError::LookupRefused { conn, status_code }) = result
+                else {
+                    panic!("expected lookup refusal")
+                };
+                assert_eq!(status_code.as_u16(), code);
+                assert_eq!(
+                    conn.is_some(),
+                    code == 403 && matches!(policy, PipelineReusePolicy::MultipleInFlight)
+                );
+                if let Some(mut conn) = conn {
+                    assert!(conn.has_tls_buffered_plaintext());
+                    conn.fail_client();
+                }
+                assert!(client.is_empty());
+                assert_eq!(availability.missing_bits(), 0);
+                assert_eq!(provider.status_counts().available, 0);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn already_sent_failures_distinguish_retry_from_client_disconnect() {
         use super::{AlreadySentRequestContext, PipelineReusePolicy};
         use crate::session::multiline_framing::framing_pipeline_fixture;
 
         let (command, success) = framing_pipeline_fixture(1, 513);
-        for (reply, delivered) in [
-            (b"invalid status\r\n".as_slice(), false),
-            (b"340 Send article\r\n", false),
-            (&success, true),
+        for (reply, expected, missing_bits) in [
+            (b"invalid status\r\n".as_slice(), None, 0),
+            (b"340 Send article\r\n", None, 0),
+            (
+                b"430 Missing\r\n",
+                Some(crate::protocol::NO_SUCH_ARTICLE),
+                1,
+            ),
+            (&success, Some(success.as_slice()), 0),
         ] {
             for policy in [
                 PipelineReusePolicy::SingleInFlight,
@@ -6844,14 +6970,14 @@ mod tests {
                         },
                     )
                     .await;
-                if delivered {
+                if let Some(expected) = expected {
                     assert!(matches!(
                         result,
                         Err(AlreadySentResponseError::Transfer(
                             SessionError::ClientDisconnect(_)
                         ))
                     ));
-                    assert_eq!(writer.writes, success);
+                    assert_eq!(writer.writes, expected);
                     assert_eq!(
                         provider.status_counts().available,
                         usize::from(matches!(policy, PipelineReusePolicy::SingleInFlight))
@@ -6861,7 +6987,7 @@ mod tests {
                     assert!(writer.writes.is_empty());
                     assert_eq!(provider.status_counts().available, 0);
                 }
-                assert_eq!(availability.missing_bits(), 0);
+                assert_eq!(availability.missing_bits(), missing_bits);
             }
         }
     }
