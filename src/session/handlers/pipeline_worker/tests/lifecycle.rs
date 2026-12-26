@@ -398,7 +398,7 @@ enum Interruption {
 }
 
 #[tokio::test]
-async fn every_partial_command_write_charges_only_accepted_bytes_and_preserves_both_writers() {
+async fn every_interrupted_command_write_charges_only_accepted_bytes_and_preserves_both_writers() {
     use crate::stream::ConnectionStream;
     let wire = [FIRST, SECOND].concat();
     let (ctx, mut conn, _backend) = connected().await;
@@ -409,14 +409,30 @@ async fn every_partial_command_write_charges_only_accepted_bytes_and_preserves_b
         Interruption::BackendDeadline,
         Interruption::LookupDeadline,
     ] {
-        for cut in 1..wire.len() {
+        for cut in 0..=wire.len() {
             let (first, rx1, _peer1) = request(FIRST, Duration::from_secs(10)).await;
             let (second, rx2, _peer2) = request(SECOND, Duration::from_secs(10)).await;
             let mut pending = smallvec::smallvec![first, second];
             let mut state = burst(&ctx, &mut scratch);
-            // A bounded socket accepts exactly this prefix before blocking.
-            let (writer, mut reader) = tokio::io::duplex(cut);
-            let original = std::mem::replace(conn.stream_mut(), ConnectionStream::for_test(writer));
+            let socket_bytes = cut.min(wire.len() - 1);
+            let (mut writer, mut reader) = tokio::io::duplex(socket_bytes.max(1));
+            // Tokio requires positive capacity. Occupy the only slot to
+            // model a socket that blocks before the first command byte.
+            if cut == 0 {
+                writer.write_all(&[0]).await.unwrap();
+            }
+            // At the final cut the transport accepts both commands but
+            // blocks flushing the last byte to the underlying socket.
+            let transport = if cut == wire.len() {
+                ConnectionStream::for_test(tokio::io::BufStream::with_capacity(
+                    1,
+                    wire.len() + 1,
+                    writer,
+                ))
+            } else {
+                ConnectionStream::for_test(writer)
+            };
+            let original = std::mem::replace(conn.stream_mut(), transport);
             tokio::time::pause();
             let limit = Instant::now() + Duration::from_secs(1);
             let deadline = match fault {
@@ -429,15 +445,15 @@ async fn every_partial_command_write_charges_only_accepted_bytes_and_preserves_b
                 if !matches!(fault, Interruption::BrokenPipe) {
                     tokio::time::sleep_until(limit + Duration::from_millis(10)).await;
                 }
-                let mut bytes = vec![0; cut];
+                let mut bytes = vec![0; socket_bytes];
                 reader.read_exact(&mut bytes).await.unwrap();
                 drop(reader);
                 bytes
             };
-            let (outcome, accepted) = tokio::join!(send, receive);
+            let (outcome, received) = tokio::join!(send, receive);
             tokio::time::resume();
             *conn.stream_mut() = original;
-            assert_eq!(accepted, wire[..cut]);
+            assert_eq!(received, wire[..socket_bytes]);
             assert!(pending.is_empty());
             assert!(state.in_flight.is_empty());
             assert_eq!(state.in_flight_counter.current(), 0);
@@ -712,4 +728,187 @@ async fn shutdown_checks_for_an_unclaimed_record_inside_tls_before_pooling() {
     ));
     assert_eq!(ctx.provider.status_counts().available, 0);
     assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failure_after_rewriting_a_borrowed_status_never_retries_a_started_reply() {
+    let (ctx, owner, mut server) = connected().await;
+    let Some(mut pipe) = ctx.buffer_pool.acquire_splice_pipe() else {
+        return;
+    };
+    pipe.script(crate::stream::PipeOp::Discard, Err(rustix::io::Errno::IO));
+    ctx.buffer_pool.release_splice_pipe(pipe);
+    let mut session = crate::pool::StatefulConnectionSession::new(owner);
+    session.park();
+    let (first, rx, mut peer) = request(FIRST, Duration::from_secs(5)).await;
+    let conn = ctx
+        .provider
+        .checkout_connection_guard_for_request(&first.lookup.request)
+        .await
+        .unwrap()
+        .activate();
+    assert!(conn.is_borrowed_stateful());
+    let mut scratch = scratch(PassthroughTransferMode::SpliceLargeBodies);
+    let backend = async {
+        read_body(&mut server, "<a@example>").await;
+        let body = build_test_multiline_response("222 123 <a@example>\r\n", 128);
+        server.write_all(&body).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_active_burst(&ctx, conn, first, 1, &mut scratch),
+        backend
+    );
+    assert!(result.is_none());
+    let PipelineRequestOutcome::TransferError {
+        error,
+        client_bytes_written,
+        ..
+    } = rx.await.unwrap()
+    else {
+        panic!("a started response must not be retried")
+    };
+    assert!(error.is_local_pipe_error());
+    let rewritten = b"222 0 <a@example>\r\n";
+    let mut delivered = vec![0; rewritten.len()];
+    peer.read_exact(&mut delivered).await.unwrap();
+    assert_eq!(&delivered, rewritten);
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(client_bytes_written.as_u64(), delivered.len() as u64);
+    assert_eq!(ctx.provider.slot_accounting().cooling, 0);
+    assert_eq!(ctx.provider.status_counts().available, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_miss_leaves_the_following_head_for_its_own_client_or_drains_it() {
+    use crate::session::multiline_framing::framing_pipeline_fixture;
+    for cancelled in [false, true] {
+        let (ctx, conn, mut server) = connected().await;
+        let _busy = ctx.queue.enter_busy();
+        let (head, response) = framing_pipeline_fixture(2, 32);
+        let (front, rx1, mut peer1) = request(FIRST, Duration::from_secs(5)).await;
+        let (next, rx2, mut peer2) = request(&head, Duration::from_secs(5)).await;
+        enqueue(&ctx.queue, next);
+        let mut scratch = scratch(PassthroughTransferMode::SpliceLargeBodies);
+        let backend = async {
+            let commands = [FIRST, &head].concat();
+            let mut accepted = vec![0; commands.len()];
+            server.read_exact(&mut accepted).await.unwrap();
+            assert_eq!(accepted, commands);
+            let waiting = (!cancelled).then_some(rx2);
+            server
+                .write_all(&[b"430 Missing\r\n".as_slice(), &response].concat())
+                .await
+                .unwrap();
+            waiting
+        };
+        let (result, waiting) = tokio::join!(
+            run_active_burst(&ctx, conn, front, 2, &mut scratch),
+            backend
+        );
+        result.expect("both replies consumed").complete_success();
+        assert!(matches!(
+            rx1.await.unwrap(),
+            PipelineRequestOutcome::ArticleNotFound { .. }
+        ));
+        assert_eq!(peer1.read(&mut [0]).await.unwrap(), 0);
+        if let Some(rx) = waiting {
+            assert!(matches!(
+                rx.await.unwrap(),
+                PipelineRequestOutcome::Completed { .. }
+            ));
+            let received = TestResponseReader::new()
+                .read_response(&mut peer2, RequestKind::Head)
+                .await
+                .unwrap();
+            assert_eq!(received.as_bytes(), response);
+        }
+        assert_eq!(peer2.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(ctx.provider.status_counts().available, 1);
+    }
+}
+
+#[tokio::test]
+async fn elapsed_refill_grace_leaves_new_work_queued_while_delivering_the_front() {
+    let (ctx, mut conn, mut server) = connected().await;
+    let _busy = ctx.queue.enter_busy();
+    let mut scratch = scratch(PassthroughTransferMode::Buffered);
+    let mut state = burst(&ctx, &mut scratch);
+    let (first, rx1, mut peer) = request(FIRST, Duration::from_secs(5)).await;
+    let (second, mut rx2, _other) = request(SECOND, Duration::from_secs(5)).await;
+    assert!(matches!(
+        write_initial_requests(&mut state, &mut conn, first).await,
+        WriteRequestsOutcome::Sent
+    ));
+    read_body(&mut server, "<a@example>").await;
+    let mut front = state.in_flight.pop_front().unwrap();
+    assert!(front.queued.claim_writer());
+    enqueue(&ctx.queue, second);
+    assert!(ctx.queue.can_busy_worker_pipeline(1));
+    state.refill_until = Instant::now();
+    let response = build_test_multiline_response("222 0 <a@example>\r\n", 16);
+    server.write_all(&response).await.unwrap();
+    let conn = complete_buffered_in_flight_response(&mut state, conn, front)
+        .await
+        .unwrap();
+    assert_eq!(state.in_flight_counter.current(), 0);
+    assert_eq!(ctx.queue.depth(), 1);
+    assert!(matches!(
+        rx2.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        rx1.await.unwrap(),
+        PipelineRequestOutcome::Completed { .. }
+    ));
+    let received = TestResponseReader::new()
+        .read_response(&mut peer, RequestKind::Body)
+        .await
+        .unwrap();
+    assert_eq!(received.as_bytes(), response);
+    assert_eq!(
+        ctx.metrics.snapshot(None).backend_stats[0]
+            .bytes_sent
+            .as_u64(),
+        FIRST.len() as u64
+    );
+    conn.complete_success();
+    ctx.queue.drain_on_shutdown();
+}
+
+#[tokio::test]
+async fn readiness_preserves_a_second_status_already_decrypted_by_tls() {
+    let (mut conn, mut server) = crate::session::multiline_framing::tls_connection_pair().await;
+    let (ctx, _) = pipeline_test_ctx(conn.provider().clone());
+    let mut scratch = scratch(PassthroughTransferMode::Buffered);
+    let mut state = burst(&ctx, &mut scratch);
+    let first = b"430 Missing\r\n";
+    let second = b"403 Refused\r\n";
+    server
+        .write_all(&[first.as_slice(), second].concat())
+        .await
+        .unwrap();
+    server.flush().await.unwrap();
+    let mut read = vec![0; first.len()];
+    conn.stream_mut().read_exact(&mut read).await.unwrap();
+    assert_eq!(&read, first);
+    assert!(conn.has_tls_buffered_plaintext());
+    let mut deadline = StatusLineDeadline::default_backend_read();
+    timeout(Duration::from_secs(1), async {
+        assert!(
+            wait_readable_or_refill_tcp(&mut state, &mut conn, &mut deadline)
+                .await
+                .is_ok()
+        );
+        assert!(PipelineInput::Passthrough.wait(&mut conn).await.is_ok());
+        conn.stream_mut().read_exact(&mut read).await.unwrap();
+    })
+    .await
+    .expect("waiting for another TCP packet stranded a decrypted status");
+    assert_eq!(&read, second);
+    assert!(!conn.has_tls_buffered_plaintext());
+    // These transport reads bypassed the response exchange. The guard
+    // cannot certify this connection for reuse.
+    conn.fail_client();
 }

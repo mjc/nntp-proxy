@@ -43,32 +43,33 @@ async fn accept_backend(listener: &TcpListener) -> BufReader<TcpStream> {
 
 #[tokio::test]
 async fn silent_front_releases_full_window_sibling_before_lookup_deadline() {
-    timeout(
-        Duration::from_secs(8),
-        check_silent_front(PassthroughTransferMode::Buffered, 2, Refill::Normal),
-    )
-    .await
-    .unwrap();
+    for refill in [Refill::Normal, Refill::LateBody] {
+        timeout(
+            Duration::from_secs(8),
+            check_silent_front(PassthroughTransferMode::Buffered, 2, refill),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn silent_front_releases_splice_refill_before_lookup_deadline() {
-    timeout(
-        Duration::from_secs(8),
-        check_silent_front(
-            PassthroughTransferMode::SpliceLargeBodies,
-            4,
-            Refill::Normal,
-        ),
-    )
-    .await
-    .unwrap();
+    for refill in [Refill::Normal, Refill::LateBody] {
+        timeout(
+            Duration::from_secs(8),
+            check_silent_front(PassthroughTransferMode::SpliceLargeBodies, 4, refill),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 enum Refill {
     Normal,
     Blocked,
+    LateBody,
 }
 
 #[tokio::test]
@@ -105,10 +106,16 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
         buffer_pool: BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
         cache: Arc::new(UnifiedCache::availability(Duration::from_secs(60))),
     };
-    let (first_writer, _first_client) = client().await;
+    let (first_writer, mut first_client) = client().await;
     let (second_writer, mut second_client) = client().await;
     let addr = ClientAddress::new(second_client.peer_addr().unwrap());
-    let deadline = Instant::now() + crate::constants::timeout::ARTICLE_LOOKUP;
+    let late_body = matches!(refill, Refill::LateBody);
+    let deadline = Instant::now()
+        + if late_body {
+            crate::constants::timeout::BACKEND_READ + Duration::from_secs(5)
+        } else {
+            crate::constants::timeout::ARTICLE_LOOKUP
+        };
     let (first_tx, mut first_result) = oneshot::channel();
     let first = QueuedPipelineRequest::with_deadline(
         RequestContext::parse(b"BODY <silent@example.com>\r\n").unwrap(),
@@ -237,12 +244,26 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
 
     // A late response is still valid for the front alone. The old socket
     // owes another reply even when no trailing bytes are buffered yet.
-    stalled.write_all(b"430 Missing\r\n").await.unwrap();
+    if late_body {
+        let body = build_test_multiline_response("222 0 <silent@example.com>\r\n", 256);
+        stalled.write_all(&body).await.unwrap();
+        assert!(matches!(
+            first_result.await.unwrap(),
+            PipelineRequestOutcome::Completed { .. }
+        ));
+        let received = TestResponseReader::new()
+            .read_response(&mut first_client, RequestKind::Body)
+            .await
+            .unwrap();
+        assert_eq!(received.as_bytes(), body);
+    } else {
+        stalled.write_all(b"430 Missing\r\n").await.unwrap();
+        assert!(matches!(
+            first_result.await.unwrap(),
+            PipelineRequestOutcome::ArticleNotFound { .. }
+        ));
+    }
     assert!(first_task.await.unwrap().is_none());
-    assert!(matches!(
-        first_result.await.unwrap(),
-        PipelineRequestOutcome::ArticleNotFound { .. }
-    ));
     let received = TestResponseReader::new()
         .read_response(&mut second_client, RequestKind::Body)
         .await
