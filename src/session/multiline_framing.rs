@@ -1738,7 +1738,6 @@ struct ActiveBody {
 #[derive(Default, Debug)]
 struct MultilineFramer {
     data: [u8; TERMINATOR_TAIL_SIZE],
-    len: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3419,33 +3418,18 @@ impl MultilineFramer {
             .map(|progress| progress.in_window(origin, origin.get() + new_bytes.len()))
     }
 
-    /// Update tail with the last bytes from a chunk
-    ///
-    /// Maintains the last `TERMINATOR_TAIL_SIZE` bytes of the concatenation of
-    /// all prior chunks. When `chunk` is smaller than `TERMINATOR_TAIL_SIZE`,
-    /// the prior tail bytes are shifted to preserve the rolling window — not
-    /// overwritten — so terminators split across three or more tiny reads
-    /// (e.g. `\r\n`, `.`, `\r\n`) are correctly detected.
+    /// Zero padding cannot participate in a terminator, so the last four
+    /// bytes carry all the state even before the first full window.
+    #[inline]
     fn update(&mut self, chunk: &[u8]) {
-        if chunk.len() >= TERMINATOR_TAIL_SIZE {
-            // Chunk alone fills the window — take its last N bytes
-            self.data
-                .copy_from_slice(&chunk[chunk.len() - TERMINATOR_TAIL_SIZE..]);
-            self.len = TERMINATOR_TAIL_SIZE;
-        } else if !chunk.is_empty() {
-            let combined_len = self.len + chunk.len();
-            if combined_len >= TERMINATOR_TAIL_SIZE {
-                // Shift prior tail left to keep window full, then append chunk
-                let keep = TERMINATOR_TAIL_SIZE - chunk.len();
-                self.data.copy_within(self.len - keep..self.len, 0);
-                self.data[keep..keep + chunk.len()].copy_from_slice(chunk);
-                self.len = TERMINATOR_TAIL_SIZE;
-            } else {
-                // Combined bytes still fit — just append
-                self.data[self.len..self.len + chunk.len()].copy_from_slice(chunk);
-                self.len = combined_len;
-            }
-        }
+        let [_, b, c, d] = self.data;
+        self.data = match *chunk {
+            [.., w, x, y, z] => [w, x, y, z],
+            [x, y, z] => [d, x, y, z],
+            [y, z] => [c, d, y, z],
+            [z] => [b, c, d, z],
+            [] => return,
+        };
     }
 
     fn split_chunk(
@@ -3470,7 +3454,7 @@ impl MultilineFramer {
     // When two terminators overlap, the one consuming fewer new bytes wins.
     #[inline]
     fn find_spanning_terminator(&self, chunk: &[u8]) -> Option<usize> {
-        match (&self.data[..self.len], chunk) {
+        match (self.data, chunk) {
             ([.., b'\r', b'\n', b'.', b'\r'], [b'\n', ..]) => Some(1),
             ([.., b'\r', b'\n', b'.'], [b'\r', b'\n', ..]) => Some(2),
             ([.., b'\r', b'\n'], [b'.', b'\r', b'\n', ..]) => Some(3),
@@ -10866,23 +10850,22 @@ mod tests {
     fn update_preserves_rolling_tail() {
         let mut framer = MultilineFramer::default();
         framer.update(b"\r\n");
-        assert_eq!(&framer.data[..framer.len], b"\r\n");
+        assert_eq!(&framer.data, b"\0\0\r\n");
 
         framer.update(b".");
-        assert_eq!(&framer.data[..framer.len], b"\r\n.");
+        assert_eq!(&framer.data, b"\0\r\n.");
 
         framer.update(b"\r\n");
-        assert_eq!(&framer.data[..framer.len], b"\n.\r\n");
-        assert_eq!(framer.len, TERMINATOR_TAIL_SIZE);
+        assert_eq!(&framer.data, b"\n.\r\n");
     }
 
     #[test]
     fn update_ignores_empty_chunks() {
         let mut framer = MultilineFramer::default();
         framer.update(b"initial");
-        let snapshot = framer.data[..framer.len].to_vec();
+        let snapshot = framer.data;
         framer.update(b"");
-        assert_eq!(&framer.data[..framer.len], snapshot);
+        assert_eq!(framer.data, snapshot);
     }
 
     #[test]
@@ -11275,11 +11258,11 @@ mod tests {
             framer.advance_to_next_terminator_end(b"body line\r\n"),
             None
         );
-        assert_eq!(&framer.data[..framer.len], b"ne\r\n");
+        assert_eq!(&framer.data, b"ne\r\n");
 
-        let snapshot = framer.data[..framer.len].to_vec();
+        let snapshot = framer.data;
         assert_eq!(framer.advance_to_next_terminator_end(b".\r\n"), Some(3));
-        assert_eq!(&framer.data[..framer.len], snapshot);
+        assert_eq!(framer.data, snapshot);
     }
 
     #[test]
