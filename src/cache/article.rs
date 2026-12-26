@@ -2786,6 +2786,58 @@ mod tests {
     }
 
     #[test]
+    fn chunked_metadata_cannot_turn_a_missing_or_malformed_reply_into_content() {
+        let pool = crate::pool::BufferPool::new(crate::types::BufferSize::try_new(512).unwrap(), 1)
+            .with_capture_pool(8, 6);
+        for (code, status) in [
+            (223, b"223 0 <test@example.com>\r\n".as_slice()),
+            (430, b"430 Missing\r\n"),
+            (403, b"403 Internal fault\r\n"),
+        ] {
+            let mut response = crate::pool::ChunkedResponse::default();
+            response.extend_from_slice(&pool, status);
+            let classify = |end| {
+                parse_framed_chunked_payload(
+                    StatusCode::new(code),
+                    crate::protocol::StatusLineEnd::new(end),
+                    &response,
+                    crate::cache::CachePayloadEnd::new(response.len(), response.len()).unwrap(),
+                )
+            };
+            assert!(matches!(
+                (code, classify(status.len())),
+                (223, CachedPayload::Stat)
+                    | (430, CachedPayload::Missing)
+                    | (403, CachedPayload::AvailabilityOnly)
+            ));
+            if code == 223 {
+                assert!(matches!(
+                    classify(status.len() + 1),
+                    CachedPayload::AvailabilityOnly
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_payload_range_copies_only_the_selected_bytes_across_chunks() {
+        let pool = crate::pool::BufferPool::new(crate::types::BufferSize::try_new(512).unwrap(), 1)
+            .with_capture_pool(8, 6);
+        let mut response = crate::pool::ChunkedResponse::default();
+        let bytes = (0..35u8).collect::<Vec<_>>();
+        response.extend_from_slice(&pool, &bytes);
+        assert!(response.iter_chunks().count() > 2);
+        for start in 0..=bytes.len() {
+            for end in 0..=bytes.len() {
+                assert_eq!(
+                    copy_payload_bytes(&response, start..end),
+                    bytes.get(start..end).unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cached_article_ingests_chunked_cache_ingest_response() {
         let pool = crate::pool::BufferPool::new(
             crate::types::BufferSize::try_new(1024).expect("valid buffer size"),

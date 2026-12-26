@@ -433,6 +433,42 @@ impl ClientSession {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn oversized_drain_at_eof_cannot_replay_a_previous_request() {
+        use super::{COMMAND_LINE_CAPACITY, PipelineableRequest, ReadLineOutcome, RequestContext};
+        let mut batch = RequestBatch::new();
+        let group = RequestContext::parse(b"GROUP example\r\n").unwrap();
+        assert!(PipelineableRequest::partition(group).is_err());
+        batch.push_for_test(RequestContext::parse(b"BODY <old@example>\r\n").unwrap());
+        batch.clear();
+        let oversized = [b'x'; COMMAND_LINE_CAPACITY + 17];
+        assert_eq!(
+            batch.push_raw_line(&oversized),
+            ReadLineOutcome::Oversized {
+                wire_len: oversized.len()
+            }
+        );
+        let mut reader = BufReader::with_capacity(7, oversized.as_slice());
+        let session = test_session();
+        let mut scratch = command_line_buf();
+        session
+            .read_command_batch(&mut reader, &mut scratch, &mut batch)
+            .await
+            .unwrap();
+        assert!(batch.is_first_oversized());
+        assert_eq!(batch.len(), 0);
+        session
+            .read_command_batch(&mut reader, &mut scratch, &mut batch)
+            .await
+            .unwrap();
+        assert!(batch.is_empty());
+        batch.push_for_test(RequestContext::parse(b"HEAD <new@example>\r\n").unwrap());
+        assert_eq!(
+            batch.context(0).request().message_id(),
+            Some("<new@example>")
+        );
+    }
+
+    #[tokio::test]
     async fn fragmented_oversize_drains_exactly_one_command() {
         use super::{COMMAND_LINE_CAPACITY, ReadLineOutcome};
         for capacity in [1, 7, 256, 511, 512, 1024] {

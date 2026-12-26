@@ -681,11 +681,16 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_part_metadata_cannot_override_the_declared_range() {
-        let data = b"=ybegin part=1 total=2 line=128 size=3 name=f.bin\r\n=ypart begin=1 end=2\r\n=ypart begin=1 end=1\r\n*\r\n=yend size=1 part=1\r\n";
-        assert!(
-            matches!(validate_yenc_structure(data), Err(ParseError::InvalidYenc(reason)) if reason.contains("Unexpected =ypart"))
-        );
+    fn part_metadata_requires_a_multipart_header_and_one_range() {
+        for header in [
+            "=ybegin line=128 size=1 name=f.bin\r\n",
+            "=ybegin part=1 total=2 line=128 size=3 name=f.bin\r\n=ypart begin=1 end=2\r\n",
+        ] {
+            let data = format!("{header}=ypart begin=1 end=1\r\n*\r\n=yend size=1\r\n");
+            assert!(
+                matches!(validate_yenc_structure(data.as_bytes()), Err(ParseError::InvalidYenc(reason)) if reason.contains("Unexpected =ypart"))
+            );
+        }
     }
 
     #[test]

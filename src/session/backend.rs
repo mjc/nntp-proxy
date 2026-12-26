@@ -799,6 +799,73 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn unpooled_capabilities_probe_distinguishes_absent_extensions_from_transport_errors() {
+        let pool = crate::pool::BufferPool::new(crate::types::BufferSize::try_new(512).unwrap(), 1);
+        for (mut reply, failed) in [
+            (b"500 Unknown command\r\n".as_slice(), false),
+            (b"403 Internal fault\r\n", false),
+            (b"400 Closing\r\n", true),
+            (b"", true),
+        ] {
+            let mut written = Vec::new();
+            let result =
+                probe_backend_extension_caps_on_stream(&mut reply, &mut written, &pool, None).await;
+            assert_eq!(written, b"CAPABILITIES\r\n");
+            if failed {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), ExtensionCaps::NONE);
+            }
+        }
+        for closed in [true, false] {
+            let (mut writer, peer) = tokio::io::duplex(1);
+            let _open = (!closed).then_some(peer);
+            let error = probe_backend_extension_caps_on_stream(
+                &mut tokio::io::empty(),
+                &mut writer,
+                &pool,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                crate::session::multiline_framing::find_status_line_timeout(&error).is_some(),
+                !closed
+            );
+        }
+
+        let mut stream = ChunkedStream::new(vec![]);
+        let request = RequestContext::from_verb_args(b"DATE", b"");
+        assert!(
+            execute_request_classified(&mut stream, &request, pool.acquire())
+                .await
+                .is_err()
+        );
+        assert_eq!(stream.written, b"DATE\r\n");
+    }
+
+    #[test]
+    fn combined_capabilities_require_support_on_every_backend() {
+        let all = ExtensionCaps {
+            over: true,
+            hdr: true,
+        };
+        let overview = ExtensionCaps {
+            over: true,
+            hdr: false,
+        };
+        let headers = ExtensionCaps {
+            over: false,
+            hdr: true,
+        };
+        assert_eq!(overview.intersect(headers), ExtensionCaps::NONE);
+        for caps in [overview, headers, all, ExtensionCaps::NONE] {
+            assert_eq!(all.intersect(caps), caps);
+            assert_eq!(caps.intersect(all), caps);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn partial_or_stalled_probe_never_establishes_capabilities() {
         let pool =
             crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 1);
