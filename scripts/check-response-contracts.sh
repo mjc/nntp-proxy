@@ -28,6 +28,7 @@ check_failure() {
 check_failure append_twice E0382 permit
 check_failure append_alias E0499 buffer
 check_failure response_twice E0502 response
+check_failure exchange_twice E0382 exchange
 check_failure classified_buffer_reuse E0382 buffer
 check_failure chunk_coordinate E0308 ChunkConsumed
 check_failure exchange_constructor E0624 'associated function `new` is private'

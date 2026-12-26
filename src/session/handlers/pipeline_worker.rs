@@ -261,13 +261,11 @@ impl ActiveBurstState<'_> {
         // Only the front request has lent its writer. The others can safely
         // retry on a fresh socket with their original deadlines.
         while let Some(item) = self.in_flight.pop_front() {
-            if item.sent_wire_len > 0 {
-                self.ctx.metrics.record_backend_transfer_bytes(
-                    self.ctx.backend_id,
-                    item.sent_wire_len,
-                    0,
-                );
-            }
+            self.ctx.metrics.record_backend_transfer_bytes(
+                self.ctx.backend_id,
+                item.sent_wire_len,
+                0,
+            );
             self.in_flight_counter.resolve(1);
             item.queued.interrupt(
                 item.sent_wire_len,
@@ -282,13 +280,9 @@ impl ActiveBurstState<'_> {
         front: InFlightPipelineRequest,
         failure: PipelineReadFailure,
     ) {
-        if front.sent_wire_len > 0 {
-            self.ctx.metrics.record_backend_transfer_bytes(
-                self.ctx.backend_id,
-                front.sent_wire_len,
-                0,
-            );
-        }
+        self.ctx
+            .metrics
+            .record_backend_transfer_bytes(self.ctx.backend_id, front.sent_wire_len, 0);
         self.in_flight_counter.resolve(1);
         match failure {
             PipelineReadFailure::LookupDeadline => {
@@ -309,13 +303,11 @@ impl ActiveBurstState<'_> {
 
     fn fail_all_in_flight(&mut self, reason: &'static str) {
         while let Some(item) = self.in_flight.pop_front() {
-            if item.sent_wire_len > 0 {
-                self.ctx.metrics.record_backend_transfer_bytes(
-                    self.ctx.backend_id,
-                    item.sent_wire_len,
-                    0,
-                );
-            }
+            self.ctx.metrics.record_backend_transfer_bytes(
+                self.ctx.backend_id,
+                item.sent_wire_len,
+                0,
+            );
             self.in_flight_counter.resolve(1);
             item.queued
                 .fail_backend_retryable(item.sent_wire_len, reason);
@@ -379,13 +371,11 @@ async fn run_active_burst(
         if tokio::time::Instant::now() >= front.queued.lookup.deadline
             || !front.queued.claim_writer()
         {
-            if front.sent_wire_len > 0 {
-                state.ctx.metrics.record_backend_transfer_bytes(
-                    state.ctx.backend_id,
-                    front.sent_wire_len,
-                    0,
-                );
-            }
+            state.ctx.metrics.record_backend_transfer_bytes(
+                state.ctx.backend_id,
+                front.sent_wire_len,
+                0,
+            );
             state.in_flight_counter.resolve(1);
             front
                 .queued
@@ -414,13 +404,11 @@ async fn run_active_burst(
             if matches_write_failed(refill) {
                 #[cfg(target_os = "linux")]
                 state.release_empty_splice_cursor();
-                if front.sent_wire_len > 0 {
-                    state.ctx.metrics.record_backend_transfer_bytes(
-                        state.ctx.backend_id,
-                        front.sent_wire_len,
-                        0,
-                    );
-                }
+                state.ctx.metrics.record_backend_transfer_bytes(
+                    state.ctx.backend_id,
+                    front.sent_wire_len,
+                    0,
+                );
                 state.in_flight_counter.resolve(1);
                 front.queued.fail_backend_retryable(
                     front.sent_wire_len,
@@ -604,13 +592,11 @@ async fn complete_buffered_in_flight_response(
         Err(boxed) => {
             let (conn, error) = *boxed;
             let bytes_read = crate::session::multiline_framing::status_line_bytes_read(&error);
-            if front.sent_wire_len > 0 || bytes_read > 0 {
-                state.ctx.metrics.record_backend_transfer_bytes(
-                    state.ctx.backend_id,
-                    front.sent_wire_len,
-                    bytes_read,
-                );
-            }
+            state.ctx.metrics.record_backend_transfer_bytes(
+                state.ctx.backend_id,
+                front.sent_wire_len,
+                bytes_read,
+            );
             debug!(
                 backend = state.ctx.backend_id.as_index(),
                 bytes_read,
@@ -842,11 +828,6 @@ async fn complete_spliced_in_flight_response(
                 bytes_received,
                 bytes_written,
             );
-            if status_code.is_session_fatal() {
-                state.release_empty_splice_cursor();
-                next_conn.fail_backend();
-                return None;
-            }
             Some(next_conn)
         }
         Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {
@@ -1093,7 +1074,7 @@ async fn write_coalesced_requests(
 async fn complete_in_flight_response(
     state: &mut ActiveBurstState<'_>,
     mut front: InFlightPipelineRequest,
-    mut exchange: BackendResponseExchange<'_>,
+    exchange: BackendResponseExchange<'_>,
 ) -> Option<ConnectionGuard> {
     let backend_id = state.ctx.backend_id;
     let Some(status_code) = exchange.status_code() else {
@@ -1131,151 +1112,67 @@ async fn complete_in_flight_response(
         return None;
     }
 
-    // If the client disconnected while its command was already in flight, drain
-    // the response off the backend stream so subsequent pipelined requests stay aligned.
-    if !front.queued.is_client_waiting() {
+    // A cancelled consumer still owns a reply on the backend. Drain it
+    // through the same operation as a miss or refusal to preserve the next reply.
+    let waiting = front.queued.is_client_waiting();
+    let missing = status_code.as_u16() == crate::protocol::codes::NO_SUCH_ARTICLE_ID;
+    if !waiting || missing || (article_request.is_some() && status_code.is_lookup_refusal()) {
         let initial_bytes = exchange.received_len() as u64;
-        let Ok(receiving) = exchange.receiving() else {
+        let Ok(observed) = exchange.observe_and_reuse().await else {
             state.ctx.metrics.record_backend_transfer_bytes(
                 backend_id,
                 front.sent_wire_len,
                 initial_bytes,
             );
             state.in_flight_counter.resolve(1);
+            front
+                .queued
+                .fail_backend_retryable(front.sent_wire_len, "backend pipeline drain failed");
             return None;
         };
-        let Ok(reply_bytes) = receiving.observe().await else {
-            state.ctx.metrics.record_backend_transfer_bytes(
-                backend_id,
-                front.sent_wire_len,
-                initial_bytes,
-            );
-            state.in_flight_counter.resolve(1);
-            return None;
-        };
-        let next_conn = exchange.into_connection();
         state.last_activity_at = std::time::Instant::now();
-        record_backend_response_metrics(
-            &state.ctx.metrics,
-            backend_id,
-            &front.queued.lookup.request,
-            status_code,
-            front.sent_wire_len,
-            reply_bytes,
-        );
-        if status_code.as_u16() == crate::protocol::codes::NO_SUCH_ARTICLE_ID {
+        if waiting && missing {
+            state.ctx.metrics.record_backend_transfer_bytes(
+                backend_id,
+                front.sent_wire_len,
+                observed.wire_len,
+            );
+        } else {
+            record_backend_response_metrics(
+                &state.ctx.metrics,
+                backend_id,
+                &front.queued.lookup.request,
+                status_code,
+                front.sent_wire_len,
+                observed.wire_len,
+            );
+        }
+        if missing {
             record_pipeline_article_not_found(state.ctx, &front.queued.lookup.request).await;
         }
         state.in_flight_counter.resolve(1);
         state.ctx.metrics.record_pipeline_complete();
         state.burst_pipelined_responses += 1;
-        return retire_if_session_fatal(next_conn, status_code);
-    }
-
-    // Authoritative 430: consume from backend without writing to client_writer so
-    // the client session's retry loop can try the next backend or lower tier.
-    if status_code.as_u16() == crate::protocol::codes::NO_SUCH_ARTICLE_ID {
-        let initial_bytes = exchange.received_len() as u64;
-        let Ok(receiving) = exchange.receiving() else {
-            state.ctx.metrics.record_backend_transfer_bytes(
-                backend_id,
-                front.sent_wire_len,
-                initial_bytes,
-            );
-            state.in_flight_counter.resolve(1);
+        if !waiting {
+            return retire_if_session_fatal(observed.conn, status_code);
+        }
+        if missing {
             front
                 .queued
-                .fail_backend_retryable(front.sent_wire_len, "backend 430 receive failed");
-            return None;
-        };
-        let Ok(reply_bytes) = receiving.observe().await else {
-            state.ctx.metrics.record_backend_transfer_bytes(
-                backend_id,
-                front.sent_wire_len,
-                initial_bytes,
-            );
-            state.in_flight_counter.resolve(1);
-            front
-                .queued
-                .fail_backend_retryable(front.sent_wire_len, "backend 430 observe failed");
-            return None;
-        };
-        let next_conn = exchange.into_connection();
-        state.last_activity_at = std::time::Instant::now();
-        state.ctx.metrics.record_backend_transfer_bytes(
-            backend_id,
-            front.sent_wire_len,
-            reply_bytes,
-        );
-        record_pipeline_article_not_found(state.ctx, &front.queued.lookup.request).await;
-        state.in_flight_counter.resolve(1);
-        state.ctx.metrics.record_pipeline_complete();
-        state.burst_pipelined_responses += 1;
-        front
-            .queued
-            .complete_article_not_found(status_code, front.sent_wire_len);
-        return retire_if_session_fatal(next_conn, status_code);
-    }
-
-    // Well-formed non-430 4xx/5xx refusal on a message-ID lookup: consume from
-    // backend without writing to client_writer so the client session suppresses
-    // only this backend and fails over within the tier (or replies 503).
-    if article_request.is_some() && status_code.is_lookup_refusal() {
-        let initial_bytes = exchange.received_len() as u64;
-        let Ok(receiving) = exchange.receiving() else {
-            state.ctx.metrics.record_backend_transfer_bytes(
-                backend_id,
-                front.sent_wire_len,
-                initial_bytes,
-            );
-            state.in_flight_counter.resolve(1);
-            front.queued.fail_backend_retryable(
-                front.sent_wire_len,
-                "backend lookup refusal receive failed",
-            );
-            return None;
-        };
-        let Ok(received_len) = receiving.observe().await else {
-            state.ctx.metrics.record_backend_transfer_bytes(
-                backend_id,
-                front.sent_wire_len,
-                initial_bytes,
-            );
-            exchange.fail_backend();
-            state.in_flight_counter.resolve(1);
-            front.queued.fail_backend_retryable(
-                front.sent_wire_len,
-                "backend lookup refusal observe failed",
-            );
-            return None;
-        };
-        let mut next_conn = exchange.into_connection();
-        state.last_activity_at = std::time::Instant::now();
-        record_backend_response_metrics(
-            &state.ctx.metrics,
-            backend_id,
-            &front.queued.lookup.request,
-            status_code,
-            front.sent_wire_len,
-            received_len,
-        );
-        state.in_flight_counter.resolve(1);
-        state.ctx.metrics.record_pipeline_complete();
-        state.burst_pipelined_responses += 1;
+                .complete_article_not_found(status_code, front.sent_wire_len);
+            return Some(observed.conn);
+        }
         front
             .queued
             .complete_lookup_refused(status_code, front.sent_wire_len);
-        if status_code.is_session_fatal() {
-            next_conn.fail_backend();
-            return None;
-        }
+        let mut conn = retire_if_session_fatal(observed.conn, status_code)?;
         if state.in_flight.is_empty()
-            && (next_conn.has_pending_bytes() || next_conn.has_tls_buffered_plaintext())
+            && (conn.has_pending_bytes() || conn.has_tls_buffered_plaintext())
         {
-            next_conn.fail_client();
+            conn.fail_client();
             return None;
         }
-        return Some(next_conn);
+        return Some(conn);
     }
 
     let cache_action = determine_cache_action_for_request(
@@ -1285,27 +1182,23 @@ async fn complete_in_flight_response(
     );
     let retain_for_cache = cache_action == CacheAction::CaptureArticle;
 
-    let Ok(receiving) = exchange.receiving() else {
-        state.in_flight_counter.resolve(1);
-        front
-            .queued
-            .fail_backend_retryable(front.sent_wire_len, "backend receive state error");
-        return None;
-    };
-
     let mut writer = PipelineWriter::new(front.queued.client_writer.get_mut());
     let mut progress = crate::session::response_transfer::TransferProgress::default();
-    let write_outcome = if retain_for_cache {
-        let mut captured = crate::pool::ChunkedResponse::default();
-        receiving
-            .capture_and_write_with_progress(&mut writer, &mut captured, &mut progress)
-            .await
-    } else {
-        receiving
-            .write_with_progress(&mut writer, &mut progress)
-            .await
-            .map(|bytes| (bytes, None))
-    };
+    let (next_conn, write_outcome) = exchange
+        .receive(async |receiving| {
+            if retain_for_cache {
+                let mut captured = crate::pool::ChunkedResponse::default();
+                receiving
+                    .capture_and_write_with_progress(&mut writer, &mut captured, &mut progress)
+                    .await
+            } else {
+                receiving
+                    .write_with_progress(&mut writer, &mut progress)
+                    .await
+                    .map(|bytes| (bytes, None))
+            }
+        })
+        .await;
 
     let (bytes_written, captured) = match write_outcome {
         Ok(result) => result,
@@ -1315,12 +1208,9 @@ async fn complete_in_flight_response(
                 front.sent_wire_len,
                 progress.backend_bytes_read.as_u64(),
             );
-            let conn_after = exchange.into_connection_after_failure();
             let (keep_conn, is_client_error) = match &transfer_err {
                 ResponseTransferError::ClientDisconnect(_)
-                | ResponseTransferError::ClientWrite(_) => {
-                    (conn_after.response_is_complete(), true)
-                }
+                | ResponseTransferError::ClientWrite(_) => (next_conn.response_is_complete(), true),
                 ResponseTransferError::ClientWriteUnpreserved(_) => (false, true),
                 _ => (false, false),
             };
@@ -1333,20 +1223,16 @@ async fn complete_in_flight_response(
             if keep_conn {
                 state.ctx.metrics.record_pipeline_complete();
                 state.burst_pipelined_responses += 1;
-                return retire_if_session_fatal(conn_after, status_code);
+                return retire_if_session_fatal(next_conn, status_code);
             }
             if is_client_error {
-                state.retire_for_client(conn_after);
+                state.retire_for_client(next_conn);
             } else {
-                conn_after.fail_backend();
+                next_conn.fail_backend();
             }
             return None;
         }
     };
-
-    // Backend response is completely framed and consumed; the backend connection
-    // remains clean even if flushing the client socket fails below.
-    let next_conn = exchange.into_connection();
 
     apply_article_cache_action(
         CacheActionTarget {
@@ -1361,23 +1247,8 @@ async fn complete_in_flight_response(
         captured,
     );
 
-    if let Err(io_err) = writer.flush().await {
-        state.ctx.metrics.record_backend_transfer_bytes(
-            backend_id,
-            front.sent_wire_len,
-            progress.backend_bytes_read.as_u64().max(bytes_written),
-        );
-        state.in_flight_counter.resolve(1);
-        state.ctx.metrics.record_pipeline_complete();
-        state.burst_pipelined_responses += 1;
-        front.queued.complete_transfer_error(
-            ResponseTransferError::from_client_write(io_err),
-            front.sent_wire_len,
-            crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
-        );
-        return retire_if_session_fatal(next_conn, status_code);
-    }
-
+    // The pipeline client is an unbuffered TCP write half. Each successful
+    // write has already handed its bytes to the socket.
     finish_delivered_response(
         state,
         front,

@@ -372,7 +372,7 @@ async fn execute_checked_out_backend_query(
     };
 
     // Use shared backend request execution with sampled timing
-    let (mut exchange, timings) = match response {
+    let (exchange, timings) = match response {
         Ok(pair) => pair,
         Err(err) => {
             let bytes_read = crate::session::multiline_framing::status_line_bytes_read(&err);
@@ -402,29 +402,21 @@ async fn execute_checked_out_backend_query(
         .single_line_bytes()
         .map(|bytes| bytes.to_vec().into_boxed_slice());
 
-    let response = match exchange.receiving() {
-        Ok(response) => {
+    let initial_bytes = exchange.received_len() as u64;
+    let (conn, result) = exchange
+        .receive(async |response| {
             build_precheck_hit(deps, request, status_code, single_line_payload, response).await
-        }
-        Err(err) => {
-            deps.metrics.record_backend_transfer_bytes(
-                backend_id,
-                request.request_wire_len().as_u64(),
-                exchange.received_len() as u64,
-            );
-            exchange.fail_backend();
-            return Err(crate::session::SessionError::Backend(err));
-        }
-    };
-    let (response, reply_bytes) = match response {
+        })
+        .await;
+    let (response, reply_bytes) = match result {
         Ok(pair) => pair,
         Err(err) => {
             deps.metrics.record_backend_transfer_bytes(
                 backend_id,
                 request.request_wire_len().as_u64(),
-                exchange.received_len() as u64,
+                initial_bytes,
             );
-            exchange.into_connection_after_failure().fail_backend();
+            conn.fail_backend();
             return Err(err);
         }
     };
@@ -442,7 +434,7 @@ async fn execute_checked_out_backend_query(
             },
             response,
         );
-        exchange.into_connection_after_failure().fail_backend();
+        conn.fail_backend();
         return Err(crate::session::SessionError::Backend(
             anyhow::Error::new(crate::session::session_error::SessionFatalStatusError {
                 status: status_code,
@@ -463,7 +455,7 @@ async fn execute_checked_out_backend_query(
         response,
     );
 
-    exchange.into_connection().complete_success();
+    conn.complete_success();
     Ok(result)
 }
 

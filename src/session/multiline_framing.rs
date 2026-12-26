@@ -2073,11 +2073,11 @@ pub(crate) struct ClassifiedResponse {
 ///
 /// The response buffer and connection are deliberately moved together.  A
 /// caller can inspect the classification, then consume the exchange through
-/// `receiving()`; it cannot pair the classified bytes with another connection
+/// `receive()`; it cannot pair the classified bytes with another connection
 /// or forget which pool/window owns the continuation.
 pub(crate) struct BackendResponseExchange<'pool> {
     conn: crate::pool::ConnectionGuard,
-    response: Option<ClassifiedResponse>,
+    response: ClassifiedResponse,
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
 }
@@ -2221,7 +2221,7 @@ impl<'pool> BackendResponseExchange<'pool> {
     ) -> Self {
         Self {
             conn,
-            response: Some(response),
+            response,
             pool,
             backend_id,
         }
@@ -2241,9 +2241,7 @@ impl<'pool> BackendResponseExchange<'pool> {
     }
 
     pub(crate) fn status_code(&self) -> Option<crate::protocol::StatusCode> {
-        self.response
-            .as_ref()
-            .and_then(ClassifiedResponse::status_code)
+        self.response.status_code()
     }
 
     pub(crate) const fn backend_id(&self) -> crate::types::BackendId {
@@ -2251,75 +2249,42 @@ impl<'pool> BackendResponseExchange<'pool> {
     }
 
     pub(crate) fn received_len(&self) -> usize {
-        self.response
-            .as_ref()
-            .map_or(0, ClassifiedResponse::received_len)
+        self.response.received_len()
     }
 
     /// Borrow a complete single-line payload before selecting its consuming
     /// operation. The bytes remain owned by this exchange and cannot be paired
     /// with another connection or response state.
     pub(crate) fn single_line_bytes(&self) -> Option<&[u8]> {
-        self.response
-            .as_ref()
-            .and_then(ClassifiedResponse::single_line_bytes)
+        self.response.single_line_bytes()
     }
 
     pub(crate) fn log_warnings(&self, client_addr: impl std::fmt::Display) {
-        if let Some(response) = &self.response {
-            response.log_warnings(client_addr, self.backend_id);
-        }
+        self.response.log_warnings(client_addr, self.backend_id);
     }
 
-    /// Start the sole consuming operation for this exchange.
-    ///
-    /// Taking the response out makes the transition one-shot.  The returned
-    /// operation borrows this exchange's connection, so the connection cannot
-    /// be released or replaced while framing/forwarding is in progress.
-    pub(crate) fn receiving(&mut self) -> anyhow::Result<Receiving<'_>> {
-        let response = self
+    /// Consuming the exchange prevents a second receive. The operation can
+    /// only borrow this guard, so cancellation drops it with the exchange.
+    /// On error the caller still needs the guard to choose a retirement policy.
+    pub(crate) async fn receive<T, E>(
+        mut self,
+        operation: impl AsyncFnOnce(Receiving<'_>) -> Result<T, E>,
+    ) -> (crate::pool::ConnectionGuard, Result<T, E>) {
+        let receiving = self
             .response
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("backend response operation already consumed"))?;
-        Ok(response.receiving(&mut self.conn, self.pool, self.backend_id))
-    }
-
-    /// Move out the backend connection after the response operation was taken.
-    ///
-    /// A successful connection handoff without first consuming the classified
-    /// response would leave unread protocol bytes behind. Keep that invalid
-    /// transition explicit at this boundary instead of relying on every caller
-    /// to remember the ordering rule.
-    #[inline]
-    pub(crate) fn into_connection(self) -> crate::pool::ConnectionGuard {
-        debug_assert!(
-            self.response.is_none(),
-            "cannot release a backend exchange before consuming its response"
-        );
+            .receiving(&mut self.conn, self.pool, self.backend_id);
+        let result = operation(receiving).await;
         assert!(
-            self.conn.response_is_complete(),
+            result.is_err() || self.conn.response_is_complete(),
             "cannot release a backend exchange before completing its response"
         );
-        self.conn
-    }
-
-    /// Move out the backend connection after a failed or abandoned response
-    /// operation so the caller can retire it. Successful reuse must use
-    /// [`Self::into_connection`], which requires the framer's completion mark.
-    pub(crate) fn into_connection_after_failure(self) -> crate::pool::ConnectionGuard {
-        debug_assert!(
-            self.response.is_none(),
-            "cannot handle a failed backend exchange before consuming its response"
-        );
-        self.conn
+        (self.conn, result)
     }
 
     /// Move an invalid response and its connection together for diagnostics
     /// and health-check salvage.
     pub(crate) fn into_invalid_response(self) -> InvalidBackendResponse {
-        let response = self
-            .response
-            .expect("invalid response conversion requires an unconsumed response");
+        let response = self.response;
         debug_assert!(response.frame.is_err());
         InvalidBackendResponse {
             buffer: response.buffer,
@@ -2339,9 +2304,11 @@ impl<'pool> BackendResponseExchange<'pool> {
     /// and connection reuse in one operation. Any capture or framing failure
     /// drops the owning guard instead of allowing a caller to release an
     /// unfinished connection.
-    pub(crate) async fn capture_isolated_and_reuse(mut self) -> anyhow::Result<CapturedResponse> {
-        let captured = self.receiving()?.capture_isolated().await?;
-        let mut connection = self.into_connection();
+    pub(crate) async fn capture_isolated_and_reuse(self) -> anyhow::Result<CapturedResponse> {
+        let (mut connection, captured) = self
+            .receive(async |response| response.capture_isolated().await)
+            .await;
+        let captured = captured?;
         // TLS or DEFLATE may have decoded bytes beyond this isolated read.
         // Keep the captured reply, but never lend the socket to another request.
         if connection.has_tls_buffered_plaintext() {
@@ -2356,12 +2323,25 @@ impl<'pool> BackendResponseExchange<'pool> {
     /// framed byte length to the caller's routing policy. The exchange owns
     /// failure cleanup; only a response proven complete can produce the
     /// returned guard.
-    pub(crate) async fn observe_and_reuse(mut self) -> anyhow::Result<ObservedExchange> {
-        let wire_len = self.receiving()?.observe().await?;
+    pub(crate) async fn observe_and_reuse(self) -> anyhow::Result<ObservedExchange> {
+        let (conn, wire_len) = self
+            .receive(async |response| response.observe().await)
+            .await;
         Ok(ObservedExchange {
-            conn: self.into_connection(),
-            wire_len,
+            conn,
+            wire_len: wire_len?,
         })
+    }
+
+    #[cfg(test)]
+    async fn write_for_test<W: AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+    ) -> (crate::pool::ConnectionGuard, u64) {
+        let (conn, result) = self
+            .receive(async |response| response.write(writer).await)
+            .await;
+        (conn, result.unwrap())
     }
 }
 
@@ -8416,60 +8396,62 @@ mod tests {
                 ] {
                     let request = crate::protocol::RequestContext::parse(record.command).unwrap();
                     let conn = guarded(&provider, bytes).await;
-                    let mut exchange =
+                    let exchange =
                         read_exchange_for_already_sent_request(conn, &request, &pool, id)
                             .await
                             .unwrap();
                     exchange.log_warnings("test");
-                    let receiving = exchange.receiving().unwrap();
-                    let result = match op {
-                        Consumer::Observe => receiving.observe_isolated().await,
-                        Consumer::Capture => {
-                            let mut capture = crate::pool::ChunkedResponse::default();
-                            receiving
-                                .capture_isolated_chunked_optional(&mut capture)
-                                .await
-                                .map(|(n, retained)| {
-                                    let retained = retained.unwrap();
-                                    assert_eq!(retained.bytes().to_vec(), record.wire);
-                                    assert_eq!(retained.content_end().get(), record.content_end);
-                                    n
-                                })
-                        }
-                        Consumer::CaptureAndWrite => {
-                            let mut capture = crate::pool::ChunkedResponse::default();
-                            let mut progress =
-                                crate::session::response_transfer::TransferProgress::default();
-                            let mut writer = RecordingWriter::default();
-                            let result = receiving
-                                .capture_and_write_with_progress(
-                                    &mut writer,
-                                    &mut capture,
-                                    &mut progress,
-                                )
-                                .await;
-                            if result.is_ok() {
-                                assert_eq!(writer.bytes, record.wire);
-                                assert_eq!(
-                                    progress.backend_bytes_read.as_u64(),
-                                    record.wire.len() as u64
-                                );
-                            } else {
-                                assert!(writer.bytes.is_empty());
+                    let (conn, result) = exchange
+                        .receive(async |receiving| match op {
+                            Consumer::Observe => receiving.observe_isolated().await,
+                            Consumer::Capture => {
+                                let mut capture = crate::pool::ChunkedResponse::default();
+                                receiving
+                                    .capture_isolated_chunked_optional(&mut capture)
+                                    .await
+                                    .map(|(n, retained)| {
+                                        let retained = retained.unwrap();
+                                        assert_eq!(retained.bytes().to_vec(), record.wire);
+                                        assert_eq!(
+                                            retained.content_end().get(),
+                                            record.content_end
+                                        );
+                                        n
+                                    })
                             }
-                            result.map(|(n, _)| n).map_err(anyhow::Error::new)
-                        }
-                        _ => unreachable!(),
-                    };
-                    exchange.log_warnings("test");
-                    assert!(exchange.receiving().is_err());
+                            Consumer::CaptureAndWrite => {
+                                let mut capture = crate::pool::ChunkedResponse::default();
+                                let mut progress =
+                                    crate::session::response_transfer::TransferProgress::default();
+                                let mut writer = RecordingWriter::default();
+                                let result = receiving
+                                    .capture_and_write_with_progress(
+                                        &mut writer,
+                                        &mut capture,
+                                        &mut progress,
+                                    )
+                                    .await;
+                                if result.is_ok() {
+                                    assert_eq!(writer.bytes, record.wire);
+                                    assert_eq!(
+                                        progress.backend_bytes_read.as_u64(),
+                                        record.wire.len() as u64
+                                    );
+                                } else {
+                                    assert!(writer.bytes.is_empty());
+                                }
+                                result.map(|(n, _)| n).map_err(anyhow::Error::new)
+                            }
+                            _ => unreachable!(),
+                        })
+                        .await;
                     let pipelined =
                         matches!(op, Consumer::CaptureAndWrite) && bytes.len() > record.wire.len();
                     let supported =
                         !matches!(op, Consumer::Capture) || record.content_end != record.wire.len();
                     if (valid && supported) || pipelined {
-                        assert_eq!(result.unwrap(), record.wire.len() as u64);
-                        let conn = exchange.into_connection();
+                        let n = result.unwrap();
+                        assert_eq!(n, record.wire.len() as u64);
                         let reuse = connection_reuse_after_response(&conn);
                         if pipelined {
                             assert!(
@@ -8478,16 +8460,16 @@ mod tests {
                         } else {
                             assert!(matches!(reuse, ResponseConnectionReuse::Reusable));
                         }
-                        conn.fail_client();
                     } else {
-                        assert!(result.is_err(), "{op:?} {bytes:?}");
-                        let conn = exchange.into_connection_after_failure();
+                        let Err(_) = result else {
+                            panic!("{op:?} {bytes:?}")
+                        };
                         assert!(matches!(
                             connection_reuse_after_response(&conn),
                             ResponseConnectionReuse::Incomplete
                         ));
-                        conn.fail_client();
                     }
+                    conn.fail_client();
                 }
             }
             server.abort();
@@ -8528,33 +8510,21 @@ mod tests {
                     let result = read_packed_window_responses(conn, count, |_| &request, &pool, id)
                         .await
                         .unwrap();
-                    let PackedWindowReadOutcome::SingleExchange(mut exchange) = result else {
+                    let PackedWindowReadOutcome::SingleExchange(exchange) = result else {
                         panic!("the first reply alone exceeds capacity");
                     };
                     let mut delivered = Vec::new();
-                    exchange
-                        .receiving()
-                        .unwrap()
-                        .write(&mut delivered)
-                        .await
-                        .unwrap();
+                    let (conn, _) = exchange.write_for_test(&mut delivered).await;
                     assert_eq!(delivered, wire);
-                    let conn = exchange.into_connection();
                     let result = read_packed_window_responses(conn, count, |_| &request, &pool, id)
                         .await
                         .unwrap();
                     match result {
-                        PackedWindowReadOutcome::SingleExchange(mut exchange) => {
+                        PackedWindowReadOutcome::SingleExchange(exchange) => {
                             assert_eq!(count, 1);
                             let mut delivered = Vec::new();
-                            exchange
-                                .receiving()
-                                .unwrap()
-                                .write(&mut delivered)
-                                .await
-                                .unwrap();
+                            let (mut conn, _) = exchange.write_for_test(&mut delivered).await;
                             assert_eq!(delivered, second);
-                            let mut conn = exchange.into_connection();
                             let mut last = vec![0; second.len()];
                             tokio::io::AsyncReadExt::read_exact(conn.stream_mut(), &mut last)
                                 .await
@@ -12831,17 +12801,15 @@ mod tests {
             [resp0.as_slice(), resp1.as_slice()].concat().as_slice()
         );
 
-        let PackedWindowReadOutcome::SingleExchange(mut exchange_430) =
-            read_packed_window_responses(
-                conn,
-                2,
-                |i| &requests[2 + i],
-                &pool,
-                crate::types::BackendId::from_index(0),
-            )
-            .await
-            .unwrap()
-        else {
+        let PackedWindowReadOutcome::SingleExchange(exchange_430) = read_packed_window_responses(
+            conn,
+            2,
+            |i| &requests[2 + i],
+            &pool,
+            crate::types::BackendId::from_index(0),
+        )
+        .await
+        .unwrap() else {
             panic!("430 first must fall back to SingleExchange");
         };
 
@@ -12849,10 +12817,10 @@ mod tests {
             exchange_430.status_code(),
             Some(crate::protocol::StatusCode::new(430))
         );
-        exchange_430.receiving().unwrap().observe().await.unwrap();
-        let conn = exchange_430.into_connection();
+        let ObservedExchange { conn, wire_len: _ } =
+            exchange_430.observe_and_reuse().await.unwrap();
 
-        let mut exchange3 = read_exchange_for_already_sent_request(
+        let exchange3 = read_exchange_for_already_sent_request(
             conn,
             &requests[3],
             &pool,
@@ -12861,14 +12829,9 @@ mod tests {
         .await
         .unwrap();
         let mut out = Vec::new();
-        exchange3
-            .receiving()
-            .unwrap()
-            .write(&mut out)
-            .await
-            .unwrap();
+        let (conn, _) = exchange3.write_for_test(&mut out).await;
         assert_eq!(out, resp3);
-        exchange3.into_connection().complete_success();
+        conn.complete_success();
         server.abort();
     }
 
@@ -13008,7 +12971,7 @@ mod tests {
                 &[resp0.as_slice(), partial1.as_slice()].concat(),
             );
 
-            let PackedWindowReadOutcome::SingleExchange(mut exchange) = tokio::time::timeout(
+            let PackedWindowReadOutcome::SingleExchange(exchange) = tokio::time::timeout(
                 std::time::Duration::from_millis(500),
                 read_packed_window_responses(
                     conn,
@@ -13024,9 +12987,8 @@ mod tests {
                 panic!("single complete response must return SingleExchange");
             };
             let mut out = Vec::new();
-            exchange.receiving().unwrap().write(&mut out).await.unwrap();
+            let (conn, _) = exchange.write_for_test(&mut out).await;
             assert_eq!(out, resp0);
-            let conn = exchange.into_connection();
             assert_eq!(conn.pending_bytes_len(), partial1.len());
             conn.fail_client();
         }
@@ -13059,24 +13021,21 @@ mod tests {
                 PendingSplicePrefix::Fallback
             ));
 
-            let PackedWindowReadOutcome::SingleExchange(mut exchange) =
-                read_packed_window_responses(
-                    conn,
-                    2,
-                    |i| &requests[i],
-                    &pool,
-                    crate::types::BackendId::from_index(0),
-                )
-                .await
-                .unwrap()
-            else {
+            let PackedWindowReadOutcome::SingleExchange(exchange) = read_packed_window_responses(
+                conn,
+                2,
+                |i| &requests[i],
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .unwrap() else {
                 panic!("borrowed stateful connection must fall back to SingleExchange");
             };
             let mut out = Vec::new();
-            exchange.receiving().unwrap().write(&mut out).await.unwrap();
+            let (conn, _) = exchange.write_for_test(&mut out).await;
             assert_eq!(out, resp0);
-            let conn = exchange.into_connection();
-            let mut exchange1 = read_exchange_for_already_sent_request(
+            let exchange1 = read_exchange_for_already_sent_request(
                 conn,
                 &requests[1],
                 &pool,
@@ -13085,14 +13044,9 @@ mod tests {
             .await
             .unwrap();
             let mut out1 = Vec::new();
-            exchange1
-                .receiving()
-                .unwrap()
-                .write(&mut out1)
-                .await
-                .unwrap();
+            let (conn, _) = exchange1.write_for_test(&mut out1).await;
             assert_eq!(out1, resp1);
-            exchange1.into_connection().complete_success();
+            conn.complete_success();
 
             parked.reclaim().await.unwrap();
             parked.finish(crate::pool::StatefulExitDisposition::RetireClient);
@@ -13339,7 +13293,7 @@ mod tests {
         .expect("read_packed_window_responses must perform at most one read")
         .unwrap();
 
-        let PackedWindowReadOutcome::SingleExchange(mut exchange) = outcome else {
+        let PackedWindowReadOutcome::SingleExchange(exchange) = outcome else {
             panic!("expected SingleExchange when appended response #0 remains incomplete");
         };
         assert_eq!(
@@ -13348,8 +13302,8 @@ mod tests {
         );
 
         let (mut client_rx, mut client_tx) = tokio::io::duplex(4096);
-        let written = {
-            let write_fut = exchange.receiving().unwrap().write(&mut client_tx);
+        let (conn, written) = {
+            let write_fut = exchange.write_for_test(&mut client_tx);
             tokio::pin!(write_fut);
 
             let mut buffered_prefix = vec![0u8; resp0_prefix.len() + resp0_mid.len()];
@@ -13358,8 +13312,8 @@ mod tests {
 
             tokio::time::timeout(std::time::Duration::from_millis(500), async {
                 tokio::select! {
-                    res = &mut write_fut => {
-                        panic!("write finished before backend sent terminator: {res:?}");
+                    _ = &mut write_fut => {
+                        panic!("write finished before backend sent terminator");
                     }
                     res = &mut read_fut => {
                         res.unwrap();
@@ -13380,7 +13334,6 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(2), write_fut)
                 .await
                 .expect("timed out waiting for write to finish after backend sent terminator")
-                .unwrap()
         };
         let mut tail_received = vec![0u8; resp0_tail.len()];
         client_rx.read_exact(&mut tail_received).await.unwrap();
@@ -13389,7 +13342,7 @@ mod tests {
             written,
             (resp0_prefix.len() + resp0_mid.len() + resp0_tail.len()) as u64
         );
-        exchange.into_connection().complete_success();
+        conn.complete_success();
         server.abort();
     }
 
@@ -13436,15 +13389,16 @@ mod tests {
             .expect("queued 430 must not stall waiting on socket read")
             .unwrap();
 
-            let PackedWindowReadOutcome::SingleExchange(mut exchange) = outcome else {
+            let PackedWindowReadOutcome::SingleExchange(exchange) = outcome else {
                 panic!("queued 430 must fall back to SingleExchange");
             };
             assert_eq!(
                 exchange.status_code(),
                 Some(crate::protocol::StatusCode::new(430))
             );
-            exchange.receiving().unwrap().observe().await.unwrap();
-            exchange.into_connection().complete_success();
+            let ObservedExchange { conn, wire_len: _ } =
+                exchange.observe_and_reuse().await.unwrap();
+            conn.complete_success();
         }
 
         // Case 2: Queued complete single-line 2xx (STAT -> 223) must return SingleExchange
@@ -13477,7 +13431,7 @@ mod tests {
             .expect("queued single-line 223 must not stall waiting on socket read")
             .unwrap();
 
-            let PackedWindowReadOutcome::SingleExchange(mut exchange) = outcome else {
+            let PackedWindowReadOutcome::SingleExchange(exchange) = outcome else {
                 panic!("queued single-line response must fall back to SingleExchange");
             };
             assert_eq!(
@@ -13485,9 +13439,9 @@ mod tests {
                 Some(crate::protocol::StatusCode::new(223))
             );
             let mut out = Vec::new();
-            exchange.receiving().unwrap().write(&mut out).await.unwrap();
+            let (conn, _) = exchange.write_for_test(&mut out).await;
             assert_eq!(out, resp_223);
-            exchange.into_connection().complete_success();
+            conn.complete_success();
         }
 
         server.abort();
@@ -13938,19 +13892,14 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                let SplicedForwardOutcome::FallbackExchange(mut exchange) = outcome else {
+                let SplicedForwardOutcome::FallbackExchange(exchange) = outcome else {
                     panic!("expected buffered replay")
                 };
                 assert_eq!(pool.is_splice_unsupported(), denied);
                 let mut actual = Vec::new();
-                exchange
-                    .receiving()
-                    .unwrap()
-                    .write(&mut actual)
-                    .await
-                    .unwrap();
+                let (conn, _) = exchange.write_for_test(&mut actual).await;
                 assert_eq!(actual, input);
-                assert!(exchange.into_connection().response_is_complete());
+                assert!(conn.response_is_complete());
                 client.shutdown().await.unwrap();
                 assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
             }
@@ -14373,15 +14322,15 @@ mod tests {
             })
             .await
             .unwrap_or_else(|_| panic!("430 must fallback cleanly"));
-            let SplicedForwardOutcome::FallbackExchange(mut exchange2) = outcome2 else {
+            let SplicedForwardOutcome::FallbackExchange(exchange2) = outcome2 else {
                 panic!("expected FallbackExchange for 430");
             };
             assert_eq!(exchange2.status_code(), Some(StatusCode::new(430)));
-            exchange2.receiving().unwrap().observe().await.unwrap();
-            let conn = exchange2.into_connection();
+            let ObservedExchange { conn, wire_len: _ } =
+                exchange2.observe_and_reuse().await.unwrap();
 
             // 3. art2 arrives cleanly via read_exchange_for_already_sent_request from pending_input/socket.
-            let mut exchange3 = read_exchange_for_already_sent_request(
+            let exchange3 = read_exchange_for_already_sent_request(
                 conn,
                 &req3,
                 &pool,
@@ -14392,12 +14341,7 @@ mod tests {
             assert_eq!(exchange3.status_code(), Some(StatusCode::new(220)));
             let mut client_writer_mut = &client_proxy;
             let mut w_buf = Vec::new();
-            let written = exchange3
-                .receiving()
-                .unwrap()
-                .write(&mut w_buf)
-                .await
-                .unwrap();
+            let (conn, written) = exchange3.write_for_test(&mut w_buf).await;
             assert_eq!(written, art2.len() as u64);
             write_all_tcp(
                 crate::stream::write_idle::WritePolicy::Dedicated,
@@ -14407,7 +14351,6 @@ mod tests {
             .await
             .unwrap();
             let _ = &mut client_writer_mut;
-            let conn = exchange3.into_connection();
             assert!(!conn.has_pending_bytes());
             conn.complete_success();
 
@@ -14654,15 +14597,15 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("EPERM must fall back cleanly"));
 
-                let SplicedForwardOutcome::FallbackExchange(mut exchange) = outcome else {
+                let SplicedForwardOutcome::FallbackExchange(exchange) = outcome else {
                     panic!("expected FallbackExchange");
                 };
                 assert_eq!(exchange.status_code(), Some(StatusCode::new(220)));
                 let mut out = Vec::new();
-                let written = exchange.receiving().unwrap().write(&mut out).await.unwrap();
+                let (conn, written) = exchange.write_for_test(&mut out).await;
                 assert_eq!(written, full.len() as u64);
                 assert_eq!(out, full);
-                exchange.into_connection().complete_success();
+                conn.complete_success();
                 assert!(
                     pool.acquire_splice_pipe().is_none(),
                     "EPERM must permanently disable splice pipe acquisition on this pool"
@@ -14708,15 +14651,15 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("EINVAL with buffered p1 must drain and fall back"));
 
-                let SplicedForwardOutcome::FallbackExchange(mut exchange) = outcome else {
+                let SplicedForwardOutcome::FallbackExchange(exchange) = outcome else {
                     panic!("expected FallbackExchange");
                 };
                 assert_eq!(exchange.status_code(), Some(StatusCode::new(220)));
                 let mut out = Vec::new();
-                let written = exchange.receiving().unwrap().write(&mut out).await.unwrap();
+                let (conn, written) = exchange.write_for_test(&mut out).await;
                 assert_eq!(written, full.len() as u64);
                 assert_eq!(out, full);
-                exchange.into_connection().complete_success();
+                conn.complete_success();
                 assert!(
                     pool.acquire_splice_pipe().is_none(),
                     "EINVAL must permanently disable splice pipe acquisition on this pool"
@@ -14766,15 +14709,15 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("{errno:?} on client splice must fall back cleanly"));
 
-                let SplicedForwardOutcome::FallbackExchange(mut exchange) = outcome else {
+                let SplicedForwardOutcome::FallbackExchange(exchange) = outcome else {
                     panic!("expected FallbackExchange");
                 };
                 assert_eq!(exchange.status_code(), Some(StatusCode::new(220)));
                 let mut out = Vec::new();
-                let written = exchange.receiving().unwrap().write(&mut out).await.unwrap();
+                let (conn, written) = exchange.write_for_test(&mut out).await;
                 assert_eq!(written, full.len() as u64);
                 assert_eq!(out, full);
-                exchange.into_connection().complete_success();
+                conn.complete_success();
                 assert!(
                     pool.acquire_splice_pipe().is_none(),
                     "{errno:?} must permanently disable splice pipe acquisition on this pool"
@@ -15130,13 +15073,15 @@ mod tests {
             })
             .await
             .unwrap_or_else(|_| panic!("trailing 430 fallback must succeed"));
-            let SplicedForwardOutcome::FallbackExchange(mut exchange) = outcome3 else {
+            let SplicedForwardOutcome::FallbackExchange(exchange) = outcome3 else {
                 panic!("expected FallbackExchange for trailing 430");
             };
             assert_eq!(exchange.status_code(), Some(StatusCode::new(430)));
-            let observed = exchange.receiving().unwrap().observe().await.unwrap();
+            let ObservedExchange {
+                conn,
+                wire_len: observed,
+            } = exchange.observe_and_reuse().await.unwrap();
             assert_eq!(observed, resp3.len() as u64);
-            let conn = exchange.into_connection();
             conn.complete_success();
 
             reader_task.await.unwrap();
@@ -17221,6 +17166,13 @@ mod contracts {
         #[cfg(response_contract = "classified_buffer_reuse")]
         let _replaced = buffer;
         std::hint::black_box(response.single_line_bytes());
+    }
+
+    async fn consuming_exchange(exchange: BackendResponseExchange<'_>) {
+        let first = exchange.receive(async |response| response.observe().await);
+        #[cfg(response_contract = "exchange_twice")]
+        let _second = exchange.receive(async |response| response.observe().await);
+        drop(first);
     }
 
     async fn consuming_response(

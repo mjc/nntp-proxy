@@ -109,7 +109,7 @@ default = []
 framing-bench = ["dep:yenc"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)', 'cfg(response_contract, values(none(), "append_twice", "append_alias", "response_twice", "classified_buffer_reuse", "chunk_coordinate", "exchange_constructor", "validated_view_mutation", "validated_storage_reuse", "article_layout_rebind", "availability_coordinate"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)', 'cfg(response_contract, values(none(), "append_twice", "append_alias", "response_twice", "exchange_twice", "classified_buffer_reuse", "chunk_coordinate", "exchange_constructor", "validated_view_mutation", "validated_storage_reuse", "article_layout_rebind", "availability_coordinate"))'] }
 
 [lints.clippy]
 branches_sharing_code = "deny"

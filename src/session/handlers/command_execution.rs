@@ -1999,26 +1999,23 @@ impl ClientSession {
     where
         W: AsyncWrite + Unpin,
     {
-        let PreparedBackendAttempt { mut exchange, .. } = attempt;
+        let PreparedBackendAttempt { exchange, .. } = attempt;
         let backend_id = exchange.backend_id();
         let observed_status = exchange.status_code();
-        let backend_bytes = match exchange.receiving() {
-            Ok(receiving) => receiving,
-            Err(error) => {
-                return Err(SessionError::from(error));
-            }
-        };
         let mut progress = crate::session::response_transfer::TransferProgress::default();
-        let write_result = match self
-            .write_response_to_client(
-                client_write,
-                backend_id,
-                backend_bytes,
-                context,
-                &mut progress,
-            )
-            .await
-        {
+        let (conn, result) = exchange
+            .receive(async |response| {
+                self.write_response_to_client(
+                    client_write,
+                    backend_id,
+                    response,
+                    context,
+                    &mut progress,
+                )
+                .await
+            })
+            .await;
+        let write_result = match result {
             Ok(result) => result,
             Err(e) => {
                 self.record_partial_transfer(
@@ -2027,7 +2024,7 @@ impl ClientSession {
                     progress,
                 );
                 return Err(self.handle_response_transfer_error_for_status(
-                    exchange.into_connection_after_failure(),
+                    conn,
                     backend_id,
                     context.request,
                     e,
@@ -2061,7 +2058,7 @@ impl ClientSession {
                 ),
             );
             return Err(self.handle_response_transfer_error_for_status(
-                exchange.into_connection(),
+                conn,
                 backend_id,
                 context.request,
                 classify_response_write_err(e),
@@ -2087,7 +2084,7 @@ impl ClientSession {
             crate::session::response_transfer::ClientBytesWritten::new(bytes_written),
         );
         self.release_or_reuse_connection_for_status(
-            exchange.into_connection(),
+            conn,
             backend_id,
             context.request,
             status_code,
@@ -3210,7 +3207,7 @@ impl ClientSession {
 
     async fn complete_already_sent_exchange<W>(
         &self,
-        mut exchange: crate::session::backend::BackendResponseExchange<'_>,
+        exchange: crate::session::backend::BackendResponseExchange<'_>,
         client_write: &mut W,
         context: AlreadySentRequestContext<'_>,
     ) -> Result<crate::pool::ConnectionGuard, AlreadySentResponseError>
@@ -3240,14 +3237,14 @@ impl ClientSession {
         };
 
         if let Ok(missing) = AuthoritativeArticleMissing::from_status_code(*backend, status_code) {
-            let response = exchange
-                .receiving()
-                .map_err(AlreadySentResponseError::Read)?;
-            let reply_bytes = match response.observe().await {
-                Ok(wire_len) => wire_len,
+            let (conn, result) = exchange
+                .receive(async |response| response.observe().await)
+                .await;
+            let reply_bytes = match result {
+                Ok(result) => result,
                 Err(error) => {
                     return Err(self.already_sent_transfer_error(
-                        exchange.into_connection_after_failure(),
+                        conn,
                         backend_id,
                         request,
                         error,
@@ -3262,7 +3259,6 @@ impl ClientSession {
             );
             self.record_authoritative_missing_for_request(&missing, request, availability)
                 .await;
-            let conn = exchange.into_connection();
             let write_result = match self
                 .send_430_to_client(client_write, backend_to_client_bytes)
                 .await
@@ -3310,13 +3306,13 @@ impl ClientSession {
         if crate::command::CommandHandler::article_lookup_request(request).is_some()
             && status_code.is_lookup_refusal()
         {
-            let response = exchange
-                .receiving()
-                .map_err(AlreadySentResponseError::Read)?;
-            let received_len = match response.observe().await {
-                Ok(wire_len) => wire_len,
+            let (mut conn, result) = exchange
+                .receive(async |response| response.observe().await)
+                .await;
+            let received_len = match result {
+                Ok(result) => result,
                 Err(error) => {
-                    exchange.into_connection_after_failure().fail_backend();
+                    conn.fail_backend();
                     return Err(AlreadySentResponseError::Read(anyhow::Error::new(error)));
                 }
             };
@@ -3328,7 +3324,6 @@ impl ClientSession {
                 request.request_wire_len().as_u64(),
                 received_len,
             );
-            let mut conn = exchange.into_connection();
             let keep_conn = if status_code.is_session_fatal() {
                 warn!(
                     client = %self.client_addr,
@@ -3368,14 +3363,20 @@ impl ClientSession {
             request,
             article_request: crate::command::CommandHandler::article_lookup_request(request),
         };
-        let response = exchange
-            .receiving()
-            .map_err(AlreadySentResponseError::Read)?;
         let mut progress = crate::session::response_transfer::TransferProgress::default();
-        let write_result = match self
-            .write_response_to_client(client_write, backend_id, response, context, &mut progress)
-            .await
-        {
+        let (conn, result) = exchange
+            .receive(async |response| {
+                self.write_response_to_client(
+                    client_write,
+                    backend_id,
+                    response,
+                    context,
+                    &mut progress,
+                )
+                .await
+            })
+            .await;
+        let write_result = match result {
             Ok(result) => result,
             Err(error) => {
                 self.record_partial_transfer(
@@ -3385,7 +3386,7 @@ impl ClientSession {
                 );
                 return Err(AlreadySentResponseError::Transfer(
                     self.handle_response_transfer_error_for_status(
-                        exchange.into_connection_after_failure(),
+                        conn,
                         backend_id,
                         request,
                         error,
@@ -3402,7 +3403,6 @@ impl ClientSession {
         let backend_bytes_read = progress.backend_bytes_read.max(
             crate::session::response_transfer::BackendBytesRead::new(bytes_written),
         );
-        let conn = exchange.into_connection();
         if let Err(error) = client_write.flush().await {
             self.record_partial_transfer(
                 backend_id,
@@ -5783,15 +5783,19 @@ mod tests {
         .await
         .unwrap();
         let pool = BufferPool::new(BufferSize::try_new(8192).unwrap(), 1);
-        let mut exchange = crate::session::backend::BackendResponseExchange::new_for_test(
+        let exchange = crate::session::backend::BackendResponseExchange::new_for_test(
             conn,
             response,
             &pool,
             BackendId::from_index(0),
         );
 
-        drop(exchange.receiving().unwrap());
-        let _ = exchange.into_connection();
+        let _ = exchange
+            .receive(async |response| {
+                drop(response);
+                Ok::<_, ()>(())
+            })
+            .await;
     }
 
     #[tokio::test]
