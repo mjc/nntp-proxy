@@ -139,6 +139,109 @@ pub(crate) const PER_COMMAND_CAPABILITIES_WITH_AUTHINFO_RESPONSE: &[u8] =
 
 const MAX_BACKEND_CAPABILITIES_REPLY_BYTES: usize = 64 * 1024;
 
+use super::backend::ExtensionCaps;
+
+/// Send `CAPABILITIES` on an idle backend stream and classify the reply.
+///
+/// Only definitive responses (`101` capability lists and permanent
+/// `500`/`501`/`503` rejections) are cached on `provider`. Transient replies
+/// such as `200`, `4xx`, or `502` leave the cache unset and conservatively
+/// return [`ExtensionCaps::NONE`] for the current response.
+pub(crate) async fn probe_backend_extension_caps_on_stream_with_metrics<BR, BW>(
+    backend_read: &mut BR,
+    backend_write: &mut BW,
+    pool: &crate::pool::BufferPool,
+    provider: Option<&crate::pool::DeadpoolConnectionProvider>,
+    metrics: Option<(&crate::metrics::MetricsCollector, crate::types::BackendId)>,
+) -> anyhow::Result<ExtensionCaps>
+where
+    BR: tokio::io::AsyncRead + Unpin,
+    BW: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    const PROBE_CMD: &[u8] = b"CAPABILITIES\r\n";
+
+    let write_deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
+    let write_result = tokio::time::timeout_at(write_deadline, async {
+        match crate::session::response_transfer::write_all_counting(backend_write, PROBE_CMD).await
+        {
+            Ok(written) => match backend_write.flush().await {
+                Ok(()) => Ok(written),
+                Err(err) => Err((written, anyhow::Error::from(err))),
+            },
+            Err((written, err)) => Err((written, anyhow::Error::from(err))),
+        }
+    })
+    .await;
+    let bytes_sent = match write_result {
+        Ok(Ok(written)) => written as u64,
+        Ok(Err((written, err))) => {
+            if let Some((collector, backend_id)) = metrics
+                && written > 0
+            {
+                collector.record_backend_transfer_bytes(backend_id, written as u64, 0);
+            }
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            return Err(
+                anyhow::Error::new(crate::session::multiline_framing::StatusLineTimeout {
+                    buffered_bytes: 0,
+                    timeout: crate::constants::timeout::BACKEND_READ,
+                })
+                .context("backend timed out writing CAPABILITIES probe"),
+            );
+        }
+    };
+
+    if let Some((collector, backend_id)) = metrics {
+        collector.record_command(backend_id);
+    }
+
+    let mut bytes_read = 0u64;
+    let outcome = crate::session::multiline_framing::read_backend_capabilities_reply_counting(
+        backend_read,
+        pool,
+        &mut bytes_read,
+    )
+    .await;
+    if let Some((collector, backend_id)) = metrics {
+        collector.record_backend_transfer_bytes(backend_id, bytes_sent, bytes_read);
+    }
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            return Err(err);
+        }
+    };
+
+    match outcome {
+        BackendCapabilitiesProbeOutcome::Definitive { over, hdr } => {
+            let caps = ExtensionCaps { over, hdr };
+            if let Some(provider) = provider {
+                provider.cache_extension_caps(caps);
+            }
+            Ok(caps)
+        }
+        BackendCapabilitiesProbeOutcome::Transient => {
+            if let Some(provider) = provider {
+                provider.record_extension_caps_transient_failure();
+            }
+            Ok(ExtensionCaps::NONE)
+        }
+    }
+}
+
 /// Outcome of probing an upstream backend with `CAPABILITIES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackendCapabilitiesProbeOutcome {
@@ -578,8 +681,249 @@ impl CompleteResponseWindow {
     }
 }
 
+/// The pool accepts this private-constructor proof for reads and completion.
+/// No public operation returns it or passes it to a caller-supplied callback.
+pub(crate) struct FramerAccess(());
+
+pub(crate) trait StatefulBackendRead: tokio::io::AsyncRead + Unpin {
+    #[cfg(target_os = "linux")]
+    fn as_plain_tcp(&self) -> Option<&tokio::net::TcpStream> {
+        None
+    }
+}
+
+impl StatefulBackendRead for tokio::net::tcp::ReadHalf<'_> {
+    #[cfg(target_os = "linux")]
+    fn as_plain_tcp(&self) -> Option<&tokio::net::TcpStream> {
+        Some(self.as_ref())
+    }
+}
+
+impl StatefulBackendRead for tokio::net::tcp::OwnedReadHalf {
+    #[cfg(target_os = "linux")]
+    fn as_plain_tcp(&self) -> Option<&tokio::net::TcpStream> {
+        Some(self.as_ref())
+    }
+}
+
+impl StatefulBackendRead for tokio::net::TcpStream {
+    #[cfg(target_os = "linux")]
+    fn as_plain_tcp(&self) -> Option<&tokio::net::TcpStream> {
+        Some(self)
+    }
+}
+
+impl<T: tokio::io::AsyncRead> StatefulBackendRead for tokio::io::ReadHalf<T> {}
+
+#[cfg(test)]
+impl<T: StatefulBackendRead> StatefulBackendRead for &mut T {
+    #[cfg(target_os = "linux")]
+    fn as_plain_tcp(&self) -> Option<&tokio::net::TcpStream> {
+        (**self).as_plain_tcp()
+    }
+}
+
+/// Split before crossing into the session loop. Keep both TCP halves opaque:
+/// even a write half could otherwise expose the entire socket via AsRef.
+pub(crate) enum BurstTransport<'a, Plain, Buffered> {
+    Plain(StatefulReader<tokio::net::tcp::ReadHalf<'a>>, Plain),
+    Buffered(
+        StatefulReader<tokio::io::ReadHalf<&'a mut crate::stream::ConnectionStream>>,
+        Buffered,
+    ),
+}
+
+pub(crate) fn split_backend(
+    session: &mut crate::pool::StatefulConnectionSession,
+) -> BurstTransport<'_, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin> {
+    let stream = session.framing_stream(FramerAccess(()));
+    if !stream.has_pending_bytes() && stream.as_tcp_stream().is_some() {
+        let (reader, writer) = stream.as_tcp_stream_mut().unwrap().split();
+        BurstTransport::Plain(StatefulReader(reader), writer)
+    } else {
+        let (reader, writer) = tokio::io::split(stream);
+        BurstTransport::Buffered(StatefulReader(reader), writer)
+    }
+}
+
+pub(crate) struct StatefulReader<R>(R);
+pub(crate) struct StatefulPacket(crate::pool::PooledBuffer);
+
+impl StatefulPacket {
+    pub(crate) fn ordered(
+        &self,
+        state: &mut super::state::SessionLoopState,
+    ) -> OrderedClientWrites<'_> {
+        state.client_writes_for_backend_read(&self.0)
+    }
+}
+
+impl<R: StatefulBackendRead> StatefulReader<R> {
+    #[cfg(test)]
+    pub(crate) fn for_test(reader: R) -> Self {
+        Self(reader)
+    }
+
+    pub(crate) async fn packet(
+        &mut self,
+        pool: &crate::pool::BufferPool,
+    ) -> anyhow::Result<Option<StatefulPacket>> {
+        let mut buffer = pool.acquire();
+        let n = read_backend_packet(&mut self.0, &mut buffer).await?;
+        Ok((n != 0).then_some(StatefulPacket(buffer)))
+    }
+
+    pub(crate) async fn probe(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        pool: &crate::pool::BufferPool,
+        provider: Option<&crate::pool::DeadpoolConnectionProvider>,
+        metrics: Option<(&crate::metrics::MetricsCollector, crate::types::BackendId)>,
+    ) -> anyhow::Result<super::backend::ExtensionCaps> {
+        probe_backend_extension_caps_on_stream_with_metrics(
+            &mut self.0,
+            writer,
+            pool,
+            provider,
+            metrics,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_splice(&self) -> bool {
+        self.0.as_plain_tcp().is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn readable(&mut self) -> std::io::Result<()> {
+        self.0
+            .as_plain_tcp()
+            .expect("plain backend selected")
+            .readable()
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn splice_into(
+        &self,
+        pipe: &mut StatefulSplice,
+        packet: &StatefulPacket,
+    ) -> std::io::Result<usize> {
+        pipe.0.try_splice_from_tcp(
+            self.0.as_plain_tcp().expect("plain backend selected"),
+            packet.0.read_limit(),
+        )
+    }
+}
+
+/// Neither the pipe nor its scan buffer may escape to a separate reader.
+#[cfg(target_os = "linux")]
+pub(crate) struct StatefulSplice(crate::stream::SplicePipePair);
+
+#[cfg(target_os = "linux")]
+impl StatefulSplice {
+    pub(crate) fn acquire(pool: &crate::pool::BufferPool) -> Option<(Self, StatefulPacket)> {
+        Some((
+            Self(pool.acquire_splice_pipe()?),
+            StatefulPacket(pool.acquire()),
+        ))
+    }
+
+    pub(crate) fn release(self, pool: &crate::pool::BufferPool) {
+        pool.release_splice_pipe(self.0);
+    }
+
+    pub(crate) fn buffered(&self) -> usize {
+        self.0.buffered()
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(crate) fn tee(&mut self, packet: &mut StatefulPacket) -> std::io::Result<usize> {
+        packet.0.tee_from_pipe(&mut self.0)
+    }
+    pub(crate) fn drain(&mut self, packet: &mut StatefulPacket) -> std::io::Result<usize> {
+        packet.0.read_from_splice_pipe(&mut self.0)
+    }
+    pub(crate) fn discard_from_p1(&mut self, len: usize) -> std::io::Result<()> {
+        self.0.discard_from_p1(len)
+    }
+    pub(crate) async fn splice_to_tcp(
+        &mut self,
+        client: &tokio::net::TcpStream,
+        len: usize,
+    ) -> std::io::Result<usize> {
+        self.0.splice_to_tcp(client, len).await
+    }
+}
+
+pub(crate) async fn probe_extensions(
+    conn: &mut crate::pool::ConnectionGuard,
+    pool: &crate::pool::BufferPool,
+    provider: &crate::pool::DeadpoolConnectionProvider,
+    metrics: &crate::metrics::MetricsCollector,
+    backend_id: crate::types::BackendId,
+) -> anyhow::Result<super::backend::ExtensionCaps> {
+    let caps = {
+        let (mut reader, mut writer) = tokio::io::split(conn.framing_stream(FramerAccess(())));
+        probe_backend_extension_caps_on_stream_with_metrics(
+            &mut reader,
+            &mut writer,
+            pool,
+            Some(provider),
+            Some((metrics, backend_id)),
+        )
+        .await?
+    };
+    conn.finish_frame(FramerAccess(()));
+    Ok(caps)
+}
+
+/// Pipeline scheduling may race input against more writes but cannot inspect
+/// a partial status or manufacture bytes for an exchange.
+pub(crate) struct PipelineWindow(crate::pool::PooledBuffer);
+
+impl PipelineWindow {
+    pub(crate) fn queued(
+        conn: &mut crate::pool::ConnectionGuard,
+        pool: &crate::pool::BufferPool,
+    ) -> Self {
+        Self(take_queued_input_or_acquire_empty(
+            conn.framing_stream(FramerAccess(())),
+            pool,
+        ))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) async fn wait(
+        &mut self,
+        conn: &mut crate::pool::ConnectionGuard,
+    ) -> std::io::Result<usize> {
+        if !self.is_empty() {
+            return Ok(self.0.len());
+        }
+        read_backend_packet(conn.framing_stream(FramerAccess(())), &mut self.0).await
+    }
+
+    pub(crate) async fn classify<'p>(
+        self,
+        conn: crate::pool::ConnectionGuard,
+        request: &crate::protocol::RequestContext,
+        pool: &'p crate::pool::BufferPool,
+        backend_id: crate::types::BackendId,
+        deadline: StatusLineDeadline,
+    ) -> Result<BackendResponseExchange<'p>, Box<(crate::pool::ConnectionGuard, anyhow::Error)>>
+    {
+        BackendResponseExchange::read(conn, request, self.0, pool, backend_id, deadline).await
+    }
+}
+
 /// Reuse the framer-owned packed suffix, or acquire an empty read buffer.
-pub(crate) fn take_queued_input_or_acquire_empty(
+fn take_queued_input_or_acquire_empty(
     conn: &mut crate::stream::ConnectionStream,
     pool: &crate::pool::BufferPool,
 ) -> crate::pool::PooledBuffer {
@@ -728,7 +1072,7 @@ async fn read_backend<T, E: From<std::io::Error>>(
     }
 }
 
-pub(crate) async fn read_backend_packet(
+async fn read_backend_packet(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     buffer: &mut crate::pool::PooledBuffer,
 ) -> std::io::Result<usize> {
@@ -860,7 +1204,7 @@ pub(crate) async fn read_exchange_for_already_sent_request<'pool>(
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
 ) -> anyhow::Result<BackendResponseExchange<'pool>> {
-    let buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
+    let buffer = take_queued_input_or_acquire_empty(conn.framing_stream(FramerAccess(())), pool);
     BackendResponseExchange::read(
         conn,
         request,
@@ -897,7 +1241,7 @@ pub(crate) enum PackedWindowWriteError {
     /// Writing or flushing the batch failed; the caller decides pool fate
     /// using the returned connection guard and packed response count.
     ///
-    /// When cleanup preserves any trailing suffix, `conn.mark_response_complete()`
+    /// When cleanup preserves any trailing suffix, `conn.finish_frame(FramerAccess(()))`
     /// only records that the backend finished sending the `count` packed
     /// responses; callers must still enforce `PipelineReusePolicy::MultipleInFlight`
     /// whenever `in_flight > count` because remaining pipelined replies may
@@ -983,7 +1327,7 @@ impl PackedWindowBatch {
             let cleanup = if leftover_range.is_empty() {
                 Ok(())
             } else {
-                conn.stream_mut()
+                conn.framing_stream(FramerAccess(()))
                     .queue_pooled_pending_bytes_first(buffer, leftover_range)
                     .map_err(crate::session::response_transfer::ResponseTransferError::Io)
             };
@@ -999,7 +1343,7 @@ impl PackedWindowBatch {
                 transfer_err,
                 crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(_)
             ) {
-                conn.mark_response_complete();
+                conn.finish_frame(FramerAccess(()));
             }
             return Err(PackedWindowWriteError::ClientWrite {
                 conn: Box::new(conn),
@@ -1018,7 +1362,7 @@ impl PackedWindowBatch {
 
         if !leftover_range.is_empty() {
             if let Err(err) = conn
-                .stream_mut()
+                .framing_stream(FramerAccess(()))
                 .queue_pooled_pending_bytes_first(buffer, leftover_range)
             {
                 conn.fail_client();
@@ -1028,7 +1372,7 @@ impl PackedWindowBatch {
                 });
             }
         } else if count == in_flight {
-            conn.mark_response_complete();
+            conn.finish_frame(FramerAccess(()));
         }
 
         Ok((conn, responses))
@@ -1059,9 +1403,15 @@ where
     F: Fn(usize) -> &'req crate::protocol::RequestContext,
 {
     let mut deadline = StatusLineDeadline::default_backend_read();
-    let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
+    let mut buffer =
+        take_queued_input_or_acquire_empty(conn.framing_stream(FramerAccess(())), pool);
     let mut did_socket_read = if buffer.initialized() == 0 {
-        let n = read_with_status_deadline(conn.stream_mut(), &mut buffer, &mut deadline).await?;
+        let n = read_with_status_deadline(
+            conn.framing_stream(FramerAccess(())),
+            &mut buffer,
+            &mut deadline,
+        )
+        .await?;
         if n == 0 {
             anyhow::bail!("Backend connection closed unexpectedly");
         }
@@ -1075,8 +1425,12 @@ where
         if !did_socket_read && buffer.initialized() < buffer.read_limit() {
             let scan = scan_status_line(&buffer[..buffer.initialized()]);
             if scan == StatusLineScan::Incomplete {
-                let n = read_with_status_deadline(conn.stream_mut(), &mut buffer, &mut deadline)
-                    .await?;
+                let n = read_with_status_deadline(
+                    conn.framing_stream(FramerAccess(())),
+                    &mut buffer,
+                    &mut deadline,
+                )
+                .await?;
                 did_socket_read = true;
                 if n == 0 {
                     anyhow::bail!("Backend connection closed unexpectedly");
@@ -1122,7 +1476,7 @@ where
                             .read_with_timeout(
                                 #[cfg(test)]
                                 &mut body_timing,
-                                permit.read(conn.stream_mut()),
+                                permit.read(conn.framing_stream(FramerAccess(()))),
                                 backend_id,
                                 filled as u64,
                             )
@@ -1996,10 +2350,8 @@ impl InvalidBackendResponse {
         self.conn.fail_backend();
     }
 
-    pub(crate) fn into_connection_for_health_check(
-        self,
-    ) -> crate::pool::deadpool_connection::PooledConnection {
-        self.conn.into_connection_for_health_check()
+    pub(crate) fn into_connection_for_health_check(self) -> crate::pool::ConnectionGuard {
+        self.conn
     }
 }
 
@@ -2015,7 +2367,7 @@ pub(crate) struct ObservedExchange {
 impl<'pool> BackendResponseExchange<'pool> {
     /// Consume queued bytes first and return the guard on any failure so the
     /// caller can apply its backend retirement policy.
-    pub(crate) async fn read(
+    async fn read(
         mut conn: crate::pool::ConnectionGuard,
         request: &crate::protocol::RequestContext,
         buffer: crate::pool::PooledBuffer,
@@ -2024,7 +2376,7 @@ impl<'pool> BackendResponseExchange<'pool> {
         mut deadline: StatusLineDeadline,
     ) -> Result<Self, Box<(crate::pool::ConnectionGuard, anyhow::Error)>> {
         match ClassifiedResponse::read_unbound_with_deadline(
-            conn.stream_mut(),
+            conn.framing_stream(FramerAccess(())),
             request,
             buffer,
             &mut deadline,
@@ -2364,7 +2716,7 @@ impl ClassifiedResponse {
     /// prevents callers from pairing an independent proof with a connection.
     fn complete_single_line(self, conn: &mut crate::pool::ConnectionGuard) -> anyhow::Result<u64> {
         let wire_len = self.require_isolated_single_line()?;
-        conn.mark_response_complete();
+        conn.finish_frame(FramerAccess(()));
         Ok(wire_len)
     }
 
@@ -2457,7 +2809,7 @@ impl Receiving<'_> {
             response.kind,
             frame,
             &mut response.buffer,
-            conn.stream_mut(),
+            conn.framing_stream(FramerAccess(())),
             pool,
             *backend_id,
         )
@@ -2501,7 +2853,7 @@ impl Receiving<'_> {
                 capture
             }
         };
-        self.conn.mark_response_complete();
+        self.conn.finish_frame(FramerAccess(()));
         let content_end = crate::protocol::ContentEnd::new(capture.initialized());
         Ok(crate::protocol::ArticleState::new(
             crate::protocol::FramedArticleState::new(
@@ -2527,13 +2879,13 @@ impl Receiving<'_> {
             .capture_chunked_optional(captured, MAX_CAPTURED_MULTILINE_RESPONSE_BYTES)
             .await?;
         let captured = retained.map(|end| stream.captured(captured, end));
-        self.conn.mark_response_complete();
+        self.conn.finish_frame(FramerAccess(()));
         Ok((wire_len, captured))
     }
 
     pub(crate) async fn observe_isolated(mut self) -> anyhow::Result<u64> {
         let wire_len = self.isolated()?.observe().await?;
-        self.conn.mark_response_complete();
+        self.conn.finish_frame(FramerAccess(()));
         Ok(wire_len)
     }
 
@@ -2567,7 +2919,7 @@ impl Receiving<'_> {
             (result, completed)
         };
         if completed {
-            receiving.conn.mark_response_complete();
+            receiving.conn.finish_frame(FramerAccess(()));
         }
         let stats = result?;
         stats.record();
@@ -2579,7 +2931,7 @@ impl Receiving<'_> {
     ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
         let mut receiving = self;
         let wire_len = receiving.stream()?.observe().await?;
-        receiving.conn.mark_response_complete();
+        receiving.conn.finish_frame(FramerAccess(()));
         Ok(wire_len)
     }
 
@@ -2610,7 +2962,7 @@ impl Receiving<'_> {
             (result, completed)
         };
         if completed {
-            receiving.conn.mark_response_complete();
+            receiving.conn.finish_frame(FramerAccess(()));
         }
         let result = result?;
         Ok(result)
@@ -5170,10 +5522,15 @@ impl SplicedBackendCursor {
     /// exact wire order and release the empty pipe.
     pub(crate) fn drain_into_pending(
         self,
-        conn: &mut crate::stream::ConnectionStream,
+        conn: &mut crate::pool::ConnectionGuard,
         pool: &crate::pool::BufferPool,
     ) -> anyhow::Result<()> {
-        Self::drain_pipe_into_pending_tail(self.pipe, 0, conn, pool)
+        Self::drain_pipe_into_pending_tail(
+            self.pipe,
+            0,
+            conn.framing_stream(FramerAccess(())),
+            pool,
+        )
     }
 }
 
@@ -5303,17 +5660,18 @@ async fn fallback_from_spliced_cursor<'pool>(
     mut conn: crate::pool::ConnectionGuard,
     target: SplicedFallbackTarget<'_, 'pool>,
 ) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
-    let initial_buf =
-        match cursor.drain_into_pending_returning_initial(conn.stream_mut(), target.pool) {
-            Ok(buf) => buf,
-            Err(error) => {
-                return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                    conn,
-                    error,
-                    progress: crate::session::response_transfer::TransferProgress::default(),
-                }));
-            }
-        };
+    let initial_buf = match cursor
+        .drain_into_pending_returning_initial(conn.framing_stream(FramerAccess(())), target.pool)
+    {
+        Ok(buf) => buf,
+        Err(error) => {
+            return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
+                conn,
+                error,
+                progress: crate::session::response_transfer::TransferProgress::default(),
+            }));
+        }
+    };
     fallback_to_buffer(conn, initial_buf, target).await
 }
 
@@ -5610,19 +5968,22 @@ fn take_incomplete_pending_prefix_for_splice(
     if conn.is_borrowed_stateful() {
         return PendingSplicePrefix::Fallback;
     }
-    let Some((buffer, range)) = conn.stream_mut().take_leading_pooled_pending_input() else {
+    let Some((buffer, range)) = conn
+        .framing_stream(FramerAccess(()))
+        .take_leading_pooled_pending_input()
+    else {
         return PendingSplicePrefix::Fallback;
     };
-    if conn.stream_mut().has_pending_bytes() {
+    if conn.framing_stream(FramerAccess(())).has_pending_bytes() {
         let _ = conn
-            .stream_mut()
+            .framing_stream(FramerAccess(()))
             .queue_pooled_pending_bytes_first(buffer, range);
         return PendingSplicePrefix::Fallback;
     }
     let prefix = &buffer[range.clone()];
     let Some((status_code, status_line_end)) = successful_multiline_status(request, prefix) else {
         let _ = conn
-            .stream_mut()
+            .framing_stream(FramerAccess(()))
             .queue_pooled_pending_bytes_first(buffer, range);
         return PendingSplicePrefix::Fallback;
     };
@@ -5640,7 +6001,7 @@ fn take_incomplete_pending_prefix_for_splice(
         },
         ChunkProgress::Complete(_) => {
             let _ = conn
-                .stream_mut()
+                .framing_stream(FramerAccess(()))
                 .queue_pooled_pending_bytes_first(buffer, range);
             PendingSplicePrefix::Fallback
         }
@@ -5675,7 +6036,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
     };
 
     let (status_code, mut framer, first_read_at, mut pending_send) = if conn
-        .stream_mut()
+        .framing_stream(FramerAccess(()))
         .has_pending_bytes()
     {
         if !cursor.is_empty() {
@@ -5724,7 +6085,8 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             }
             PendingSplicePrefix::Fallback => {
                 cursor.release_or_drop(pool);
-                let buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
+                let buffer =
+                    take_queued_input_or_acquire_empty(conn.framing_stream(FramerAccess(())), pool);
                 return fallback_to_buffer(
                     conn,
                     buffer,
@@ -5740,7 +6102,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
         }
     } else {
         let read = {
-            let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
+            let Some(backend_tcp) = conn.framing_stream(FramerAccess(())).as_tcp_stream() else {
                 cursor.release_or_drop(pool);
                 return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
                     conn,
@@ -5986,7 +6348,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
         let (to_send, is_complete) = pending_send;
         if is_complete && cursor.pipe.buffered() == to_send {
             // A disconnect during the final send leaves this backend clean.
-            conn.mark_response_complete();
+            conn.finish_frame(FramerAccess(()));
         }
         if to_send > 0 {
             match send_pipe_prefix_to_client(
@@ -6015,7 +6377,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
 
         if is_complete {
             write_stats.record();
-            conn.mark_response_complete();
+            conn.finish_frame(FramerAccess(()));
             return Ok(SplicedForwardOutcome::Forwarded {
                 conn,
                 cursor,
@@ -6046,7 +6408,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             })
         };
         if cursor.pipe.is_empty() {
-            let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
+            let Some(backend_tcp) = conn.framing_stream(FramerAccess(())).as_tcp_stream() else {
                 let error = ResponseTransferError::Io(anyhow::anyhow!(
                     "backend stream ceased to be plain TCP mid-splice"
                 ));
@@ -12910,7 +13272,15 @@ mod tests {
                     .unwrap();
                 let cursor = SplicedBackendCursor::new(pipe);
                 if populated {
-                    assert!(cursor.drain_into_pending(&mut conn, &pool).is_err());
+                    assert!(
+                        SplicedBackendCursor::drain_pipe_into_pending_tail(
+                            cursor.pipe,
+                            0,
+                            &mut conn,
+                            &pool
+                        )
+                        .is_err()
+                    );
                     let mut received = vec![0; next.len()];
                     conn.read_exact(&mut received).await.unwrap();
                     assert_eq!(received, next);
@@ -14389,7 +14759,7 @@ mod tests {
                 };
                 assert_eq!(bytes_written.as_u64(), first_len as u64);
                 // TCP may leave any fraction of the next response in the socket.
-                cursor.drain_into_pending(conn.stream_mut(), &pool).unwrap();
+                cursor.drain_into_pending(&mut conn, &pool).unwrap();
                 let mut tail = vec![0; expected.len() - first_len];
                 tokio::time::timeout(
                     std::time::Duration::from_secs(2),

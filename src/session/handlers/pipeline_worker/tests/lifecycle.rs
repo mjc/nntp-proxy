@@ -627,7 +627,7 @@ async fn refill_timeout_leaves_the_two_earlier_commands_ineligible_for_reuse() {
     let (mut ctx, conn, mut server) = connected().await;
     ctx.queue = Arc::new(BackendQueue::new(1, 3, 8));
     let _busy = ctx.queue.enter_busy();
-    socket2::SockRef::from(conn.get().underlying_tcp_stream())
+    socket2::SockRef::from(conn.underlying_tcp_stream())
         .set_send_buffer_size(4096)
         .unwrap();
     socket2::SockRef::from(server.get_ref())

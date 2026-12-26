@@ -56,40 +56,14 @@ impl<T: tokio::io::AsyncWrite> StatefulClientWrite for tokio::io::WriteHalf<T> {
 impl StatefulClientWrite for tokio::io::DuplexStream {}
 impl StatefulClientWrite for Vec<u8> {}
 
-trait StatefulBackendRead: tokio::io::AsyncRead + Unpin {
-    #[cfg(target_os = "linux")]
-    fn as_plain_tcp(&self) -> Option<&TcpStream> {
-        None
-    }
-}
-
-impl StatefulBackendRead for tokio::net::tcp::ReadHalf<'_> {
-    #[cfg(target_os = "linux")]
-    fn as_plain_tcp(&self) -> Option<&TcpStream> {
-        Some(self.as_ref())
-    }
-}
-
-impl StatefulBackendRead for tokio::net::tcp::OwnedReadHalf {
-    #[cfg(target_os = "linux")]
-    fn as_plain_tcp(&self) -> Option<&TcpStream> {
-        Some(self.as_ref())
-    }
-}
-
-impl StatefulBackendRead for TcpStream {
-    #[cfg(target_os = "linux")]
-    fn as_plain_tcp(&self) -> Option<&TcpStream> {
-        Some(self)
-    }
-}
-
-impl<T: tokio::io::AsyncRead> StatefulBackendRead for tokio::io::ReadHalf<T> {}
+use crate::session::multiline_framing::{
+    BurstTransport, StatefulBackendRead, StatefulPacket, StatefulReader,
+};
 
 enum BackendSelectReady {
     #[cfg(target_os = "linux")]
     Spliced(std::io::Result<()>),
-    Buffered(Result<Option<(crate::pool::PooledBuffer, usize)>>),
+    Buffered(Result<Option<StatefulPacket>>),
 }
 
 #[derive(Debug)]
@@ -792,33 +766,14 @@ impl ClientSession {
         Ok(())
     }
 
-    async fn read_stateful_backend_bytes<BR>(
-        &self,
-        backend_read: &mut BR,
-    ) -> Result<Option<(crate::pool::PooledBuffer, usize)>>
-    where
-        BR: tokio::io::AsyncRead + Unpin,
-    {
-        let mut buffer = self.buffer_pool.acquire();
-        match crate::session::multiline_framing::read_backend_packet(backend_read, &mut buffer)
-            .await
-        {
-            Ok(0) => Ok(None),
-            Ok(n) => Ok(Some((buffer, n))),
-            Err(e) => Err(e.into()),
-        }
-    }
-
     async fn write_stateful_backend_bytes<R, W>(
         &self,
         ctx: &mut StatefulLoopContext<R, W>,
-        buffer: &crate::pool::PooledBuffer,
-        len: usize,
+        writes: crate::session::multiline_framing::OrderedClientWrites<'_>,
     ) -> std::result::Result<(), StatefulLoopError>
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
-        let writes = ctx.state.client_writes_for_backend_read(&buffer[..len]);
         // Match reply-tally advancement synchronously (excluding unsolicited
         // bytes dropped by BackendResponseOrder) so failed client writes never
         // commit article counts with zero backend bytes received.
@@ -1065,17 +1020,18 @@ impl ClientSession {
 
     async fn handle_stateful_backend_read<R, W>(
         &self,
-        read_result: Result<Option<(crate::pool::PooledBuffer, usize)>>,
+        read_result: Result<Option<StatefulPacket>>,
         ctx: &mut StatefulLoopContext<R, W>,
     ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
         match read_result {
-            Ok(Some((buffer, len))) => {
+            Ok(Some(packet)) => {
                 // Complete output after select! returns so client readiness cannot
                 // cancel a partially completed write.
-                self.write_stateful_backend_bytes(ctx, &buffer, len).await?;
+                let writes = packet.ordered(&mut ctx.state);
+                self.write_stateful_backend_bytes(ctx, writes).await?;
                 Ok(ctx
                     .state
                     .backend_requires_close()
@@ -1092,7 +1048,7 @@ impl ClientSession {
     #[cfg(target_os = "linux")]
     async fn write_and_discard_spliced_slice<W: StatefulClientWrite>(
         client_write: &mut W,
-        pipe: &mut crate::stream::SplicePipePair,
+        pipe: &mut crate::session::multiline_framing::StatefulSplice,
         slice: &[u8],
     ) -> std::result::Result<(), (usize, StatefulLoopError)> {
         if let Err((written, error)) =
@@ -1109,7 +1065,7 @@ impl ClientSession {
     #[cfg(target_os = "linux")]
     async fn handle_spliced_stateful_backend_readable<R, W, BR>(
         &self,
-        backend_read: &mut BR,
+        backend_read: &mut StatefulReader<BR>,
         ctx: &mut StatefulLoopContext<R, W>,
         readable_res: std::io::Result<()>,
     ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
@@ -1125,35 +1081,31 @@ impl ClientSession {
             return Ok(Some(StatefulSessionExit::BackendReadError));
         }
 
-        let Some(mut pipe) = self.buffer_pool.acquire_splice_pipe() else {
+        let Some((mut pipe, mut scan_buf)) =
+            crate::session::multiline_framing::StatefulSplice::acquire(&self.buffer_pool)
+        else {
             ctx.transfer_mode = super::PassthroughTransferMode::Buffered;
             return Ok(None);
         };
 
-        let mut scan_buf = self.buffer_pool.acquire();
-        let splice_res = {
-            let backend_tcp = backend_read
-                .as_plain_tcp()
-                .expect("spliced stateful path requires plain TCP backend stream");
-            pipe.try_splice_from_tcp(backend_tcp, scan_buf.read_limit())
-        };
+        let splice_res = backend_read.splice_into(&mut pipe, &scan_buf);
         let spliced = match splice_res {
             Ok(0) => {
-                self.buffer_pool.release_splice_pipe(pipe);
+                pipe.release(&self.buffer_pool);
                 return Ok(Some(StatefulSessionExit::BackendDisconnected));
             }
             Ok(n) => n,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                self.buffer_pool.release_splice_pipe(pipe);
+                pipe.release(&self.buffer_pool);
                 return Ok(None);
             }
             Err(err) if crate::stream::is_splice_syscall_unsupported(&err) => {
                 self.buffer_pool.mark_splice_unsupported();
-                self.buffer_pool.release_splice_pipe(pipe);
+                pipe.release(&self.buffer_pool);
                 return Ok(None);
             }
             Err(err) => {
-                self.buffer_pool.release_splice_pipe(pipe);
+                pipe.release(&self.buffer_pool);
                 warn!(client = %self.client_addr, error = %err, "Backend read error");
                 return Ok(Some(StatefulSessionExit::BackendReadError));
             }
@@ -1165,7 +1117,7 @@ impl ClientSession {
         let mut local_reply_bytes = 0u64;
         let mut flushed_local_replies = 0usize;
         while !pipe.is_empty() {
-            let teed = match scan_buf.tee_from_pipe(&mut pipe) {
+            let teed = match pipe.tee(&mut scan_buf) {
                 Ok(0) => {
                     ctx.state.add_backend_bytes_read(
                         crate::session::response_transfer::BackendBytesRead::new(
@@ -1188,7 +1140,7 @@ impl ClientSession {
                     }
                     self.commit_pending_auth_publications(&mut ctx.state, flushed_local_replies);
                     while !pipe.is_empty() {
-                        match scan_buf.read_from_splice_pipe(&mut pipe) {
+                        match pipe.drain(&mut scan_buf) {
                             Ok(0) => {
                                 ctx.state.add_backend_bytes_read(
                                     crate::session::response_transfer::BackendBytesRead::new(
@@ -1203,8 +1155,8 @@ impl ClientSession {
                             }
                             Ok(got) => {
                                 accounted_from_pipe = accounted_from_pipe.saturating_add(got);
-                                self.write_stateful_backend_bytes(ctx, &scan_buf, got)
-                                    .await?;
+                                let writes = scan_buf.ordered(&mut ctx.state);
+                                self.write_stateful_backend_bytes(ctx, writes).await?;
                                 if ctx.state.backend_requires_close() {
                                     ctx.state.add_backend_bytes_read(
                                         crate::session::response_transfer::BackendBytesRead::new(
@@ -1225,7 +1177,7 @@ impl ClientSession {
                             }
                         }
                     }
-                    self.buffer_pool.release_splice_pipe(pipe);
+                    pipe.release(&self.buffer_pool);
                     return Ok(None);
                 }
                 Err(err) => {
@@ -1239,7 +1191,7 @@ impl ClientSession {
                 }
             };
 
-            let writes = ctx.state.client_writes_for_backend_read(&scan_buf[..teed]);
+            let writes = scan_buf.ordered(&mut ctx.state);
             ctx.state.add_backend_bytes_read(
                 crate::session::response_transfer::BackendBytesRead::new(teed as u64),
             );
@@ -1379,7 +1331,7 @@ impl ClientSession {
             );
             return Ok(Some(StatefulSessionExit::BackendDisconnected));
         }
-        self.buffer_pool.release_splice_pipe(pipe);
+        pipe.release(&self.buffer_pool);
         Ok(None)
     }
 
@@ -1469,33 +1421,31 @@ impl ClientSession {
             } else {
                 IdleParking::Disabled
             };
-            let has_pending_bytes = session_conn.stream_mut().has_pending_bytes();
-            let burst_result = if !has_pending_bytes
-                && let Some(tcp) = session_conn.stream_mut().as_tcp_stream_mut()
-            {
-                let (mut backend_read, mut backend_write) = tcp.split();
-                self.run_active_burst(
-                    &mut ctx,
-                    parking,
-                    Some(&provider),
-                    &mut backend_read,
-                    &mut backend_write,
-                    initial_forward,
-                )
-                .await
-            } else {
-                let (mut backend_read, mut backend_write) =
-                    tokio::io::split(session_conn.stream_mut());
-                self.run_active_burst(
-                    &mut ctx,
-                    parking,
-                    Some(&provider),
-                    &mut backend_read,
-                    &mut backend_write,
-                    initial_forward,
-                )
-                .await
-            };
+            let burst_result =
+                match crate::session::multiline_framing::split_backend(&mut session_conn) {
+                    BurstTransport::Plain(mut reader, mut writer) => {
+                        self.run_active_burst(
+                            &mut ctx,
+                            parking,
+                            Some(&provider),
+                            &mut reader,
+                            &mut writer,
+                            initial_forward,
+                        )
+                        .await
+                    }
+                    BurstTransport::Buffered(mut reader, mut writer) => {
+                        self.run_active_burst(
+                            &mut ctx,
+                            parking,
+                            Some(&provider),
+                            &mut reader,
+                            &mut writer,
+                            initial_forward,
+                        )
+                        .await
+                    }
+                };
             match burst_result {
                 Ok(ActiveBurstExit::Idle) => continue,
                 Ok(ActiveBurstExit::SessionExit(exit)) => break Ok(exit),
@@ -1524,7 +1474,7 @@ impl ClientSession {
         ctx: &mut StatefulLoopContext<R, W>,
         parking: IdleParking<'_>,
         provider: Option<&crate::pool::DeadpoolConnectionProvider>,
-        backend_read: &mut BR,
+        backend_read: &mut StatefulReader<BR>,
         backend_write: &mut BW,
         initial_forward: Option<RequestContext>,
     ) -> std::result::Result<ActiveBurstExit, StatefulLoopError>
@@ -1580,7 +1530,7 @@ impl ClientSession {
             }
 
             #[cfg(target_os = "linux")]
-            let can_splice = backend_read.as_plain_tcp().is_some()
+            let can_splice = backend_read.can_splice()
                 && ctx.client_write.as_plain_tcp().is_some()
                 && ctx.transfer_mode == super::PassthroughTransferMode::SpliceLargeBodies
                 && !self.buffer_pool.is_splice_unsupported();
@@ -1622,12 +1572,9 @@ impl ClientSession {
             let backend_ready = async {
                 #[cfg(target_os = "linux")]
                 if can_splice {
-                    let backend_tcp = backend_read
-                        .as_plain_tcp()
-                        .expect("can_splice implies plain TCP backend stream");
-                    return BackendSelectReady::Spliced(backend_tcp.readable().await);
+                    return BackendSelectReady::Spliced(backend_read.readable().await);
                 }
-                BackendSelectReady::Buffered(self.read_stateful_backend_bytes(backend_read).await)
+                BackendSelectReady::Buffered(backend_read.packet(&self.buffer_pool).await)
             };
             let backend_wait = async {
                 match deadline {
@@ -1679,8 +1626,7 @@ impl ClientSession {
                         } => {
                             self.record_user_bytes_transferred(request_wire_len, 0);
                             let caps =
-                                crate::session::backend::probe_backend_extension_caps_on_stream_with_metrics(
-                                    backend_read,
+                                backend_read.probe(
                                     backend_write,
                                     &self.buffer_pool,
                                     provider,
@@ -1796,7 +1742,7 @@ mod tests {
             &self,
             client_reader: BufReader<R>,
             client_write: W,
-            mut backend_read: BR,
+            backend_read: BR,
             mut backend_write: BW,
             state: SessionLoopState,
             backend_id: BackendId,
@@ -1824,7 +1770,7 @@ mod tests {
                     &mut ctx,
                     super::IdleParking::Disabled,
                     None,
-                    &mut backend_read,
+                    &mut crate::session::multiline_framing::StatefulReader::for_test(backend_read),
                     &mut backend_write,
                     None,
                 )
@@ -4919,13 +4865,13 @@ mod tests {
                 if quit == QuitState::Requested {
                     ctx.state.push_deferred_reply(QUIT);
                 }
-                let (_upstream, mut backend) = pair().await;
+                let (_upstream, backend) = pair().await;
                 let exit = session
                     .run_active_burst(
                         &mut ctx,
                         IdleParking::Disabled,
                         None,
-                        &mut backend,
+                        &mut crate::session::multiline_framing::StatefulReader::for_test(backend),
                         &mut tokio::io::sink(),
                         None,
                     )
@@ -4984,7 +4930,7 @@ mod tests {
                     pipe.script(op, result);
                 }
                 session.buffer_pool.release_splice_pipe(pipe);
-                let (mut upstream, mut backend) = pair().await;
+                let (mut upstream, backend) = pair().await;
                 let (writer, mut peer) = pair().await;
                 let mut ctx = context(writer);
                 ctx.state.mark_backend_request_sent(RequestKind::Body);
@@ -5000,7 +4946,7 @@ mod tests {
                         &mut ctx,
                         IdleParking::Disabled,
                         None,
-                        &mut backend,
+                        &mut crate::session::multiline_framing::StatefulReader::for_test(backend),
                         &mut tokio::io::sink(),
                         None,
                     ),
@@ -5085,7 +5031,13 @@ mod tests {
                 upstream.write_all(b"430\r\n").await.unwrap();
                 backend.readable().await.unwrap();
                 let result = session
-                    .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, Ok(()))
+                    .handle_spliced_stateful_backend_readable(
+                        &mut crate::session::multiline_framing::StatefulReader::for_test(
+                            &mut backend,
+                        ),
+                        &mut ctx,
+                        Ok(()),
+                    )
                     .await;
                 let disposition = match result {
                     Ok(Some(exit)) => exit.disposition(),
@@ -5110,7 +5062,13 @@ mod tests {
             let mut ctx = context(writer);
             assert!(
                 session
-                    .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, Ok(()))
+                    .handle_spliced_stateful_backend_readable(
+                        &mut crate::session::multiline_framing::StatefulReader::for_test(
+                            &mut backend
+                        ),
+                        &mut ctx,
+                        Ok(())
+                    )
                     .await
                     .unwrap()
                     .is_none()
@@ -5118,7 +5076,13 @@ mod tests {
             let failure = Err(std::io::ErrorKind::ConnectionReset.into());
             assert!(matches!(
                 session
-                    .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, failure)
+                    .handle_spliced_stateful_backend_readable(
+                        &mut crate::session::multiline_framing::StatefulReader::for_test(
+                            &mut backend
+                        ),
+                        &mut ctx,
+                        failure
+                    )
                     .await,
                 Ok(Some(StatefulSessionExit::BackendReadError))
             ));
@@ -5126,7 +5090,13 @@ mod tests {
             backend.readable().await.unwrap();
             assert!(matches!(
                 session
-                    .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, Ok(()))
+                    .handle_spliced_stateful_backend_readable(
+                        &mut crate::session::multiline_framing::StatefulReader::for_test(
+                            &mut backend
+                        ),
+                        &mut ctx,
+                        Ok(())
+                    )
                     .await,
                 Ok(Some(StatefulSessionExit::BackendDisconnected))
             ));
@@ -5147,7 +5117,13 @@ mod tests {
                 backend.readable().await.unwrap();
                 assert!(matches!(
                     session
-                        .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, Ok(()))
+                        .handle_spliced_stateful_backend_readable(
+                            &mut crate::session::multiline_framing::StatefulReader::for_test(
+                                &mut backend
+                            ),
+                            &mut ctx,
+                            Ok(())
+                        )
                         .await,
                     Ok(Some(StatefulSessionExit::BackendDisconnected))
                 ));
@@ -5201,7 +5177,11 @@ mod tests {
         // must NOT block on a buffered backend read outside tokio::select!.
         let fallback_outcome = tokio::time::timeout(
             std::time::Duration::from_millis(250),
-            session.handle_spliced_stateful_backend_readable(&mut backend_read, &mut ctx, Ok(())),
+            session.handle_spliced_stateful_backend_readable(
+                &mut crate::session::multiline_framing::StatefulReader::for_test(&mut backend_read),
+                &mut ctx,
+                Ok(()),
+            ),
         )
         .await
         .expect("splice fallback stalled reading from paused backend")
@@ -5219,7 +5199,7 @@ mod tests {
                 &mut ctx,
                 super::IdleParking::Disabled,
                 None,
-                &mut backend_read,
+                &mut crate::session::multiline_framing::StatefulReader::for_test(backend_read),
                 &mut backend_write,
                 None,
             ),

@@ -271,7 +271,7 @@ impl ConnectionGuard {
     /// # Panics
     ///
     /// Panics if the guard has already been consumed.
-    pub(crate) fn get_mut(&mut self) -> &mut PooledConnection {
+    pub(super) fn get_mut(&mut self) -> &mut PooledConnection {
         let was_idle = matches!(self.phase, ConnectionPhase::Idle);
         self.phase = ConnectionPhase::InFlight;
         let conn = self
@@ -284,22 +284,54 @@ impl ConnectionGuard {
         }
         conn
     }
-    /// Get mutable access to the protocol stream without exposing the pool object.
+    pub(crate) fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        let stream: &mut crate::stream::ConnectionStream = self.get_mut();
+        stream
+    }
+
+    pub(crate) fn framing_stream(
+        &mut self,
+        _: crate::session::multiline_framing::FramerAccess,
+    ) -> &mut crate::stream::ConnectionStream {
+        self.get_mut()
+    }
+
+    #[cfg(test)]
     pub(crate) fn stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {
         self.get_mut()
     }
 
-    /// Borrow the stream for a non-consuming health check.
-    ///
-    /// Health checks only inspect socket liveness and must not make an idle
-    /// cached connection look like an in-flight protocol exchange. Protocol
-    /// reads and writes continue to use [`Self::stream_mut`], which records
-    /// that the guard has entered an exchange.
-    pub(crate) fn health_check_stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {
-        self.state
+    pub(crate) fn has_pending_bytes(&self) -> bool {
+        self.get().has_pending_bytes()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_plain_tcp(&self) -> bool {
+        self.get().as_tcp_stream().is_some()
+    }
+
+    pub(crate) async fn wait_for_input(&mut self) -> std::io::Result<()> {
+        self.get()
+            .underlying_tcp_stream()
+            .peek(&mut [0; 1])
+            .await
+            .map(|_| ())
+    }
+
+    // A liveness check must not turn an idle connection into an active exchange.
+    pub(crate) fn check_tcp_alive(
+        &mut self,
+    ) -> deadpool::managed::RecycleResult<crate::connection_error::ConnectionError> {
+        let conn = self
+            .state
             .as_mut()
             .expect("ConnectionGuard already consumed")
-            .as_mut()
+            .as_mut();
+        crate::pool::health_check::check_tcp_alive(conn)
+    }
+
+    pub(crate) fn finish_frame(&mut self, _: crate::session::multiline_framing::FramerAccess) {
+        self.record_completion();
     }
 
     /// Record that the framer consumed the complete response for this guard.
@@ -307,7 +339,12 @@ impl ConnectionGuard {
     /// The phase is kept on the guard that owns the socket. This removes the
     /// old detached zero-sized completion token, which could be paired with a
     /// different connection by a caller.
+    #[cfg(test)]
     pub(crate) fn mark_response_complete(&mut self) {
+        self.record_completion()
+    }
+
+    fn record_completion(&mut self) {
         match self.phase {
             ConnectionPhase::InFlight => self.phase = ConnectionPhase::Complete,
             ConnectionPhase::Complete => {}
@@ -327,7 +364,7 @@ impl ConnectionGuard {
     }
 
     /// Transfer ownership to the bounded health-check path without claiming success.
-    pub(crate) fn into_connection_for_health_check(mut self) -> PooledConnection {
+    fn into_connection_for_health_check(mut self) -> PooledConnection {
         match self
             .state
             .take()
@@ -345,7 +382,7 @@ impl ConnectionGuard {
     /// # Panics
     ///
     /// Panics if the guard has already been consumed.
-    pub(crate) const fn get(&self) -> &PooledConnection {
+    pub(super) const fn get(&self) -> &PooledConnection {
         self.state
             .as_ref()
             .expect("ConnectionGuard already consumed")
@@ -433,6 +470,7 @@ impl Drop for ConnectionGuard {
     }
 }
 
+#[cfg(test)]
 impl std::ops::Deref for ConnectionGuard {
     type Target = PooledConnection;
     fn deref(&self) -> &Self::Target {
@@ -457,11 +495,12 @@ impl std::ops::Deref for ConnectionGuard {
 /// * `conn` - Pooled connection to verify
 /// * `provider` - Connection provider (used for `remove_with_cooldown` on failure)
 pub(crate) async fn salvage_with_health_check(
-    mut conn: PooledConnection,
+    guard: ConnectionGuard,
     provider: DeadpoolConnectionProvider,
 ) {
     use tracing::{debug, warn};
 
+    let mut conn = guard.into_connection_for_health_check();
     match crate::pool::health_check::check_date_response(&mut *conn).await {
         Ok(()) => {
             debug!("Connection salvaged after Invalid response - DATE check passed");

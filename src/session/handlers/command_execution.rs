@@ -506,7 +506,7 @@ fn spawn_salvage_with_limit(
     semaphore: &'static tokio::sync::Semaphore,
     backend_id: BackendId,
     request_kind: RequestKind,
-    conn_for_salvage: crate::pool::deadpool_connection::PooledConnection,
+    conn_for_salvage: crate::pool::ConnectionGuard,
     provider: &crate::pool::DeadpoolConnectionProvider,
 ) {
     match semaphore.try_acquire() {
@@ -529,7 +529,7 @@ fn spawn_salvage_with_limit(
                 request_kind = ?request_kind,
                 "Salvage concurrency limit reached; retiring connection with cooldown"
             );
-            provider.remove_with_cooldown(conn_for_salvage);
+            conn_for_salvage.fail_backend();
         }
     }
 }
@@ -588,7 +588,7 @@ impl ClientSession {
         backend_id: BackendId,
         request: &RequestContext,
     ) -> bool {
-        match crate::pool::health_check::check_tcp_alive(guard.health_check_stream_mut()) {
+        match guard.check_tcp_alive() {
             Ok(()) => true,
             Err(err) => {
                 warn!(
@@ -1556,7 +1556,7 @@ impl ClientSession {
             )
             .await?;
 
-        let splice_pipe = if conn.get().as_tcp_stream().is_some() && !conn.has_pending_bytes() {
+        let splice_pipe = if conn.is_plain_tcp() && !conn.has_pending_bytes() {
             self.buffer_pool.acquire_splice_pipe()
         } else {
             None
@@ -1580,7 +1580,8 @@ impl ClientSession {
         let sample_timing = should_sample_backend_timing();
         let start = sample_timing.then_some(service_start);
 
-        if let Err(error) = request.send_to(conn.stream_mut()).await {
+        let sent = request.send_to(&mut conn.writer()).await;
+        if let Err(error) = sent {
             self.buffer_pool.release_splice_pipe(pipe);
             conn.fail_backend();
             return Err(error.into());
@@ -4420,8 +4421,7 @@ mod tests {
             .checkout_connection_guard()
             .await
             .unwrap()
-            .activate()
-            .into_connection_for_health_check();
+            .activate();
         let _permit = TEST_SALVAGE_SEM.try_acquire().unwrap();
 
         super::spawn_salvage_with_limit(
@@ -5097,7 +5097,7 @@ mod tests {
         if let Some(lease) = backend_connection.as_mut() {
             lease
                 .connection
-                .get_mut()
+                .stream_mut()
                 .queue_pending_bytes(b"stale")
                 .expect("test should be able to inject queued bytes");
         }

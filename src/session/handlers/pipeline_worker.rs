@@ -24,12 +24,12 @@ use crate::session::backend::BackendResponseExchange;
 use crate::session::handlers::PassthroughTransferMode;
 use crate::session::handlers::cache_operations::{CacheActionTarget, apply_article_cache_action};
 use crate::session::handlers::record_backend_response_metrics;
+use crate::session::multiline_framing::{PipelineWindow, StatusLineDeadline};
 #[cfg(target_os = "linux")]
 use crate::session::multiline_framing::{
     SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
     forward_spliced_with_policy,
 };
-use crate::session::multiline_framing::{StatusLineDeadline, take_queued_input_or_acquire_empty};
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
 use crate::stream::write_idle::PipelineWriter;
@@ -430,7 +430,7 @@ async fn run_active_burst(
                 && !ctx.cache.stores_payload_responses()
                 && front.queued.is_client_waiting()
                 && is_splice_article_or_body(front.queued.lookup.request.kind())
-                && conn.get().as_tcp_stream().is_some()
+                && conn.is_plain_tcp()
                 && conn.pending_bytes_len() == 0;
 
             if splice_eligible {
@@ -449,7 +449,7 @@ async fn run_active_burst(
                     if cursor.is_empty() {
                         cursor.release_or_drop(&ctx.buffer_pool);
                     } else if let Err(error) =
-                        cursor.drain_into_pending(conn.stream_mut(), &ctx.buffer_pool)
+                        cursor.drain_into_pending(&mut conn, &ctx.buffer_pool)
                     {
                         debug!(
                             backend = ctx.backend_id.as_index(),
@@ -564,8 +564,8 @@ async fn complete_buffered_in_flight_response(
 ) -> Option<ConnectionGuard> {
     let mut status_deadline =
         StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
-    let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), &state.ctx.buffer_pool);
-    if buffer.initialized() == 0
+    let mut buffer = PipelineWindow::queued(&mut conn, &state.ctx.buffer_pool);
+    if buffer.is_empty()
         && let Err(failure) = wait_for_pipeline_input(
             state,
             &mut conn,
@@ -578,15 +578,15 @@ async fn complete_buffered_in_flight_response(
         return None;
     }
 
-    let exchange = match BackendResponseExchange::read(
-        conn,
-        &front.queued.lookup.request,
-        buffer,
-        &state.ctx.buffer_pool,
-        state.ctx.backend_id,
-        status_deadline,
-    )
-    .await
+    let exchange = match buffer
+        .classify(
+            conn,
+            &front.queued.lookup.request,
+            &state.ctx.buffer_pool,
+            state.ctx.backend_id,
+            status_deadline,
+        )
+        .await
     {
         Ok(exchange) => exchange,
         Err(boxed) => {
@@ -631,19 +631,14 @@ async fn complete_buffered_in_flight_response(
 const PIPELINE_SILENCE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 enum PipelineInput<'a> {
-    Buffered(&'a mut crate::pool::PooledBuffer),
+    Buffered(&'a mut PipelineWindow),
     Passthrough,
 }
 
 impl PipelineInput<'_> {
     async fn wait(&mut self, conn: &mut ConnectionGuard) -> Result<(), PipelineReadFailure> {
         match self {
-            Self::Buffered(buffer) => match crate::session::multiline_framing::read_backend_packet(
-                conn.stream_mut(),
-                buffer,
-            )
-            .await
-            {
+            Self::Buffered(buffer) => match buffer.wait(conn).await {
                 Ok(0) => Err(PipelineReadFailure::Backend(
                     "backend closed connection unexpectedly",
                 )),
@@ -654,11 +649,8 @@ impl PipelineInput<'_> {
             // Readiness can still be set from the preceding reply. Confirm that
             // input is present without consuming bytes needed by TLS or splice.
             Self::Passthrough => conn
-                .get()
-                .underlying_tcp_stream()
-                .peek(&mut [0; 1])
+                .wait_for_input()
                 .await
-                .map(|_| ())
                 .map_err(|_| PipelineReadFailure::Backend("backend read readiness failed")),
         }
     }
@@ -1011,9 +1003,9 @@ async fn write_coalesced_requests(
     // write makes the connection unusable, just like any other write error.
     let mut remaining = state.write_buf.as_slice();
     let write_result = tokio::time::timeout_at(deadline_at, async {
-        crate::session::response_transfer::write_all_advancing(conn.stream_mut(), &mut remaining)
+        crate::session::response_transfer::write_all_advancing(&mut conn.writer(), &mut remaining)
             .await?;
-        conn.stream_mut().flush().await
+        conn.writer().flush().await
     })
     .await
     .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));

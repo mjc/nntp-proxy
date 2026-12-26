@@ -147,7 +147,7 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
             .unwrap()
             .activate();
         if block_write {
-            socket2::SockRef::from(conn.get().underlying_tcp_stream())
+            socket2::SockRef::from(conn.underlying_tcp_stream())
                 .set_send_buffer_size(4096)
                 .unwrap();
         }

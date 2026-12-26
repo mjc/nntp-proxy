@@ -150,12 +150,12 @@ impl ClientSession {
         );
 
         // Forward the triggering request (response handled by proxy loop)
-        if let Err(error) = initial_request
+        let sent = initial_request
             .request()
-            .send_to(backend.connection_mut().stream_mut())
+            .send_to(&mut backend.connection_mut().writer())
             .await
-            .context("Failed to send initial request to backend")
-        {
+            .context("Failed to send initial request to backend");
+        if let Err(error) = sent {
             backend.connection.fail_backend();
             client_write
                 .write_all(crate::protocol::BACKEND_UNAVAILABLE)

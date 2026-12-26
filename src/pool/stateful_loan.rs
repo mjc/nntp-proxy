@@ -1180,9 +1180,12 @@ impl StatefulConnectionSession {
         &self.provider
     }
 
-    pub(crate) fn stream_mut(&mut self) -> &mut crate::stream::ConnectionStream {
+    pub(crate) fn framing_stream(
+        &mut self,
+        access: crate::session::multiline_framing::FramerAccess,
+    ) -> &mut crate::stream::ConnectionStream {
         match &mut self.state {
-            SessionState::Active { conn, .. } => conn.stream_mut(),
+            SessionState::Active { conn, .. } => conn.framing_stream(access),
             SessionState::Parked { .. } | SessionState::Closed => {
                 panic!("stateful session must hold active connection when accessing stream")
             }

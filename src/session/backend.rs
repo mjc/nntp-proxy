@@ -27,8 +27,8 @@ pub(crate) use crate::session::multiline_framing::ClassifiedResponse;
 pub(crate) use crate::session::multiline_framing::ObservedExchange;
 pub(crate) use crate::session::multiline_framing::Receiving;
 pub(crate) use crate::session::multiline_framing::{
-    BackendCapabilitiesProbeOutcome, PackedWindowBatch, PackedWindowReadOutcome,
-    PackedWindowWriteError, read_exchange_for_already_sent_request, read_packed_window_responses,
+    PackedWindowBatch, PackedWindowReadOutcome, PackedWindowWriteError,
+    read_exchange_for_already_sent_request, read_packed_window_responses,
 };
 
 /// Backend extension capabilities discovered lazily from upstream `CAPABILITIES`.
@@ -173,106 +173,8 @@ pub(crate) const fn capabilities_without_authinfo_response() -> &'static [u8] {
     )
 }
 
-/// Send `CAPABILITIES` on an idle backend stream and classify the reply.
-///
-/// Only definitive responses (`101` capability lists and permanent
-/// `500`/`501`/`503` rejections) are cached on `provider`. Transient replies
-/// such as `200`, `4xx`, or `502` leave the cache unset and conservatively
-/// return [`ExtensionCaps::NONE`] for the current response.
-pub(crate) async fn probe_backend_extension_caps_on_stream_with_metrics<BR, BW>(
-    backend_read: &mut BR,
-    backend_write: &mut BW,
-    pool: &crate::pool::BufferPool,
-    provider: Option<&crate::pool::DeadpoolConnectionProvider>,
-    metrics: Option<(&crate::metrics::MetricsCollector, crate::types::BackendId)>,
-) -> Result<ExtensionCaps>
-where
-    BR: tokio::io::AsyncRead + Unpin,
-    BW: tokio::io::AsyncWrite + Unpin,
-{
-    use tokio::io::AsyncWriteExt;
-
-    const PROBE_CMD: &[u8] = b"CAPABILITIES\r\n";
-
-    let write_deadline = tokio::time::Instant::now() + crate::constants::timeout::BACKEND_READ;
-    let write_result = tokio::time::timeout_at(write_deadline, async {
-        match crate::session::response_transfer::write_all_counting(backend_write, PROBE_CMD).await
-        {
-            Ok(written) => match backend_write.flush().await {
-                Ok(()) => Ok(written),
-                Err(err) => Err((written, anyhow::Error::from(err))),
-            },
-            Err((written, err)) => Err((written, anyhow::Error::from(err))),
-        }
-    })
-    .await;
-    let bytes_sent = match write_result {
-        Ok(Ok(written)) => written as u64,
-        Ok(Err((written, err))) => {
-            if let Some((collector, backend_id)) = metrics
-                && written > 0
-            {
-                collector.record_backend_transfer_bytes(backend_id, written as u64, 0);
-            }
-            if let Some(provider) = provider {
-                provider.record_extension_caps_transient_failure();
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(provider) = provider {
-                provider.record_extension_caps_transient_failure();
-            }
-            return Err(
-                anyhow::Error::new(crate::session::multiline_framing::StatusLineTimeout {
-                    buffered_bytes: 0,
-                    timeout: crate::constants::timeout::BACKEND_READ,
-                })
-                .context("backend timed out writing CAPABILITIES probe"),
-            );
-        }
-    };
-
-    if let Some((collector, backend_id)) = metrics {
-        collector.record_command(backend_id);
-    }
-
-    let mut bytes_read = 0u64;
-    let outcome = crate::session::multiline_framing::read_backend_capabilities_reply_counting(
-        backend_read,
-        pool,
-        &mut bytes_read,
-    )
-    .await;
-    if let Some((collector, backend_id)) = metrics {
-        collector.record_backend_transfer_bytes(backend_id, bytes_sent, bytes_read);
-    }
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            if let Some(provider) = provider {
-                provider.record_extension_caps_transient_failure();
-            }
-            return Err(err);
-        }
-    };
-
-    match outcome {
-        BackendCapabilitiesProbeOutcome::Definitive { over, hdr } => {
-            let caps = ExtensionCaps { over, hdr };
-            if let Some(provider) = provider {
-                provider.cache_extension_caps(caps);
-            }
-            Ok(caps)
-        }
-        BackendCapabilitiesProbeOutcome::Transient => {
-            if let Some(provider) = provider {
-                provider.record_extension_caps_transient_failure();
-            }
-            Ok(ExtensionCaps::NONE)
-        }
-    }
-}
+#[cfg(test)]
+use super::multiline_framing::probe_backend_extension_caps_on_stream_with_metrics;
 
 #[cfg(test)]
 pub(crate) async fn probe_backend_extension_caps_on_stream<BR, BW>(
@@ -354,14 +256,13 @@ pub(crate) async fn execute_request_exchange<'pool>(
 ) -> Result<(BackendResponseExchange<'pool>, Option<(u64, u64, u64)>)> {
     use std::time::Instant;
 
-    let buffer = pool.acquire();
     let start = sample_timing.then(Instant::now);
-    request.send_to(conn.stream_mut()).await?;
+    request.send_to(&mut conn.writer()).await?;
     let sent = start.map(|start| (start, Instant::now()));
-    let exchange =
-        BackendResponseExchange::read(conn, request, buffer, pool, backend_id, status_deadline)
-            .await
-            .map_err(|failure| failure.1)?;
+    let exchange = crate::session::multiline_framing::PipelineWindow::queued(&mut conn, pool)
+        .classify(conn, request, pool, backend_id, status_deadline)
+        .await
+        .map_err(|failure| failure.1)?;
     let timings = sent.map(|(start, after_send)| {
         let after_recv = Instant::now();
         (

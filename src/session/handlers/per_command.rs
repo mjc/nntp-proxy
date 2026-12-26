@@ -727,21 +727,20 @@ impl ClientSession {
                     return ExtensionCaps::NONE;
                 };
                 let mut conn = idle_conn.activate();
-                let result = tokio::time::timeout(crate::constants::timeout::PRECHECK_QUERY, async {
-                    let (mut backend_read, mut backend_write) = tokio::io::split(conn.stream_mut());
-                    crate::session::backend::probe_backend_extension_caps_on_stream_with_metrics(
-                        &mut backend_read,
-                        &mut backend_write,
-                        buffer_pool,
-                        Some(provider),
-                        Some((metrics, backend_id)),
-                    )
-                    .await
-                })
-                .await;
+                let result =
+                    tokio::time::timeout(crate::constants::timeout::PRECHECK_QUERY, async {
+                        crate::session::multiline_framing::probe_extensions(
+                            &mut conn,
+                            buffer_pool,
+                            provider,
+                            metrics,
+                            backend_id,
+                        )
+                        .await
+                    })
+                    .await;
                 match result {
                     Ok(Ok(caps)) => {
-                        conn.mark_response_complete();
                         conn.complete_success();
                         caps
                     }
@@ -1548,7 +1547,7 @@ impl ClientSession {
         conn: &mut crate::pool::ConnectionGuard,
     ) -> std::io::Result<usize> {
         write_coalesced_window_requests(
-            conn.stream_mut(),
+            &mut conn.writer(),
             requests,
             Some(WindowGuardTarget { router, backend_id }),
             |i| batch.context(i).request(),
@@ -2049,7 +2048,7 @@ impl ClientSession {
                         let request = params.batch.context(i).request();
                         let write_result = {
                             let connection = conn.as_mut().expect("backend connection is live");
-                            request.write_wire_to(connection.stream_mut()).await
+                            request.write_wire_to(&mut connection.writer()).await
                         };
                         if let Err(error) = write_result {
                             return self
@@ -2076,7 +2075,7 @@ impl ClientSession {
                         in_flight += 1;
                         let flush_result = {
                             let connection = conn.as_mut().expect("backend connection is live");
-                            connection.stream_mut().flush().await
+                            connection.writer().flush().await
                         };
                         if let Err(error) = flush_result {
                             return self
@@ -2107,7 +2106,7 @@ impl ClientSession {
                                 params.batch.context(i).request().kind(),
                                 RequestKind::Article | RequestKind::Body
                             )
-                            && response_conn.get().as_tcp_stream().is_some();
+                            && response_conn.is_plain_tcp();
                         if splice_eligible {
                             let cursor = splice_cursor.take().or_else(|| {
                                 self.buffer_pool.acquire_splice_pipe().map(
@@ -2119,10 +2118,9 @@ impl ClientSession {
                             if let Some(cursor) = splice_cursor.take() {
                                 if cursor.is_empty() {
                                     cursor.release_or_drop(&self.buffer_pool);
-                                } else if let Err(error) = cursor.drain_into_pending(
-                                    response_conn.stream_mut(),
-                                    &self.buffer_pool,
-                                ) {
+                                } else if let Err(error) =
+                                    cursor.drain_into_pending(&mut response_conn, &self.buffer_pool)
+                                {
                                     return self
                                         .retry_window_sequentially_from(
                                             WindowSequentialRetry {
@@ -2457,9 +2455,7 @@ impl ClientSession {
                     .any(ArticleWindowRequest::needs_unsent_upstream_request)
             {
                 let refill_result = write_coalesced_window_requests_from(
-                    conn.as_mut()
-                        .expect("backend connection is live")
-                        .stream_mut(),
+                    &mut conn.as_mut().expect("backend connection is live").writer(),
                     &mut requests,
                     i + step,
                     in_flight,
