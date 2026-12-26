@@ -5410,19 +5410,23 @@ mod tests {
         async fn authenticated_per_command_counts_each_client_command_once_across_all_paths() {
             let reply_430 = b"430 No such article\r\n";
             let reply_451 = b"451 Local error\r\n";
-            let reply_stat_223 = b"223 0 <u-stat@example.com> status\r\n";
-            let reply_body_222 = b"222 0 <u-body@example.com> body\r\npayload-data\r\n.\r\n";
+            let reply_pc_stat_223 = b"223 0 <pc-hit@example.com> status\r\n";
+            let reply_retry_stat_223 = b"223 0 <retry-stat@example.com> status\r\n";
+            let reply_retry_body_222 =
+                b"222 0 <retry-stat@example.com> body\r\npayload-data\r\n.\r\n";
+            let reply_cache_body_222 =
+                b"222 0 <cache-fill@example.com> body\r\npayload-data\r\n.\r\n";
 
             // b0: returns 430 for <retry-stat> (forcing retry onto b1 with stat_missing),
             //     451 for <local-503>, 223 for <pc-hit> (precheck STAT), 222 for <cache-fill>.
             let (p0, _, _, _) =
                 spawn_pipeline_script_server(move |kind, msg_id| match (kind, msg_id) {
                     (crate::protocol::RequestKind::Stat, "<pc-hit@example.com>") => {
-                        (reply_stat_223, false)
+                        (reply_pc_stat_223, false)
                     }
                     (_, "<retry-stat@example.com>") => (reply_430, false),
                     (_, "<local-503@example.com>") => (reply_451, false),
-                    (_, "<cache-fill@example.com>") => (reply_body_222, false),
+                    (_, "<cache-fill@example.com>") => (reply_cache_body_222, false),
                     _ => (reply_430, false),
                 })
                 .await;
@@ -5432,10 +5436,10 @@ mod tests {
             let (p1, _, _, _) =
                 spawn_pipeline_script_server(move |kind, msg_id| match (kind, msg_id) {
                     (crate::protocol::RequestKind::Stat, "<retry-stat@example.com>") => {
-                        (reply_stat_223, false)
+                        (reply_retry_stat_223, false)
                     }
                     (crate::protocol::RequestKind::Body, "<retry-stat@example.com>") => {
-                        (reply_body_222, false)
+                        (reply_retry_body_222, false)
                     }
                     (_, "<local-503@example.com>") => (reply_451, false),
                     _ => (reply_430, false),

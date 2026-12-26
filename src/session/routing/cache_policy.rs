@@ -23,23 +23,16 @@ pub(crate) const fn yenc_validation_policy(validate_yenc: bool) -> YencValidatio
 /// when `YencValidation::Enabled` is configured.
 ///
 /// Plain text and arbitrary non-yEnc binary payloads are left cacheable;
-/// only payloads that open with a `=ybegin` metadata token are validated.
+/// any embedded or leading yEnc blocks are validated via the shared yEnc
+/// validator.
 pub(crate) fn validate_cached_body_yenc(
     body: &[u8],
     validation: YencValidation,
 ) -> Result<(), ParseError> {
-    if matches!(validation, YencValidation::Disabled) || !is_yenc_body_prefix(body) {
+    if matches!(validation, YencValidation::Disabled) {
         return Ok(());
     }
-    crate::protocol::yenc::validate_yenc_structure(body)
-}
-
-#[inline]
-fn is_yenc_body_prefix(body: &[u8]) -> bool {
-    let Some(rest) = body.strip_prefix(b"=ybegin") else {
-        return false;
-    };
-    matches!(rest, [] | [b' ' | b'\t', ..]) || rest.strip_prefix(crate::protocol::CRLF).is_some()
+    crate::protocol::yenc::validate_optional_yenc(body)
 }
 
 /// Cache-side outcome for a routed response.
@@ -420,6 +413,15 @@ r\x8f\x96\x96\x99VJ\xa3o\x98\x8dK\r\n\
         let plain_text = b"Hello world\r\n";
         let binary_with_nul = b"\x00\x01\x02raw-binary\r\n";
         let non_token_prefix = b"=ybeginnings are plain text\r\n";
+        let prose_with_keyword = b"=ybegin is a yEnc keyword in prose\r\n";
+        let embedded_valid_yenc = b"Preamble line\r\n\r\n\
+=ybegin line=128 size=12 name= my file.txt\r\n\
+r\x8f\x96\x96\x99VJ\xa3o\x98\x8dK\r\n\
+=yend size=12 crc32=0337ab3d\r\n";
+        let embedded_corrupt_yenc = b"Preamble line\r\n\r\n\
+=ybegin line=128 size=12 name=test.txt\r\n\
+r\x8f\x96\x96\x99VJ\xa3o\x98\x8dK\r\n\
+=yend size=12 crc32=deadbeef\r\n";
 
         assert_eq!(yenc_validation_policy(true), YencValidation::Enabled);
         assert_eq!(yenc_validation_policy(false), YencValidation::Disabled);
@@ -430,6 +432,9 @@ r\x8f\x96\x96\x99VJ\xa3o\x98\x8dK\r\n\
         assert!(validate_cached_body_yenc(plain_text, YencValidation::Enabled).is_ok());
         assert!(validate_cached_body_yenc(binary_with_nul, YencValidation::Enabled).is_ok());
         assert!(validate_cached_body_yenc(non_token_prefix, YencValidation::Enabled).is_ok());
+        assert!(validate_cached_body_yenc(prose_with_keyword, YencValidation::Enabled).is_ok());
+        assert!(validate_cached_body_yenc(embedded_valid_yenc, YencValidation::Enabled).is_ok());
+        assert!(validate_cached_body_yenc(embedded_corrupt_yenc, YencValidation::Enabled).is_err());
     }
 
     // Note: test_determine_cache_action_rejects_stateful_commands deleted

@@ -431,7 +431,7 @@ pub fn validate_yenc_structure(body: &[u8]) -> Result<(), ParseError> {
 
 /// Validate any yEnc blocks present in `body`, accepting bodies with no yEnc
 /// blocks as plain text.
-pub(super) fn validate_optional_yenc(body: &[u8]) -> Result<(), ParseError> {
+pub(crate) fn validate_optional_yenc(body: &[u8]) -> Result<(), ParseError> {
     decode_with_sink(body, EmptyBodyPolicy::AllowNonYenc, &mut NoopSink)
 }
 
