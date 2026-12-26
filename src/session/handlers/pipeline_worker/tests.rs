@@ -817,62 +817,71 @@ async fn a_worker_with_one_request_never_lends_an_unsolicited_reply_to_the_next_
 }
 
 #[tokio::test]
-async fn tls_430_records_availability_and_only_clean_bursts_can_be_reused() {
+async fn tls_refusals_preserve_only_clean_bursts_and_only_430_records_a_miss() {
     use tokio::io::AsyncReadExt;
     // A record shorter than the buffer exposes the second reply in the
     // connection queue. An exact fill leaves it inside the TLS transport.
-    for buffer_size in [512, 1024] {
-        for surplus in [false, true] {
-            let (conn, mut tls) = crate::session::multiline_framing::tls_connection_pair().await;
-            let (mut ctx, slot) = pipeline_test_ctx(conn.provider().clone());
-            ctx.buffer_pool = BufferPool::new(BufferSize::try_new(buffer_size).unwrap(), 4);
-            let (writer, mut peer) = client().await;
-            let (tx, rx) = oneshot::channel();
-            let req = QueuedPipelineRequest::with_deadline(
-                RequestContext::parse(b"BODY <active-tls-430@example.com>\r\n").unwrap(),
-                writer,
-                ClientAddress::new(peer.peer_addr().unwrap()),
-                tx,
-                Instant::now() + Duration::from_secs(5),
-            );
-            let mut scratch = WorkerScratch {
-                in_flight: VecDeque::new(),
-                write_buf: SmallVec::new(),
-                transfer_mode: PassthroughTransferMode::Buffered,
-            };
-            let _busy = ctx.queue.enter_busy();
-            let server = async {
-                let mut command = String::new();
-                BufReader::new(&mut tls)
-                    .read_line(&mut command)
-                    .await
-                    .unwrap();
-                assert_eq!(command, "BODY <active-tls-430@example.com>\r\n");
-                let mut record = b"430 ".to_vec();
-                record.resize(510, b'x');
-                record.extend_from_slice(b"\r\n");
-                if surplus {
-                    record.extend_from_slice(b"403 Unexpected\r\n");
+    for (code, expect_missing) in [(403, false), (430, true)] {
+        for buffer_size in [512, 1024] {
+            for surplus in [false, true] {
+                let (conn, mut tls) =
+                    crate::session::multiline_framing::tls_connection_pair().await;
+                let (mut ctx, slot) = pipeline_test_ctx(conn.provider().clone());
+                ctx.buffer_pool = BufferPool::new(BufferSize::try_new(buffer_size).unwrap(), 4);
+                let (writer, mut peer) = client().await;
+                let (tx, rx) = oneshot::channel();
+                let req = QueuedPipelineRequest::with_deadline(
+                    RequestContext::parse(b"BODY <tls-response@example.com>\r\n").unwrap(),
+                    writer,
+                    ClientAddress::new(peer.peer_addr().unwrap()),
+                    tx,
+                    Instant::now() + Duration::from_secs(5),
+                );
+                let mut scratch = WorkerScratch {
+                    in_flight: VecDeque::new(),
+                    write_buf: SmallVec::new(),
+                    #[cfg(target_os = "linux")]
+                    transfer_mode: PassthroughTransferMode::SpliceLargeBodies,
+                    #[cfg(not(target_os = "linux"))]
+                    transfer_mode: PassthroughTransferMode::Buffered,
+                };
+                let _busy = ctx.queue.enter_busy();
+                let server = async {
+                    let mut command = String::new();
+                    BufReader::new(&mut tls)
+                        .read_line(&mut command)
+                        .await
+                        .unwrap();
+                    assert_eq!(command, "BODY <tls-response@example.com>\r\n");
+                    let mut record = format!("{code} ").into_bytes();
+                    record.resize(510, b'x');
+                    record.extend_from_slice(b"\r\n");
+                    if surplus {
+                        record.extend_from_slice(b"403 Unexpected\r\n");
+                    }
+                    tls.write_all(&record).await.unwrap();
+                    tls.flush().await.unwrap();
+                };
+                let (result, ()) =
+                    tokio::join!(run_active_burst(&ctx, conn, req, 1, &mut scratch), server);
+                assert_eq!(result.is_some(), !surplus, "buffer_size={buffer_size}");
+                if let Some(conn) = result {
+                    conn.complete_success();
                 }
-                tls.write_all(&record).await.unwrap();
-                tls.flush().await.unwrap();
-            };
-            let (result, ()) =
-                tokio::join!(run_active_burst(&ctx, conn, req, 1, &mut scratch), server);
-            assert_eq!(result.is_some(), !surplus, "buffer_size={buffer_size}");
-            if let Some(conn) = result {
-                conn.complete_success();
+                match (code, rx.await.unwrap()) {
+                    (430, PipelineRequestOutcome::ArticleNotFound { .. }) => {}
+                    (403, PipelineRequestOutcome::LookupRefused { status_code, .. }) => {
+                        assert_eq!(status_code.as_u16(), 403)
+                    }
+                    _ => panic!("unexpected reply for {code}"),
+                }
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                let missing = ctx
+                    .cache
+                    .availability_for_request_message_id("<tls-response@example.com>")
+                    .is_some_and(|a| a.is_missing_slot(slot));
+                assert_eq!(missing, expect_missing);
             }
-            assert!(matches!(
-                rx.await.unwrap(),
-                PipelineRequestOutcome::ArticleNotFound { .. }
-            ));
-            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
-            let avail = ctx
-                .cache
-                .availability_for_request_message_id("<active-tls-430@example.com>")
-                .expect("active TLS 430 must be recorded in cache directly");
-            assert!(avail.is_missing_slot(slot));
         }
     }
 }

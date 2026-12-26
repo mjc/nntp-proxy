@@ -499,3 +499,217 @@ async fn cancelled_queue_entries_are_skipped_at_each_refill_point() {
     ));
     conn.fail_backend();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn splice_to_buffered_handoff_delivers_only_the_reply_owned_by_each_writer() {
+    use crate::session::multiline_framing::framing_pipeline_fixture;
+    use crate::stream::PipeOp;
+    use rustix::io::Errno;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Handoff {
+        Empty,
+        Packed,
+        DrainError,
+        Cancelled,
+        Shutdown,
+    }
+    for case in [
+        Handoff::Empty,
+        Handoff::Packed,
+        Handoff::DrainError,
+        Handoff::Cancelled,
+        Handoff::Shutdown,
+    ] {
+        let (ctx, conn, mut server) = connected().await;
+        let _busy = ctx.queue.enter_busy();
+        let (article, first_wire) = framing_pipeline_fixture(0, 16);
+        let (head, second_wire) = framing_pipeline_fixture(2, 0);
+        let Some(mut pipe) = ctx.buffer_pool.acquire_splice_pipe() else {
+            return;
+        };
+        match case {
+            Handoff::Empty => pipe.script(PipeOp::Receive, Ok(first_wire.len())),
+            Handoff::DrainError => pipe.script(PipeOp::Drain, Err(Errno::IO)),
+            _ => {}
+        }
+        ctx.buffer_pool.release_splice_pipe(pipe);
+        let (first, rx1, mut peer1) = request(&article, Duration::from_secs(5)).await;
+        let (second, rx2, mut peer2) = request(&head, Duration::from_secs(5)).await;
+        let shutdown = matches!(case, Handoff::Shutdown);
+        let cancelled = matches!(case, Handoff::Cancelled);
+        if shutdown {
+            ctx.queue.shutdown();
+            drop(second);
+        } else {
+            enqueue(&ctx.queue, second);
+        }
+        let backend = async {
+            let commands = if shutdown {
+                article.clone()
+            } else {
+                [article.as_slice(), &head].concat()
+            };
+            let mut accepted = vec![0; commands.len()];
+            server.read_exact(&mut accepted).await.unwrap();
+            assert_eq!(accepted, commands);
+            let waiting = (!cancelled && !shutdown).then_some(rx2);
+            server
+                .write_all(&[first_wire.as_slice(), &second_wire].concat())
+                .await
+                .unwrap();
+            waiting
+        };
+        let mut scratch = scratch(PassthroughTransferMode::SpliceLargeBodies);
+        let (result, rx2) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                run_active_burst(&ctx, conn, first, 2, &mut scratch),
+                backend
+            )
+        })
+        .await
+        .unwrap();
+        let failed = matches!(case, Handoff::DrainError);
+        assert_eq!(result.is_some(), !failed && !shutdown, "{case:?}");
+        if let Some(conn) = result {
+            conn.complete_success();
+        }
+        assert!(
+            matches!(rx1.await.unwrap(),PipelineRequestOutcome::Completed {wire_len,..} if wire_len == first_wire.len())
+        );
+        let first = TestResponseReader::new()
+            .read_response(&mut peer1, RequestKind::Article)
+            .await
+            .unwrap();
+        assert_eq!(first.as_bytes(), first_wire);
+        if let Some(rx2) = rx2 {
+            if failed {
+                assert!(matches!(
+                    retry(rx2, head.len()).await,
+                    PipelineInterruption::Backend("backend splice cursor drain failed")
+                ));
+            } else {
+                assert!(
+                    matches!(rx2.await.unwrap(),PipelineRequestOutcome::Completed {wire_len,..} if wire_len == second_wire.len())
+                );
+                let second = TestResponseReader::new()
+                    .read_response(&mut peer2, RequestKind::Head)
+                    .await
+                    .unwrap();
+                assert_eq!(second.as_bytes(), second_wire);
+            }
+        }
+        assert_eq!(peer1.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(peer2.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(ctx.provider.slot_accounting().cooling, 0);
+    }
+}
+
+#[tokio::test]
+async fn refill_timeout_leaves_the_two_earlier_commands_ineligible_for_reuse() {
+    let (mut ctx, conn, mut server) = connected().await;
+    ctx.queue = Arc::new(BackendQueue::new(1, 3, 8));
+    let _busy = ctx.queue.enter_busy();
+    socket2::SockRef::from(conn.get().underlying_tcp_stream())
+        .set_send_buffer_size(4096)
+        .unwrap();
+    socket2::SockRef::from(server.get_ref())
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    let (first, rx1, _peer1) = request(FIRST, Duration::from_secs(1)).await;
+    let (second, rx2, _peer2) = request(SECOND, Duration::from_secs(10)).await;
+    enqueue(&ctx.queue, second);
+    // Deliberately exceed the kernel buffers to hold a refill in progress.
+    let (writer, peer) = client().await;
+    let (tx, rx3) = oneshot::channel();
+    let third = QueuedPipelineRequest::with_deadline(
+        RequestContext::from_verb_args(b"BODY", &vec![b'x'; 2 * 1024 * 1024]),
+        writer,
+        ClientAddress::new(peer.peer_addr().unwrap()),
+        tx,
+        Instant::now() + Duration::from_secs(10),
+    );
+    enqueue(&ctx.queue, third);
+    let mut scratch = scratch(PassthroughTransferMode::Buffered);
+    let backend = async {
+        read_body(&mut server, "<a@example>").await;
+        read_body(&mut server, "<b@example>").await;
+        assert!(!server.fill_buf().await.unwrap().is_empty());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        tokio::time::resume();
+    };
+    let (result, ()) = tokio::join!(
+        run_active_burst(&ctx, conn, first, 3, &mut scratch),
+        backend
+    );
+    assert!(result.is_none());
+    assert_eq!(ctx.provider.status_counts().available, 0);
+    assert!(matches!(
+        retry(rx1, FIRST.len()).await,
+        PipelineInterruption::Backend(_)
+    ));
+    assert!(matches!(
+        retry(rx2, SECOND.len()).await,
+        PipelineInterruption::OtherClient
+    ));
+    assert!(matches!(
+        retry(rx3, 0).await,
+        PipelineInterruption::OtherClient
+    ));
+    let metrics = ctx.metrics.snapshot(None);
+    assert_eq!(metrics.backend_stats[0].total_commands.get(), 2);
+    assert!(metrics.backend_stats[0].bytes_sent.as_u64() > (FIRST.len() + SECOND.len()) as u64);
+}
+
+#[tokio::test]
+async fn shutdown_checks_for_an_unclaimed_record_inside_tls_before_pooling() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+        .max_connections(1)
+        .tls_config(
+            crate::tls::TlsConfig::builder()
+                .enabled(true)
+                .verify_cert(false)
+                .build(),
+        )
+        .build()
+        .unwrap();
+    let mut ctx = pipeline_test_ctx(provider).0;
+    ctx.buffer_pool = BufferPool::new(BufferSize::try_new(512).unwrap(), 4);
+    let (req, rx, mut peer) = request(FIRST, Duration::from_secs(5)).await;
+    assert!(enqueue(&ctx.queue, req));
+    let acceptor = crate::session::multiline_framing::test_tls_acceptor();
+    let backend = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut server = BufReader::new(acceptor.accept(socket).await.unwrap());
+        server.write_all(b"200 Ready\r\n").await.unwrap();
+        for (kind, reply) in [
+            (RequestKind::Mode, b"200 Reader\r\n".as_slice()),
+            (RequestKind::Compress, b"500 Unsupported\r\n"),
+            (RequestKind::Body, b""),
+        ] {
+            server.flush().await.unwrap();
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            assert_eq!(RequestContext::parse(line.as_bytes()).unwrap().kind(), kind);
+            server.write_all(reply).await.unwrap();
+        }
+        ctx.queue.shutdown();
+        let mut record = b"430 ".to_vec();
+        record.resize(510, b'x');
+        record.extend_from_slice(b"\r\n403 Unexpected\r\n");
+        server.write_all(&record).await.unwrap();
+        server.flush().await.unwrap();
+        server
+    };
+    let ((), _server) = tokio::join!(backend_pipeline_worker(ctx.clone()), backend);
+    assert!(matches!(
+        rx.await.unwrap(),
+        PipelineRequestOutcome::ArticleNotFound { .. }
+    ));
+    assert_eq!(ctx.provider.status_counts().available, 0);
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
