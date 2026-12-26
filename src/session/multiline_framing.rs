@@ -1423,10 +1423,8 @@ impl BackendResponseOrder {
     /// Remove local replies that are ready before the next backend reply.
     pub(crate) fn take_ready_deferred_replies(&mut self) -> ReadyDeferredReplies {
         let mut replies = SmallVec::new();
-        while let Some(OrderedResponse::Local(_)) = self.ordered.front() {
-            let Some(OrderedResponse::Local(reply)) = self.ordered.pop_front() else {
-                break;
-            };
+        while let Some(&OrderedResponse::Local(reply)) = self.ordered.front() {
+            self.ordered.pop_front();
             replies.push(reply);
         }
         replies
@@ -3469,17 +3467,16 @@ impl MultilineFramer {
         }))
     }
 
-    /// Find spanning terminator offset in chunk
-    ///
-    /// Returns the byte offset in the chunk where the terminator ends,
-    /// or None if no spanning terminator is found.
-    #[must_use]
+    // When two terminators overlap, the one consuming fewer new bytes wins.
+    #[inline]
     fn find_spanning_terminator(&self, chunk: &[u8]) -> Option<usize> {
-        // Early return if buffer is empty - no boundary to span
-        if self.len == 0 {
-            return None;
+        match (&self.data[..self.len], chunk) {
+            ([.., b'\r', b'\n', b'.', b'\r'], [b'\n', ..]) => Some(1),
+            ([.., b'\r', b'\n', b'.'], [b'\r', b'\n', ..]) => Some(2),
+            ([.., b'\r', b'\n'], [b'.', b'\r', b'\n', ..]) => Some(3),
+            ([.., b'\r'], [b'\n', b'.', b'\r', b'\n', ..]) => Some(4),
+            _ => None,
         }
-        find_spanning_terminator(&self.data[..self.len], self.len, chunk, chunk.len())
     }
 
     /// Return the earliest terminator end offset touching the current chunk.
@@ -5181,66 +5178,6 @@ fn find_terminator_end_from(data: &[u8], start: usize) -> Option<usize> {
     first
 }
 
-/// Find spanning terminator across boundary between tail and current chunk
-///
-/// Returns the byte offset in the current chunk where the terminator ends,
-/// or None if no spanning terminator is found.
-///
-/// This handles the case where a multiline terminator is split across two read chunks.
-/// For example: previous chunk ends with "\r\n." and current starts with "\r\n" → returns Some(2)
-///
-/// Per [RFC 3977 §3.4.1](https://datatracker.ietf.org/doc/html/rfc3977#section-3.4.1),
-/// the terminator is exactly "\r\n.\r\n" (CRLF, dot, CRLF).
-#[inline]
-fn find_spanning_terminator(
-    tail: &[u8],
-    tail_len: usize,
-    current: &[u8],
-    current_len: usize,
-) -> Option<usize> {
-    if tail_len < 1 || current_len < 1 {
-        return None;
-    }
-
-    // Check shortest current-chunk suffixes first (1, 2, 3, then 4 bytes) so
-    // overlapping terminators (e.g. "\r\n.\r" + "\n.\r\n") return the earliest
-    // terminator end touching `current`, matching a whole-stream scan.
-    // Split after byte 4: tail ends with "\r\n.\r", current starts with "\n" → offset 1
-    if tail_len >= 4
-        && current_len >= 1
-        && tail[tail_len - 4..tail_len] == *b"\r\n.\r"
-        && current[0] == b'\n'
-    {
-        return Some(1);
-    }
-    // Split after byte 3: tail ends with "\r\n.", current starts with "\r\n" → offset 2
-    if tail_len >= 3
-        && current_len >= 2
-        && tail[tail_len - 3..tail_len] == *b"\r\n."
-        && current[..2] == *b"\r\n"
-    {
-        return Some(2);
-    }
-    // Split after byte 2: tail ends with "\r\n", current starts with ".\r\n" → offset 3
-    if tail_len >= 2
-        && current_len >= 3
-        && tail[tail_len - 2..tail_len] == *b"\r\n"
-        && current[..3] == *b".\r\n"
-    {
-        return Some(3);
-    }
-    // Split after byte 1: tail ends with "\r", current starts with "\n.\r\n" → offset 4
-    if tail_len >= 1
-        && current_len >= 4
-        && tail[tail_len - 1] == b'\r'
-        && current[..4] == *b"\n.\r\n"
-    {
-        return Some(4);
-    }
-
-    None
-}
-
 /// Reusable splice cursor holding only the backend kernel pipe pair.
 ///
 /// Scanning buffers are acquired transiently from the LIFO [`BufferPool`] for
@@ -6115,21 +6052,10 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 body_to_send,
                 complete,
             ),
-            InitialSpliceScan::Fallback => {
-                return fallback_from_spliced_cursor(
-                    cursor,
-                    conn,
-                    SplicedFallbackTarget {
-                        request,
-                        pool,
-                        backend_id,
-                        status_deadline,
-                    },
-                )
-                .await;
-            }
-            InitialSpliceScan::TeeUnsupported => {
-                pool.mark_splice_unsupported();
+            InitialSpliceScan::Fallback | InitialSpliceScan::TeeUnsupported => {
+                if matches!(initial_scan, InitialSpliceScan::TeeUnsupported) {
+                    pool.mark_splice_unsupported();
+                }
                 return fallback_from_spliced_cursor(
                     cursor,
                     conn,
@@ -6217,52 +6143,10 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
 
     loop {
         let (to_send, is_complete) = pending_send;
-        if is_complete {
-            if to_send > 0 {
-                if cursor.pipe.buffered() == to_send {
-                    // The entire response is already in p1 with no trailing pipelined bytes,
-                    // so a client disconnect during this final splice leaves the backend clean.
-                    conn.mark_response_complete();
-                }
-                match send_pipe_prefix_to_client(
-                    cursor,
-                    conn,
-                    &client_ctx,
-                    to_send,
-                    write_stats.bytes_written,
-                    bytes_received,
-                    &mut client_splice_denied,
-                )
-                .await
-                {
-                    SplicedClientWriteStep::Sent {
-                        cursor: next_cursor,
-                        conn: next_conn,
-                    } => {
-                        cursor = next_cursor;
-                        conn = next_conn;
-                    }
-                    SplicedClientWriteStep::Return(outcome) => return outcome,
-                }
-                write_stats.add_chunk(to_send);
-                bytes_received += to_send as u64;
-            }
-            write_stats.record();
+        if is_complete && cursor.pipe.buffered() == to_send {
+            // A disconnect during the final send leaves this backend clean.
             conn.mark_response_complete();
-            return Ok(SplicedForwardOutcome::Forwarded {
-                conn,
-                cursor,
-                status_code,
-                bytes_written: crate::session::response_transfer::ClientBytesWritten::new(
-                    write_stats.bytes_written_u64(),
-                ),
-                first_read_at,
-                bytes_received: crate::session::response_transfer::BackendBytesRead::new(
-                    bytes_received,
-                ),
-            });
         }
-
         if to_send > 0 {
             match send_pipe_prefix_to_client(
                 cursor,
@@ -6288,97 +6172,73 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             bytes_received += to_send as u64;
         }
 
+        if is_complete {
+            write_stats.record();
+            conn.mark_response_complete();
+            return Ok(SplicedForwardOutcome::Forwarded {
+                conn,
+                cursor,
+                status_code,
+                bytes_written: crate::session::response_transfer::ClientBytesWritten::new(
+                    write_stats.bytes_written_u64(),
+                ),
+                first_read_at,
+                bytes_received: crate::session::response_transfer::BackendBytesRead::new(
+                    bytes_received,
+                ),
+            });
+        }
+
+        // At this point we have sent either the buffered prefix, a rewritten
+        // status, or the first pipe segment (which includes the status).
+        use crate::session::response_transfer::{
+            BackendBytesRead, ClientBytesWritten, ResponseTransferError, TransferProgress,
+        };
+        let failed = |conn, error: ResponseTransferError, buffered: usize| {
+            Box::new(SplicedForwardError::AfterClientDelivery {
+                conn,
+                error: error.after_client_delivery(),
+                progress: TransferProgress::new(
+                    BackendBytesRead::new(bytes_received.saturating_add(buffered as u64)),
+                    ClientBytesWritten::new(write_stats.bytes_written_u64()),
+                ),
+            })
+        };
         if cursor.pipe.is_empty() {
-            let read = {
-                let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
-                    return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                        conn,
-                        error: crate::session::response_transfer::ResponseTransferError::Io(
-                            anyhow::anyhow!("backend stream ceased to be plain TCP mid-splice"),
-                        )
-                        .after_client_delivery(),
-                        progress: crate::session::response_transfer::TransferProgress::new(
-                            crate::session::response_transfer::BackendBytesRead::new(
-                                bytes_received,
-                            ),
-                            crate::session::response_transfer::ClientBytesWritten::new(
-                                write_stats.bytes_written_u64(),
-                            ),
-                        ),
-                    }));
-                };
-                match body_progress
-                    .read_with_timeout(
-                        #[cfg(test)]
-                        &mut body_timing,
-                        cursor.splice_from_backend_if_empty(backend_tcp, pool.buffer_size_bytes()),
-                        backend_id,
-                        bytes_received,
-                    )
-                    .await
-                {
-                    Ok(n) => n,
-                    Err(error) => {
-                        let buffered = cursor.pipe.buffered() as u64;
-                        return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                            conn,
-                            error: if write_stats.bytes_written > 0 {
-                                error.after_client_delivery()
-                            } else {
-                                error
-                            },
-                            progress: crate::session::response_transfer::TransferProgress::new(
-                                crate::session::response_transfer::BackendBytesRead::new(
-                                    bytes_received.saturating_add(buffered),
-                                ),
-                                crate::session::response_transfer::ClientBytesWritten::new(
-                                    write_stats.bytes_written_u64(),
-                                ),
-                            ),
-                        }));
-                    }
-                }
+            let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
+                let error = ResponseTransferError::Io(anyhow::anyhow!(
+                    "backend stream ceased to be plain TCP mid-splice"
+                ));
+                return Err(failed(conn, error, 0));
             };
-            if read == 0 {
-                let error = crate::session::response_transfer::ResponseTransferError::BackendEof {
+            let read = body_progress
+                .read_with_timeout(
+                    #[cfg(test)]
+                    &mut body_timing,
+                    cursor.splice_from_backend_if_empty(backend_tcp, pool.buffer_size_bytes()),
                     backend_id,
                     bytes_received,
-                };
-                return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                    conn,
-                    error: if write_stats.bytes_written > 0 {
-                        error.after_client_delivery()
-                    } else {
-                        error
-                    },
-                    progress: crate::session::response_transfer::TransferProgress::new(
-                        crate::session::response_transfer::BackendBytesRead::new(bytes_received),
-                        crate::session::response_transfer::ClientBytesWritten::new(
-                            write_stats.bytes_written_u64(),
-                        ),
-                    ),
-                }));
-            }
-            if let Err(error) =
-                body_progress.record_chunk_progress(read, false, backend_id, bytes_received)
-            {
-                let buffered = cursor.pipe.buffered() as u64;
-                return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                    conn,
-                    error: if write_stats.bytes_written > 0 {
-                        error.after_client_delivery()
-                    } else {
-                        error
-                    },
-                    progress: crate::session::response_transfer::TransferProgress::new(
-                        crate::session::response_transfer::BackendBytesRead::new(
-                            bytes_received.saturating_add(buffered),
-                        ),
-                        crate::session::response_transfer::ClientBytesWritten::new(
-                            write_stats.bytes_written_u64(),
-                        ),
-                    ),
-                }));
+                )
+                .await;
+            match read {
+                Ok(0) => {
+                    return Err(failed(
+                        conn,
+                        ResponseTransferError::BackendEof {
+                            backend_id,
+                            bytes_received,
+                        },
+                        0,
+                    ));
+                }
+                Ok(n) => {
+                    if let Err(error) =
+                        body_progress.record_chunk_progress(n, false, backend_id, bytes_received)
+                    {
+                        return Err(failed(conn, error, cursor.pipe.buffered()));
+                    }
+                }
+                Err(error) => return Err(failed(conn, error, cursor.pipe.buffered())),
             }
         }
 
@@ -6396,27 +6256,11 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
         pending_send = match next_step {
             Ok(step) => step,
             Err(err) => {
-                let buffered = cursor.pipe.buffered() as u64;
-                let error = crate::session::response_transfer::ResponseTransferError::Io(
+                let error = ResponseTransferError::Io(
                     anyhow::Error::from(err)
                         .context("failed to tee remaining response body via splice"),
                 );
-                return Err(Box::new(SplicedForwardError::AfterClientDelivery {
-                    conn,
-                    error: if write_stats.bytes_written > 0 {
-                        error.after_client_delivery()
-                    } else {
-                        error
-                    },
-                    progress: crate::session::response_transfer::TransferProgress::new(
-                        crate::session::response_transfer::BackendBytesRead::new(
-                            bytes_received.saturating_add(buffered),
-                        ),
-                        crate::session::response_transfer::ClientBytesWritten::new(
-                            write_stats.bytes_written_u64(),
-                        ),
-                    ),
-                }));
+                return Err(failed(conn, error, cursor.pipe.buffered()));
             }
         };
     }
@@ -11060,8 +10904,10 @@ mod tests {
         for split in 0..=TERMINATOR.len() {
             let (tail, current) = TERMINATOR.split_at(split);
             let crosses = !tail.is_empty() && !current.is_empty();
+            let mut framer = MultilineFramer::default();
+            framer.update(tail);
             assert_eq!(
-                find_spanning_terminator(tail, tail.len(), current, current.len()),
+                framer.find_spanning_terminator(current),
                 crosses.then_some(current.len())
             );
         }
