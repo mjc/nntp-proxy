@@ -2,6 +2,7 @@
 # Compile the real private capability contracts and verify that the invalid
 # programs fail for the intended ownership or coordinate rule.
 set -euo pipefail
+export CARGO_TERM_COLOR=never
 
 cd "$(dirname "$0")/.."
 log_dir=target/response-contracts
@@ -37,3 +38,30 @@ check_failure validated_storage_reuse E0505 'cannot move out of `article` becaus
 check_failure article_layout_rebind E0451 private
 check_failure article_layout_message_id_rebind E0616 'field `message_id` of struct `.*ArticleLayout` is private'
 check_failure availability_coordinate E0308 GlobalBlockIndex
+
+# Compile misuse from a sibling of the real handlers. A failure elsewhere
+# cannot satisfy the test. Each annotated expression needs its own diagnostic.
+check_reader_access() {
+    local source=src/session/handlers/reader_contracts.rs
+    local log=$log_dir/reader_access.log
+    local line code
+    if cargo rustc --lib --message-format short -- --cfg response_contract \
+        --cfg 'response_contract="reader_access"' --emit=metadata >"$log" 2>&1; then
+        echo "FAIL: unframed reads unexpectedly compiled"
+        exit 1
+    fi
+    awk -v host_os="$(uname -s)" '
+        /\/\/~ E[0-9]+/ || (host_os == "Linux" && /\/\/~linux E[0-9]+/) {print NR, $NF}
+    ' "$source" >"$log_dir/expected"
+    test -s "$log_dir/expected"
+    while read -r line code; do
+        if ! grep -Eq "^$source:$line:[0-9]+: error\\[$code\\]" "$log"; then
+            echo "FAIL: expected $code at $source:$line"
+            cat "$log"
+            exit 1
+        fi
+    done <"$log_dir/expected"
+    echo "PASS: handler access rejected at every annotated expression"
+}
+
+check_reader_access

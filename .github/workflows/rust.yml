@@ -100,7 +100,7 @@ jobs:
           components: clippy
       - uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
       - name: Install mold
-        run: sudo apt-get update && sudo apt-get install -y mold
+        run: sudo apt-get update && sudo apt-get install -y mold ripgrep
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           shared-key: clippy
@@ -108,6 +108,9 @@ jobs:
           cache-on-failure: true
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Check response ownership and framer access
+        run: bash scripts/check-response-contracts.sh
 
   guardrails:
     runs-on: ubuntu-latest

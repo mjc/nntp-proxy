@@ -181,6 +181,8 @@ mod hybrid;
 mod per_command;
 mod pipeline;
 pub(crate) mod pipeline_worker;
+#[cfg(response_contract)]
+mod reader_contracts;
 mod stateful;
 
 // A client can send an entire article immediately after TAKETHIS. Stop
