@@ -512,17 +512,12 @@ fn render_host_chip(out: &mut String, label: &str, html_value: &str) {
 
 fn collect_warnings(report: &BenchmarkReport) -> Vec<WarningEntry<'_>> {
     let mut entries = Vec::new();
-    for warning in &report.warnings {
-        entries.push(WarningEntry {
-            scope: "report",
-            warning,
-        });
-    }
+    let mut case_entries = Vec::new();
     match &report.payload {
         ReportPayload::Compare { cases, .. } => {
             for case in cases {
                 for warning in &case.warnings {
-                    entries.push(WarningEntry {
+                    case_entries.push(WarningEntry {
                         scope: &case.spec.name,
                         warning,
                     });
@@ -532,7 +527,7 @@ fn collect_warnings(report: &BenchmarkReport) -> Vec<WarningEntry<'_>> {
         ReportPayload::Single { cases, .. } => {
             for case in cases {
                 for warning in &case.warnings {
-                    entries.push(WarningEntry {
+                    case_entries.push(WarningEntry {
                         scope: &case.spec.name,
                         warning,
                     });
@@ -540,6 +535,20 @@ fn collect_warnings(report: &BenchmarkReport) -> Vec<WarningEntry<'_>> {
             }
         }
     }
+    for warning in &report.warnings {
+        let already_covered = case_entries.iter().any(|ce| {
+            ce.warning.code == warning.code
+                && (ce.warning.message == warning.message
+                    || warning.message == format!("{}: {}", ce.scope, ce.warning.message))
+        });
+        if !already_covered {
+            entries.push(WarningEntry {
+                scope: "report",
+                warning,
+            });
+        }
+    }
+    entries.extend(case_entries);
     entries
 }
 
@@ -1968,25 +1977,37 @@ fn render_spark_card(out: &mut String, spark: &SparkRow<'_>) {
 
     let _ = writeln!(out, "<div class=\"spark-foot mono\">");
     if has_vals {
-        let spread_pct = if y_min_raw > f64::EPSILON {
-            ((y_max_raw - y_min_raw) / y_min_raw) * 100.0
-        } else {
-            0.0
+        let series_spread = |pts: &[(usize, f64)]| -> f64 {
+            if pts.len() < 2 {
+                return 0.0;
+            }
+            let (lo, hi) = pts
+                .iter()
+                .map(|&(_, v)| non_neg(v))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| {
+                    (a.min(v), b.max(v))
+                });
+            if lo > f64::EPSILON {
+                ((hi - lo) / lo) * 100.0
+            } else {
+                0.0
+            }
         };
+        let spread_pct = series_spread(&spark.base_points).max(series_spread(&spark.cand_points));
         let _ = writeln!(
             out,
             "<span>{} &#8211; {} MiB/s</span>",
             fmt_fixed(y_min_raw, 1),
             fmt_fixed(y_max_raw, 1)
         );
-        let spread_class = if spread_pct >= 10.0 {
+        let spread_class = if spread_pct >= 12.0 {
             "warn"
         } else {
             "neutral"
         };
         let _ = writeln!(
             out,
-            "<span class=\"spread-{spread_class}\">spread {:.1}%</span>",
+            "<span class=\"spread-{spread_class}\">drift {:.1}%</span>",
             finite(spread_pct)
         );
     } else {
