@@ -87,3 +87,9 @@ fn accepted(client: crate::session::ClientSocket) {
     socket(&client); //~ E0277
     readable(client); //~ E0277
 }
+
+#[cfg(response_contract = "reader_access")]
+fn diagnostics(exchange: crate::session::multiline_framing::BackendResponseExchange<'_>) {
+    let _ = exchange.response; //~ E0616
+    let _ = exchange.into_invalid_response(); //~ E0599
+}

@@ -2412,34 +2412,6 @@ pub(crate) struct BackendResponseExchange<'pool> {
     backend_id: crate::types::BackendId,
 }
 
-/// An invalid response together with the backend connection that supplied it.
-///
-/// Invalid bytes are retained only for diagnostics and health-check salvage;
-/// callers cannot detach them from the connection and accidentally apply a
-/// failure policy to a different exchange.
-pub(crate) struct InvalidBackendResponse {
-    buffer: crate::pool::PooledBuffer,
-    conn: crate::pool::ConnectionGuard,
-}
-
-impl InvalidBackendResponse {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.buffer
-    }
-
-    pub(crate) const fn is_borrowed_stateful(&self) -> bool {
-        self.conn.is_borrowed_stateful()
-    }
-
-    pub(crate) fn fail_backend(self) {
-        self.conn.fail_backend();
-    }
-
-    pub(crate) fn into_connection_for_health_check(self) -> crate::pool::ConnectionGuard {
-        self.conn
-    }
-}
-
 /// Result of cleanly observing a framed backend response off its connection.
 ///
 /// `wire_len` is the exact byte length of the observed response frame,
@@ -2546,15 +2518,33 @@ impl<'pool> BackendResponseExchange<'pool> {
         (self.conn, result)
     }
 
-    /// Move an invalid response and its connection together for diagnostics
-    /// and health-check salvage.
-    pub(crate) fn into_invalid_response(self) -> InvalidBackendResponse {
-        let response = self.response;
-        debug_assert!(response.frame.is_err());
-        InvalidBackendResponse {
-            buffer: response.buffer,
-            conn: self.conn,
+    /// Keep unclassified input private even on the diagnostic path. A valid
+    /// response must never be abandoned to run a health check on its body.
+    #[cold]
+    pub(crate) fn into_salvage_candidate(
+        self,
+        client: crate::types::ClientAddress,
+        request: &crate::protocol::RequestContext,
+    ) -> Option<crate::pool::ConnectionGuard> {
+        if self.response.frame.is_ok() {
+            self.conn.fail_backend();
+            return None;
         }
+        let borrowed_stateful = self.conn.is_borrowed_stateful();
+        tracing::warn!(
+            client = %client,
+            backend = ?self.backend_id,
+            command_verb = ?request.verb(),
+            borrowed_stateful,
+            first_bytes_hex = %super::backend::format_hex_preview(&self.response.buffer, 256),
+            first_bytes_utf8 = %String::from_utf8_lossy(&self.response.buffer),
+            "Backend returned invalid/unparseable response"
+        );
+        if borrowed_stateful {
+            self.conn.fail_backend();
+            return None;
+        }
+        Some(self.conn)
     }
 
     /// Retire an exchange whose response was never consumed.

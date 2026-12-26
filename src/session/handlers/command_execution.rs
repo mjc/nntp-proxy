@@ -210,12 +210,6 @@ struct ResponseWriteResult {
     bytes_written: u64,
 }
 
-struct InvalidBackendResponseContext<'a> {
-    provider: &'a crate::pool::DeadpoolConnectionProvider,
-    request: &'a RequestContext,
-    response: crate::session::multiline_framing::InvalidBackendResponse,
-}
-
 /// A successfully classified response together with the guard that owns its
 /// backend exchange. Keeping these fields in one state object prevents status,
 /// bytes, and connection ownership from being accidentally mixed at a call
@@ -1924,15 +1918,18 @@ impl ClientSession {
                 msg_id = ?request.message_id_value(),
                 "Backend attempt read bytes but could not parse a status code"
             );
-            let response = attempt.exchange.into_invalid_response();
-            self.handle_invalid_backend_response(
-                backend_id,
-                InvalidBackendResponseContext {
+            if let Some(conn) = attempt
+                .exchange
+                .into_salvage_candidate(self.client_addr, request)
+            {
+                spawn_salvage_with_limit(
+                    &SALVAGE_SEMAPHORE,
+                    backend_id,
+                    request.kind(),
+                    conn,
                     provider,
-                    request,
-                    response,
-                },
-            );
+                );
+            }
             state.unavailable_backends.suppress(backend_id);
             return None;
         };
@@ -1949,43 +1946,6 @@ impl ClientSession {
         );
 
         Some(attempt)
-    }
-
-    fn handle_invalid_backend_response(
-        &self,
-        backend_id: BackendId,
-        ctx: InvalidBackendResponseContext<'_>,
-    ) {
-        let InvalidBackendResponseContext {
-            provider,
-            request,
-            response,
-        } = ctx;
-        let borrowed_stateful = response.is_borrowed_stateful();
-        tracing::warn!(
-            client = %self.client_addr,
-            backend = ?backend_id,
-            command_verb = ?request.verb(),
-            borrowed_stateful,
-            first_bytes_hex = %crate::session::backend::format_hex_preview(
-                response.bytes(), 256
-            ),
-            first_bytes_utf8 = %String::from_utf8_lossy(response.bytes()),
-            "Backend returned invalid/unparseable response"
-        );
-        if borrowed_stateful {
-            response.fail_backend();
-            return;
-        }
-        let request_kind = request.kind();
-        let conn_for_salvage = response.into_connection_for_health_check();
-        spawn_salvage_with_limit(
-            &SALVAGE_SEMAPHORE,
-            backend_id,
-            request_kind,
-            conn_for_salvage,
-            provider,
-        );
     }
 
     pub(super) async fn write_successful_backend_response<W>(

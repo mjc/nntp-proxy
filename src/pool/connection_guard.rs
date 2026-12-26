@@ -322,6 +322,11 @@ impl ConnectionGuard {
     pub(crate) fn check_tcp_alive(
         &mut self,
     ) -> deadpool::managed::RecycleResult<crate::connection_error::ConnectionError> {
+        // The idle probe may consume unexpected TCP bytes. It must never
+        // run while the response framer still owns an outstanding reply.
+        if matches!(self.phase, ConnectionPhase::InFlight) {
+            return Err(crate::pool::health_check::HealthCheckError::UnexpectedData.into());
+        }
         let conn = self
             .state
             .as_mut()
@@ -700,6 +705,21 @@ mod tests {
             "complete_success() must return connection to pool; next get() must reuse it without \
              creating a new TCP connection"
         );
+    }
+
+    #[tokio::test]
+    async fn idle_probe_rejects_an_outstanding_exchange_even_before_any_bytes_arrive() {
+        let (port, _) = spawn_greeting_server().await;
+        let provider = make_provider(port);
+        let mut guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+        guard.check_tcp_alive().unwrap();
+        drop(guard.writer());
+        assert!(guard.check_tcp_alive().is_err());
+        assert!(!guard.response_is_complete());
     }
 
     /// An active guard cannot be returned as reusable before the framer records
