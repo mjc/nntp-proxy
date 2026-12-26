@@ -213,6 +213,24 @@ pub struct Routing {
     /// Enable adaptive availability prechecking for STAT/HEAD commands (default: false)
     #[serde(default = "super::defaults::adaptive_precheck")]
     pub adaptive_precheck: bool,
+    /// Shared pre-delivery lookup timeout budget for one message-ID request (in seconds).
+    ///
+    /// Covers dispatch waits, backpressure delays, retries, and status-line waits before
+    /// client delivery starts. Must be non-zero.
+    #[serde(
+        with = "duration_serde",
+        default = "super::defaults::article_lookup_timeout"
+    )]
+    pub article_lookup_timeout: Duration,
+    /// Maximum idle write stall duration for a client on a shared backend pipeline (in seconds).
+    ///
+    /// Prevents one stalled client from blocking siblings on a shared backend connection
+    /// indefinitely while letting operators accommodate slower readers. Must be non-zero.
+    #[serde(
+        with = "duration_serde",
+        default = "super::defaults::pipeline_write_idle_timeout"
+    )]
+    pub pipeline_write_idle_timeout: Duration,
     /// Queue behavior for routing decisions.
     #[serde(default)]
     pub queue: RoutingQueue,
@@ -224,6 +242,8 @@ impl Default for Routing {
             routing_mode: RoutingMode::default(),
             backend_selection: BackendSelectionStrategy::default(),
             adaptive_precheck: defaults::adaptive_precheck(),
+            article_lookup_timeout: defaults::article_lookup_timeout(),
+            pipeline_write_idle_timeout: defaults::pipeline_write_idle_timeout(),
             queue: RoutingQueue::default(),
         }
     }
@@ -1578,5 +1598,32 @@ mod tests {
         let from_json: Config = serde_json::from_str(&json_text).unwrap();
         assert_eq!(from_json.servers, config.servers);
         assert_eq!(from_json.client_auth, config.client_auth);
+    }
+
+    #[test]
+    fn routing_timeout_fields_default_and_roundtrip_in_toml() {
+        let defaults_only: Routing = toml::from_str("").unwrap();
+        assert_eq!(
+            defaults_only.article_lookup_timeout,
+            crate::constants::timeout::ARTICLE_LOOKUP
+        );
+        assert_eq!(
+            defaults_only.pipeline_write_idle_timeout,
+            crate::constants::timeout::PIPELINE_WRITE_IDLE
+        );
+
+        let custom: Routing = toml::from_str(
+            r"
+            article_lookup_timeout = 45
+            pipeline_write_idle_timeout = 15
+            ",
+        )
+        .unwrap();
+        assert_eq!(custom.article_lookup_timeout, Duration::from_secs(45));
+        assert_eq!(custom.pipeline_write_idle_timeout, Duration::from_secs(15));
+
+        let serialized = toml::to_string_pretty(&custom).unwrap();
+        let roundtripped: Routing = toml::from_str(&serialized).unwrap();
+        assert_eq!(roundtripped, custom);
     }
 }

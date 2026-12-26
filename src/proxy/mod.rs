@@ -52,6 +52,10 @@ pub struct NntpProxy {
     pub(super) memory: Memory,
     /// Whether to use adaptive availability prechecking for STAT/HEAD
     pub(super) adaptive_precheck: bool,
+    /// Configured pre-delivery lookup budget for one message-ID article request
+    pub(super) article_lookup_timeout: std::time::Duration,
+    /// Configured client write stall timeout on a shared backend pipeline
+    pub(super) pipeline_write_idle_timeout: std::time::Duration,
     /// Timestamp (as epoch nanos) when last client disconnected (for idle detection)
     /// Uses epoch nanos since Instant isn't shareable across threads easily
     pub(super) last_activity_nanos: Arc<AtomicU64>,

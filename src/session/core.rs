@@ -48,6 +48,12 @@ pub struct ClientSession {
     /// Whether to use adaptive availability prechecking for STAT/HEAD
     pub(super) adaptive_precheck: bool,
 
+    /// Pre-delivery lookup timeout budget for one message-ID article lookup.
+    pub(super) article_lookup_timeout: std::time::Duration,
+
+    /// Maximum client write stall duration on a shared backend pipeline.
+    pub(super) pipeline_write_idle_timeout: std::time::Duration,
+
     /// Active client count for this proxy instance / shard (used to activate
     /// cross-client backend pipelining when concurrent clients exceed tier capacity).
     pub(super) active_clients: Option<Arc<AtomicUsize>>,
@@ -96,6 +102,8 @@ pub struct ClientSessionBuilder {
     connection_stats: Option<crate::metrics::ConnectionStatsAggregator>,
     cache: BuilderCache,
     adaptive_precheck: bool,
+    article_lookup_timeout: std::time::Duration,
+    pipeline_write_idle_timeout: std::time::Duration,
     active_clients: Option<Arc<AtomicUsize>>,
 }
 
@@ -167,6 +175,28 @@ impl ClientSessionBuilder {
         self
     }
 
+    /// Configure the pre-delivery lookup timeout budget for message-ID article lookups.
+    ///
+    /// Zero durations are ignored so the session preserves the non-zero default budget.
+    #[must_use]
+    pub const fn with_article_lookup_timeout(mut self, timeout: std::time::Duration) -> Self {
+        if !timeout.is_zero() {
+            self.article_lookup_timeout = timeout;
+        }
+        self
+    }
+
+    /// Configure the maximum client write stall duration on a shared backend pipeline.
+    ///
+    /// Zero durations are ignored so the session preserves the non-zero default limit.
+    #[must_use]
+    pub const fn with_pipeline_write_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        if !timeout.is_zero() {
+            self.pipeline_write_idle_timeout = timeout;
+        }
+        self
+    }
+
     /// Attach the proxy's local active-client counter for backend pipeline activation.
     #[must_use]
     pub fn with_active_clients(mut self, active_clients: Arc<AtomicUsize>) -> Self {
@@ -204,6 +234,8 @@ impl ClientSessionBuilder {
             connection_stats: self.connection_stats,
             cache,
             adaptive_precheck: self.adaptive_precheck,
+            article_lookup_timeout: self.article_lookup_timeout,
+            pipeline_write_idle_timeout: self.pipeline_write_idle_timeout,
             active_clients: self.active_clients,
         }
     }
@@ -240,6 +272,8 @@ impl ClientSession {
             connection_stats: None,
             cache: Self::default_cache(),
             adaptive_precheck: false,
+            article_lookup_timeout: crate::constants::timeout::ARTICLE_LOOKUP,
+            pipeline_write_idle_timeout: crate::constants::timeout::PIPELINE_WRITE_IDLE,
             active_clients: None,
         }
     }
@@ -272,6 +306,8 @@ impl ClientSession {
             connection_stats: None,
             cache: Self::default_cache(),
             adaptive_precheck: false,
+            article_lookup_timeout: crate::constants::timeout::ARTICLE_LOOKUP,
+            pipeline_write_idle_timeout: crate::constants::timeout::PIPELINE_WRITE_IDLE,
             active_clients: None,
         }
     }
@@ -314,11 +350,27 @@ impl ClientSession {
             connection_stats: None,
             cache: BuilderCache::DefaultAvailability,
             adaptive_precheck: false,
+            article_lookup_timeout: crate::constants::timeout::ARTICLE_LOOKUP,
+            pipeline_write_idle_timeout: crate::constants::timeout::PIPELINE_WRITE_IDLE,
             active_clients: None,
         }
     }
 
     // Getters and helper methods
+
+    /// Configured pre-delivery article lookup timeout for this session.
+    #[must_use]
+    #[inline]
+    pub const fn article_lookup_timeout(&self) -> std::time::Duration {
+        self.article_lookup_timeout
+    }
+
+    /// Configured shared-pipeline client write stall timeout for this session.
+    #[must_use]
+    #[inline]
+    pub const fn pipeline_write_idle_timeout(&self) -> std::time::Duration {
+        self.pipeline_write_idle_timeout
+    }
 
     /// Get the unique client ID
     #[must_use]

@@ -165,6 +165,8 @@ impl NntpProxy {
         .with_connection_stats(self.connection_stats.clone())
         .with_cache(cache)
         .with_adaptive_precheck(self.adaptive_precheck)
+        .with_article_lookup_timeout(self.article_lookup_timeout)
+        .with_pipeline_write_idle_timeout(self.pipeline_write_idle_timeout)
         .with_active_clients(Arc::clone(&self.local_active_clients));
 
         // Apply optional router
@@ -1699,5 +1701,20 @@ mod tests {
         assert!(msg.contains(&format!("session_id={session_id}")), "{msg}");
         assert!(msg.contains(&format!("backend={backend_name}")), "{msg}");
         assert!(msg.contains("upstream boom"), "{msg}");
+    }
+
+    #[test]
+    fn create_session_threads_configured_routing_timeouts() {
+        let mut config = create_test_config();
+        config.routing.article_lookup_timeout = Duration::from_secs(45);
+        config.routing.pipeline_write_idle_timeout = Duration::from_secs(12);
+        let proxy = NntpProxy::new_sync(config, RoutingMode::PerCommand).unwrap();
+        let addr = ClientAddress::from("127.0.0.1:19410".parse::<std::net::SocketAddr>().unwrap());
+        let session = proxy.create_session(addr, Some(proxy.router.clone()));
+        assert_eq!(session.article_lookup_timeout(), Duration::from_secs(45));
+        assert_eq!(
+            session.pipeline_write_idle_timeout(),
+            Duration::from_secs(12)
+        );
     }
 }

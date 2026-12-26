@@ -318,7 +318,7 @@ impl ClientSession {
             availability,
             SuppressedBackends::empty(),
             io,
-            ArticleLookupBudget::start(),
+            ArticleLookupBudget::from_duration(self.article_lookup_timeout),
         )
         .await
     }
@@ -337,7 +337,7 @@ impl ClientSession {
             availability,
             initial_suppressed,
             io,
-            ArticleLookupBudget::start(),
+            ArticleLookupBudget::from_duration(self.article_lookup_timeout),
         )
         .await
     }
@@ -723,6 +723,7 @@ impl ClientSession {
                 metrics: self.metrics.clone(),
                 buffer_pool: self.buffer_pool.clone(),
                 cache: Arc::clone(&self.cache),
+                pipeline_write_idle: self.pipeline_write_idle_timeout,
             });
         }
 
@@ -3376,17 +3377,29 @@ mod tests {
 
         #[tokio::test]
         async fn silent_backend_article_lookup_settles_at_article_deadline_without_fresh_retry() {
-            assert_silent_lookup_deadline(None).await;
+            assert_silent_lookup_deadline(None, None).await;
         }
 
         #[tokio::test]
         async fn silent_pipeline_backend_respects_original_lookup_deadline() {
             let queue = Arc::new(crate::router::backend_queue::BackendQueue::new(2, 4, 8));
-            assert_silent_lookup_deadline(Some(queue)).await;
+            assert_silent_lookup_deadline(Some(queue), None).await;
+        }
+
+        #[tokio::test]
+        async fn configured_article_lookup_timeout_extends_direct_lookup_past_default() {
+            assert_silent_lookup_deadline(None, Some(Duration::from_secs(25))).await;
+        }
+
+        #[tokio::test]
+        async fn configured_article_lookup_timeout_extends_pipeline_lookup_past_default() {
+            let queue = Arc::new(crate::router::backend_queue::BackendQueue::new(2, 4, 8));
+            assert_silent_lookup_deadline(Some(queue), Some(Duration::from_secs(25))).await;
         }
 
         async fn assert_silent_lookup_deadline(
             queue: Option<Arc<crate::router::backend_queue::BackendQueue>>,
+            configured_timeout: Option<Duration>,
         ) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -3450,15 +3463,20 @@ mod tests {
 
             let cache = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
             let addr: SocketAddr = "127.0.0.1:19402".parse().unwrap();
-            let session = ClientSession::builder(
+            let mut session_builder = ClientSession::builder(
                 ClientAddress::from(addr),
                 BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
                 Arc::new(AuthHandler::new(None, None).unwrap()),
                 MetricsCollector::new(1),
             )
             .with_cache(Arc::clone(&cache))
-            .with_active_clients(Arc::new(AtomicUsize::new(3)))
-            .build();
+            .with_active_clients(Arc::new(AtomicUsize::new(3)));
+            if let Some(timeout) = configured_timeout {
+                session_builder = session_builder.with_article_lookup_timeout(timeout);
+            }
+            let session = session_builder.build();
+            let expected_budget =
+                configured_timeout.unwrap_or(crate::constants::timeout::ARTICLE_LOOKUP);
 
             let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let client_port = client_listener.local_addr().unwrap().port();
@@ -3497,10 +3515,8 @@ mod tests {
             let elapsed = started.elapsed();
 
             assert!(
-                elapsed >= crate::constants::timeout::ARTICLE_LOOKUP
-                    && elapsed < crate::constants::timeout::ARTICLE_LOOKUP + Duration::from_secs(1),
-                "silent backend must settle at ARTICLE_LOOKUP ({:?}) instead of 2*BACKEND_READ, elapsed={elapsed:?}",
-                crate::constants::timeout::ARTICLE_LOOKUP
+                elapsed >= expected_budget && elapsed < expected_budget + Duration::from_secs(1),
+                "silent backend must settle at expected lookup budget ({expected_budget:?}) instead of 2*BACKEND_READ, elapsed={elapsed:?}",
             );
             assert_eq!(
                 body_attempts.load(Ordering::SeqCst),
@@ -3637,6 +3653,226 @@ mod tests {
                 0,
                 "deadline-expired STAT probes must never record 430 misses"
             );
+        }
+
+        #[tokio::test]
+        async fn foreground_retry_stat_probe_disconnect_falls_through_to_fresh_body_attempt() {
+            assert_foreground_retry_stat_probe_error_falls_through_to_body(None).await;
+        }
+
+        #[tokio::test]
+        async fn foreground_retry_stat_probe_session_fatal_falls_through_to_fresh_body_attempt() {
+            assert_foreground_retry_stat_probe_error_falls_through_to_body(Some(
+                b"400 Idle timeout\r\n",
+            ))
+            .await;
+        }
+
+        async fn assert_foreground_retry_stat_probe_error_falls_through_to_body(
+            stat_error_reply: Option<&'static [u8]>,
+        ) {
+            let tier0_stat = Arc::new(AtomicUsize::new(0));
+            let tier0_body = Arc::new(AtomicUsize::new(0));
+            let tier0_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Missing430,
+                b"430 no such article\r\n",
+                Arc::clone(&tier0_stat),
+                Arc::clone(&tier0_body),
+            )
+            .await;
+
+            // Tier 1a: first connection fails STAT (disconnect or session-fatal 400),
+            // fresh second connection serves BODY 222.
+            let flaky_accepts = Arc::new(AtomicUsize::new(0));
+            let flaky_stats = Arc::new(AtomicUsize::new(0));
+            let flaky_bodies = Arc::new(AtomicUsize::new(0));
+            let flaky_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let flaky_port = flaky_listener.local_addr().unwrap().port();
+            let flaky_server = tokio::spawn({
+                let accepts = Arc::clone(&flaky_accepts);
+                let stats = Arc::clone(&flaky_stats);
+                let bodies = Arc::clone(&flaky_bodies);
+                async move {
+                    while let Ok((stream, _)) = flaky_listener.accept().await {
+                        let conn_num = accepts.fetch_add(1, Ordering::SeqCst);
+                        let stats = Arc::clone(&stats);
+                        let bodies = Arc::clone(&bodies);
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            if w.write_all(b"200 Ready\r\n").await.is_err() {
+                                return;
+                            }
+                            let mut reader = BufReader::new(r);
+                            let mut line = String::new();
+                            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                                if let Some(req) = RequestContext::parse(line.as_bytes()) {
+                                    match req.kind() {
+                                        crate::protocol::RequestKind::Compress => {
+                                            let _ = w.write_all(b"500 Not supported\r\n").await;
+                                        }
+                                        crate::protocol::RequestKind::Mode => {
+                                            let _ = w.write_all(b"200 Posting allowed\r\n").await;
+                                        }
+                                        crate::protocol::RequestKind::Date => {
+                                            let _ = w.write_all(b"111 20261226120000\r\n").await;
+                                        }
+                                        crate::protocol::RequestKind::Stat => {
+                                            stats.fetch_add(1, Ordering::SeqCst);
+                                            if conn_num == 0 {
+                                                if let Some(reply) = stat_error_reply {
+                                                    let _ = w.write_all(reply).await;
+                                                }
+                                                return;
+                                            }
+                                            let _ = w
+                                                .write_all(
+                                                    b"223 0 <m8-retry-stat@example.com> status\r\n",
+                                                )
+                                                .await;
+                                        }
+                                        crate::protocol::RequestKind::Body => {
+                                            bodies.fetch_add(1, Ordering::SeqCst);
+                                            let _ = w
+                                                .write_all(
+                                                    b"222 0 <m8-retry-stat@example.com> body\r\nrecovered body\r\n.\r\n",
+                                                )
+                                                .await;
+                                        }
+                                        _ => {
+                                            let _ = w.write_all(b"200 OK\r\n").await;
+                                        }
+                                    }
+                                }
+                                line.clear();
+                            }
+                        });
+                    }
+                }
+            });
+
+            // Tier 1b: second stat_missing candidate so parallel_retry_stat_sweep runs.
+            let peer_stat = Arc::new(AtomicUsize::new(0));
+            let peer_body = Arc::new(AtomicUsize::new(0));
+            let peer_port = spawn_stat_and_body_server(
+                Tier0StepOutcome::Missing430,
+                b"430 no such article\r\n",
+                Arc::clone(&peer_stat),
+                Arc::clone(&peer_body),
+            )
+            .await;
+
+            let tier0_provider = DeadpoolConnectionProvider::builder("127.0.0.1", tier0_port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let flaky_provider = DeadpoolConnectionProvider::builder("127.0.0.1", flaky_port)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+            let peer_provider = DeadpoolConnectionProvider::builder("127.0.0.1", peer_port)
+                .max_connections(1)
+                .stat_missing(true)
+                .build()
+                .unwrap();
+
+            // Pre-warm the flaky pooled socket so the retry STAT probe hits conn_num == 0.
+            flaky_provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .release();
+
+            let mut router = BackendSelector::new();
+            router.add_backend_with_slot(
+                ServerName::try_new("tier0-primary".to_string()).unwrap(),
+                tier0_provider,
+                0,
+                AvailabilitySlot::new(0).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("tier0-flaky".to_string()).unwrap(),
+                flaky_provider,
+                0,
+                AvailabilitySlot::new(1).unwrap(),
+            );
+            router.add_backend_with_slot(
+                ServerName::try_new("tier0-peer".to_string()).unwrap(),
+                peer_provider,
+                0,
+                AvailabilitySlot::new(2).unwrap(),
+            );
+            let router = Arc::new(router);
+            let cache = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
+            let addr: SocketAddr = "127.0.0.1:19404".parse().unwrap();
+            let session = ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 8),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(3),
+            )
+            .with_cache(Arc::clone(&cache))
+            .build();
+
+            let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client_port = client_listener.local_addr().unwrap().port();
+            let client_stream = TcpStream::connect(("127.0.0.1", client_port))
+                .await
+                .unwrap();
+            let (proxy_side, _) = client_listener.accept().await.unwrap();
+            let (_pr, pw) = proxy_side.into_split();
+            let (mut client_read, _cw) = client_stream.into_split();
+            let mut client_writer = crate::session::ClientWriter::new(pw);
+            let mut request =
+                RequestContext::parse(b"BODY <m8-retry-stat@example.com>\r\n").unwrap();
+            let mut backend_connection = None;
+            let mut c2b = ClientToBackendBytes::zero();
+            let mut b2c = BackendToClientBytes::zero();
+            let mut transfer_mode = PassthroughTransferMode::Buffered;
+
+            session
+                .route_and_execute_request(
+                    Arc::clone(&router),
+                    &mut request,
+                    RequestExecutionIo {
+                        client_writer: &mut client_writer,
+                        backend_connection: &mut backend_connection,
+                        client_to_backend_bytes: &mut c2b,
+                        backend_to_client_bytes: &mut b2c,
+                        transfer_mode: &mut transfer_mode,
+                    },
+                )
+                .await
+                .expect("route_and_execute_request should succeed");
+            if let Some(lease) = backend_connection.take() {
+                lease.complete_success();
+            }
+            drop(client_writer);
+
+            let reply = crate::session::multiline_framing::TestResponseReader::new()
+                .read_response(&mut client_read, request.kind())
+                .await
+                .unwrap();
+            assert_eq!(
+                StatusCode::parse(reply.as_bytes()).map(|code| code.as_u16()),
+                Some(222),
+                "flaky retry STAT probe must fall through and fetch BODY on a fresh connection"
+            );
+            assert_eq!(flaky_stats.load(Ordering::SeqCst), 1);
+            assert_eq!(flaky_bodies.load(Ordering::SeqCst), 1);
+            assert!(
+                flaky_accepts.load(Ordering::SeqCst) >= 2,
+                "BODY retry must open a fresh connection after STAT probe connection failed"
+            );
+            cache.sync().await;
+            let flaky_slot = AvailabilitySlot::new(1).unwrap();
+            assert!(
+                cache
+                    .availability_for_request_message_id("<m8-retry-stat@example.com>")
+                    .is_none_or(|avail| !avail.is_missing_slot(flaky_slot)),
+                "failed retry STAT probe must never record a false 430"
+            );
+            flaky_server.abort();
         }
 
         async fn spawn_fixed_reply_server(

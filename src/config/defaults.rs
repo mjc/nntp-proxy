@@ -81,6 +81,20 @@ pub const fn adaptive_precheck() -> bool {
     false
 }
 
+/// Default pre-delivery lookup timeout budget for one message-ID article lookup.
+#[inline]
+#[must_use]
+pub const fn article_lookup_timeout() -> Duration {
+    crate::constants::timeout::ARTICLE_LOOKUP
+}
+
+/// Default client write stall timeout on a shared backend pipeline.
+#[inline]
+#[must_use]
+pub const fn pipeline_write_idle_timeout() -> Duration {
+    crate::constants::timeout::PIPELINE_WRITE_IDLE
+}
+
 /// Default routing queue backpressure toggle.
 #[inline]
 #[must_use]

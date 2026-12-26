@@ -51,6 +51,16 @@ impl Config {
                 "routing.queue.backpressure.hard_waiters_per_connection_percent must be >= soft_waiters_per_connection_percent"
             ));
         }
+        if self.routing.article_lookup_timeout.is_zero() {
+            return Err(anyhow::anyhow!(
+                "routing.article_lookup_timeout must be > 0"
+            ));
+        }
+        if self.routing.pipeline_write_idle_timeout.is_zero() {
+            return Err(anyhow::anyhow!(
+                "routing.pipeline_write_idle_timeout must be > 0"
+            ));
+        }
 
         let mut seen_names = std::collections::HashSet::with_capacity(self.servers.len());
         for server in &self.servers {
@@ -306,6 +316,32 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("hard_waiters_per_connection_percent")
+        );
+    }
+
+    #[test]
+    fn test_validate_zero_routing_timeouts_fail() {
+        let mut config = Config {
+            servers: vec![create_test_server("test", None)],
+            ..Default::default()
+        };
+        config.routing.article_lookup_timeout = Duration::ZERO;
+        let err = config
+            .validate()
+            .expect_err("zero article_lookup_timeout must fail validation");
+        assert!(err.to_string().contains("routing.article_lookup_timeout"));
+
+        let mut config = Config {
+            servers: vec![create_test_server("test", None)],
+            ..Default::default()
+        };
+        config.routing.pipeline_write_idle_timeout = Duration::ZERO;
+        let err = config
+            .validate()
+            .expect_err("zero pipeline_write_idle_timeout must fail validation");
+        assert!(
+            err.to_string()
+                .contains("routing.pipeline_write_idle_timeout")
         );
     }
 

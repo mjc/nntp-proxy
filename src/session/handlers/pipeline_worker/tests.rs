@@ -105,6 +105,7 @@ async fn check_silent_front(transfer_mode: PassthroughTransferMode, window: usiz
         metrics: MetricsCollector::new(1),
         buffer_pool: BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
         cache: Arc::new(UnifiedCache::availability(Duration::from_secs(60))),
+        pipeline_write_idle: crate::constants::timeout::PIPELINE_WRITE_IDLE,
     };
     let (first_writer, mut first_client) = client().await;
     let (second_writer, mut second_client) = client().await;
@@ -292,6 +293,7 @@ fn pipeline_test_ctx(
         metrics: MetricsCollector::new(1),
         buffer_pool: BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
         cache: Arc::new(UnifiedCache::availability(Duration::from_secs(60))),
+        pipeline_write_idle: crate::constants::timeout::PIPELINE_WRITE_IDLE,
     };
     (ctx, slot)
 }
@@ -901,6 +903,93 @@ async fn tls_refusals_preserve_only_clean_bursts_and_only_430_records_a_miss() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn pipeline_worker_honors_configured_pipeline_write_idle_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider =
+        DeadpoolConnectionProvider::builder("127.0.0.1", listener.local_addr().unwrap().port())
+            .max_connections(1)
+            .build()
+            .unwrap();
+    let (mut ctx, _slot) = pipeline_test_ctx(provider);
+    let custom_idle = Duration::from_millis(120);
+    ctx.pipeline_write_idle = custom_idle;
+
+    let setup = async {
+        let mut backend = accept_backend(&listener).await;
+        read_body(&mut backend, "<slow-client-write@example.com>").await;
+        let payload = build_test_multiline_response(
+            "222 0 <slow-client-write@example.com> body\r\n",
+            2 * 1024 * 1024,
+        );
+        let _ = backend.write_all(&payload).await;
+        let _ = backend.flush().await;
+    };
+
+    let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_peer = TcpStream::connect(client_listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (proxy_client_socket, _) = client_listener.accept().await.unwrap();
+    socket2::SockRef::from(&proxy_client_socket)
+        .set_send_buffer_size(4096)
+        .unwrap();
+    socket2::SockRef::from(&stalled_peer)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    let addr = ClientAddress::new(stalled_peer.peer_addr().unwrap());
+    let writer = ClientWriter::new(proxy_client_socket.into_split().1);
+
+    let (tx, rx) = oneshot::channel();
+    let req = QueuedPipelineRequest::with_deadline(
+        RequestContext::parse(b"BODY <slow-client-write@example.com>\r\n").unwrap(),
+        writer,
+        addr,
+        tx,
+        Instant::now() + Duration::from_secs(5),
+    );
+    let mut scratch = WorkerScratch {
+        in_flight: VecDeque::new(),
+        write_buf: SmallVec::new(),
+        transfer_mode: PassthroughTransferMode::Buffered,
+    };
+    let _busy = ctx.queue.enter_busy();
+
+    let started = Instant::now();
+    let (burst_result, ()) = tokio::join!(
+        async {
+            let conn = ctx
+                .provider
+                .checkout_connection_guard()
+                .await
+                .unwrap()
+                .activate();
+            run_active_burst(&ctx, conn, req, 1, &mut scratch).await
+        },
+        setup
+    );
+    let elapsed = started.elapsed();
+
+    assert!(burst_result.is_none());
+    let outcome = rx.await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            PipelineRequestOutcome::TransferError {
+                error: ResponseTransferError::ClientWrite(ref err)
+                    | ResponseTransferError::ClientWriteUnpreserved(ref err),
+                ..
+            } if crate::stream::write_idle::is_pipeline_stall(err)
+        ),
+        "expected pipeline write stall transfer error"
+    );
+    assert!(
+        elapsed >= custom_idle && elapsed < Duration::from_secs(2),
+        "configured pipeline_write_idle ({custom_idle:?}) should fire well before default 5s, elapsed={elapsed:?}"
+    );
+    drop(stalled_peer);
 }
 
 mod lifecycle;

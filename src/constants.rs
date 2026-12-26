@@ -152,13 +152,16 @@ pub mod timeout {
     /// Connection setup and recycling remain governed by [`CONNECTION`].
     pub const PROBE_POOL_WAIT: Duration = Duration::from_millis(500);
 
-    /// Shared pre-delivery budget for one message-ID article lookup across
+    /// Default pre-delivery budget for one message-ID article lookup across
     /// dispatch waits, backpressure delays, retries, and status-line waits.
     /// Exchanges that have already started client delivery remain under normal
     /// transfer and body progress rules.
+    /// Configurable via `[routing].article_lookup_timeout`.
     pub const ARTICLE_LOOKUP: Duration = Duration::from_secs(20);
 
-    /// Leave siblings time to reconnect within their original lookup budget.
+    /// Default client write stall limit on a shared backend pipeline.
+    /// Leaves siblings time to reconnect within their original lookup budget.
+    /// Configurable via `[routing].pipeline_write_idle_timeout`.
     pub const PIPELINE_WRITE_IDLE: Duration = Duration::from_secs(5);
 
     /// Minimum remaining article-lookup budget required to start a fresh

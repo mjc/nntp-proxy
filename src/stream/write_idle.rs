@@ -3,6 +3,7 @@
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::time::Sleep;
 
@@ -14,10 +15,19 @@ pub(crate) fn is_pipeline_stall(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<PipelineStall>())
 }
 
-#[derive(Default)]
-struct WriteWait(Option<Pin<Box<Sleep>>>);
+struct WriteWait {
+    idle_timeout: Duration,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
 
 impl WriteWait {
+    const fn new(idle_timeout: Duration) -> Self {
+        Self {
+            idle_timeout,
+            sleep: None,
+        }
+    }
+
     #[inline]
     fn check<T>(
         &mut self,
@@ -26,7 +36,7 @@ impl WriteWait {
     ) -> Poll<io::Result<T>> {
         match result {
             Poll::Ready(result) => {
-                self.0 = None;
+                self.sleep = None;
                 Poll::Ready(result)
             }
             Poll::Pending => self.poll_blocked(cx).map(Err),
@@ -35,11 +45,10 @@ impl WriteWait {
 
     #[cold]
     fn poll_blocked(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
-        let sleep = self.0.get_or_insert_with(|| {
-            Box::pin(tokio::time::sleep(
-                crate::constants::timeout::PIPELINE_WRITE_IDLE,
-            ))
-        });
+        let idle_timeout = self.idle_timeout;
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle_timeout)));
         sleep
             .as_mut()
             .poll(cx)
@@ -53,10 +62,15 @@ pub(crate) struct PipelineWriter<'a, W> {
 }
 
 impl<'a, W> PipelineWriter<'a, W> {
+    #[allow(dead_code)] // Used by multiline_framing tests with the default stall limit.
     pub(crate) fn new(inner: &'a mut W) -> Self {
+        Self::with_idle_timeout(inner, crate::constants::timeout::PIPELINE_WRITE_IDLE)
+    }
+
+    pub(crate) const fn with_idle_timeout(inner: &'a mut W, idle_timeout: Duration) -> Self {
         Self {
             inner,
-            wait: WriteWait::default(),
+            wait: WriteWait::new(idle_timeout),
         }
     }
 }
@@ -98,28 +112,35 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PipelineWriter<'_, W> {
 #[derive(Clone, Copy)]
 pub(crate) enum WritePolicy {
     Dedicated,
+    #[allow(dead_code)] // Used by multiline_framing tests with the default stall limit.
     Pipeline,
+    PipelineWithTimeout(Duration),
 }
 
 #[cfg(target_os = "linux")]
 impl WritePolicy {
+    #[inline]
+    pub(crate) const fn pipeline_with_timeout(idle_timeout: Duration) -> Self {
+        Self::PipelineWithTimeout(idle_timeout)
+    }
+
     /// Wrap one successful syscall, including all readiness retries before it.
     pub(crate) async fn write_once(
         self,
         write: impl Future<Output = io::Result<usize>>,
     ) -> io::Result<usize> {
-        match self {
-            Self::Dedicated => write.await,
-            Self::Pipeline => {
-                let mut wait = WriteWait::default();
-                tokio::pin!(write);
-                std::future::poll_fn(|cx| {
-                    let result = write.as_mut().poll(cx);
-                    wait.check(cx, result)
-                })
-                .await
-            }
-        }
+        let idle_timeout = match self {
+            Self::Dedicated => return write.await,
+            Self::Pipeline => crate::constants::timeout::PIPELINE_WRITE_IDLE,
+            Self::PipelineWithTimeout(idle_timeout) => idle_timeout,
+        };
+        let mut wait = WriteWait::new(idle_timeout);
+        tokio::pin!(write);
+        std::future::poll_fn(|cx| {
+            let result = write.as_mut().poll(cx);
+            wait.check(cx, result)
+        })
+        .await
     }
 }
 
@@ -170,5 +191,56 @@ mod tests {
         let error = writer.write_all(b"ab").await.unwrap_err();
         assert!(is_pipeline_stall(&error));
         assert_eq!(start.elapsed(), PIPELINE_WRITE_IDLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn custom_idle_timeout_overrides_default_pipeline_write_limit() {
+        let extended = PIPELINE_WRITE_IDLE * 3;
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        let mut writer = PipelineWriter::with_idle_timeout(&mut tx, extended);
+        let read = async {
+            // Sleep longer than default PIPELINE_WRITE_IDLE (5s), but within extended (15s).
+            tokio::time::sleep(PIPELINE_WRITE_IDLE * 2).await;
+            assert_eq!(rx.read_u8().await.unwrap(), b'a');
+            assert_eq!(rx.read_u8().await.unwrap(), b'b');
+        };
+        let (result, ()) = tokio::join!(writer.write_all(b"ab"), read);
+        result.unwrap();
+
+        let (mut tx2, _rx2) = tokio::io::duplex(1);
+        let mut stalled = PipelineWriter::with_idle_timeout(&mut tx2, extended);
+        let start = tokio::time::Instant::now();
+        let err = stalled.write_all(b"ab").await.unwrap_err();
+        assert!(is_pipeline_stall(&err));
+        assert_eq!(start.elapsed(), extended);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg(target_os = "linux")]
+    async fn splice_policy_honors_configured_idle_timeout() {
+        let extended = PIPELINE_WRITE_IDLE * 3;
+        let slow_ok = async {
+            tokio::time::sleep(PIPELINE_WRITE_IDLE * 2).await;
+            Ok(1)
+        };
+        assert_eq!(
+            WritePolicy::pipeline_with_timeout(extended)
+                .write_once(slow_ok)
+                .await
+                .unwrap(),
+            1
+        );
+
+        let too_slow = async {
+            tokio::time::sleep(extended + Duration::from_secs(1)).await;
+            Ok(1)
+        };
+        let start = tokio::time::Instant::now();
+        let err = WritePolicy::pipeline_with_timeout(extended)
+            .write_once(too_slow)
+            .await
+            .unwrap_err();
+        assert!(is_pipeline_stall(&err));
+        assert_eq!(start.elapsed(), extended);
     }
 }

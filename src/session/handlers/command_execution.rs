@@ -69,6 +69,7 @@ pub(super) struct ArticleLookupBudget {
 }
 
 impl ArticleLookupBudget {
+    #[cfg(test)]
     pub(super) fn start() -> Self {
         Self::from_duration(crate::constants::timeout::ARTICLE_LOOKUP)
     }
@@ -325,7 +326,7 @@ struct StatProbeStart<'a> {
     id: BackendId,
     stat: &'a RequestContext,
     budget: Option<ArticleLookupBudget>,
-    transport_failure: RetryStatProbeOutcome,
+    checkout_failure: RetryStatProbeOutcome,
     checkout_policy: StatProbeCheckoutPolicy,
 }
 
@@ -1149,7 +1150,7 @@ impl ClientSession {
                     id,
                     stat: &stat,
                     budget: state.lookup_budget,
-                    transport_failure: RetryStatProbeOutcome::Unavailable,
+                    checkout_failure: RetryStatProbeOutcome::Unavailable,
                     checkout_policy: StatProbeCheckoutPolicy::WaitWithinBudget(window.clone()),
                 },
             );
@@ -1179,7 +1180,7 @@ impl ClientSession {
                         id,
                         stat: &stat,
                         budget: state.lookup_budget,
-                        transport_failure: RetryStatProbeOutcome::Inconclusive,
+                        checkout_failure: RetryStatProbeOutcome::Inconclusive,
                         checkout_policy: StatProbeCheckoutPolicy::RetryIdle(window.subscribe()),
                     },
                 );
@@ -1221,7 +1222,7 @@ impl ClientSession {
                     id,
                     stat: &stat,
                     budget,
-                    transport_failure: RetryStatProbeOutcome::Inconclusive,
+                    checkout_failure: RetryStatProbeOutcome::Inconclusive,
                     checkout_policy: StatProbeCheckoutPolicy::SpareIdleOnly,
                 },
             );
@@ -1235,7 +1236,7 @@ impl ClientSession {
             id,
             stat,
             budget,
-            transport_failure,
+            checkout_failure,
             checkout_policy,
         } = start;
         let router = Arc::clone(router);
@@ -1320,7 +1321,7 @@ impl ClientSession {
                         }
                         return Probe::Inconclusive;
                     }
-                    Err(_) => return transport_failure,
+                    Err(_) => return checkout_failure,
                 };
                 if budget.is_some_and(ArticleLookupBudget::is_exhausted) {
                     conn.release();
@@ -1360,13 +1361,10 @@ impl ClientSession {
                                 bytes_read,
                             );
                         }
-                        if crate::session::multiline_framing::find_status_line_timeout(&err)
-                            .is_some()
-                            || tokio::time::Instant::now() >= exchange_deadline
-                        {
-                            return Probe::Inconclusive;
-                        }
-                        return transport_failure;
+                        // Transport/exchange errors on a probed (possibly stale) socket
+                        // retire that connection without suppressing the backend, so
+                        // foreground routing falls through to attempt BODY/ARTICLE fresh.
+                        return Probe::Inconclusive;
                     }
                     Err(_) => return Probe::Inconclusive,
                 };
@@ -1394,7 +1392,10 @@ impl ClientSession {
                 } else if completion.clean_status().is_some() {
                     Probe::Fetch
                 } else {
-                    transport_failure
+                    // Failed or retired STAT exchanges already retired the bad socket;
+                    // keep the backend unsuppressed so foreground routing tries a fresh
+                    // BODY/ARTICLE connection within the remaining lookup budget.
+                    Probe::Inconclusive
                 }
             }
             .await;
@@ -8989,7 +8990,7 @@ mod tests {
                 id: BackendId::from_index(0),
                 stat: &stat,
                 budget: Some(budget),
-                transport_failure: super::RetryStatProbeOutcome::Unavailable,
+                checkout_failure: super::RetryStatProbeOutcome::Unavailable,
                 checkout_policy: super::StatProbeCheckoutPolicy::WaitWithinBudget(None),
             },
         );

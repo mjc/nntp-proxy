@@ -377,6 +377,8 @@ impl NntpProxyBuilder {
         let adaptive_precheck = self.config.routing.adaptive_precheck;
         let yenc_validation =
             crate::session::routing::yenc_validation_policy(self.config.proxy.validate_yenc);
+        let article_lookup_timeout = self.config.routing.article_lookup_timeout;
+        let pipeline_write_idle_timeout = self.config.routing.pipeline_write_idle_timeout;
         let queue_backpressure = self.config.routing.queue.backpressure.clone();
 
         let backend_strategy = self.config.routing.backend_selection;
@@ -478,6 +480,8 @@ impl NntpProxyBuilder {
             auth_handler,
             adaptive_precheck,
             yenc_validation,
+            article_lookup_timeout,
+            pipeline_write_idle_timeout,
             routing_mode: self.routing_mode,
             memory,
             availability_layout,
@@ -616,6 +620,8 @@ pub(super) struct BuildContext {
     auth_handler: Arc<AuthHandler>,
     adaptive_precheck: bool,
     yenc_validation: crate::protocol::YencValidation,
+    article_lookup_timeout: Duration,
+    pipeline_write_idle_timeout: Duration,
     routing_mode: RoutingMode,
     memory: Memory,
     availability_layout: crate::cache::AvailabilityLayout,
@@ -640,6 +646,8 @@ impl BuildContext {
             cache,
             memory: self.memory,
             adaptive_precheck: self.adaptive_precheck,
+            article_lookup_timeout: self.article_lookup_timeout,
+            pipeline_write_idle_timeout: self.pipeline_write_idle_timeout,
             last_activity_nanos: self.last_activity_nanos,
             active_clients: self.active_clients,
             local_active_clients: Arc::new(AtomicUsize::new(0)),

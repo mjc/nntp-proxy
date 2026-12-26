@@ -46,6 +46,7 @@ pub(crate) struct PipelineWorkerContext {
     pub(crate) metrics: MetricsCollector,
     pub(crate) buffer_pool: BufferPool,
     pub(crate) cache: Arc<UnifiedCache>,
+    pub(crate) pipeline_write_idle: std::time::Duration,
 }
 
 struct WorkerSlotGuard {
@@ -991,7 +992,9 @@ async fn complete_spliced_in_flight_response(
             sample_timing: false,
             status_deadline,
         },
-        crate::stream::write_idle::WritePolicy::Pipeline,
+        crate::stream::write_idle::WritePolicy::pipeline_with_timeout(
+            state.ctx.pipeline_write_idle,
+        ),
     )
     .await;
 
@@ -1364,7 +1367,10 @@ async fn complete_in_flight_response(
     );
     let retain_for_cache = cache_action == CacheAction::CaptureArticle;
 
-    let mut writer = PipelineWriter::new(front.queued.client_writer.get_mut());
+    let mut writer = PipelineWriter::with_idle_timeout(
+        front.queued.client_writer.get_mut(),
+        state.ctx.pipeline_write_idle,
+    );
     let mut progress = crate::session::response_transfer::TransferProgress::default();
     let (next_conn, write_outcome) = exchange
         .receive(async |receiving| {
