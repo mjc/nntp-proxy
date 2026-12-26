@@ -252,6 +252,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_reclaim_stops_at_capacity_and_preserves_every_unread_byte() {
+        use crate::constants::buffer::READER_CAPACITY;
+        use futures::FutureExt;
+
+        let mut queued = std::io::Cursor::new(vec![b'a'; READER_CAPACITY]);
+        let mut socket = b"bcdef".as_slice();
+        for consumed in [0, 2, 0, 1, 0] {
+            queued.set_position(consumed);
+            assert!(
+                wait_for_disconnect(&mut socket, &mut queued)
+                    .now_or_never()
+                    .is_none()
+            );
+            assert_eq!(queued.get_ref().len(), READER_CAPACITY);
+            assert_eq!(queued.position(), 0);
+        }
+        assert_eq!(&queued.get_ref()[READER_CAPACITY - 3..], b"bcd");
+        assert_eq!(socket, b"ef");
+        queued.set_position(3);
+        wait_for_disconnect(&mut socket, &mut queued)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&queued.get_ref()[READER_CAPACITY - 6..], b"bcdef");
+        assert!(socket.is_empty());
+    }
+
+    #[test]
     fn one_line_at_every_split_preserves_the_following_command() {
         for size in [2, 3, LIMIT - 1, LIMIT, LIMIT + 1, 2 * LIMIT] {
             let mut wire = vec![b'x'; size - 2];
