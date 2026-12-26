@@ -396,7 +396,7 @@ mod tests {
         let article = validated.article();
         let headers = article.headers.as_ref().expect("ARTICLE has headers");
         assert_eq!(headers.as_bytes(), b"Subject: first\r\n second");
-        assert_eq!(headers.get("Subject"), Some(&b"first"[..]));
+        assert_eq!(headers.get("Subject"), Some(&b"first\r\n second"[..]));
         assert_eq!(headers.unfolded_bytes().as_ref(), b"Subject: first second");
         assert_eq!(article.body, Some(&b"..wire-dot\r\n"[..]));
     }

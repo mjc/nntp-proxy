@@ -15,7 +15,6 @@ pub use headers::{HeaderIter, Headers};
 
 use crate::types::protocol::MessageId;
 use std::ops::Range;
-use yenc::validate_yenc_structure;
 
 /// Parsed NNTP article response as borrowed views into a framed response.
 ///
@@ -57,7 +56,7 @@ pub type ArticleView<'a> = Article<'a>;
 pub enum YencValidation {
     /// Validate NNTP structure without inspecting yEnc payload syntax.
     Disabled,
-    /// Validate a body that begins with a yEnc header.
+    /// Validate any yEnc blocks present in the body.
     Enabled,
 }
 
@@ -295,10 +294,7 @@ impl ArticleLayout {
             }
             ArticleContent::Head { .. } | ArticleContent::Stat => return Ok(()),
         };
-        if body.get(..b"=ybegin".len()) == Some(b"=ybegin") {
-            validate_yenc_structure(body)?;
-        }
-        Ok(())
+        yenc::validate_optional_yenc(body)
     }
 
     pub(crate) fn view<'a>(&self, buf: &'a [u8]) -> Article<'a> {
@@ -403,6 +399,18 @@ impl<'a> Article<'a> {
             return None;
         }
         Some(decoded)
+    }
+
+    /// Decode all yEnc-encoded blocks in the body, returning each block's
+    /// header metadata and decoded payload separately.
+    ///
+    /// # Returns
+    /// Decoded blocks in wire order, or `None` if the article has no body or
+    /// does not contain structurally valid yEnc blocks.
+    #[must_use]
+    pub fn decode_blocks(&self) -> Option<Vec<yenc::DecodedYencBlock>> {
+        let body = self.body?;
+        yenc::decode_yenc_blocks(body).ok()
     }
 
     /// Decode yEnc-encoded body into the provided buffer
@@ -768,7 +776,7 @@ not-a-complete-yenc-body\r\n";
         let folded_article = Article::parse(folded, false).unwrap();
         let headers = folded_article.headers.unwrap();
         assert_eq!(headers.as_bytes(), b"Subject: first\r\n second");
-        assert_eq!(headers.get("Subject"), Some(&b"first"[..]));
+        assert_eq!(headers.get("Subject"), Some(&b"first\r\n second"[..]));
         assert_eq!(headers.unfolded_bytes().as_ref(), b"Subject: first second");
 
         let stuffed = b"222 0 <stuffed@example.com>\r\n..wire-dot\r\n";
@@ -816,6 +824,86 @@ not-a-complete-yenc-body\r\n";
         ] {
             assert_eq!(Article::parse(wire, false), Err(ParseError::UnexpectedBody));
         }
+    }
+
+    #[test]
+    fn article_validates_and_decodes_yenc_after_preamble_text_or_blank_lines() {
+        let valid = b"220 0 <embedded@example.com>\r\nSubject: embedded\r\n\r\n\r\nHello world\r\n=ybegin line=128 size=6 name=embedded.bin\r\nklmnop\r\n=yend size=6\r\n";
+        let article = Article::try_from(valid.as_slice()).expect("valid embedded yEnc");
+        assert_eq!(article.decode().as_deref(), Some(b"ABCDEF".as_slice()));
+
+        let invalid = b"220 0 <embedded-bad@example.com>\r\nSubject: embedded\r\n\r\nHello world\r\n=ybegin line=128 size=6 name=embedded.bin\r\nklmnop\r\n=yend size=6 crc32=00000000\r\n";
+        assert!(matches!(
+            Article::try_from(invalid.as_slice()),
+            Err(ParseError::InvalidYenc(_))
+        ));
+    }
+
+    #[test]
+    fn plain_text_starting_with_ybegin_prefix_passes_as_non_yenc() {
+        for wire in [
+            b"222 0 <prose1@example.com>\r\n=ybeginning of a discussion\r\n".as_slice(),
+            b"222 0 <prose2@example.com>\r\n=ybegin is a yEnc keyword\r\n".as_slice(),
+            b"222 0 <prose3@example.com>\r\n=ybegin\r\nMore text\r\n".as_slice(),
+        ] {
+            let article = Article::try_from(wire).expect("plain text should not fail yEnc parsing");
+            assert_eq!(article.decode(), None);
+        }
+    }
+
+    #[test]
+    fn article_and_head_accept_whitespace_only_folded_continuations() {
+        let article_wire =
+            b"220 0 <ws-fold@example.com>\r\nSubject: first\r\n \r\n second\r\n\r\nbody\r\n";
+        let article = Article::try_from(article_wire.as_slice()).expect("ARTICLE accepts ws fold");
+        assert_eq!(
+            article.headers.unwrap().get("Subject"),
+            Some(&b"first\r\n \r\n second"[..])
+        );
+
+        let head_wire = b"221 0 <ws-head@example.com>\r\nSubject: first\r\n\t\r\n";
+        let head = Article::try_from(head_wire.as_slice()).expect("HEAD accepts ws fold");
+        assert_eq!(
+            head.headers.unwrap().get("Subject"),
+            Some(&b"first\r\n\t"[..])
+        );
+    }
+
+    #[test]
+    fn article_decode_blocks_returns_all_blocks_and_clears_on_partial_failure() {
+        let valid_multi = b"222 0 <multi@example.com> body\r\n\
+            Intro\r\n\
+            =ybegin line=128 size=6 name= first.bin\r\n\
+            klmnop\r\n\
+            =yend size=6\r\n\
+            =ybegin line=128 size=4 name=second.bin\r\n\
+            qrst\r\n\
+            =yend size=4\r\n";
+        let article = Article::try_from(valid_multi.as_slice()).expect("multi-block valid");
+        assert_eq!(article.decode().as_deref(), Some(b"ABCDEFGHIJ".as_slice()));
+        let blocks = article.decode_blocks().expect("two decoded blocks");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].name, b" first.bin");
+        assert_eq!(blocks[0].data, b"ABCDEF");
+        assert_eq!(blocks[1].name, b"second.bin");
+        assert_eq!(blocks[1].data, b"GHIJ");
+
+        let bad_second = b"222 0 <multi-bad@example.com> body\r\n\
+            =ybegin line=128 size=6 name=first.bin\r\n\
+            klmnop\r\n\
+            =yend size=6\r\n\
+            =ybegin line=128 size=4 name=second.bin\r\n\
+            qrst\r\n\
+            =yend size=4 crc32=00000000\r\n";
+        assert!(matches!(
+            Article::try_from(bad_second.as_slice()),
+            Err(ParseError::InvalidYenc(_))
+        ));
+        let unvalidated = Article::parse(bad_second.as_slice(), false).unwrap();
+        let mut out = vec![0xAA; 16];
+        assert!(!unvalidated.decode_into(&mut out));
+        assert!(out.is_empty());
+        assert_eq!(unvalidated.decode_blocks(), None);
     }
 
     proptest::proptest! {

@@ -75,17 +75,12 @@ impl<'a> Headers<'a> {
 
             // Check for folded header (starts with space/tab)
             if line[0] == b' ' || line[0] == b'\t' {
-                // Continuation line - valid only if not first line
+                // Continuation line - valid only if not first line.
+                // RFC 3977 §3.6 permits transferring articles with
+                // whitespace-only folded continuation lines.
                 if pos == 0 {
                     return Err(ParseError::InvalidHeader(
                         "Header cannot start with folding whitespace".to_string(),
-                    ));
-                }
-                // A continuation line must carry content after its folding
-                // whitespace; a line of only WSP is not a folded value.
-                if line.iter().all(|&byte| byte == b' ' || byte == b'\t') {
-                    return Err(ParseError::InvalidHeader(
-                        "Folded continuation line contains only whitespace".to_string(),
                     ));
                 }
                 folded = true;
@@ -150,68 +145,51 @@ impl<'a> Headers<'a> {
         Ok(data.len())
     }
 
-    /// Get header value by name (case-insensitive, zero-copy)
+    /// Get header value by name (case-insensitive, zero-copy).
+    ///
+    /// For folded headers, the returned slice spans all continuation lines in
+    /// wire form (preserving embedded CRLF + folding whitespace). Use
+    /// [`Headers::get_unfolded`] to obtain the RFC 5322 unfolded value.
     ///
     /// # Arguments
     /// * `name` - Header name (case-insensitive)
     ///
     /// # Returns
-    /// Header value slice (trimmed leading/trailing whitespace) or None
+    /// Header value slice (with leading whitespace after `:` skipped) or `None`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&'a [u8]> {
         let lookup = name.as_bytes();
-        let mut pos = 0;
-
-        while pos < self.raw.len() {
-            // Find line end
-            let line_end = Self::find_line_end(self.raw, pos).ok()?;
-            let line = &self.raw[pos..line_end];
-
-            if line.is_empty() {
-                pos = line_end + 2;
-                continue;
-            }
-
-            // Skip folded lines (we'll handle them when we find the main header)
-            if line[0] == b' ' || line[0] == b'\t' {
-                pos = line_end + 2;
-                continue;
-            }
-
-            // Find colon
-            let colon_pos = memchr::memchr(b':', line)?;
-            let header_name = &line[..colon_pos];
-
-            // Case-insensitive comparison
-            if header_name.eq_ignore_ascii_case(lookup) {
-                // Found it! Get value
-                let mut value_start = colon_pos + 1;
-
-                // Skip leading whitespace in value
-                while value_start < line.len()
-                    && (line[value_start] == b' ' || line[value_start] == b'\t')
-                {
-                    value_start += 1;
-                }
-
-                let value = &line[value_start..];
-
-                return Some(value);
-            }
-
-            pos = line_end + 2;
-        }
-
-        None
+        self.iter()
+            .find(|(header_name, _)| header_name.eq_ignore_ascii_case(lookup))
+            .map(|(_, value)| value)
     }
 
-    /// Iterate over all headers (zero-copy)
+    /// Get header value by name with RFC 5322 continuation folding removed.
+    ///
+    /// Borrows directly from the raw header bytes when the value has no
+    /// continuation lines, and allocates only when unfolding.
+    #[must_use]
+    pub fn get_unfolded(&self, name: &str) -> Option<Cow<'a, [u8]>> {
+        let value = self.get(name)?;
+        Some(unfold_header_value(value, self.transformation))
+    }
+
+    /// Iterate over all headers (zero-copy).
+    ///
+    /// Folded header values span all continuation lines in wire form.
     #[must_use]
     pub const fn iter(&self) -> HeaderIter<'a> {
         HeaderIter {
             data: self.raw,
             pos: 0,
         }
+    }
+
+    /// Iterate over all headers with RFC 5322 continuation folding removed.
+    pub fn iter_unfolded(&self) -> impl Iterator<Item = (&'a [u8], Cow<'a, [u8]>)> {
+        let transformation = self.transformation;
+        self.iter()
+            .map(move |(name, value)| (name, unfold_header_value(value, transformation)))
     }
 
     /// Get raw header bytes
@@ -234,8 +212,32 @@ impl<'a> Headers<'a> {
     }
 }
 
+fn unfold_header_value(value: &[u8], transformation: super::HeaderTransformation) -> Cow<'_, [u8]> {
+    match transformation {
+        super::HeaderTransformation::None => Cow::Borrowed(value),
+        super::HeaderTransformation::Unfold => trim_leading_wsp(unfold_continuations(value)),
+    }
+}
+
+fn trim_leading_wsp(value: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
+    let leading = value
+        .iter()
+        .take_while(|&&byte| byte == b' ' || byte == b'\t')
+        .count();
+    if leading == 0 {
+        return value;
+    }
+    match value {
+        Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[leading..]),
+        Cow::Owned(mut bytes) => {
+            bytes.drain(..leading);
+            Cow::Owned(bytes)
+        }
+    }
+}
+
 fn unfold_continuations(data: &[u8]) -> Cow<'_, [u8]> {
-    let mut unfolded = Vec::with_capacity(data.len());
+    let mut unfolded: Option<Vec<u8>> = None;
     let mut pos = 0;
     while pos < data.len() {
         if pos + 2 < data.len()
@@ -245,13 +247,23 @@ fn unfold_continuations(data: &[u8]) -> Cow<'_, [u8]> {
         {
             // RFC 5322 unfolding removes only CRLF; preserve the WSP that
             // begins the continuation line.
+            unfolded.get_or_insert_with(|| {
+                let mut buf = Vec::with_capacity(data.len());
+                buf.extend_from_slice(&data[..pos]);
+                buf
+            });
             pos += 2;
         } else {
-            unfolded.push(data[pos]);
+            if let Some(buf) = &mut unfolded {
+                buf.push(data[pos]);
+            }
             pos += 1;
         }
     }
-    Cow::Owned(unfolded)
+    match unfolded {
+        Some(buf) => Cow::Owned(buf),
+        None => Cow::Borrowed(data),
+    }
 }
 
 impl<'a> IntoIterator for &Headers<'a> {
@@ -273,37 +285,47 @@ impl<'a> Iterator for HeaderIter<'a> {
     type Item = (&'a [u8], &'a [u8]); // (name, value)
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.pos < self.data.len() {
+        let len = self.data.len();
+        while self.pos < len {
             // Find line end
             let line_end = Headers::find_line_end(self.data, self.pos).ok()?;
             let line = &self.data[self.pos..line_end];
 
             if line.is_empty() {
-                self.pos = line_end + 2;
+                self.pos = if line_end < len { line_end + 2 } else { len };
                 continue;
             }
 
-            // Skip folded lines (they're part of previous header)
+            // Skip stray folded lines (normally consumed by the owning header)
             if line[0] == b' ' || line[0] == b'\t' {
-                self.pos = line_end + 2;
+                self.pos = if line_end < len { line_end + 2 } else { len };
                 continue;
             }
 
             // Find colon
             let colon_pos = memchr::memchr(b':', line)?;
             let name = &line[..colon_pos];
-            let mut value_start = colon_pos + 1;
+            let mut value_start = self.pos + colon_pos + 1;
 
-            // Skip leading whitespace
-            while value_start < line.len()
-                && (line[value_start] == b' ' || line[value_start] == b'\t')
+            // Skip leading whitespace on the first line of the value
+            while value_start < line_end
+                && (self.data[value_start] == b' ' || self.data[value_start] == b'\t')
             {
                 value_start += 1;
             }
 
-            let value = &line[value_start..];
+            // Extend the value slice across all immediately following continuation lines.
+            let mut field_end = line_end;
+            let mut next_pos = if line_end < len { line_end + 2 } else { len };
+            while next_pos < len && matches!(self.data[next_pos], b' ' | b'\t') {
+                let cont_end = Headers::find_line_end(self.data, next_pos).ok()?;
+                field_end = cont_end;
+                next_pos = if cont_end < len { cont_end + 2 } else { len };
+            }
 
-            self.pos = line_end + 2;
+            let value = &self.data[value_start..field_end];
+
+            self.pos = next_pos;
             return Some((name, value));
         }
 
@@ -336,11 +358,30 @@ mod tests {
         let data =
             b"Subject: hello\r\n continued\r\n\tmore\r\nX-Empty: \t\r\nFrom:\tuser@example.com";
         let headers = Headers::parse(data).unwrap();
+        assert_eq!(
+            headers.get("subject"),
+            Some(b"hello\r\n continued\r\n\tmore".as_slice())
+        );
+        assert_eq!(
+            headers.get_unfolded("subject").as_deref(),
+            Some(b"hello continued\tmore".as_slice())
+        );
         assert_eq!(headers.get("x-empty"), Some(b"".as_slice()));
         assert_eq!(headers.get("from"), Some(b"user@example.com".as_slice()));
+        assert!(matches!(
+            headers.get_unfolded("from"),
+            Some(Cow::Borrowed(b"user@example.com"))
+        ));
         assert!(headers.get("continued").is_none());
         let fields = headers.iter().collect::<Vec<_>>();
         assert_eq!(fields.len(), 3);
+        assert_eq!(
+            fields[0],
+            (
+                b"Subject".as_slice(),
+                b"hello\r\n continued\r\n\tmore".as_slice()
+            )
+        );
         assert_eq!(fields[1], (b"X-Empty".as_slice(), b"".as_slice()));
         assert_eq!(
             fields[2],
@@ -423,11 +464,86 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn headers_accept_whitespace_only_folded_continuations() {
+        let mid_space = b"Subject: first\r\n \r\n second\r\nFrom: a@example.com\r\n";
+        let headers = Headers::parse(mid_space).expect("RFC 3977 permits whitespace-only folds");
+        assert_eq!(headers.as_bytes(), mid_space);
+        assert_eq!(
+            headers.unfolded_bytes().as_ref(),
+            b"Subject: first  second\r\nFrom: a@example.com\r\n"
+        );
+        assert_eq!(headers.get("From"), Some(&b"a@example.com"[..]));
+
+        let trailing_tab = b"Subject: first\r\n\t\r\n";
+        let headers = Headers::parse(trailing_tab).expect("tab-only continuation is valid");
+        assert_eq!(headers.unfolded_bytes().as_ref(), b"Subject: first\t\r\n");
+
+        // Leading folding whitespace on the very first line remains invalid.
+        assert!(matches!(
+            Headers::parse(b" \r\nSubject: first\r\n"),
+            Err(ParseError::InvalidHeader(_))
+        ));
+    }
+
+    #[test]
+    fn folded_header_get_and_iter_expose_continuation_content() {
+        let data = b"Subject: first\r\n second\r\n\tthird\r\nFrom: user@example.com\r\n";
+        let headers = Headers::parse(data).unwrap();
+        assert_eq!(headers.as_bytes(), data);
+        assert_eq!(
+            headers.unfolded_bytes().as_ref(),
+            b"Subject: first second\tthird\r\nFrom: user@example.com\r\n"
+        );
+        assert_eq!(
+            headers.get("Subject"),
+            Some(&b"first\r\n second\r\n\tthird"[..])
+        );
+        assert_eq!(
+            headers.get_unfolded("Subject").as_deref(),
+            Some(&b"first second\tthird"[..])
+        );
+        let items: Vec<_> = headers.iter().collect();
+        assert_eq!(
+            items,
+            vec![
+                (
+                    b"Subject".as_slice(),
+                    b"first\r\n second\r\n\tthird".as_slice()
+                ),
+                (b"From".as_slice(), b"user@example.com".as_slice()),
+            ]
+        );
+        let unfolded_items: Vec<_> = headers.iter_unfolded().collect();
+        assert_eq!(
+            unfolded_items,
+            vec![
+                (
+                    b"Subject".as_slice(),
+                    Cow::Owned(b"first second\tthird".to_vec())
+                ),
+                (
+                    b"From".as_slice(),
+                    Cow::Borrowed(b"user@example.com".as_slice())
+                ),
+            ]
+        );
+
+        let empty_first_line = b"Subject:\r\n continued\r\n";
+        let headers = Headers::parse(empty_first_line).unwrap();
+        assert_eq!(headers.get("Subject"), Some(&b"\r\n continued"[..]));
+        assert_eq!(
+            headers.get_unfolded("Subject").as_deref(),
+            Some(&b"continued"[..])
+        );
+    }
+
     proptest::proptest! {
-        // Guards RFC 5322 §2.2.3: folded continuation lines containing only
-        // SP/TAB must be rejected, while continuations with content unfold cleanly.
+        // Guards RFC 3977 §3.6: folded continuation lines (including
+        // whitespace-only continuations) are accepted and unfold cleanly while
+        // `get`/`iter` expose the full continuation span.
         #[test]
-        fn prop_headers_folded_continuations_require_non_whitespace(
+        fn prop_headers_folded_continuations_unfold_and_expose_continuations(
             folds in proptest::collection::vec(
                 (
                     "[ \t]{1,4}",
@@ -440,32 +556,38 @@ mod tests {
             ),
         ) {
             let mut raw = b"Subject: Test".to_vec();
+            let mut expected_raw_value = b"Test".to_vec();
             let mut expected_unfolded = b"Subject: Test".to_vec();
-            let mut has_blank_fold = false;
+            let mut expected_unfolded_value = b"Test".to_vec();
             for (ws, content) in &folds {
                 raw.extend_from_slice(b"\r\n");
                 raw.extend_from_slice(ws.as_bytes());
                 raw.extend_from_slice(content.as_bytes());
+                expected_raw_value.extend_from_slice(b"\r\n");
+                expected_raw_value.extend_from_slice(ws.as_bytes());
+                expected_raw_value.extend_from_slice(content.as_bytes());
                 expected_unfolded.extend_from_slice(ws.as_bytes());
                 expected_unfolded.extend_from_slice(content.as_bytes());
-                if content.is_empty() {
-                    has_blank_fold = true;
-                }
+                expected_unfolded_value.extend_from_slice(ws.as_bytes());
+                expected_unfolded_value.extend_from_slice(content.as_bytes());
             }
             raw.extend_from_slice(b"\r\n");
             expected_unfolded.extend_from_slice(b"\r\n");
 
-            let parsed = Headers::parse(&raw);
-            if has_blank_fold {
-                proptest::prop_assert!(
-                    matches!(parsed, Err(ParseError::InvalidHeader(_))),
-                    "accepted whitespace-only fold: {raw:?}"
-                );
-            } else {
-                let headers = parsed.expect("valid folded header");
-                let unfolded = headers.unfolded_bytes();
-                proptest::prop_assert_eq!(unfolded.as_ref(), expected_unfolded.as_slice());
-            }
+            let headers = Headers::parse(&raw).expect("valid folded header");
+            let unfolded = headers.unfolded_bytes();
+            proptest::prop_assert_eq!(unfolded.as_ref(), expected_unfolded.as_slice());
+            proptest::prop_assert_eq!(headers.get("Subject"), Some(expected_raw_value.as_slice()));
+            let unfolded_value = headers.get_unfolded("Subject");
+            proptest::prop_assert_eq!(
+                unfolded_value.as_deref(),
+                Some(expected_unfolded_value.as_slice())
+            );
+            let fields: Vec<_> = headers.iter().collect();
+            proptest::prop_assert_eq!(
+                fields,
+                vec![(b"Subject".as_slice(), expected_raw_value.as_slice())]
+            );
         }
     }
 }

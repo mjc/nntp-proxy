@@ -171,11 +171,9 @@ fn test_folded_header_and_body_with_headers() {
     let folded = article(FOLDED_HEADER);
     let headers = folded.headers.unwrap();
     let subject = headers.get("Subject").unwrap();
-    assert!(
-        std::str::from_utf8(subject)
-            .unwrap()
-            .contains("This is a long subject")
-    );
+    let subject_str = std::str::from_utf8(subject).unwrap();
+    assert!(subject_str.contains("This is a long subject"));
+    assert!(subject_str.contains("that continues on the next line"));
 
     let body_with_headers = article(BODY_WITH_HEADERS);
     assert!(body_with_headers.headers.is_none());
