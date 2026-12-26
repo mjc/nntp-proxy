@@ -24,11 +24,11 @@ use crate::session::backend::BackendResponseExchange;
 use crate::session::handlers::PassthroughTransferMode;
 use crate::session::handlers::cache_operations::{CacheActionTarget, apply_article_cache_action};
 use crate::session::handlers::record_backend_response_metrics;
-use crate::session::multiline_framing::{PipelineWindow, StatusLineDeadline};
+use crate::session::multiline_framing::{CleanGuardOutcome, PipelineWindow, StatusLineDeadline};
 #[cfg(target_os = "linux")]
 use crate::session::multiline_framing::{
-    SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
-    forward_spliced_with_policy,
+    SplicedAcquireOutcome, SplicedConnection, SplicedForwardError, SplicedForwardOutcome,
+    SplicedForwardRequest, forward_spliced_with_policy,
 };
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
@@ -222,6 +222,115 @@ async fn backend_pipeline_worker(ctx: PipelineWorkerContext) {
     );
 }
 
+#[allow(clippy::large_enum_variant)]
+enum PipelineConn {
+    Guard(ConnectionGuard),
+    #[cfg(target_os = "linux")]
+    Spliced(SplicedConnection),
+}
+
+impl PipelineConn {
+    #[cfg(target_os = "linux")]
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        enum PipelineConnWriter<G, S> {
+            Guard(G),
+            Spliced(S),
+        }
+        impl<G, S> tokio::io::AsyncWrite for PipelineConnWriter<G, S>
+        where
+            G: tokio::io::AsyncWrite + Unpin,
+            S: tokio::io::AsyncWrite + Unpin,
+        {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                match self.get_mut() {
+                    Self::Guard(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+                    Self::Spliced(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+                }
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                match self.get_mut() {
+                    Self::Guard(w) => std::pin::Pin::new(w).poll_flush(cx),
+                    Self::Spliced(w) => std::pin::Pin::new(w).poll_flush(cx),
+                }
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                match self.get_mut() {
+                    Self::Guard(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+                    Self::Spliced(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+                }
+            }
+        }
+        match self {
+            Self::Guard(conn) => PipelineConnWriter::Guard(conn.writer()),
+            Self::Spliced(conn) => PipelineConnWriter::Spliced(conn.writer()),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        let Self::Guard(conn) = self;
+        conn.writer()
+    }
+
+    fn is_borrowed_stateful(&self) -> bool {
+        match self {
+            Self::Guard(conn) => conn.is_borrowed_stateful(),
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => conn.is_borrowed_stateful(),
+        }
+    }
+
+    fn into_clean_guard(
+        self,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] pool: &BufferPool,
+    ) -> CleanGuardOutcome<Self> {
+        match self {
+            Self::Guard(conn) => CleanGuardOutcome::Clean(conn),
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => match conn.into_clean_guard(pool) {
+                CleanGuardOutcome::Clean(guard) => CleanGuardOutcome::Clean(guard),
+                CleanGuardOutcome::Dirty(spliced) => {
+                    CleanGuardOutcome::Dirty(Self::Spliced(spliced))
+                }
+            },
+        }
+    }
+
+    fn fail_client(
+        self,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] pool: &BufferPool,
+    ) {
+        match self {
+            Self::Guard(conn) => conn.fail_client(),
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => conn.fail_client(pool),
+        }
+    }
+
+    fn fail_backend(
+        self,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] pool: &BufferPool,
+    ) {
+        match self {
+            Self::Guard(conn) => conn.fail_backend(),
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => conn.fail_backend(pool),
+        }
+    }
+}
+
 struct ActiveBurstState<'a> {
     ctx: &'a PipelineWorkerContext,
     effective_max_window: usize,
@@ -230,8 +339,6 @@ struct ActiveBurstState<'a> {
     in_flight: &'a mut VecDeque<InFlightPipelineRequest>,
     write_buf: &'a mut SmallVec<[u8; 512]>,
     transfer_mode: &'a mut PassthroughTransferMode,
-    #[cfg(target_os = "linux")]
-    splice_cursor: Option<SplicedBackendCursor>,
     in_flight_counter: InFlightCounterGuard<'a>,
     burst_pipelined_responses: u64,
     saw_multi_in_flight: bool,
@@ -257,6 +364,11 @@ impl ActiveBurstState<'_> {
         self.interrupt_siblings();
     }
 
+    fn retire_conn_for_client(&mut self, conn: PipelineConn) {
+        conn.fail_client(&self.ctx.buffer_pool);
+        self.interrupt_siblings();
+    }
+
     fn interrupt_siblings(&mut self) {
         // Only the front request has lent its writer. The others can safely
         // retry on a fresh socket with their original deadlines.
@@ -274,9 +386,9 @@ impl ActiveBurstState<'_> {
         }
     }
 
-    fn fail_before_response(
+    fn fail_window_before_response(
         &mut self,
-        conn: ConnectionGuard,
+        window: PipelineWindow,
         front: InFlightPipelineRequest,
         failure: PipelineReadFailure,
     ) {
@@ -290,10 +402,40 @@ impl ActiveBurstState<'_> {
                     front.sent_wire_len,
                     "pipeline lookup expired while waiting to read",
                 );
-                self.retire_for_client(conn);
+                window.fail_client();
+                self.interrupt_siblings();
             }
             PipelineReadFailure::Backend(reason) => {
-                conn.fail_backend();
+                window.fail_backend();
+                front
+                    .queued
+                    .fail_backend_retryable(front.sent_wire_len, reason);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fail_spliced_before_response(
+        &mut self,
+        conn: SplicedConnection,
+        front: InFlightPipelineRequest,
+        failure: PipelineReadFailure,
+    ) {
+        self.ctx
+            .metrics
+            .record_backend_transfer_bytes(self.ctx.backend_id, front.sent_wire_len, 0);
+        self.in_flight_counter.resolve(1);
+        match failure {
+            PipelineReadFailure::LookupDeadline => {
+                front.queued.fail_backend_retryable(
+                    front.sent_wire_len,
+                    "pipeline lookup expired while waiting to read",
+                );
+                conn.fail_client(&self.ctx.buffer_pool);
+                self.interrupt_siblings();
+            }
+            PipelineReadFailure::Backend(reason) => {
+                conn.fail_backend(&self.ctx.buffer_pool);
                 front
                     .queued
                     .fail_backend_retryable(front.sent_wire_len, reason);
@@ -313,18 +455,40 @@ impl ActiveBurstState<'_> {
                 .fail_backend_retryable(item.sent_wire_len, reason);
         }
     }
-
-    #[cfg(target_os = "linux")]
-    fn release_empty_splice_cursor(&mut self) {
-        if let Some(cursor) = self.splice_cursor.take() {
-            cursor.release_or_drop(&self.ctx.buffer_pool);
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
 const fn is_splice_article_or_body(kind: RequestKind) -> bool {
     kind as u8 == RequestKind::Article as u8 || kind as u8 == RequestKind::Body as u8
+}
+
+trait PipelineWriteSource {
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_;
+}
+
+impl PipelineWriteSource for ConnectionGuard {
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        ConnectionGuard::writer(self)
+    }
+}
+
+impl PipelineWriteSource for PipelineConn {
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        PipelineConn::writer(self)
+    }
+}
+
+impl PipelineWriteSource for PipelineWindow {
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        PipelineWindow::writer(self)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PipelineWriteSource for SplicedConnection {
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        SplicedConnection::writer(self)
+    }
 }
 
 async fn run_active_burst(
@@ -343,8 +507,6 @@ async fn run_active_burst(
         in_flight: &mut scratch.in_flight,
         write_buf: &mut scratch.write_buf,
         transfer_mode: &mut scratch.transfer_mode,
-        #[cfg(target_os = "linux")]
-        splice_cursor: None,
         in_flight_counter: InFlightCounterGuard::new(&ctx.queue),
         burst_pipelined_responses: 0,
         saw_multi_in_flight: false,
@@ -367,6 +529,8 @@ async fn run_active_burst(
         }
     }
 
+    let mut conn = PipelineConn::Guard(conn);
+
     while let Some(mut front) = state.in_flight.pop_front() {
         if tokio::time::Instant::now() >= front.queued.lookup.deadline
             || !front.queued.claim_writer()
@@ -380,7 +544,7 @@ async fn run_active_burst(
             front
                 .queued
                 .fail_backend_retryable(front.sent_wire_len, "pipeline lookup expired");
-            state.retire_for_client(conn);
+            state.retire_conn_for_client(conn);
             return None;
         }
 
@@ -402,8 +566,6 @@ async fn run_active_burst(
             )
             .await;
             if matches_write_failed(refill) {
-                #[cfg(target_os = "linux")]
-                state.release_empty_splice_cursor();
                 state.ctx.metrics.record_backend_transfer_bytes(
                     state.ctx.backend_id,
                     front.sent_wire_len,
@@ -415,8 +577,9 @@ async fn run_active_burst(
                     "backend pipeline refill write failed",
                 );
                 if matches!(refill, WriteRequestsOutcome::Deadline) {
-                    state.retire_for_client(conn);
+                    state.retire_conn_for_client(conn);
                 } else {
+                    conn.fail_backend(&ctx.buffer_pool);
                     state.fail_all_in_flight("backend pipeline refill write failed");
                 }
                 return None;
@@ -429,55 +592,71 @@ async fn run_active_burst(
                 == PassthroughTransferMode::SpliceLargeBodies
                 && !ctx.cache.stores_payload_responses()
                 && front.queued.is_client_waiting()
-                && is_splice_article_or_body(front.queued.lookup.request.kind())
-                && conn.is_plain_tcp()
-                && conn.pending_bytes_len() == 0;
+                && is_splice_article_or_body(front.queued.lookup.request.kind());
 
-            if splice_eligible {
-                let maybe_cursor = state.splice_cursor.take().or_else(|| {
-                    ctx.buffer_pool
-                        .acquire_splice_pipe()
-                        .map(SplicedBackendCursor::new)
-                });
-                if let Some(cursor) = maybe_cursor {
-                    complete_spliced_in_flight_response(&mut state, conn, front, cursor).await
-                } else {
-                    complete_buffered_in_flight_response(&mut state, conn, front).await
+            match (splice_eligible, conn) {
+                (true, PipelineConn::Spliced(spliced)) => {
+                    complete_spliced_in_flight_response(&mut state, spliced, front).await
                 }
-            } else {
-                if let Some(cursor) = state.splice_cursor.take() {
-                    if cursor.is_empty() {
-                        cursor.release_or_drop(&ctx.buffer_pool);
-                    } else if let Err(error) =
-                        cursor.drain_into_pending(&mut conn, &ctx.buffer_pool)
-                    {
-                        debug!(
-                            backend = ctx.backend_id.as_index(),
-                            error = %error,
-                            "Failed to drain splice cursor before buffered pipeline response"
-                        );
-                        conn.fail_client();
-                        state.in_flight_counter.resolve(1);
-                        front.queued.fail_backend_retryable(
-                            front.sent_wire_len,
-                            "backend splice cursor drain failed",
-                        );
-                        state.fail_all_in_flight("backend splice cursor drain failed");
-                        return None;
+                (true, PipelineConn::Guard(guard)) => {
+                    if guard.pending_bytes_len() == 0 {
+                        match SplicedConnection::acquire(guard, &ctx.buffer_pool) {
+                            SplicedAcquireOutcome::Acquired(spliced) => {
+                                complete_spliced_in_flight_response(&mut state, spliced, front)
+                                    .await
+                            }
+                            SplicedAcquireOutcome::Buffered(guard) => {
+                                complete_buffered_in_flight_response(&mut state, guard, front)
+                                    .await
+                                    .map(PipelineConn::Guard)
+                            }
+                        }
+                    } else {
+                        complete_buffered_in_flight_response(&mut state, guard, front)
+                            .await
+                            .map(PipelineConn::Guard)
                     }
                 }
-                complete_buffered_in_flight_response(&mut state, conn, front).await
+                (false, PipelineConn::Guard(guard)) => {
+                    complete_buffered_in_flight_response(&mut state, guard, front)
+                        .await
+                        .map(PipelineConn::Guard)
+                }
+                (false, PipelineConn::Spliced(spliced)) => {
+                    match spliced.drain_into_guard(&ctx.buffer_pool) {
+                        Ok(guard) => complete_buffered_in_flight_response(&mut state, guard, front)
+                            .await
+                            .map(PipelineConn::Guard),
+                        Err(error) => {
+                            debug!(
+                                backend = ctx.backend_id.as_index(),
+                                error = %error,
+                                "Failed to drain splice cursor before buffered pipeline response"
+                            );
+                            state.in_flight_counter.resolve(1);
+                            front.queued.fail_backend_retryable(
+                                front.sent_wire_len,
+                                "backend splice cursor drain failed",
+                            );
+                            state.fail_all_in_flight("backend splice cursor drain failed");
+                            return None;
+                        }
+                    }
+                }
             }
         };
 
         #[cfg(not(target_os = "linux"))]
-        let next_conn = complete_buffered_in_flight_response(&mut state, conn, front).await;
+        let next_conn = {
+            let PipelineConn::Guard(guard) = conn;
+            complete_buffered_in_flight_response(&mut state, guard, front)
+                .await
+                .map(PipelineConn::Guard)
+        };
 
         conn = match next_conn {
             Some(next_conn) => next_conn,
             None => {
-                #[cfg(target_os = "linux")]
-                state.release_empty_splice_cursor();
                 state.fail_all_in_flight("backend connection lost mid-pipeline");
                 return None;
             }
@@ -486,9 +665,7 @@ async fn run_active_burst(
         if let BurstDisposition::RetireAfterFront = state.disposition {
             // Replies for the interrupted commands can still arrive. They must
             // never be delivered to a new client or returned to the pool.
-            #[cfg(target_os = "linux")]
-            state.release_empty_splice_cursor();
-            conn.fail_client();
+            conn.fail_client(&ctx.buffer_pool);
             state.record_batch_if_pipelined();
             return None;
         }
@@ -496,91 +673,84 @@ async fn run_active_burst(
         // If this burst drained its in-flight window and more work is already queued,
         // verify the connection is clean before reusing it without a deadpool round-trip.
         if state.in_flight.is_empty() && !conn.is_borrowed_stateful() && !ctx.queue.is_shutdown() {
-            #[cfg(target_os = "linux")]
-            let cursor_dirty = state
-                .splice_cursor
-                .as_ref()
-                .is_some_and(|cursor| !cursor.is_empty());
-            #[cfg(not(target_os = "linux"))]
-            let cursor_dirty = false;
-            if cursor_dirty || conn.pending_bytes_len() > 0 || conn.has_tls_buffered_plaintext() {
-                #[cfg(target_os = "linux")]
-                if let Some(cursor) = state.splice_cursor.take() {
-                    drop(cursor);
+            let mut clean_guard = match conn.into_clean_guard(&ctx.buffer_pool) {
+                CleanGuardOutcome::Clean(guard) => guard,
+                CleanGuardOutcome::Dirty(dirty) => {
+                    warn!(
+                        backend = ctx.backend_id.as_index(),
+                        "Backend pipeline burst left trailing buffered bytes before next dequeue; retiring connection"
+                    );
+                    dirty.fail_client(&ctx.buffer_pool);
+                    state.record_batch_if_pipelined();
+                    return None;
                 }
+            };
+            if clean_guard.pending_bytes_len() > 0 || clean_guard.has_tls_buffered_plaintext() {
                 warn!(
                     backend = ctx.backend_id.as_index(),
                     "Backend pipeline burst left trailing buffered bytes before next dequeue; retiring connection"
                 );
-                conn.fail_client();
+                clean_guard.fail_client();
                 state.record_batch_if_pipelined();
                 return None;
             }
             if let Some(next_req) = pop_next_live_request(&ctx.queue) {
                 state.record_batch_if_pipelined();
-                match write_initial_requests(&mut state, &mut conn, next_req).await {
+                match write_initial_requests(&mut state, &mut clean_guard, next_req).await {
                     WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => {}
                     WriteRequestsOutcome::Deadline => {
-                        #[cfg(target_os = "linux")]
-                        state.release_empty_splice_cursor();
-                        conn.fail_client();
+                        clean_guard.fail_client();
                         return None;
                     }
                     WriteRequestsOutcome::Failed => {
-                        #[cfg(target_os = "linux")]
-                        state.release_empty_splice_cursor();
                         state.fail_all_in_flight("backend pipeline continuation write failed");
                         return None;
                     }
                 }
             }
+            conn = PipelineConn::Guard(clean_guard);
         }
     }
 
-    #[cfg(target_os = "linux")]
-    if let Some(cursor) = state.splice_cursor.take() {
-        if cursor.is_empty() {
-            cursor.release_or_drop(&ctx.buffer_pool);
-        } else {
+    let clean_guard = match conn.into_clean_guard(&ctx.buffer_pool) {
+        CleanGuardOutcome::Clean(guard) => guard,
+        CleanGuardOutcome::Dirty(dirty) => {
             warn!(
                 backend = ctx.backend_id.as_index(),
                 "Backend pipeline burst ended with trailing splice cursor bytes; retiring connection"
             );
-            drop(cursor);
-            conn.fail_client();
+            dirty.fail_client(&ctx.buffer_pool);
             state.record_batch_if_pipelined();
             return None;
         }
-    }
+    };
 
     state.record_batch_if_pipelined();
-    Some(conn)
+    Some(clean_guard)
 }
 
 async fn complete_buffered_in_flight_response(
     state: &mut ActiveBurstState<'_>,
-    mut conn: ConnectionGuard,
+    conn: ConnectionGuard,
     front: InFlightPipelineRequest,
 ) -> Option<ConnectionGuard> {
     let mut status_deadline =
         StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
-    let mut buffer = PipelineWindow::queued(&mut conn, &state.ctx.buffer_pool);
+    let mut buffer = PipelineWindow::queued(conn, &state.ctx.buffer_pool);
     if buffer.is_empty()
         && let Err(failure) = wait_for_pipeline_input(
             state,
-            &mut conn,
             &mut status_deadline,
-            PipelineInput::Buffered(&mut buffer),
+            PipelineWaitTarget::Buffered(&mut buffer),
         )
         .await
     {
-        state.fail_before_response(conn, front, failure);
+        state.fail_window_before_response(buffer, front, failure);
         return None;
     }
 
     let exchange = match buffer
         .classify(
-            conn,
             &front.queued.lookup.request,
             &state.ctx.buffer_pool,
             state.ctx.backend_id,
@@ -630,37 +800,55 @@ async fn complete_buffered_in_flight_response(
 /// never a body in progress or a slow downstream write.
 const PIPELINE_SILENCE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-enum PipelineInput<'a> {
+enum PipelineWaitTarget<'a> {
     Buffered(&'a mut PipelineWindow),
-    Passthrough,
+    #[cfg(target_os = "linux")]
+    Spliced(&'a mut SplicedConnection),
 }
 
-impl PipelineInput<'_> {
-    async fn wait(&mut self, conn: &mut ConnectionGuard) -> Result<(), PipelineReadFailure> {
+impl PipelineWaitTarget<'_> {
+    async fn wait(&mut self) -> Result<(), PipelineReadFailure> {
         match self {
-            Self::Buffered(buffer) => match buffer.wait(conn).await {
+            Self::Buffered(buffer) => match buffer.wait().await {
                 Ok(0) => Err(PipelineReadFailure::Backend(
                     "backend closed connection unexpectedly",
                 )),
                 Ok(_) => Ok(()),
                 Err(_) => Err(PipelineReadFailure::Backend("backend read error")),
             },
-            Self::Passthrough if conn.has_tls_buffered_plaintext() => Ok(()),
-            // Readiness can still be set from the preceding reply. Confirm that
-            // input is present without consuming bytes needed by TLS or splice.
-            Self::Passthrough => conn
-                .wait_for_input()
-                .await
-                .map_err(|_| PipelineReadFailure::Backend("backend read readiness failed")),
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => {
+                if conn.has_tls_buffered_plaintext() {
+                    Ok(())
+                } else {
+                    // Readiness can still be set from the preceding reply. Confirm that
+                    // input is present without consuming bytes needed by TLS or splice.
+                    conn.wait_for_input()
+                        .await
+                        .map_err(|_| PipelineReadFailure::Backend("backend read readiness failed"))
+                }
+            }
+        }
+    }
+
+    async fn write_refill(
+        &mut self,
+        state: &mut ActiveBurstState<'_>,
+        extra: QueuedPipelineRequest,
+        deadline: PipelineWriteDeadline,
+    ) -> WriteRequestsOutcome {
+        match self {
+            Self::Buffered(buffer) => write_queued_request(state, *buffer, extra, deadline).await,
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => write_queued_request(state, *conn, extra, deadline).await,
         }
     }
 }
 
 async fn wait_for_pipeline_input(
     state: &mut ActiveBurstState<'_>,
-    conn: &mut ConnectionGuard,
     status_deadline: &mut StatusLineDeadline,
-    mut input: PipelineInput<'_>,
+    mut target: PipelineWaitTarget<'_>,
 ) -> Result<(), PipelineReadFailure> {
     let deadline = status_deadline.resolve();
     let refill_until = deadline.min(state.refill_until);
@@ -675,13 +863,9 @@ async fn wait_for_pipeline_input(
         if can_refill {
             notified.as_mut().enable();
             if let Some(extra) = state.ctx.queue.try_pop_for_busy_worker(depth) {
-                match write_queued_request(
-                    state,
-                    conn,
-                    extra,
-                    status_line_write_deadline(status_deadline),
-                )
-                .await
+                match target
+                    .write_refill(state, extra, status_line_write_deadline(status_deadline))
+                    .await
                 {
                     WriteRequestsOutcome::Sent | WriteRequestsOutcome::Empty => {}
                     WriteRequestsOutcome::Deadline => {
@@ -704,7 +888,7 @@ async fn wait_for_pipeline_input(
         }
         tokio::select! {
             biased;
-            result = input.wait(conn) => return result,
+            result = target.wait() => return result,
             () = tokio::time::sleep_until(refill_until) => {
                 if refill_until < deadline && !state.in_flight.is_empty() {
                     state.interrupt_siblings();
@@ -716,7 +900,7 @@ async fn wait_for_pipeline_input(
         }
     }
     // Drop the queue notification before waiting exclusively for the front.
-    if let Ok(result) = tokio::time::timeout_at(deadline, input.wait(conn)).await {
+    if let Ok(result) = tokio::time::timeout_at(deadline, target.wait()).await {
         return result;
     }
     if status_deadline.is_limited_by_outer_deadline() {
@@ -728,15 +912,16 @@ async fn wait_for_pipeline_input(
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn wait_readable_or_refill_tcp(
     state: &mut ActiveBurstState<'_>,
-    conn: &mut ConnectionGuard,
+    conn: &mut SplicedConnection,
     status_deadline: &mut StatusLineDeadline,
 ) -> Result<(), PipelineReadFailure> {
     if conn.has_tls_buffered_plaintext() || state.effective_max_window == 1 {
         return Ok(());
     }
-    wait_for_pipeline_input(state, conn, status_deadline, PipelineInput::Passthrough).await
+    wait_for_pipeline_input(state, status_deadline, PipelineWaitTarget::Spliced(conn)).await
 }
 
 fn finalize_passthrough_forwarded_response(
@@ -770,25 +955,28 @@ fn finalize_passthrough_forwarded_response(
 #[cfg(target_os = "linux")]
 async fn complete_spliced_in_flight_response(
     state: &mut ActiveBurstState<'_>,
-    mut conn: ConnectionGuard,
+    mut conn: SplicedConnection,
     front: InFlightPipelineRequest,
-    cursor: SplicedBackendCursor,
-) -> Option<ConnectionGuard> {
+) -> Option<PipelineConn> {
     let mut status_deadline =
         StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
-    if cursor.is_empty() {
+    if conn.is_empty() {
         if let Err(failure) =
             wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await
         {
-            cursor.release_or_drop(&state.ctx.buffer_pool);
-            state.fail_before_response(conn, front, failure);
+            state.fail_spliced_before_response(conn, front, failure);
             return None;
         }
         // The receiver can disappear while we wait for the first byte or refill
         // the window. Let the buffered path drain its reply without sending it.
         if !front.queued.is_client_waiting() {
-            cursor.release_or_drop(&state.ctx.buffer_pool);
-            return Box::pin(complete_buffered_in_flight_response(state, conn, front)).await;
+            let CleanGuardOutcome::Clean(guard) = conn.into_clean_guard(&state.ctx.buffer_pool)
+            else {
+                unreachable!("empty splice connection must yield its guard");
+            };
+            return Box::pin(complete_buffered_in_flight_response(state, guard, front))
+                .await
+                .map(PipelineConn::Guard);
         }
     }
 
@@ -800,7 +988,6 @@ async fn complete_spliced_in_flight_response(
             request: &front.queued.lookup.request,
             pool: &state.ctx.buffer_pool,
             backend_id,
-            cursor,
             sample_timing: false,
             status_deadline,
         },
@@ -811,13 +998,11 @@ async fn complete_spliced_in_flight_response(
     match outcome {
         Ok(SplicedForwardOutcome::Forwarded {
             conn: next_conn,
-            cursor,
             status_code,
             bytes_written,
             bytes_received,
             ..
         }) => {
-            state.splice_cursor = Some(cursor);
             finalize_passthrough_forwarded_response(
                 state,
                 front,
@@ -825,10 +1010,12 @@ async fn complete_spliced_in_flight_response(
                 bytes_received,
                 bytes_written,
             );
-            Some(next_conn)
+            Some(PipelineConn::Spliced(next_conn))
         }
         Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => {
-            complete_in_flight_response(state, front, exchange).await
+            complete_in_flight_response(state, front, exchange)
+                .await
+                .map(PipelineConn::Guard)
         }
         Err(err) => match *err {
             SplicedForwardError::BeforeClientDelivery {
@@ -906,9 +1093,9 @@ fn pop_next_live_request(queue: &BackendQueue) -> Option<QueuedPipelineRequest> 
     None
 }
 
-async fn write_initial_requests(
+async fn write_initial_requests<T: PipelineWriteSource>(
     state: &mut ActiveBurstState<'_>,
-    conn: &mut ConnectionGuard,
+    target: &mut T,
     first_req: QueuedPipelineRequest,
 ) -> WriteRequestsOutcome {
     state.last_activity_at = std::time::Instant::now();
@@ -924,12 +1111,12 @@ async fn write_initial_requests(
         pending_batch.push(extra);
     }
 
-    write_coalesced_requests(state, conn, &mut pending_batch, None).await
+    write_coalesced_requests(state, target, &mut pending_batch, None).await
 }
 
-async fn write_queued_request(
+async fn write_queued_request<T: PipelineWriteSource>(
     state: &mut ActiveBurstState<'_>,
-    conn: &mut ConnectionGuard,
+    target: &mut T,
     req: QueuedPipelineRequest,
     deadline: PipelineWriteDeadline,
 ) -> WriteRequestsOutcome {
@@ -944,7 +1131,7 @@ async fn write_queued_request(
     } else {
         deadline
     };
-    let result = write_coalesced_requests(state, conn, &mut single, Some(limit)).await;
+    let result = write_coalesced_requests(state, target, &mut single, Some(limit)).await;
     if capped && matches!(result, WriteRequestsOutcome::Deadline) {
         // The refill may be partially written. The front can still receive its
         // reply, but no further commands may be written on this socket.
@@ -955,9 +1142,9 @@ async fn write_queued_request(
     result
 }
 
-async fn write_coalesced_requests(
+async fn write_coalesced_requests<T: PipelineWriteSource>(
     state: &mut ActiveBurstState<'_>,
-    conn: &mut ConnectionGuard,
+    target: &mut T,
     requests: &mut SmallVec<[QueuedPipelineRequest; 2]>,
     deadline: Option<PipelineWriteDeadline>,
 ) -> WriteRequestsOutcome {
@@ -1003,9 +1190,9 @@ async fn write_coalesced_requests(
     // write makes the connection unusable, just like any other write error.
     let mut remaining = state.write_buf.as_slice();
     let write_result = tokio::time::timeout_at(deadline_at, async {
-        crate::session::response_transfer::write_all_advancing(&mut conn.writer(), &mut remaining)
-            .await?;
-        conn.writer().flush().await
+        let mut writer = target.writer();
+        crate::session::response_transfer::write_all_advancing(&mut writer, &mut remaining).await?;
+        writer.flush().await
     })
     .await
     .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));

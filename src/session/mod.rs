@@ -175,6 +175,7 @@ mod core;
 mod handlers;
 mod ingress;
 pub use ingress::ClientSocket;
+pub(crate) use ingress::shared_client_writer;
 mod metrics_ext;
 mod mode_state;
 pub(crate) mod multiline_framing;
@@ -200,7 +201,6 @@ pub(crate) mod response_transfer;
 pub(crate) mod retry;
 pub(crate) mod routing;
 mod session_error;
-pub(crate) mod shared_client_writer;
 mod state;
 
 pub use auth_state::{

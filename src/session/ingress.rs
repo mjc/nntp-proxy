@@ -1,5 +1,7 @@
 //! Consume the client socket at session entry. Routing handlers receive only
 //! framed commands and output capabilities.
+pub(crate) mod shared_client_writer;
+
 use super::{ClientSession, SessionError};
 use crate::constants::buffer::READER_CAPACITY;
 use crate::protocol::single_line::CommandReader;
@@ -92,7 +94,7 @@ impl ClientSession {
 
         self.run_stateful_proxy_loop_with_guard(
             client_reader,
-            super::shared_client_writer::ClientOutput::borrowed(client_write),
+            shared_client_writer::ClientOutput::borrowed(client_write),
             conn_guard,
             state,
             backend_id,
@@ -122,7 +124,7 @@ impl ClientSession {
         self.run_per_command_loop(
             &router,
             CommandReader::new(BufReader::with_capacity(READER_CAPACITY, client_read)),
-            crate::session::ClientWriter::new(client_write),
+            shared_client_writer::ClientWriter::new(client_write),
         )
         .await
     }

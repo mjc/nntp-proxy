@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use super::multiline_framing::SpliceTarget;
+use crate::session::multiline_framing::SpliceTarget;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;
@@ -19,7 +19,7 @@ impl<'a> ClientOutput<tokio::net::tcp::WriteHalf<'a>> {
 
 #[cfg(target_os = "linux")]
 impl<W: AsRef<tokio::net::TcpStream>> ClientOutput<W> {
-    pub(super) fn target(&self) -> SpliceTarget<'_> {
+    pub(in crate::session) fn target(&self) -> SpliceTarget<'_> {
         self.0.as_ref().into()
     }
 }
@@ -61,6 +61,15 @@ pub(crate) struct ClientWriter {
 }
 
 impl ClientWriter {
+    #[cfg(not(test))]
+    #[must_use]
+    pub(super) fn new(write_half: tokio::net::tcp::OwnedWriteHalf) -> Self {
+        Self {
+            inner: Some(ClientOutput(write_half)),
+        }
+    }
+
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(write_half: tokio::net::tcp::OwnedWriteHalf) -> Self {
         Self {
@@ -109,7 +118,30 @@ impl ClientWriter {
     }
 }
 
-pub(super) trait StatefulClientWrite: tokio::io::AsyncWrite + Unpin {
+#[cfg(not(test))]
+mod sealed {
+    pub trait Sealed {}
+
+    impl<W: tokio::io::AsyncWrite + Unpin + AsRef<tokio::net::TcpStream>> Sealed
+        for super::ClientOutput<W>
+    {
+    }
+}
+
+#[cfg(not(test))]
+pub(in crate::session) trait StatefulClientWrite:
+    sealed::Sealed + tokio::io::AsyncWrite + Unpin
+{
+    #[cfg(target_os = "linux")]
+    fn as_plain_tcp(&self) -> Option<SpliceTarget<'_>> {
+        None
+    }
+}
+
+#[cfg(test)]
+pub(in crate::session) trait StatefulClientWrite:
+    tokio::io::AsyncWrite + Unpin
+{
     #[cfg(target_os = "linux")]
     fn as_plain_tcp(&self) -> Option<SpliceTarget<'_>> {
         None
@@ -131,6 +163,9 @@ impl StatefulClientWrite for TcpStream {
     }
 }
 
+#[cfg(test)]
 impl<T: tokio::io::AsyncWrite> StatefulClientWrite for tokio::io::WriteHalf<T> {}
+#[cfg(test)]
 impl StatefulClientWrite for tokio::io::DuplexStream {}
+#[cfg(test)]
 impl StatefulClientWrite for Vec<u8> {}

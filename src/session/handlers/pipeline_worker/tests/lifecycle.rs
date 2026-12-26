@@ -381,8 +381,6 @@ fn burst<'a>(
         in_flight: &mut scratch.in_flight,
         write_buf: &mut scratch.write_buf,
         transfer_mode: &mut scratch.transfer_mode,
-        #[cfg(target_os = "linux")]
-        splice_cursor: None,
         in_flight_counter: InFlightCounterGuard::new(&ctx.queue),
         burst_pipelined_responses: 0,
         saw_multi_in_flight: false,
@@ -895,20 +893,32 @@ async fn readiness_preserves_a_second_status_already_decrypted_by_tls() {
     assert_eq!(&read, first);
     assert!(conn.has_tls_buffered_plaintext());
     let mut deadline = StatusLineDeadline::default_backend_read();
-    timeout(Duration::from_secs(1), async {
+    let mut window = PipelineWindow::queued(conn, &ctx.buffer_pool);
+    let req = RequestContext::parse(b"STAT <b@example>\r\n").unwrap();
+    let exchange = timeout(Duration::from_secs(1), async {
         assert!(
-            wait_readable_or_refill_tcp(&mut state, &mut conn, &mut deadline)
-                .await
-                .is_ok()
+            wait_for_pipeline_input(
+                &mut state,
+                &mut deadline,
+                PipelineWaitTarget::Buffered(&mut window),
+            )
+            .await
+            .is_ok()
         );
-        assert!(PipelineInput::Passthrough.wait(&mut conn).await.is_ok());
-        conn.stream_mut().read_exact(&mut read).await.unwrap();
+        window
+            .classify(&req, &ctx.buffer_pool, ctx.backend_id, deadline)
+            .await
+            .ok()
+            .expect("classification of buffered TLS status should succeed")
     })
     .await
     .expect("waiting for another TCP packet stranded a decrypted status");
-    assert_eq!(&read, second);
+    assert_eq!(exchange.single_line_bytes(), Some(second.as_slice()));
+    let (mut conn, observed) = exchange
+        .receive(async |receiving| receiving.observe().await)
+        .await;
+    observed.unwrap();
     assert!(!conn.has_tls_buffered_plaintext());
-    // These transport reads bypassed the response exchange. The guard
-    // cannot certify this connection for reuse.
+    // The earlier transport read bypassed the response exchange. Retire cleanly.
     conn.fail_client();
 }

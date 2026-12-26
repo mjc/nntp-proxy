@@ -483,6 +483,40 @@ impl std::ops::Deref for ConnectionGuard {
     }
 }
 
+/// A backend connection proven by the response framer to have returned an
+/// unparsable response and eligible for a bounded `DATE` health check.
+///
+/// Only the response framer can mint a `SalvageCandidate`, so handlers cannot
+/// submit an idle or in-flight `ConnectionGuard` to `salvage_with_health_check`.
+#[must_use]
+pub(crate) struct SalvageCandidate(ConnectionGuard);
+
+impl SalvageCandidate {
+    pub(crate) fn new(
+        guard: ConnectionGuard,
+        _: crate::session::multiline_framing::FramerAccess,
+    ) -> Self {
+        assert!(
+            !guard.is_borrowed_stateful(),
+            "borrowed stateful connections must never enter deadpool salvage"
+        );
+        Self(guard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(guard: ConnectionGuard) -> Self {
+        assert!(
+            !guard.is_borrowed_stateful(),
+            "borrowed stateful connections must never enter deadpool salvage"
+        );
+        Self(guard)
+    }
+
+    pub(crate) fn fail_backend(self) {
+        self.0.fail_backend();
+    }
+}
+
 /// Salvage connection after Invalid response using DATE health check
 ///
 /// Used when an Invalid response is detected - attempts to salvage the connection
@@ -495,17 +529,11 @@ impl std::ops::Deref for ConnectionGuard {
 ///
 /// On success: return connection to pool (just drop it normally)
 /// On failure: use `remove_with_cooldown` to remove gracefully with backoff
-///
-/// # Arguments
-/// * `conn` - Pooled connection to verify
-/// * `provider` - Connection provider (used for `remove_with_cooldown` on failure)
-pub(crate) async fn salvage_with_health_check(
-    guard: ConnectionGuard,
-    provider: DeadpoolConnectionProvider,
-) {
+pub(crate) async fn salvage_with_health_check(candidate: SalvageCandidate) {
     use tracing::{debug, warn};
 
-    let mut conn = guard.into_connection_for_health_check();
+    let provider = candidate.0.provider().clone();
+    let mut conn = candidate.0.into_connection_for_health_check();
     match crate::pool::health_check::check_date_response(&mut *conn).await {
         Ok(()) => {
             debug!("Connection salvaged after Invalid response - DATE check passed");
@@ -720,6 +748,41 @@ mod tests {
         drop(guard.writer());
         assert!(guard.check_tcp_alive().is_err());
         assert!(!guard.response_is_complete());
+    }
+
+    #[tokio::test]
+    async fn idle_probe_after_pipelined_completion_rejects_without_consuming_next_reply() {
+        use tokio::io::AsyncReadExt;
+
+        let (port, _) = spawn_greeting_server().await;
+        let provider = make_provider(port);
+        let mut guard = provider
+            .checkout_connection_guard()
+            .await
+            .unwrap()
+            .activate();
+
+        // Pipeline two DATE commands; consume only the first reply and mark
+        // the first frame complete while the second reply sits unread on TCP.
+        guard
+            .stream_mut()
+            .write_all(b"DATE\r\nDATE\r\n")
+            .await
+            .unwrap();
+        let mut first = [0u8; 20];
+        guard.stream_mut().read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"111 20240101000000\r\n");
+        guard.mark_response_complete();
+
+        // Wait until the second reply is readable on the socket.
+        guard.wait_for_input().await.unwrap();
+        assert!(guard.check_tcp_alive().is_err());
+
+        // The non-consuming peek must leave every byte of the second reply intact.
+        let mut second = [0u8; 20];
+        guard.stream_mut().read_exact(&mut second).await.unwrap();
+        assert_eq!(&second, b"111 20240101000000\r\n");
+        guard.fail_client();
     }
 
     /// An active guard cannot be returned as reusable before the framer records

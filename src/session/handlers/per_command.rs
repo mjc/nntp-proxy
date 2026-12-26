@@ -537,12 +537,115 @@ struct PipelineCommandParams<'a> {
     backend_connection: &'a mut BatchBackendConnection,
 }
 
+#[allow(clippy::large_enum_variant)]
+enum WindowConn {
+    Guard(crate::pool::ConnectionGuard),
+    #[cfg(target_os = "linux")]
+    Spliced(crate::session::multiline_framing::SplicedConnection),
+}
+
+impl WindowConn {
+    #[cfg(target_os = "linux")]
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        enum WindowWriter<G, S> {
+            Guard(G),
+            Spliced(S),
+        }
+        impl<G, S> tokio::io::AsyncWrite for WindowWriter<G, S>
+        where
+            G: tokio::io::AsyncWrite + Unpin,
+            S: tokio::io::AsyncWrite + Unpin,
+        {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                match self.get_mut() {
+                    Self::Guard(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+                    Self::Spliced(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+                }
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                match self.get_mut() {
+                    Self::Guard(w) => std::pin::Pin::new(w).poll_flush(cx),
+                    Self::Spliced(w) => std::pin::Pin::new(w).poll_flush(cx),
+                }
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                match self.get_mut() {
+                    Self::Guard(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+                    Self::Spliced(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+                }
+            }
+        }
+        match self {
+            Self::Guard(conn) => WindowWriter::Guard(conn.writer()),
+            Self::Spliced(conn) => WindowWriter::Spliced(conn.writer()),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn writer(&mut self) -> impl tokio::io::AsyncWrite + Unpin + '_ {
+        let Self::Guard(conn) = self;
+        conn.writer()
+    }
+
+    fn fail_client(
+        self,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        pool: &crate::pool::BufferPool,
+    ) {
+        match self {
+            Self::Guard(conn) => conn.fail_client(),
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => conn.fail_client(pool),
+        }
+    }
+
+    fn fail_backend(
+        self,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        pool: &crate::pool::BufferPool,
+    ) {
+        match self {
+            Self::Guard(conn) => conn.fail_backend(),
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => conn.fail_backend(pool),
+        }
+    }
+
+    fn into_clean_guard(
+        self,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        pool: &crate::pool::BufferPool,
+    ) -> crate::session::multiline_framing::CleanGuardOutcome<Self> {
+        use crate::session::multiline_framing::CleanGuardOutcome;
+        match self {
+            Self::Guard(conn) => CleanGuardOutcome::Clean(conn),
+            #[cfg(target_os = "linux")]
+            Self::Spliced(conn) => match conn.into_clean_guard(pool) {
+                CleanGuardOutcome::Clean(guard) => CleanGuardOutcome::Clean(guard),
+                CleanGuardOutcome::Dirty(spliced) => {
+                    CleanGuardOutcome::Dirty(Self::Spliced(spliced))
+                }
+            },
+        }
+    }
+}
+
 struct WindowSequentialRetry<'a> {
     backend_id: crate::types::BackendId,
     start_index: usize,
-    conn: Option<crate::pool::ConnectionGuard>,
-    #[cfg(target_os = "linux")]
-    splice_cursor: Option<crate::session::multiline_framing::SplicedBackendCursor>,
+    conn: Option<WindowConn>,
     requests: SmallVec<[ArticleWindowRequest; 32]>,
     reason: &'static str,
     error: &'a (dyn std::fmt::Display + Sync),
@@ -1753,8 +1856,6 @@ impl ClientSession {
             backend_id,
             start_index,
             conn,
-            #[cfg(target_os = "linux")]
-            splice_cursor,
             mut requests,
             reason,
             error,
@@ -1766,12 +1867,8 @@ impl ClientSession {
             "{reason}"
         );
         self.charge_sent_unanswered_requests(backend_id, &mut requests, params.batch, start_index);
-        #[cfg(target_os = "linux")]
-        if let Some(cursor) = splice_cursor {
-            cursor.release_or_drop(&self.buffer_pool);
-        }
         if let Some(conn) = conn {
-            conn.fail_backend();
+            conn.fail_backend(&self.buffer_pool);
         }
         drop(requests);
         self.execute_pipelineable_commands_with_recorded_request_bytes_from(
@@ -1914,11 +2011,7 @@ impl ClientSession {
             mut in_flight,
             conn,
         } = sent;
-        let mut conn = Some(conn);
-        #[cfg(target_os = "linux")]
-        let mut splice_cursor: Option<
-            crate::session::multiline_framing::SplicedBackendCursor,
-        > = None;
+        let mut conn = Some(WindowConn::Guard(conn));
         const ARTICLE_WINDOW_COOP_YIELD_BYTES: u64 = 512 * 1024;
         let mut has_unflushed_known_missing = false;
         let mut bytes_forwarded_since_yield: u64 = 0;
@@ -1928,31 +2021,27 @@ impl ClientSession {
             let (step, was_upstream) = match &requests[i] {
                 ArticleWindowRequest::KnownMissing => {
                     if in_flight == 0
-                        && let Some(mut finished_conn) = conn.take()
+                        && let Some(finished_conn) = conn.take()
                     {
-                        #[cfg(target_os = "linux")]
-                        let cursor_dirty = if let Some(cursor) = splice_cursor.take() {
-                            if cursor.is_empty() {
-                                cursor.release_or_drop(&self.buffer_pool);
-                                false
-                            } else {
-                                drop(cursor);
-                                true
-                            }
-                        } else {
-                            false
-                        };
-                        #[cfg(not(target_os = "linux"))]
-                        let cursor_dirty = false;
                         if Self::batch_has_session_fatal(params.batch) {
-                            finished_conn.fail_backend();
-                        } else if cursor_dirty
-                            || finished_conn.has_pending_bytes()
-                            || finished_conn.has_tls_buffered_plaintext()
-                        {
-                            finished_conn.fail_client();
+                            finished_conn.fail_backend(&self.buffer_pool);
                         } else {
-                            finished_conn.complete_success();
+                            match finished_conn.into_clean_guard(&self.buffer_pool) {
+                                crate::session::multiline_framing::CleanGuardOutcome::Clean(
+                                    mut guard,
+                                ) => {
+                                    if !guard.has_pending_bytes()
+                                        && !guard.has_tls_buffered_plaintext()
+                                    {
+                                        guard.complete_success();
+                                    } else {
+                                        guard.fail_client();
+                                    }
+                                }
+                                crate::session::multiline_framing::CleanGuardOutcome::Dirty(
+                                    dirty,
+                                ) => dirty.fail_client(&self.buffer_pool),
+                            }
                         }
                     }
                     if let Err(err) = self
@@ -1968,12 +2057,8 @@ impl ClientSession {
                             params.batch,
                             i + 1,
                         );
-                        #[cfg(target_os = "linux")]
-                        if let Some(cursor) = splice_cursor.take() {
-                            drop(cursor);
-                        }
                         if let Some(live_conn) = conn.take() {
-                            live_conn.fail_client();
+                            live_conn.fail_client(&self.buffer_pool);
                         }
                         return Err(crate::session::SessionError::ClientDisconnect(err));
                     }
@@ -2002,8 +2087,6 @@ impl ClientSession {
                                         backend_id,
                                         start_index: i,
                                         conn: conn.take(),
-                                        #[cfg(target_os = "linux")]
-                                        splice_cursor: splice_cursor.take(),
                                         requests,
                                         reason: "Session-fatal reply ended batched connection; retrying remaining requests sequentially",
                                         error: &error,
@@ -2024,8 +2107,6 @@ impl ClientSession {
                                         backend_id,
                                         start_index: i,
                                         conn: Some(conn.take().expect("backend connection is live")),
-                                        #[cfg(target_os = "linux")]
-                                        splice_cursor: splice_cursor.take(),
                                         requests,
                                         reason: "Unsent upstream window request write failed; retrying unread requests sequentially",
                                         error: &error,
@@ -2051,8 +2132,6 @@ impl ClientSession {
                                         backend_id,
                                         start_index: i,
                                         conn: Some(conn.take().expect("backend connection is live")),
-                                        #[cfg(target_os = "linux")]
-                                        splice_cursor: splice_cursor.take(),
                                         requests,
                                         reason: "Unsent upstream window request flush failed; retrying unread requests sequentially",
                                         error: &error,
@@ -2064,53 +2143,56 @@ impl ClientSession {
                     }
                     let response_conn = conn.take().expect("backend connection is live");
                     #[cfg(target_os = "linux")]
-                    let (response_conn, active_splice_cursor) = {
-                        let mut response_conn = response_conn;
+                    let response_conn = {
                         let splice_eligible = params.state.transfer_mode
                             == super::PassthroughTransferMode::SpliceLargeBodies
                             && !self.cache.stores_payload_responses()
                             && matches!(
                                 params.batch.context(i).request().kind(),
                                 RequestKind::Article | RequestKind::Body
-                            )
-                            && response_conn.is_plain_tcp();
-                        if splice_eligible {
-                            let cursor = splice_cursor.take().or_else(|| {
-                                self.buffer_pool.acquire_splice_pipe().map(
-                                    crate::session::multiline_framing::SplicedBackendCursor::new,
-                                )
-                            });
-                            (response_conn, cursor)
-                        } else {
-                            if let Some(cursor) = splice_cursor.take() {
-                                if cursor.is_empty() {
-                                    cursor.release_or_drop(&self.buffer_pool);
-                                } else if let Err(error) =
-                                    cursor.drain_into_pending(&mut response_conn, &self.buffer_pool)
-                                {
-                                    return self
-                                        .retry_window_sequentially_from(
-                                            WindowSequentialRetry {
-                                                backend_id,
-                                                start_index: i,
-                                                conn: Some(response_conn),
-                                                splice_cursor: None,
-                                                requests,
-                                                reason: "Failed to drain splice cursor before buffered response; retrying sequentially",
-                                                error: &error,
-                                            },
-                                            params,
-                                        )
-                                        .await;
+                            );
+                        match (splice_eligible, response_conn) {
+                            (true, WindowConn::Spliced(spliced)) => WindowConn::Spliced(spliced),
+                            (true, WindowConn::Guard(guard)) => {
+                                match crate::session::multiline_framing::SplicedConnection::acquire(
+                                    guard,
+                                    &self.buffer_pool,
+                                ) {
+                                    crate::session::multiline_framing::SplicedAcquireOutcome::Acquired(spliced) => {
+                                        WindowConn::Spliced(spliced)
+                                    }
+                                    crate::session::multiline_framing::SplicedAcquireOutcome::Buffered(guard) => {
+                                        WindowConn::Guard(guard)
+                                    }
                                 }
                             }
-                            (response_conn, None)
+                            (false, WindowConn::Guard(guard)) => WindowConn::Guard(guard),
+                            (false, WindowConn::Spliced(spliced)) => {
+                                match spliced.drain_into_guard(&self.buffer_pool) {
+                                    Ok(guard) => WindowConn::Guard(guard),
+                                    Err(error) => {
+                                        return self
+                                            .retry_window_sequentially_from(
+                                                WindowSequentialRetry {
+                                                    backend_id,
+                                                    start_index: i,
+                                                    conn: None,
+                                                    requests,
+                                                    reason: "Failed to drain splice cursor before buffered response; retrying sequentially",
+                                                    error: &error,
+                                                },
+                                                params,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
                         }
                     };
 
                     #[cfg(target_os = "linux")]
-                    let can_pack =
-                        active_splice_cursor.is_none() && !self.cache.stores_payload_responses();
+                    let can_pack = matches!(response_conn, WindowConn::Guard(_))
+                        && !self.cache.stores_payload_responses();
                     #[cfg(not(target_os = "linux"))]
                     let can_pack = !self.cache.stores_payload_responses();
 
@@ -2130,6 +2212,9 @@ impl ClientSession {
                     };
 
                     if consecutive_sent >= 2 {
+                        let WindowConn::Guard(response_conn) = response_conn else {
+                            unreachable!("packed window only runs on buffered guard");
+                        };
                         let (first_backend, mut first_availability) = match &requests[i] {
                             ArticleWindowRequest::SendUpstream {
                                 backend,
@@ -2160,7 +2245,7 @@ impl ClientSession {
                         }
                         match packed_result {
                             Ok((next_conn, completed_count)) => {
-                                conn = Some(next_conn);
+                                conn = Some(WindowConn::Guard(next_conn));
                                 has_unflushed_known_missing = false;
                                 for offset in 0..completed_count {
                                     let idx = i + offset;
@@ -2200,8 +2285,6 @@ impl ClientSession {
                                             backend_id,
                                             start_index: i,
                                             conn: None,
-                                            #[cfg(target_os = "linux")]
-                                            splice_cursor: None,
                                             requests,
                                             reason: "Upstream window response read failed; retrying unread requests sequentially",
                                             error: &error,
@@ -2231,7 +2314,7 @@ impl ClientSession {
                                     .await?
                                 {
                                     WindowRefusalAction::ContinueWindow(next_conn) => {
-                                        conn = Some(*next_conn);
+                                        conn = Some(WindowConn::Guard(*next_conn));
                                         has_unflushed_known_missing = false;
                                         (1usize, true)
                                     }
@@ -2265,39 +2348,44 @@ impl ClientSession {
                                 backend_to_client_bytes: &mut params.state.backend_to_client_bytes,
                                 reuse_policy,
                             };
-                        #[cfg(target_os = "linux")]
-                        let result = if let Some(cursor) = active_splice_cursor {
-                            Box::pin(self.forward_spliced_response_for_already_sent_request(
-                                response_conn,
-                                params.client_writer,
-                                cursor,
-                                context,
-                            ))
-                            .await
-                            .map(|(next_conn, next_cursor)| (Some(next_conn), next_cursor))
-                        } else {
-                            self.forward_response_for_already_sent_request(
-                                response_conn,
-                                params.client_writer.get_mut(),
-                                context,
-                            )
-                            .await
-                            .map(|next_conn| (next_conn, None))
+                        let result: Result<Option<WindowConn>, _> = match response_conn {
+                            #[cfg(target_os = "linux")]
+                            WindowConn::Spliced(spliced) => {
+                                Box::pin(self.forward_spliced_response_for_already_sent_request(
+                                    spliced,
+                                    params.client_writer,
+                                    context,
+                                ))
+                                .await
+                                .map(|outcome| match outcome {
+                                    crate::session::handlers::command_execution::AlreadySentSplicedOutcome::Spliced(spliced) => {
+                                        // Release empty pipes immediately instead of retaining a pipe
+                                        // pair across subsequent awaits.
+                                        Some(match spliced.into_clean_guard(&self.buffer_pool) {
+                                            crate::session::multiline_framing::CleanGuardOutcome::Clean(guard) => {
+                                                WindowConn::Guard(guard)
+                                            }
+                                            crate::session::multiline_framing::CleanGuardOutcome::Dirty(spliced) => {
+                                                WindowConn::Spliced(spliced)
+                                            }
+                                        })
+                                    }
+                                    crate::session::handlers::command_execution::AlreadySentSplicedOutcome::Buffered(opt_guard) => {
+                                        opt_guard.map(WindowConn::Guard)
+                                    }
+                                })
+                            }
+                            WindowConn::Guard(response_conn) => self
+                                .forward_response_for_already_sent_request(
+                                    response_conn,
+                                    params.client_writer.get_mut(),
+                                    context,
+                                )
+                                .await
+                                .map(|opt_guard| opt_guard.map(WindowConn::Guard)),
                         };
-                        #[cfg(not(target_os = "linux"))]
-                        let result = self
-                            .forward_response_for_already_sent_request(
-                                response_conn,
-                                params.client_writer.get_mut(),
-                                context,
-                            )
-                            .await;
                         match result {
-                            Ok(ok) => {
-                                #[cfg(target_os = "linux")]
-                                let (next_conn, next_cursor) = ok;
-                                #[cfg(not(target_os = "linux"))]
-                                let next_conn = ok;
+                            Ok(next_conn) => {
                                 has_unflushed_known_missing = false;
                                 let completed_request = params.batch.context(i).request();
                                 if let Some(meta) = completed_request.response_metadata() {
@@ -2316,18 +2404,6 @@ impl ClientSession {
                                 self.record_user_command();
                                 if let Some(next_conn) = next_conn {
                                     conn = Some(next_conn);
-                                    #[cfg(target_os = "linux")]
-                                    {
-                                        // Release empty cursors immediately instead of retaining a pipe
-                                        // pair and 1 MiB scan buffer across subsequent awaits.
-                                        splice_cursor = match next_cursor {
-                                            Some(cursor) if cursor.is_empty() => {
-                                                cursor.release_or_drop(&self.buffer_pool);
-                                                None
-                                            }
-                                            other => other,
-                                        };
-                                    }
                                     (1usize, true)
                                 } else {
                                     if i + 1 < requests.len() {
@@ -2340,8 +2416,6 @@ impl ClientSession {
                                                     backend_id,
                                                     start_index: i + 1,
                                                     conn: None,
-                                                    #[cfg(target_os = "linux")]
-                                                    splice_cursor: None,
                                                     requests,
                                                     reason: "Upstream TLS connection retired after 430; retrying remaining requests sequentially",
                                                     error: &retired_err,
@@ -2364,8 +2438,6 @@ impl ClientSession {
                                             backend_id,
                                             start_index: i,
                                             conn: None,
-                                            #[cfg(target_os = "linux")]
-                                            splice_cursor: None,
                                             requests,
                                             reason: "Upstream window response read failed; retrying unread requests sequentially",
                                             error: &error,
@@ -2395,7 +2467,7 @@ impl ClientSession {
                                     .await?
                                 {
                                     WindowRefusalAction::ContinueWindow(next_conn) => {
-                                        conn = Some(*next_conn);
+                                        conn = Some(WindowConn::Guard(*next_conn));
                                         has_unflushed_known_missing = false;
                                         (1usize, true)
                                     }
@@ -2443,8 +2515,6 @@ impl ClientSession {
                                 backend_id,
                                 start_index: i + step,
                                 conn: Some(conn.take().expect("backend connection is live")),
-                                #[cfg(target_os = "linux")]
-                                splice_cursor: splice_cursor.take(),
                                 requests,
                                 reason: "Upstream window refill write failed; retrying unread requests sequentially",
                                 error: &error,
@@ -2469,30 +2539,25 @@ impl ClientSession {
                 tokio::task::yield_now().await;
             }
         }
-        #[cfg(target_os = "linux")]
-        let cursor_dirty = if let Some(cursor) = splice_cursor.take() {
-            if cursor.is_empty() {
-                cursor.release_or_drop(&self.buffer_pool);
-                false
-            } else {
-                drop(cursor);
-                true
-            }
-        } else {
-            false
-        };
-        #[cfg(not(target_os = "linux"))]
-        let cursor_dirty = false;
-        if let Some(mut conn) = conn {
+        if let Some(conn) = conn {
             if Self::batch_has_session_fatal(params.batch) {
-                conn.fail_backend();
-            } else if cursor_dirty || conn.has_pending_bytes() || conn.has_tls_buffered_plaintext()
-            {
-                conn.fail_client();
-            } else if conn.is_borrowed_stateful() {
-                conn.complete_success();
+                conn.fail_backend(&self.buffer_pool);
             } else {
-                *params.backend_connection.slot() = Some(BackendLease::new(backend_id, conn));
+                match conn.into_clean_guard(&self.buffer_pool) {
+                    crate::session::multiline_framing::CleanGuardOutcome::Clean(mut conn) => {
+                        if conn.has_pending_bytes() || conn.has_tls_buffered_plaintext() {
+                            conn.fail_client();
+                        } else if conn.is_borrowed_stateful() {
+                            conn.complete_success();
+                        } else {
+                            *params.backend_connection.slot() =
+                                Some(BackendLease::new(backend_id, conn));
+                        }
+                    }
+                    crate::session::multiline_framing::CleanGuardOutcome::Dirty(dirty) => {
+                        dirty.fail_client(&self.buffer_pool)
+                    }
+                }
             }
         }
         if has_unflushed_known_missing {

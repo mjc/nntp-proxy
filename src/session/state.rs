@@ -9,7 +9,9 @@ use crate::command::AuthenticationAccess;
 use crate::protocol::RequestKind;
 use crate::session::ClientAuthState;
 use crate::session::backend::BackendResponseOrder;
-use crate::session::multiline_framing::{OrderedClientWrites, ReadyDeferredReplies};
+#[cfg(test)]
+use crate::session::multiline_framing::OrderedClientWrites;
+use crate::session::multiline_framing::ReadyDeferredReplies;
 use crate::types::{BackendToClientBytes, ClientToBackendBytes, TransferMetrics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,17 +325,25 @@ impl SessionLoopState {
         self.backend_replies.read_progress(unflushed)
     }
 
+    pub(in crate::session) fn backend_response_order(
+        &mut self,
+        _: crate::session::multiline_framing::FramerAccess,
+    ) -> &mut BackendResponseOrder {
+        &mut self.backend_replies
+    }
+
     /// Return client writes made ready by a backend read.
     ///
     /// This preserves client-visible response ordering even when one read
     /// satisfies multiple pipelined backend replies.
+    #[cfg(test)]
     #[must_use]
     pub(in crate::session) fn client_writes_for_backend_read<'a>(
         &mut self,
         backend_read: &'a [u8],
     ) -> OrderedClientWrites<'a> {
         self.backend_replies
-            .client_writes_for_backend_read(backend_read)
+            .client_writes_for_backend_read_for_test(backend_read)
     }
 
     /// Queue a local reply until earlier backend output has been sent.

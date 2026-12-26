@@ -500,12 +500,10 @@ fn spawn_salvage_with_limit(
     semaphore: &'static tokio::sync::Semaphore,
     backend_id: BackendId,
     request_kind: RequestKind,
-    conn_for_salvage: crate::pool::ConnectionGuard,
-    provider: &crate::pool::DeadpoolConnectionProvider,
+    candidate: crate::pool::SalvageCandidate,
 ) {
     match semaphore.try_acquire() {
         Ok(permit) => {
-            let provider_for_salvage = provider.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 tracing::debug!(
@@ -513,8 +511,7 @@ fn spawn_salvage_with_limit(
                     request_kind = ?request_kind,
                     "Attempting to salvage connection after Invalid response"
                 );
-                crate::pool::salvage_with_health_check(conn_for_salvage, provider_for_salvage)
-                    .await;
+                crate::pool::salvage_with_health_check(candidate).await;
             });
         }
         Err(_) => {
@@ -523,7 +520,7 @@ fn spawn_salvage_with_limit(
                 request_kind = ?request_kind,
                 "Salvage concurrency limit reached; retiring connection with cooldown"
             );
-            conn_for_salvage.fail_backend();
+            candidate.fail_backend();
         }
     }
 }
@@ -531,6 +528,13 @@ fn spawn_salvage_with_limit(
 pub(super) enum BackendAttemptOutcome<'pool> {
     Prepared(Box<PreparedBackendAttempt<'pool>>),
     StatProbeMissing(AuthoritativeArticleMissing),
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::large_enum_variant)]
+pub(super) enum AlreadySentSplicedOutcome {
+    Spliced(crate::session::multiline_framing::SplicedConnection),
+    Buffered(Option<crate::pool::ConnectionGuard>),
 }
 
 /// Classify a client write failure after the backend response is owned.
@@ -924,9 +928,9 @@ impl ClientSession {
                 return Ok(BackendAttemptResult::Success);
             }
             Some(PassthroughDirectOutcome::FallbackAttempt(attempt)) => {
-                let Some(attempt) = self.finalize_prepared_backend_attempt(
-                    provider, backend_id, request, state, *attempt,
-                ) else {
+                let Some(attempt) =
+                    self.finalize_prepared_backend_attempt(backend_id, request, state, *attempt)
+                else {
                     return Ok(BackendAttemptResult::BackendUnavailable);
                 };
                 attempt
@@ -1530,8 +1534,9 @@ impl ClientSession {
         lookup_budget: Option<ArticleLookupBudget>,
     ) -> Result<Result<PassthroughAttemptResult<'_>, SessionError>> {
         use crate::session::multiline_framing::{
-            SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome,
-            SplicedForwardRequest, StatusLineDeadline, forward_spliced_passthrough_response,
+            CleanGuardOutcome, SplicedAcquireOutcome, SplicedConnection, SplicedForwardError,
+            SplicedForwardOutcome, SplicedForwardRequest, StatusLineDeadline,
+            forward_spliced_passthrough_response,
         };
 
         let backend_id = backend.backend_id();
@@ -1540,7 +1545,7 @@ impl ClientSession {
             crate::constants::timeout::ARTICLE_POOL_WAIT,
         ));
         let status_deadline = lookup_budget.map(ArticleLookupBudget::deadline);
-        let mut conn = self
+        let conn = self
             .checkout_direct_backend_connection_with_wait_deadline(
                 provider,
                 backend_id,
@@ -1550,24 +1555,27 @@ impl ClientSession {
             )
             .await?;
 
-        let splice_pipe = if conn.is_plain_tcp() && !conn.has_pending_bytes() {
-            self.buffer_pool.acquire_splice_pipe()
+        let spliced = if !conn.has_pending_bytes() {
+            SplicedConnection::acquire(conn, &self.buffer_pool)
         } else {
-            None
+            SplicedAcquireOutcome::Buffered(conn)
         };
-        let Some(pipe) = splice_pipe else {
-            let attempt = self
-                .execute_and_read_response_with_deadline(
-                    conn,
-                    backend,
-                    request,
-                    StatusLineDeadline::from_now_within(status_deadline),
-                )
-                .await
-                .map_err(|BackendReadAttemptError::Backend(e)| e)?;
-            return Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
-                attempt,
-            ))));
+        let mut conn = match spliced {
+            SplicedAcquireOutcome::Acquired(spliced) => spliced,
+            SplicedAcquireOutcome::Buffered(conn) => {
+                let attempt = self
+                    .execute_and_read_response_with_deadline(
+                        conn,
+                        backend,
+                        request,
+                        StatusLineDeadline::from_now_within(status_deadline),
+                    )
+                    .await
+                    .map_err(|BackendReadAttemptError::Backend(e)| e)?;
+                return Ok(Ok(PassthroughAttemptResult::FallbackAttempt(Box::new(
+                    attempt,
+                ))));
+            }
         };
 
         let service_start = std::time::Instant::now();
@@ -1576,21 +1584,18 @@ impl ClientSession {
 
         let sent = request.send_to(&mut conn.writer()).await;
         if let Err(error) = sent {
-            self.buffer_pool.release_splice_pipe(pipe);
-            conn.fail_backend();
+            conn.fail_backend(&self.buffer_pool);
             return Err(error.into());
         }
         self.metrics.record_command(backend_id);
         let after_send = start.map(|_| std::time::Instant::now());
 
-        let cursor = SplicedBackendCursor::new(pipe);
         match forward_spliced_passthrough_response(SplicedForwardRequest {
             conn,
             client_tcp,
             request,
             pool: &self.buffer_pool,
             backend_id,
-            cursor,
             sample_timing,
             status_deadline: StatusLineDeadline::from_now_within(status_deadline),
         })
@@ -1598,7 +1603,6 @@ impl ClientSession {
         {
             Ok(SplicedForwardOutcome::Forwarded {
                 conn,
-                cursor,
                 status_code,
                 bytes_written,
                 first_read_at,
@@ -1619,26 +1623,27 @@ impl ClientSession {
                     bytes_written,
                 );
                 self.record_user_command();
-                if cursor.is_empty() {
-                    cursor.release_or_drop(&self.buffer_pool);
-                    self.release_or_reuse_connection_for_status(
-                        conn,
-                        backend_id,
-                        request,
-                        status_code,
-                        Some(backend_connection),
-                    );
-                } else {
-                    warn!(
-                        client = %self.client_addr,
-                        backend = backend_id.as_index(),
-                        command_verb = ?request.verb(),
-                        msg_id = ?request.message_id_value(),
-                        remaining_bytes = cursor.remaining_bytes(),
-                        "Spliced d=1 response left trailing backend bytes; retiring connection"
-                    );
-                    drop(cursor);
-                    conn.fail_client();
+                match conn.into_clean_guard(&self.buffer_pool) {
+                    CleanGuardOutcome::Clean(conn) => {
+                        self.release_or_reuse_connection_for_status(
+                            conn,
+                            backend_id,
+                            request,
+                            status_code,
+                            Some(backend_connection),
+                        );
+                    }
+                    CleanGuardOutcome::Dirty(dirty_conn) => {
+                        warn!(
+                            client = %self.client_addr,
+                            backend = backend_id.as_index(),
+                            command_verb = ?request.verb(),
+                            msg_id = ?request.message_id_value(),
+                            remaining_bytes = dirty_conn.remaining_bytes(),
+                            "Spliced d=1 response left trailing backend bytes; retiring connection"
+                        );
+                        dirty_conn.fail_client(&self.buffer_pool);
+                    }
                 }
 
                 Ok(Ok(PassthroughAttemptResult::Forwarded {
@@ -1886,7 +1891,7 @@ impl ClientSession {
         *state.client_to_backend_bytes = state.client_to_backend_bytes.add(request_wire_len);
         match outcome {
             BackendAttemptOutcome::Prepared(attempt) => Ok(self
-                .finalize_prepared_backend_attempt(provider, backend_id, request, state, *attempt)
+                .finalize_prepared_backend_attempt(backend_id, request, state, *attempt)
                 .map(|attempt| BackendAttemptOutcome::Prepared(Box::new(attempt)))),
             missing @ BackendAttemptOutcome::StatProbeMissing(_) => Ok(Some(missing)),
         }
@@ -1894,7 +1899,6 @@ impl ClientSession {
 
     fn finalize_prepared_backend_attempt<'a>(
         &'a self,
-        provider: &crate::pool::DeadpoolConnectionProvider,
         backend_id: BackendId,
         request: &RequestContext,
         state: &mut ArticleAttemptState<'_>,
@@ -1918,17 +1922,11 @@ impl ClientSession {
                 msg_id = ?request.message_id_value(),
                 "Backend attempt read bytes but could not parse a status code"
             );
-            if let Some(conn) = attempt
+            if let Some(candidate) = attempt
                 .exchange
                 .into_salvage_candidate(self.client_addr, request)
             {
-                spawn_salvage_with_limit(
-                    &SALVAGE_SEMAPHORE,
-                    backend_id,
-                    request.kind(),
-                    conn,
-                    provider,
-                );
+                spawn_salvage_with_limit(&SALVAGE_SEMAPHORE, backend_id, request.kind(), candidate);
             }
             state.unavailable_backends.suppress(backend_id);
             return None;
@@ -2899,17 +2897,10 @@ impl ClientSession {
     #[cfg(target_os = "linux")]
     pub(super) async fn forward_spliced_response_for_already_sent_request(
         &self,
-        conn: crate::pool::ConnectionGuard,
+        conn: crate::session::multiline_framing::SplicedConnection,
         client_writer: &mut crate::session::ClientWriter,
-        cursor: crate::session::multiline_framing::SplicedBackendCursor,
         context: AlreadySentRequestContext<'_>,
-    ) -> Result<
-        (
-            crate::pool::ConnectionGuard,
-            Option<crate::session::multiline_framing::SplicedBackendCursor>,
-        ),
-        AlreadySentResponseError,
-    > {
+    ) -> Result<AlreadySentSplicedOutcome, AlreadySentResponseError> {
         use crate::session::multiline_framing::{
             SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest, StatusLineDeadline,
             forward_spliced_passthrough_response,
@@ -2925,7 +2916,6 @@ impl ClientSession {
             request: context.request,
             pool: &self.buffer_pool,
             backend_id,
-            cursor,
             sample_timing: false,
             status_deadline: StatusLineDeadline::default_backend_read(),
         })
@@ -2933,7 +2923,6 @@ impl ClientSession {
         {
             Ok(SplicedForwardOutcome::Forwarded {
                 conn,
-                cursor,
                 status_code,
                 bytes_written,
                 bytes_received,
@@ -2947,12 +2936,12 @@ impl ClientSession {
                     bytes_written,
                     context.backend_to_client_bytes,
                 );
-                Ok((conn, Some(cursor)))
+                Ok(AlreadySentSplicedOutcome::Spliced(conn))
             }
             Ok(SplicedForwardOutcome::FallbackExchange(exchange)) => self
                 .complete_already_sent_exchange(exchange, client_writer.get_mut(), context)
                 .await
-                .map(|conn| (conn, None)),
+                .map(|conn| AlreadySentSplicedOutcome::Buffered(Some(conn))),
             Err(err) => match *err {
                 SplicedForwardError::BeforeClientDelivery {
                     conn,
@@ -4388,8 +4377,7 @@ mod tests {
             &TEST_SALVAGE_SEM,
             BackendId::from_index(0),
             super::RequestKind::Article,
-            conn,
-            &provider,
+            crate::pool::SalvageCandidate::for_test(conn),
         );
 
         assert_eq!(provider.slot_accounting().cooling, 1);

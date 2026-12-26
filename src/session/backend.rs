@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::pool::PooledBuffer;
 use crate::protocol::RequestContext;
 
-pub(crate) use crate::session::multiline_framing::BackendResponseOrder;
+pub(in crate::session) use crate::session::multiline_framing::BackendResponseOrder;
 
 pub(crate) use crate::session::multiline_framing::BackendResponseExchange;
 #[cfg(test)]
@@ -259,8 +259,8 @@ pub(crate) async fn execute_request_exchange<'pool>(
     let start = sample_timing.then(Instant::now);
     request.send_to(&mut conn.writer()).await?;
     let sent = start.map(|start| (start, Instant::now()));
-    let exchange = crate::session::multiline_framing::PipelineWindow::queued(&mut conn, pool)
-        .classify(conn, request, pool, backend_id, status_deadline)
+    let exchange = crate::session::multiline_framing::PipelineWindow::queued(conn, pool)
+        .classify(request, pool, backend_id, status_deadline)
         .await
         .map_err(|failure| failure.1)?;
     let timings = sent.map(|(start, after_send)| {

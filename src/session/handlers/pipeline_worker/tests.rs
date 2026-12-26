@@ -631,8 +631,6 @@ async fn buffered_430_records_cache_availability_when_client_stopped_waiting() {
                 in_flight: &mut scratch.in_flight,
                 write_buf: &mut scratch.write_buf,
                 transfer_mode: &mut scratch.transfer_mode,
-                #[cfg(target_os = "linux")]
-                splice_cursor: None,
                 in_flight_counter: crate::router::backend_queue::InFlightCounterGuard::new(
                     &ctx.queue,
                 ),
@@ -722,8 +720,6 @@ async fn buffered_430_records_cache_availability_directly_when_receiver_dropped_
                 in_flight: &mut scratch.in_flight,
                 write_buf: &mut scratch.write_buf,
                 transfer_mode: &mut scratch.transfer_mode,
-                #[cfg(target_os = "linux")]
-                splice_cursor: None,
                 in_flight_counter: crate::router::backend_queue::InFlightCounterGuard::new(
                     &ctx.queue,
                 ),

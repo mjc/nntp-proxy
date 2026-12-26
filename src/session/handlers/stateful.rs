@@ -11,7 +11,6 @@ use crate::session::state::StatefulReadMode;
 use crate::session::{ClientSession, common};
 use crate::types::TransferMetrics;
 use anyhow::Result;
-use smallvec::SmallVec;
 use tokio::io::AsyncWriteExt;
 use tracing::warn;
 
@@ -687,101 +686,29 @@ impl ClientSession {
         Ok(())
     }
 
-    async fn write_stateful_backend_bytes<R, W>(
+    fn finish_stateful_delivery<R, W>(
         &self,
         ctx: &mut StatefulLoopContext<R, W>,
-        writes: crate::session::multiline_framing::OrderedClientWrites<'_>,
-    ) -> std::result::Result<(), StatefulLoopError>
-    where
-        W: tokio::io::AsyncWrite + Unpin,
-    {
-        // Match reply-tally advancement synchronously (excluding unsolicited
-        // bytes dropped by BackendResponseOrder) so failed client writes never
-        // commit article counts with zero backend bytes received.
-        let backend_bytes_read = writes.iter().fold(0u64, |acc, write| match write {
-            crate::session::multiline_framing::OrderedClientWrite::Backend { bytes, .. } => {
-                acc.saturating_add(bytes.len() as u64)
-            }
-            crate::session::multiline_framing::OrderedClientWrite::Local(_) => acc,
-        });
-        ctx.state
-            .add_backend_bytes_read(crate::session::response_transfer::BackendBytesRead::new(
-                backend_bytes_read,
-            ));
-        let mut io_slices: SmallVec<[std::io::IoSlice<'_>; 32]> = writes
-            .iter()
-            .map(|write| std::io::IoSlice::new(write.as_ref()))
-            .collect();
-        let write_result =
-            crate::io_util::write_all_vectored_counting(&mut ctx.client_write, &mut io_slices)
-                .await;
-        drop(io_slices);
-        match write_result {
-            Ok(_) => {
-                for write in writes.iter() {
-                    match write {
-                        crate::session::multiline_framing::OrderedClientWrite::Local(_) => {}
-                        crate::session::multiline_framing::OrderedClientWrite::Backend {
-                            bytes,
-                            completed,
-                        } => {
-                            ctx.state.add_client_backend_bytes(
-                                crate::session::response_transfer::ClientBytesWritten::new(
-                                    bytes.len() as u64,
-                                ),
-                            );
-                            ctx.transfer_mode.observe_streaming_chunk(
-                                &mut ctx.current_reply_bytes,
-                                bytes.len() as u64,
-                                *completed,
-                            );
-                        }
-                    }
-                }
-                ctx.client_write
-                    .flush()
-                    .await
-                    .map_err(|error| StatefulLoopError::client(error.into()))?;
-                let mut flushed_local_replies = 0usize;
-                for write in writes {
-                    if let crate::session::multiline_framing::OrderedClientWrite::Local(bytes) =
-                        write
-                    {
-                        self.record_user_bytes_transferred(0, bytes.len() as u64);
-                        flushed_local_replies += 1;
-                    }
-                }
-                self.commit_pending_auth_publications(&mut ctx.state, flushed_local_replies);
-                Ok(())
-            }
-            Err((mut remaining, error)) => {
-                for write in writes {
-                    if remaining == 0 {
-                        break;
-                    }
-                    match write {
-                        crate::session::multiline_framing::OrderedClientWrite::Local(bytes) => {
-                            let taken = remaining.min(bytes.len());
-                            self.record_user_bytes_transferred(0, taken as u64);
-                            remaining -= taken;
-                        }
-                        crate::session::multiline_framing::OrderedClientWrite::Backend {
-                            bytes,
-                            ..
-                        } => {
-                            let taken = remaining.min(bytes.len());
-                            ctx.state.add_client_backend_bytes(
-                                crate::session::response_transfer::ClientBytesWritten::new(
-                                    taken as u64,
-                                ),
-                            );
-                            remaining -= taken;
-                        }
-                    }
-                }
-                Err(StatefulLoopError::client(error.into()))
-            }
+        delivery: crate::session::multiline_framing::StatefulDelivery,
+    ) {
+        for (len, completed) in delivery.backend_chunks {
+            ctx.transfer_mode
+                .observe_streaming_chunk(&mut ctx.current_reply_bytes, len, completed);
         }
+        if delivery.local_reply_bytes > 0 {
+            self.record_user_bytes_transferred(0, delivery.local_reply_bytes);
+        }
+        self.commit_pending_auth_publications(&mut ctx.state, delivery.flushed_local_replies);
+    }
+
+    fn map_stateful_delivery_error(
+        &self,
+        err: crate::session::multiline_framing::StatefulDeliveryError,
+    ) -> StatefulLoopError {
+        if err.local_reply_bytes > 0 {
+            self.record_user_bytes_transferred(0, err.local_reply_bytes);
+        }
+        StatefulLoopError::client(err.error.into())
     }
 
     async fn wait_for_client_disconnect_during_reclaim<R>(
@@ -875,14 +802,17 @@ impl ClientSession {
         ctx: &mut StatefulLoopContext<R, W>,
     ) -> std::result::Result<Option<StatefulSessionExit>, StatefulLoopError>
     where
-        W: tokio::io::AsyncWrite + Unpin,
+        W: StatefulClientWrite,
     {
         match read_result {
             Ok(Some(packet)) => {
                 // Complete output after select! returns so client readiness cannot
                 // cancel a partially completed write.
-                let writes = packet.ordered(&mut ctx.state);
-                self.write_stateful_backend_bytes(ctx, writes).await?;
+                let delivery = packet
+                    .deliver(&mut ctx.state, &mut ctx.client_write)
+                    .await
+                    .map_err(|err| self.map_stateful_delivery_error(err))?;
+                self.finish_stateful_delivery(ctx, delivery);
                 Ok(ctx
                     .state
                     .backend_requires_close()
@@ -908,21 +838,21 @@ impl ClientSession {
         W: StatefulClientWrite,
         BR: StatefulBackendRead,
     {
-        use crate::session::multiline_framing::SpliceProgress;
+        use crate::session::multiline_framing::{SpliceProgress, StatefulSpliceDrainError};
 
         if let Err(e) = readable_res {
             warn!(client = %self.client_addr, error = %e, "Backend read error");
             return Ok(Some(StatefulSessionExit::BackendReadError));
         }
 
-        let Some((mut pipe, mut scan_buf)) =
+        let Some(mut pipe) =
             crate::session::multiline_framing::StatefulSplice::acquire(&self.buffer_pool)
         else {
             ctx.transfer_mode = super::PassthroughTransferMode::Buffered;
             return Ok(None);
         };
 
-        let splice_res = backend_read.splice_into(&mut pipe, &scan_buf);
+        let splice_res = backend_read.splice_into(&mut pipe);
         let spliced = match splice_res {
             Ok(0) => {
                 pipe.release(&self.buffer_pool);
@@ -950,7 +880,7 @@ impl ClientSession {
         let mut local_reply_bytes = 0u64;
         let mut flushed_local_replies = 0usize;
         while !pipe.is_empty() {
-            let (teed, scan) = match pipe.tee(&mut scan_buf) {
+            let (teed, scan) = match pipe.tee() {
                 Ok((0, _)) => {
                     ctx.state.add_backend_bytes_read(
                         crate::session::response_transfer::BackendBytesRead::new(
@@ -973,8 +903,11 @@ impl ClientSession {
                     }
                     self.commit_pending_auth_publications(&mut ctx.state, flushed_local_replies);
                     while !pipe.is_empty() {
-                        match pipe.drain(&mut scan_buf) {
-                            Ok(0) => {
+                        match pipe
+                            .drain_and_deliver(&mut ctx.state, &mut ctx.client_write)
+                            .await
+                        {
+                            Ok(None) => {
                                 ctx.state.add_backend_bytes_read(
                                     crate::session::response_transfer::BackendBytesRead::new(
                                         spliced.saturating_sub(accounted_from_pipe) as u64,
@@ -986,10 +919,9 @@ impl ClientSession {
                                 );
                                 return Ok(Some(StatefulSessionExit::BackendReadError));
                             }
-                            Ok(got) => {
+                            Ok(Some((got, delivery))) => {
                                 accounted_from_pipe = accounted_from_pipe.saturating_add(got);
-                                let writes = scan_buf.ordered(&mut ctx.state);
-                                self.write_stateful_backend_bytes(ctx, writes).await?;
+                                self.finish_stateful_delivery(ctx, delivery);
                                 if ctx.state.backend_requires_close() {
                                     ctx.state.add_backend_bytes_read(
                                         crate::session::response_transfer::BackendBytesRead::new(
@@ -999,7 +931,10 @@ impl ClientSession {
                                     return Ok(Some(StatefulSessionExit::BackendDisconnected));
                                 }
                             }
-                            Err(read_err) => {
+                            Err(StatefulSpliceDrainError::Write(error)) => {
+                                return Err(self.map_stateful_delivery_error(error));
+                            }
+                            Err(StatefulSpliceDrainError::Read(read_err)) => {
                                 ctx.state.add_backend_bytes_read(
                                     crate::session::response_transfer::BackendBytesRead::new(
                                         spliced.saturating_sub(accounted_from_pipe) as u64,

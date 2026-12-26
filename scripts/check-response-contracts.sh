@@ -38,6 +38,7 @@ check_failure validated_storage_reuse E0505 'cannot move out of `article` becaus
 check_failure article_layout_rebind E0451 private
 check_failure article_layout_message_id_rebind E0616 'field `message_id` of struct `.*ArticleLayout` is private'
 check_failure availability_coordinate E0308 GlobalBlockIndex
+check_failure pipeline_window_guard_move E0382 guard_a
 
 # Compile misuse from a sibling of the real handlers. A failure elsewhere
 # cannot satisfy the test. Each annotated expression needs its own diagnostic.
