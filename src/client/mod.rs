@@ -216,11 +216,16 @@ impl NntpClient {
             anyhow::bail!("Invalid response from server");
         };
 
-        if let Err(err) = Self::validate_response(status_code)
-            .and_then(|()| Self::validate_article_response_shape(request.kind(), status_code))
-        {
+        if !request.has_response_body(status_code) {
             Self::finish_rejected_exchange(exchange, status_code).await;
-            return Err(err);
+            return match status_code.as_u16() {
+                430 => Err(anyhow::anyhow!("Article not found (430)")),
+                code if code >= 400 => Err(anyhow::anyhow!("Server error: {code}")),
+                code => Err(anyhow::anyhow!(
+                    "Unexpected {:?} response status: {code}",
+                    request.kind()
+                )),
+            };
         }
 
         let captured = exchange.capture_isolated_and_reuse().await?;
@@ -242,39 +247,6 @@ impl NntpClient {
                 observed.conn.complete_success();
             }
         }
-    }
-
-    /// Validate NNTP response status code
-    #[inline]
-    fn validate_response(status_code: crate::protocol::StatusCode) -> Result<()> {
-        match status_code.as_u16() {
-            430 => anyhow::bail!("Article not found (430)"),
-            code if code >= 400 => anyhow::bail!("Server error: {code}"),
-            _ => Ok(()),
-        }
-    }
-
-    /// Article-family commands have request-scoped successful status codes.
-    /// Keep this check at the fetch boundary so a valid ARTICLE frame cannot
-    /// be silently accepted as the result of a BODY or HEAD request.
-    #[inline]
-    fn validate_article_response_shape(
-        kind: crate::protocol::RequestKind,
-        status_code: crate::protocol::StatusCode,
-    ) -> Result<()> {
-        let expected = match kind {
-            crate::protocol::RequestKind::Article => 220,
-            crate::protocol::RequestKind::Head => 221,
-            crate::protocol::RequestKind::Body => 222,
-            _ => return Ok(()),
-        };
-        if status_code.as_u16() != expected {
-            anyhow::bail!(
-                "Unexpected {kind:?} response status: expected {expected}, got {}",
-                status_code.as_u16()
-            );
-        }
-        Ok(())
     }
 }
 

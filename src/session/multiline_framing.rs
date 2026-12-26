@@ -1884,7 +1884,7 @@ impl ResponseFrame {
             StatusLineScan::Incomplete => return Err(ResponseReadError::Incomplete),
         };
         let status = crate::protocol::StatusCode::parse(chunk).ok_or(ResponseReadError::Invalid)?;
-        if request.has_response_body(status) {
+        if let ResponseShape::Multiline = ResponseShape::for_status(request.kind(), status)? {
             return Ok(Self::Multiline {
                 status,
                 status_line_end: crate::protocol::StatusLineEnd::new(status_line_end),
@@ -2222,6 +2222,17 @@ impl ClassifiedResponse {
         loop {
             let frame = ResponseFrame::parse(request, &buffer);
             match frame {
+                Err(ResponseReadError::UnexpectedSuccess(status)) => {
+                    return Err(crate::session::response_transfer::StatusLineReadError::new(
+                        anyhow::anyhow!(
+                            "Unexpected {:?} response status: {}",
+                            request.kind(),
+                            status.as_u16()
+                        ),
+                        buffer.initialized() as u64,
+                    )
+                    .into());
+                }
                 Err(ResponseReadError::Incomplete) => {
                     let more = match read_with_status_deadline(
                         conn,
@@ -2780,6 +2791,7 @@ impl Receiving<'_> {
 enum ResponseReadError {
     Incomplete,
     Invalid,
+    UnexpectedSuccess(crate::protocol::StatusCode),
 }
 
 #[cfg(test)]
@@ -3000,6 +3012,30 @@ struct ResponseMetadata {
 enum ResponseShape {
     SingleLine,
     Multiline,
+}
+
+impl ResponseShape {
+    // RFC 3977 §6.2. Treating a different successful transfer as a single
+    // line would let its body answer the next request on this socket.
+    fn for_status(
+        kind: crate::protocol::RequestKind,
+        status: crate::protocol::StatusCode,
+    ) -> Result<Self, ResponseReadError> {
+        use crate::protocol::RequestKind::{Article, Body, Head, Stat};
+        if crate::protocol::request_kind_has_response_body(kind, status) {
+            return Ok(Self::Multiline);
+        }
+        if (200..300).contains(&status.as_u16())
+            && match kind {
+                Article | Body | Head => true,
+                Stat => status.as_u16() != crate::protocol::codes::ARTICLE_EXISTS,
+                _ => false,
+            }
+        {
+            return Err(ResponseReadError::UnexpectedSuccess(status));
+        }
+        Ok(Self::SingleLine)
+    }
 }
 
 impl<'a> StreamingResponse<'a> {
@@ -3664,13 +3700,17 @@ impl BackendReplyTracker {
                     break;
                 };
                 consumed = n;
-                let Some((status, line)) = parse_tracked_status(line) else {
+                let Some((status, line, shape)) =
+                    parse_tracked_status(line).and_then(|(status, line)| {
+                        Some((status, line, ResponseShape::for_status(kind, status).ok()?))
+                    })
+                else {
                     self.framing_health = StreamFramingHealth::Malformed;
                     self.pending.pop_front();
                     output.push(BackendReplyBytes::CompletedTrackedReply(&chunk[..n]));
                     break;
                 };
-                if crate::protocol::request_kind_has_response_body(kind, status) {
+                if let ResponseShape::Multiline = shape {
                     let mut framer = MultilineFramer::default();
                     framer.update(line);
                     self.body = Some(ActiveBody {
@@ -6968,6 +7008,49 @@ mod tests {
         }
 
         #[test]
+        fn mismatched_article_success_never_exposes_a_body_as_the_next_reply() {
+            use crate::protocol::{RequestContext, RequestKind};
+            for (verb, expected) in [
+                ("ARTICLE", 220),
+                ("HEAD", 221),
+                ("BODY", 222),
+                ("STAT", 223),
+            ] {
+                let request =
+                    RequestContext::parse(format!("{verb} <a@example>\r\n").as_bytes()).unwrap();
+                for code in 200..300 {
+                    let status = format!("{code} 0 <a@example>\r\n");
+                    let wire = [status.as_bytes(), b"430 Missing\r\n.\r\n430 Real\r\n"].concat();
+                    assert_eq!(
+                        ResponseFrame::parse_bytes(&request, &wire).is_ok(),
+                        code == expected,
+                        "{verb} {code}"
+                    );
+                    if code == expected {
+                        continue;
+                    }
+                    for split in 0..=wire.len() {
+                        let mut order = BackendResponseOrder::default();
+                        order.push_request(request.kind());
+                        order.push_request(RequestKind::Body);
+                        let mut emitted = Vec::new();
+                        for part in [&wire[..split], &wire[split..]] {
+                            for write in order.client_writes_for_backend_read(part) {
+                                let OrderedClientWrite::Backend { bytes, .. } = write else {
+                                    panic!("no local replies queued");
+                                };
+                                emitted.extend_from_slice(bytes);
+                            }
+                        }
+                        assert_eq!(emitted, status.as_bytes());
+                        assert!(order.must_close(), "{verb} {code} split={split}");
+                        assert_eq!(order.take_reply_tally().article_missing, 0);
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn exhaustive_status_octets_agree_between_classification_and_ordered_delivery() {
             let request = crate::protocol::RequestContext::parse(b"BODY <a@example>\r\n").unwrap();
             let check = |input: &[u8], valid: bool| {
@@ -6992,7 +7075,7 @@ mod tests {
             for code in 0..=999 {
                 check(
                     format!("{code:03}\r\n").as_bytes(),
-                    (100..600).contains(&code),
+                    (100..600).contains(&code) && (!(200..300).contains(&code) || code == 222),
                 );
             }
             for octet in 0..=255u8 {
@@ -7000,7 +7083,7 @@ mod tests {
                     let mut line = *b"430 x\r\n";
                     line[pos] = octet;
                     let valid = match pos {
-                        0 => (b'1'..=b'5').contains(&octet),
+                        0 => matches!(octet, b'1' | b'3'..=b'5'),
                         1 | 2 => octet.is_ascii_digit(),
                         _ => octet == b' ',
                     };
@@ -9234,7 +9317,7 @@ mod tests {
             let pool = pool(16 * 1024);
             let (_, first_wire) = framing_pipeline_fixture(1, 8000);
             let (second_cmd, second_wire) = framing_pipeline_fixture(2, 12000);
-            let (_, third_wire) = framing_pipeline_fixture(3, 512);
+            let (third_cmd, third_wire) = framing_pipeline_fixture(3, 512);
             assert!(first_wire.len() < 16 * 1024);
             let packed_second_prefix_len = 16 * 1024 - first_wire.len();
             assert!(
@@ -9290,8 +9373,7 @@ mod tests {
             assert_eq!(second_writer, second_wire);
 
             let third_buf = take_queued_input_or_acquire_empty(&mut conn, &pool);
-            let third_req =
-                crate::protocol::RequestContext::parse(b"BODY <third@example.com>\r\n").unwrap();
+            let third_req = crate::protocol::RequestContext::parse(&third_cmd).unwrap();
             let mut third_classified =
                 ClassifiedResponse::read_for_test(&mut conn, &third_req, third_buf)
                     .await
