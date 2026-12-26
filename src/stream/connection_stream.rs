@@ -21,8 +21,9 @@ const TLS_MAX_READ_BYTES: usize = 64 * 1024;
 #[inline]
 fn tls_has_buffered_input(tls: &mut TlsStream<TcpStream>) -> bool {
     let (_tcp, conn) = tls.get_mut();
-    conn.process_new_packets()
-        .map_or(true, |state| state.plaintext_bytes_to_read() > 0)
+    conn.process_new_packets().map_or(true, |state| {
+        state.plaintext_bytes_to_read() > 0 || state.peer_has_closed()
+    })
 }
 
 fn poll_read_capped<S: AsyncRead>(
@@ -416,24 +417,26 @@ impl ConnectionStream {
         }
     }
 
-    /// Returns true if an uncompressed TLS stream already has decrypted plaintext
-    /// or read-ahead ciphertext buffered in userspace.
+    /// Returns true if the transport holds unread buffered bytes or has reached TLS EOF.
     #[must_use]
     pub fn has_tls_buffered_plaintext(&mut self) -> bool {
-        match &mut self.transport {
-            ConnectionTransport::Tls(tls) => tls_has_buffered_input(tls),
-            _ => false,
-        }
+        self.has_buffered_transport_bytes()
     }
 
-    /// Returns true if the underlying transport holds unread buffered bytes.
+    /// Returns true if the underlying transport holds unread buffered bytes
+    /// (including pending decoded bytes or a consumed TLS `close_notify`).
     #[inline]
     #[must_use]
     pub fn has_buffered_transport_bytes(&mut self) -> bool {
         match &mut self.transport {
             ConnectionTransport::Tls(tls) => tls_has_buffered_input(tls),
-            ConnectionTransport::CompressedTls(cs) => tls_has_buffered_input(cs.get_mut()),
-            _ => false,
+            ConnectionTransport::CompressedPlain(cs) => cs.has_pending_output(),
+            ConnectionTransport::CompressedTls(cs) => {
+                cs.has_pending_output() || tls_has_buffered_input(cs.get_mut())
+            }
+            ConnectionTransport::Plain(_) => false,
+            #[cfg(test)]
+            ConnectionTransport::Test(_) => false,
         }
     }
 
@@ -1435,5 +1438,41 @@ mod tests {
             vec![TLS_MAX_READ_BYTES, expected_rem]
         );
         assert_eq!(buf.filled().len(), prefix_len + TLS_MAX_READ_BYTES + 500);
+    }
+
+    #[tokio::test]
+    async fn tls_has_buffered_plaintext_reports_consumed_close_notify() {
+        let acceptor = crate::session::multiline_framing::test_tls_acceptor();
+        let manager = crate::tls::TlsManager::new(
+            crate::tls::TlsConfig::builder()
+                .enabled(true)
+                .verify_cert(false)
+                .build(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            tls.write_all(b"223 0 <eof@example>\r\n").await.unwrap();
+            tls.shutdown().await.unwrap();
+            // Keep the underlying TCP socket alive so only TLS close_notify signals EOF.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = manager.handshake(tcp, "localhost", "test").await.unwrap();
+        let mut conn = ConnectionStream::tls(tls);
+        let mut buf = [0u8; 64];
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"223 0 <eof@example>\r\n");
+        let _ = conn.read(&mut buf).await.unwrap();
+        assert!(
+            conn.has_tls_buffered_plaintext(),
+            "consumed TLS close_notify must mark connection non-reusable"
+        );
+        server.await.unwrap();
     }
 }

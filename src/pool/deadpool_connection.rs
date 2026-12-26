@@ -2229,8 +2229,8 @@ impl TcpManager {
             return Ok(());
         };
 
-        authinfo_user(username).write_wire_to(stream).await?;
         let user_request = authinfo_user(username);
+        user_request.send_to(stream).await?;
         let response = self
             .read_backend_setup_reply(
                 stream,
@@ -2258,8 +2258,8 @@ impl TcpManager {
                 });
             };
 
-            authinfo_pass(password).write_wire_to(stream).await?;
             let pass_request = authinfo_pass(password);
+            pass_request.send_to(stream).await?;
             let response = self
                 .read_backend_setup_reply(
                     stream,

@@ -132,6 +132,7 @@ pin_project_lite::pin_project! {
         compressed_buf: Box<[u8]>,
         compressed_pos: usize,
         compressed_len: usize,
+        pending_decoded: Option<u8>,
         // Write side: caller → compress → network
         compressor: flate2::Compress,
         write_buf: Box<[u8]>,
@@ -160,6 +161,7 @@ impl<S> DecompressStream<S> {
             compressed_buf: vec![0u8; COMPRESSED_BUF_SIZE].into_boxed_slice(),
             compressed_pos: 0,
             compressed_len: 0,
+            pending_decoded: None,
             compressor: flate2::Compress::new(level, false),
             write_buf: vec![0u8; WRITE_BUF_SIZE].into_boxed_slice(),
             flush_buf: vec![0u8; WRITE_BUF_SIZE].into_boxed_slice(),
@@ -178,6 +180,43 @@ impl<S> DecompressStream<S> {
 
     pub const fn get_mut(&mut self) -> &mut S {
         &mut self.inner
+    }
+
+    /// Returns `true` if the decoder holds unread application data, has reached
+    /// stream end, or failed decoding buffered bytes. Pure DEFLATE flush padding
+    /// that produces no application bytes is consumed without tainting reuse.
+    #[must_use]
+    pub fn has_pending_output(&mut self) -> bool {
+        if self.pending_decoded.is_some() {
+            return true;
+        }
+        let mut probe = [0u8; 1];
+        loop {
+            let input = &self.compressed_buf[self.compressed_pos..self.compressed_len];
+            let before_in = self.decompressor.total_in();
+            let before_out = self.decompressor.total_out();
+            let status =
+                match self
+                    .decompressor
+                    .decompress(input, &mut probe, flate2::FlushDecompress::None)
+                {
+                    Ok(status) => status,
+                    Err(_) => return true,
+                };
+            let consumed = counter_delta_to_usize(before_in, self.decompressor.total_in());
+            let produced = counter_delta_to_usize(before_out, self.decompressor.total_out());
+            self.compressed_pos += consumed;
+            if produced > 0 {
+                self.pending_decoded = Some(probe[0]);
+                return true;
+            }
+            if matches!(status, flate2::Status::StreamEnd) {
+                return true;
+            }
+            if consumed == 0 {
+                return false;
+            }
+        }
     }
 }
 
@@ -200,6 +239,15 @@ impl<S: AsyncRead> AsyncRead for DecompressStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let mut this = self.project();
+        if let Some(byte) = this.pending_decoded.take() {
+            if buf.remaining() == 0 {
+                *this.pending_decoded = Some(byte);
+                return Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&[byte]);
+            *this.bytes_decompressed_out += 1;
+            return Poll::Ready(Ok(()));
+        }
         loop {
             if *this.compressed_pos < *this.compressed_len {
                 let input = &this.compressed_buf[*this.compressed_pos..*this.compressed_len];
@@ -732,6 +780,55 @@ mod tests {
                     1,
                 )?;
             }
+        }
+
+        #[tokio::test]
+        async fn has_pending_output_distinguishes_flush_padding_from_buffered_data() {
+            let mut encoder = flate2::Compress::new(flate2::Compression::fast(), false);
+            let mut compressed = vec![0u8; 256];
+            let first = b"223 0 <a@b>\r\n";
+            encoder
+                .compress(first, &mut compressed, flate2::FlushCompress::Sync)
+                .unwrap();
+            let first_len = usize::try_from(encoder.total_out()).unwrap();
+
+            // Pure sync-flush padding with no trailing application bytes stays clean.
+            let mut clean = DecompressStream::new(tokio::io::empty());
+            clean.compressed_buf[..first_len].copy_from_slice(&compressed[..first_len]);
+            clean.compressed_len = first_len;
+            let mut out = vec![0u8; first.len()];
+            clean.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, first);
+            // Append an empty sync-flush block to mimic leftover flush bytes.
+            let empty_flush = [0x00, 0x00, 0xff, 0xff];
+            clean.compressed_buf[..empty_flush.len()].copy_from_slice(&empty_flush);
+            clean.compressed_pos = 0;
+            clean.compressed_len = empty_flush.len();
+            assert!(!clean.has_pending_output());
+
+            // Buffered compressed application data reports pending without losing a byte.
+            let second = b"220 0 <c@d>\r\n";
+            let before = usize::try_from(encoder.total_out()).unwrap();
+            encoder
+                .compress(
+                    second,
+                    &mut compressed[before..],
+                    flate2::FlushCompress::Sync,
+                )
+                .unwrap();
+            let total = usize::try_from(encoder.total_out()).unwrap();
+
+            let mut dirty = DecompressStream::new(tokio::io::empty());
+            dirty.compressed_buf[..total].copy_from_slice(&compressed[..total]);
+            dirty.compressed_len = total;
+            let mut first_out = vec![0u8; first.len()];
+            dirty.read_exact(&mut first_out).await.unwrap();
+            assert_eq!(&first_out, first);
+            assert!(dirty.has_pending_output());
+            let mut second_out = vec![0u8; second.len()];
+            dirty.read_exact(&mut second_out).await.unwrap();
+            assert_eq!(&second_out, second);
+            assert!(!dirty.has_pending_output());
         }
     }
 }

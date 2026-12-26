@@ -24,12 +24,12 @@ use crate::session::backend::BackendResponseExchange;
 use crate::session::handlers::PassthroughTransferMode;
 use crate::session::handlers::cache_operations::{CacheActionTarget, apply_article_cache_action};
 use crate::session::handlers::record_backend_response_metrics;
-use crate::session::multiline_framing::take_queued_input_or_acquire_empty;
 #[cfg(target_os = "linux")]
 use crate::session::multiline_framing::{
     SplicedBackendCursor, SplicedForwardError, SplicedForwardOutcome, SplicedForwardRequest,
-    StatusLineDeadline, forward_spliced_with_policy,
+    forward_spliced_with_policy,
 };
+use crate::session::multiline_framing::{StatusLineDeadline, take_queued_input_or_acquire_empty};
 use crate::session::response_transfer::ResponseTransferError;
 use crate::session::routing::{CacheAction, determine_cache_action_for_request};
 use crate::stream::write_idle::PipelineWriter;
