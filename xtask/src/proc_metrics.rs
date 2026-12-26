@@ -501,8 +501,8 @@ mod platform {
     #[repr(C)]
     #[derive(Default)]
     struct MachTimebaseInfo {
-        numer: u32,
-        denom: u32,
+        numerator: u32,
+        denominator: u32,
     }
 
     unsafe extern "C" {
@@ -559,10 +559,13 @@ mod platform {
         let mut tb = MachTimebaseInfo::default();
         // SAFETY: `tb` is a valid writable `MachTimebaseInfo`.
         let rc = unsafe { mach_timebase_info(&mut tb) };
-        if rc != 0 || tb.denom == 0 {
-            bail!("mach_timebase_info failed (rc={rc}, denom={})", tb.denom);
+        if rc != 0 || tb.denominator == 0 {
+            bail!(
+                "mach_timebase_info failed (rc={rc}, denominator={})",
+                tb.denominator
+            );
         }
-        let scale = f64::from(tb.numer) / f64::from(tb.denom) / 1_000_000_000.0;
+        let scale = f64::from(tb.numerator) / f64::from(tb.denominator) / 1_000_000_000.0;
         Ok(CpuTimes {
             user_secs: info.pti_total_user as f64 * scale,
             sys_secs: info.pti_total_system as f64 * scale,
