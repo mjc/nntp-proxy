@@ -484,53 +484,6 @@ struct BufferedResponseExpectation<'a> {
     expected_body_line: &'a str,
 }
 
-async fn expect_buffered_until_backend_finishes(
-    proxy_port: u16,
-    expectation: BufferedResponseExpectation<'_>,
-    initial_written: Arc<Notify>,
-    release_tx: oneshot::Sender<()>,
-) -> Result<()> {
-    let BufferedResponseExpectation {
-        command,
-        status_context,
-        body_context,
-        expected_status,
-        expected_body_line,
-    } = expectation;
-    let client = connect_and_read_greeting(proxy_port).await?;
-    let (read_half, mut write_half) = client.into_split();
-    let mut reader = BufReader::new(read_half);
-
-    write_commands(&mut write_half, &[command]).await?;
-    initial_written.notified().await;
-
-    let status_result =
-        read_line_with_timeout(&mut reader, status_context, Duration::from_millis(200)).await;
-    let body_line_result =
-        read_line_with_timeout(&mut reader, body_context, Duration::from_millis(200)).await;
-
-    assert!(
-        status_result.is_err(),
-        "{command:?} should stay buffered until the backend sends the terminator"
-    );
-    assert!(
-        body_line_result.is_err(),
-        "{command:?} body bytes should stay buffered until the backend finishes"
-    );
-
-    let _ = release_tx.send(());
-    let status_line = read_line(&mut reader, status_context).await?;
-    let body_line = read_line(&mut reader, body_context).await?;
-    assert_eq!(status_line, expected_status);
-    assert_eq!(body_line, expected_body_line);
-    assert_eq!(
-        read_line(&mut reader, "multiline terminator").await?,
-        ".\r\n"
-    );
-
-    Ok(())
-}
-
 async fn expect_pass_through_borrows_initial_backend_bytes(
     proxy_port: u16,
     expectation: BufferedResponseExpectation<'_>,
@@ -1973,7 +1926,7 @@ async fn test_article_second_burst_drains_before_trailing_group_switch() -> Resu
 }
 
 #[tokio::test]
-async fn test_cached_body_pipeline_buffers_until_backend_finishes() -> Result<()> {
+async fn test_cached_body_pipeline_streams_immediately_while_caching() -> Result<()> {
     let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
     let backend_port = backend_listener.local_addr()?.port();
     let (initial_written, release_tx) = spawn_gated_multiline_backend(
@@ -1988,7 +1941,7 @@ async fn test_cached_body_pipeline_buffers_until_backend_finishes() -> Result<()
         RoutingMode::PerCommand,
     )
     .await?;
-    expect_buffered_until_backend_finishes(
+    expect_pass_through_borrows_initial_backend_bytes(
         proxy_port,
         BufferedResponseExpectation {
             command: "BODY <cached-body@example>\r\n",
@@ -1999,12 +1952,13 @@ async fn test_cached_body_pipeline_buffers_until_backend_finishes() -> Result<()
         },
         initial_written,
         release_tx,
+        true,
     )
     .await
 }
 
 #[tokio::test]
-async fn test_cached_article_pipeline_buffers_until_backend_finishes() -> Result<()> {
+async fn test_cached_article_pipeline_streams_immediately_while_caching() -> Result<()> {
     let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
     let backend_port = backend_listener.local_addr()?.port();
     let (initial_written, release_tx) = spawn_gated_multiline_backend(
@@ -2019,7 +1973,7 @@ async fn test_cached_article_pipeline_buffers_until_backend_finishes() -> Result
         RoutingMode::PerCommand,
     )
     .await?;
-    expect_buffered_until_backend_finishes(
+    expect_pass_through_borrows_initial_backend_bytes(
         proxy_port,
         BufferedResponseExpectation {
             command: "ARTICLE <cached-article@example>\r\n",
@@ -2030,12 +1984,14 @@ async fn test_cached_article_pipeline_buffers_until_backend_finishes() -> Result
         },
         initial_written,
         release_tx,
+        true,
     )
     .await
 }
 
 #[tokio::test]
-async fn test_cached_body_pipeline_buffers_when_first_read_only_has_status_line() -> Result<()> {
+async fn test_cached_body_pipeline_streams_status_line_when_first_read_only_has_status_line()
+-> Result<()> {
     let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
     let backend_port = backend_listener.local_addr()?.port();
     let (initial_written, release_tx) = spawn_gated_multiline_backend(
@@ -2050,7 +2006,7 @@ async fn test_cached_body_pipeline_buffers_when_first_read_only_has_status_line(
         RoutingMode::PerCommand,
     )
     .await?;
-    expect_buffered_until_backend_finishes(
+    expect_pass_through_borrows_initial_backend_bytes(
         proxy_port,
         BufferedResponseExpectation {
             command: "BODY <cached-status-only-body@example>\r\n",
@@ -2061,12 +2017,14 @@ async fn test_cached_body_pipeline_buffers_when_first_read_only_has_status_line(
         },
         initial_written,
         release_tx,
+        false,
     )
     .await
 }
 
 #[tokio::test]
-async fn test_cached_article_pipeline_buffers_when_first_read_only_has_status_line() -> Result<()> {
+async fn test_cached_article_pipeline_streams_status_line_when_first_read_only_has_status_line()
+-> Result<()> {
     let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
     let backend_port = backend_listener.local_addr()?.port();
     let (initial_written, release_tx) = spawn_gated_multiline_backend(
@@ -2081,7 +2039,7 @@ async fn test_cached_article_pipeline_buffers_when_first_read_only_has_status_li
         RoutingMode::PerCommand,
     )
     .await?;
-    expect_buffered_until_backend_finishes(
+    expect_pass_through_borrows_initial_backend_bytes(
         proxy_port,
         BufferedResponseExpectation {
             command: "ARTICLE <cached-status-only-article@example>\r\n",
@@ -2092,6 +2050,7 @@ async fn test_cached_article_pipeline_buffers_when_first_read_only_has_status_li
         },
         initial_written,
         release_tx,
+        false,
     )
     .await
 }

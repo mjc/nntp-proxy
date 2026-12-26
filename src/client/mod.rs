@@ -61,10 +61,16 @@ use anyhow::{Context, Result};
 pub struct NntpClient {
     conn_pool: DeadpoolConnectionProvider,
     buffer_pool: BufferPool,
+    max_response_bytes: usize,
 }
 
 impl NntpClient {
     /// Create a new client with connection and buffer pools.
+    ///
+    /// Uses [`crate::constants::buffer::STANDALONE_CAPTURE_MAX`] as the default
+    /// maximum wire size captured per standalone fetch. Override with
+    /// [`Self::with_max_response_bytes`] if callers expect larger or smaller
+    /// articles.
     ///
     /// The buffer pool can be shared across multiple clients via `Clone`.
     #[must_use]
@@ -72,7 +78,24 @@ impl NntpClient {
         Self {
             conn_pool,
             buffer_pool,
+            max_response_bytes: crate::constants::buffer::STANDALONE_CAPTURE_MAX,
         }
+    }
+
+    /// Override the maximum wire response size (in bytes) accepted by
+    /// standalone multiline fetches before aborting and retiring the backend
+    /// connection.
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
+    /// Return the configured maximum wire response size (in bytes) for
+    /// standalone fetches.
+    #[must_use]
+    pub const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
     }
 
     /// Fetch an article body (`BODY` command).
@@ -226,7 +249,9 @@ impl NntpClient {
             };
         }
 
-        let captured = exchange.capture_isolated_and_reuse().await?;
+        let captured = exchange
+            .capture_isolated_and_reuse_with_limit(self.max_response_bytes)
+            .await?;
         Ok(FramedArticle::from_framed(captured))
     }
 
@@ -622,13 +647,18 @@ mod tests {
         use crate::pool::BufferPool;
         use crate::types::BufferSize;
 
-        // 36 bytes total: 5 × 8-byte reads with 8-byte io_buffer.
-        // The response body end spans two reads.
-        let article = b"220 article\r\nLine one\r\nLine two\r\n.\r\n";
+        // Build a 514-byte article so a 512-byte I/O buffer splits right across
+        // the `\r\n.\r\n` terminator boundary, forcing multiple reads.
+        let mut article_vec = b"220 article\r\n".to_vec();
+        article_vec.resize(BufferPool::MIN_BUFFER_SIZE - 3, b'a');
+        article_vec.extend_from_slice(b"\r\n.\r\n");
+        assert_eq!(article_vec.len(), BufferPool::MIN_BUFFER_SIZE + 2);
+        let article: &'static [u8] = Box::leak(article_vec.into_boxed_slice());
+
         let (addr, notify) = spawn_test_server(article).await;
         let pool = make_test_pool(addr);
-        // Tiny I/O buffer forces multiple reads while capturing the complete response.
-        let buffer_pool = BufferPool::new(BufferSize::try_new(8).unwrap(), 4);
+        let buffer_pool =
+            BufferPool::new(BufferSize::try_new(BufferPool::MIN_BUFFER_SIZE).unwrap(), 4);
 
         let mut conn = pool.get().await.unwrap();
         notify.notify_one();
@@ -641,7 +671,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(&capture[..], article as &[u8]);
+        assert_eq!(&capture[..], article);
     }
 
     #[tokio::test]
@@ -1060,6 +1090,177 @@ mod tests {
         let framed = client.fetch_body(&msg_id).await.unwrap();
 
         assert_eq!(framed.as_bytes(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn fetch_body_rejects_unbounded_response_exceeding_default_cap_and_retires_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts = std::sync::Arc::clone(&accept_count);
+        tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 * 1024];
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let chunk = chunk.clone();
+                tokio::spawn(async move {
+                    if stream.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let parsed = RequestContext::parse(&buf[..n]);
+                        match parsed.as_ref().map(|ctx| (ctx.kind(), ctx.args())) {
+                            Some((crate::protocol::RequestKind::Body, b"<huge@example.com>")) => {
+                                if stream
+                                    .write_all(b"222 0 <huge@example.com>\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                // Stream 40 MiB (> 32 MiB default cap) unless client closes first.
+                                for _ in 0..640 {
+                                    if stream.write_all(&chunk).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                let _ = stream.write_all(b"\r\n.\r\n").await;
+                                return;
+                            }
+                            Some((crate::protocol::RequestKind::Body, b"<small@example.com>")) => {
+                                let _ = stream
+                                    .write_all(b"222 0 <small@example.com>\r\nok\r\n.\r\n")
+                                    .await;
+                                continue;
+                            }
+                            _ => {
+                                if stream.write_all(b"200 OK\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .name("test")
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let buffer_pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(64 * 1024).unwrap(), 2);
+        let client = NntpClient::new(provider.clone(), buffer_pool);
+        let huge_id = crate::types::MessageId::new("<huge@example.com>".to_string()).unwrap();
+        let small_id = crate::types::MessageId::new("<small@example.com>".to_string()).unwrap();
+
+        let err = client
+            .fetch_body(&huge_id)
+            .await
+            .expect_err("response exceeding default standalone capture cap must fail");
+        assert!(
+            err.to_string().contains("exceeded"),
+            "expected size-cap error, got: {err:#}"
+        );
+        assert_eq!(provider.status_counts().available, 0);
+
+        // Next fetch must get a fresh connection and succeed cleanly.
+        let framed = client.fetch_body(&small_id).await.unwrap();
+        assert_eq!(framed.as_bytes(), b"222 0 <small@example.com>\r\nok");
+        assert_eq!(
+            accept_count.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "oversized standalone capture must retire the dirty backend connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_body_respects_custom_max_response_bytes_boundary_and_retires_without_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let exact_response = b"222 0 <exact@example.com>\r\n12345678\r\n.\r\n";
+        let over_response = b"222 0 <exact@example.com>\r\n123456789\r\n.\r\n";
+        let limit = exact_response.len();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts = std::sync::Arc::clone(&accept_count);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if stream.write_all(b"200 Ready\r\n").await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let parsed = RequestContext::parse(&buf[..n]);
+                        let reply: &[u8] = match parsed.as_ref().map(|ctx| (ctx.kind(), ctx.args()))
+                        {
+                            Some((crate::protocol::RequestKind::Body, b"<exact@example.com>")) => {
+                                exact_response
+                            }
+                            Some((crate::protocol::RequestKind::Body, b"<over@example.com>")) => {
+                                over_response
+                            }
+                            _ => b"200 OK\r\n",
+                        };
+                        if stream.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = DeadpoolConnectionProvider::builder(addr.ip().to_string(), addr.port())
+            .name("test")
+            .max_connections(1)
+            .build()
+            .unwrap();
+        let buffer_pool =
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 2);
+        let default_client = NntpClient::new(provider.clone(), buffer_pool.clone());
+        assert_eq!(
+            default_client.max_response_bytes(),
+            crate::constants::buffer::STANDALONE_CAPTURE_MAX
+        );
+
+        let client = default_client.with_max_response_bytes(limit);
+        assert_eq!(client.max_response_bytes(), limit);
+
+        let exact_id = crate::types::MessageId::new("<exact@example.com>".to_string()).unwrap();
+        let over_id = crate::types::MessageId::new("<over@example.com>".to_string()).unwrap();
+
+        // Exact boundary succeeds and reuses the connection.
+        let framed = client.fetch_body(&exact_id).await.unwrap();
+        assert_eq!(framed.as_bytes(), b"222 0 <exact@example.com>\r\n12345678");
+        assert_eq!(provider.status_counts().available, 1);
+
+        // One byte over the limit fails and retires the dirty connection without cooldown.
+        let err = client
+            .fetch_body(&over_id)
+            .await
+            .expect_err("response 1 byte over cap must fail");
+        assert!(err.to_string().contains("exceeded"), "got: {err:#}");
+        assert_eq!(provider.status_counts().available, 0);
+        assert_eq!(provider.slot_accounting().cooling, 0);
+
+        // Subsequent exact-sized fetch opens a fresh connection immediately.
+        let framed = client.fetch_body(&exact_id).await.unwrap();
+        assert_eq!(framed.as_bytes(), b"222 0 <exact@example.com>\r\n12345678");
+        assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

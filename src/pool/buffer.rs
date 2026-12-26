@@ -1430,6 +1430,10 @@ pub struct BufferPool {
 }
 
 impl BufferPool {
+    /// Minimum read buffer size (512 bytes) required to hold a full RFC 3977
+    /// status line without rejecting valid backend responses.
+    pub const MIN_BUFFER_SIZE: usize = crate::constants::buffer::COMMAND;
+
     /// Create a page-aligned buffer for optimal DMA and ERMS `rep movsb` performance.
     ///
     /// Rounds both size and starting pointer to a 4096-byte page boundary so kernel
@@ -1495,6 +1499,17 @@ impl BufferPool {
     /// that remain visible through fallback metrics.
     #[must_use]
     pub fn new(buffer_size: BufferSize, max_pool_size: usize) -> Self {
+        let requested = buffer_size.get();
+        let effective = requested.max(Self::MIN_BUFFER_SIZE);
+        if requested < Self::MIN_BUFFER_SIZE {
+            warn!(
+                requested_bytes = requested,
+                effective_bytes = effective,
+                "BufferPool size below RFC 3977 status line limit; raising read limit to minimum"
+            );
+        }
+        let buffer_size = BufferSize::try_new(effective).expect("MIN_BUFFER_SIZE is non-zero");
+
         info!(
             "Creating lazy buffer pool for up to {} buffers of {}KB each ({}MB max resident after use)",
             max_pool_size,
@@ -1819,6 +1834,24 @@ mod tests {
     }
 
     #[test]
+    fn test_buffer_pool_guarantees_rfc3977_status_line_read_limit() {
+        let pool = BufferPool::new(BufferSize::try_new(128).unwrap(), 1);
+        assert!(
+            pool.buffer_size_bytes() >= crate::constants::buffer::COMMAND,
+            "BufferPool must guarantee at least {} bytes for RFC 3977 status lines, got {}",
+            crate::constants::buffer::COMMAND,
+            pool.buffer_size_bytes()
+        );
+        let buffer = pool.acquire();
+        assert!(
+            buffer.read_limit() >= crate::constants::buffer::COMMAND,
+            "PooledBuffer read_limit must be at least {} bytes, got {}",
+            crate::constants::buffer::COMMAND,
+            buffer.read_limit()
+        );
+    }
+
+    #[test]
     fn test_acquire_starts_empty_with_stable_capacity() {
         let pool = BufferPool::new(BufferSize::try_new(1024).unwrap(), 1);
 
@@ -1867,20 +1900,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_from_is_limited_to_fixed_writable_region() {
-        let pool = BufferPool::new(BufferSize::try_new(8).unwrap(), 1);
+        let pool = BufferPool::new(BufferSize::try_new(BufferPool::MIN_BUFFER_SIZE).unwrap(), 1);
         let mut buffer = pool.acquire();
         assert_eq!(buffer.capacity(), 4096);
 
-        let (mut writer, mut reader) = tokio::io::duplex(64);
-        writer
-            .write_all(b"220 long response over eight bytes\r\n")
-            .await
-            .unwrap();
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let payload = vec![b'a'; BufferPool::MIN_BUFFER_SIZE + 64];
+        writer.write_all(&payload).await.unwrap();
         drop(writer);
 
         let read = buffer.read_from(&mut reader).await.unwrap();
-        assert_eq!(read, 8);
-        assert_eq!(buffer.initialized(), 8);
+        assert_eq!(read, BufferPool::MIN_BUFFER_SIZE);
+        assert_eq!(buffer.initialized(), BufferPool::MIN_BUFFER_SIZE);
         assert_eq!(buffer[..read].len(), read);
     }
 
@@ -1943,12 +1974,14 @@ mod tests {
 
     #[tokio::test]
     async fn retained_append_result_owns_the_new_logical_window() {
-        let pool = BufferPool::new(BufferSize::try_new(8).unwrap(), 1);
+        let pool = BufferPool::new(BufferSize::try_new(BufferPool::MIN_BUFFER_SIZE).unwrap(), 1);
         let mut buffer = pool.acquire();
         buffer.copy_from_slice(b"discard22unused");
         buffer.expose_initialized_range_without_copying(7..9);
 
-        let mut reader = std::io::Cursor::new(b"abcdefghi");
+        let remaining = BufferPool::MIN_BUFFER_SIZE - 2;
+        let input = vec![b'a'; remaining + 16];
+        let mut reader = std::io::Cursor::new(input.as_slice());
         let Some(appendable) = buffer.retained_append_permit() else {
             panic!("retained prefix should have logical room to append");
         };
@@ -1957,15 +1990,16 @@ mod tests {
         };
 
         assert_eq!(appended.previous_len(), 2);
-        assert_eq!(appended.as_new_bytes(), b"abcdef");
+        assert_eq!(appended.as_new_bytes(), &input[..remaining]);
         let buffer = appended.into_inner();
-        assert_eq!(buffer.as_ref(), b"22abcdef");
+        assert_eq!(buffer.initialized(), BufferPool::MIN_BUFFER_SIZE);
+        assert_eq!(&buffer[..2], b"22");
         assert!(buffer.retained_append_permit().is_none());
     }
 
     #[tokio::test]
     async fn retained_append_result_distinguishes_eof_from_logical_exhaustion() {
-        let pool = BufferPool::new(BufferSize::try_new(8).unwrap(), 1);
+        let pool = BufferPool::new(BufferSize::try_new(BufferPool::MIN_BUFFER_SIZE).unwrap(), 1);
         let mut buffer = pool.acquire();
         buffer.copy_from_slice(b"discard22unused");
         buffer.expose_initialized_range_without_copying(7..9);
@@ -2185,20 +2219,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_more_is_limited_to_remaining_fixed_writable_region() {
-        let pool = BufferPool::new(BufferSize::try_new(8).unwrap(), 1);
+        let pool = BufferPool::new(BufferSize::try_new(BufferPool::MIN_BUFFER_SIZE).unwrap(), 1);
         let mut buffer = pool.acquire();
         buffer.copy_from_slice(b"22");
-        assert_eq!(buffer.available_read_capacity(), 6);
+        let expected_remaining = BufferPool::MIN_BUFFER_SIZE - 2;
+        assert_eq!(buffer.available_read_capacity(), expected_remaining);
 
-        let (mut writer, mut reader) = tokio::io::duplex(64);
-        writer.write_all(b"0 long response\r\n").await.unwrap();
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let tail = vec![b'x'; expected_remaining + 32];
+        writer.write_all(&tail).await.unwrap();
         drop(writer);
 
         let read = buffer.read_more(&mut reader).await.unwrap();
-        assert_eq!(read, 6);
-        assert_eq!(buffer.initialized(), 8);
+        assert_eq!(read, expected_remaining);
+        assert_eq!(buffer.initialized(), BufferPool::MIN_BUFFER_SIZE);
         assert_eq!(buffer.available_read_capacity(), 0);
-        assert_eq!(&*buffer, b"220 long");
+        assert_eq!(&buffer[..2], b"22");
+        assert_eq!(&buffer[2..], &tail[..expected_remaining]);
     }
 
     #[test]

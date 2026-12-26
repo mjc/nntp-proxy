@@ -59,6 +59,13 @@ pub mod buffer {
     /// Increased to handle larger articles, prevents memory exhaustion
     pub const RESPONSE_MAX: usize = 2 * 1024 * 1024;
 
+    /// Default maximum wire bytes captured by standalone [`crate::client::NntpClient`]
+    /// fetches before aborting and retiring the backend connection.
+    ///
+    /// Sized above the proxy's 4 MiB cache retention limit so legitimate large
+    /// articles succeed while unbounded backend responses cannot trigger OOM.
+    pub const STANDALONE_CAPTURE_MAX: usize = 32 * 1024 * 1024;
+
     /// Maximum pending bytes kept on a pooled backend connection.
     ///
     /// Larger queues indicate protocol desynchronization or unsolicited extra
@@ -125,14 +132,16 @@ pub mod timeout {
     /// Timeout for reading responses from backend servers
     pub const BACKEND_READ: Duration = Duration::from_secs(30);
 
-    /// Active upstream body-read window in which at least
+    /// Active upstream body-read idle window in which at least
     /// [`BACKEND_BODY_MIN_PROGRESS_BYTES`] must arrive before retiring a
-    /// stalled or trickling backend socket. Never advances during client writes.
+    /// stalled backend socket. Never advances during client writes.
     pub const BACKEND_BODY_PROGRESS_WINDOW: Duration = BACKEND_READ;
 
     /// Minimum bytes required within [`BACKEND_BODY_PROGRESS_WINDOW`] during
-    /// chunked backend body reads so 1-byte trickles cannot hold sockets open.
-    pub const BACKEND_BODY_MIN_PROGRESS_BYTES: u64 = 1024;
+    /// chunked backend body reads so slow healthy links making forward progress
+    /// are not interrupted while 0-byte stalls still time out after
+    /// [`BACKEND_READ`].
+    pub const BACKEND_BODY_MIN_PROGRESS_BYTES: u64 = 1;
 
     /// Timeout for executing a command on backend
     pub const COMMAND_EXECUTION: Duration = Duration::from_secs(60);
@@ -299,6 +308,7 @@ const _: () = {
     assert!(buffer::READER_CAPACITY >= buffer::COMMAND);
     assert!(buffer::READER_CAPACITY == buffer::COMMAND * 16);
     assert!(buffer::RESPONSE_MAX > buffer::POOL);
+    assert!(buffer::STANDALONE_CAPTURE_MAX > buffer::RESPONSE_MAX);
     assert!(buffer::RESPONSE_INITIAL >= buffer::COMMAND);
     assert!(buffer::RESPONSE_MAX > buffer::RESPONSE_INITIAL);
     assert!(buffer::POOL >= buffer::STREAM_CHUNK);

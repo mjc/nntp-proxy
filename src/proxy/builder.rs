@@ -361,12 +361,18 @@ impl NntpProxyBuilder {
 
         let connection_providers = connection_providers?;
 
-        let buffer_pool = BufferPool::new(
-            BufferSize::try_new(self.buffer_size.unwrap_or(memory.buffer_pool_size))
-                .map_err(|_| anyhow::anyhow!("Buffer size must be non-zero"))?,
-            buffer_count,
-        )
-        .with_capture_pool(memory.capture_pool_size, memory.capture_pool_count);
+        let buffer_size = self.buffer_size.unwrap_or(memory.buffer_pool_size);
+        let buffer_size = BufferSize::try_new(buffer_size)
+            .map_err(|_| anyhow::anyhow!("Buffer size must be non-zero"))?;
+        if buffer_size.get() < BufferPool::MIN_BUFFER_SIZE {
+            anyhow::bail!(
+                "Buffer pool size ({} bytes) must be at least {} bytes to fit a full RFC 3977 status line",
+                buffer_size.get(),
+                BufferPool::MIN_BUFFER_SIZE
+            );
+        }
+        let buffer_pool = BufferPool::new(buffer_size, buffer_count)
+            .with_capture_pool(memory.capture_pool_size, memory.capture_pool_count);
         #[cfg(target_os = "linux")]
         let buffer_pool = if let Some(max_idle) = self.max_idle_splice_pipes {
             buffer_pool.with_max_idle_splice_pipes(max_idle)
@@ -526,7 +532,7 @@ impl NntpProxyBuilder {
     /// Returns an error if:
     /// - No servers are configured
     /// - Connection providers cannot be created
-    /// - Buffer size is zero
+    /// - Buffer size is zero or smaller than `BufferPool::MIN_BUFFER_SIZE` (512 bytes)
     /// - Hybrid cache initialization fails (if disk cache configured)
     pub async fn build(self) -> Result<NntpProxy> {
         let (mut ctx, cache_config) = self.build_infrastructure()?;
@@ -556,7 +562,7 @@ impl NntpProxyBuilder {
     /// Returns an error if:
     /// - No servers are configured
     /// - Connection providers cannot be created
-    /// - Buffer size is zero
+    /// - Buffer size is zero or smaller than `BufferPool::MIN_BUFFER_SIZE` (512 bytes)
     pub fn build_sync(self) -> Result<NntpProxy> {
         let (mut ctx, cache_config) = self.build_infrastructure()?;
         if let Some(shared_cache) = ctx.shared_cache.take() {
@@ -856,6 +862,37 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("article availability uses a usize bitmap")
+        );
+    }
+
+    #[test]
+    fn test_builder_rejects_buffer_pool_size_below_rfc3977_status_line_limit() {
+        let mut config = create_test_config();
+        config.memory.buffer_pool_size = crate::constants::buffer::COMMAND - 1;
+        let err = NntpProxyBuilder::new(config)
+            .build_sync()
+            .expect_err("config buffer_pool_size below 512 bytes must be rejected");
+        assert!(
+            err.to_string().contains("512"),
+            "unexpected error for small config buffer_pool_size: {err}"
+        );
+
+        let err = NntpProxyBuilder::new(create_test_config())
+            .with_buffer_pool_size(256)
+            .build_sync()
+            .expect_err("override buffer_pool_size below 512 bytes must be rejected");
+        assert!(
+            err.to_string().contains("512"),
+            "unexpected error for small override buffer_pool_size: {err}"
+        );
+
+        let proxy = NntpProxyBuilder::new(create_test_config())
+            .with_buffer_pool_size(crate::constants::buffer::COMMAND)
+            .build_sync()
+            .expect("512-byte buffer_pool_size must be accepted");
+        assert_eq!(
+            proxy.buffer_pool().buffer_size_bytes(),
+            crate::constants::buffer::COMMAND
         );
     }
 

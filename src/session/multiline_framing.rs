@@ -543,12 +543,6 @@ impl ResponseWriteStats {
         self.small_chunk_bytes += small_chunk_bytes;
     }
 
-    fn add_buffered_response(&mut self, response: &crate::pool::ChunkedResponse) {
-        for chunk in response.iter_chunks() {
-            self.add_chunk(chunk.len());
-        }
-    }
-
     fn record(self) {
         crate::pool::buffer::record_response_write_metrics_internal(
             self.chunk_count,
@@ -2450,6 +2444,28 @@ pub(crate) enum FramingError {
     CapturedResponseTooLarge { bytes: usize, max: usize },
 }
 
+impl std::fmt::Display for FramingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::UnexpectedTrailingResponseBytes => {
+                write!(
+                    f,
+                    "Backend sent unexpected trailing bytes after multiline response"
+                )
+            }
+            Self::InvalidFrameMetadata => {
+                write!(f, "Framer received inconsistent response metadata")
+            }
+            Self::CapturedResponseTooLarge { bytes, max } => write!(
+                f,
+                "Captured multiline response exceeded retention limit ({bytes} bytes > {max} bytes)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FramingError {}
+
 #[derive(Debug)]
 enum ResponseFrame {
     SingleLine {
@@ -2712,13 +2728,38 @@ impl<'pool> BackendResponseExchange<'pool> {
     ///
     /// Consuming the exchange keeps response ownership, framing completion,
     /// and connection reuse in one operation. Any capture or framing failure
-    /// drops the owning guard instead of allowing a caller to release an
+    /// retires the owning guard instead of allowing a caller to release an
     /// unfinished connection.
     pub(crate) async fn capture_isolated_and_reuse(self) -> anyhow::Result<CapturedResponse> {
+        self.capture_isolated_and_reuse_with_limit(crate::constants::buffer::STANDALONE_CAPTURE_MAX)
+            .await
+    }
+
+    /// Capture the framed response up to `max_bytes` wire bytes and return its
+    /// connection only after the same exchange has proved that no response
+    /// bytes remain queued.
+    ///
+    /// If the response exceeds `max_bytes`, the dirty connection is retired
+    /// immediately without applying backend replacement cooldown.
+    pub(crate) async fn capture_isolated_and_reuse_with_limit(
+        self,
+        max_bytes: usize,
+    ) -> anyhow::Result<CapturedResponse> {
         let (mut connection, captured) = self
-            .receive(async |response| response.capture_isolated().await)
+            .receive(async |response| response.capture_isolated_with_limit(max_bytes).await)
             .await;
-        let captured = captured?;
+        let captured = match captured {
+            Ok(captured) => captured,
+            Err(err) => {
+                if matches!(
+                    err.downcast_ref::<FramingError>(),
+                    Some(FramingError::CapturedResponseTooLarge { .. })
+                ) {
+                    connection.fail_client();
+                }
+                return Err(err);
+            }
+        };
         // TLS or DEFLATE may have decoded bytes beyond this isolated read.
         // Keep the captured reply, but never lend the socket to another request.
         if connection.has_tls_buffered_plaintext() {
@@ -3066,7 +3107,10 @@ impl Receiving<'_> {
         Ok(stream)
     }
 
-    pub(crate) async fn capture_isolated(mut self) -> anyhow::Result<CapturedResponse> {
+    pub(crate) async fn capture_isolated_with_limit(
+        mut self,
+        max_bytes: usize,
+    ) -> anyhow::Result<CapturedResponse> {
         let mut stream = self.isolated()?;
         let ResponseMetadata {
             kind,
@@ -3074,11 +3118,15 @@ impl Receiving<'_> {
             status_line_end,
         } = stream.metadata;
         let capture = match stream.shape {
-            ResponseShape::SingleLine => self.response.buffer,
+            ResponseShape::SingleLine => {
+                ensure_capture_len_with_limit(self.response.buffer.initialized(), max_bytes)
+                    .map_err(isolated_multiline_error)?;
+                self.response.buffer
+            }
             ResponseShape::Multiline => {
                 let mut capture = stream.pool.acquire_capture();
                 stream
-                    .capture_payload_into(&mut capture, kind, status_line_end)
+                    .capture_payload_into(&mut capture, kind, status_line_end, max_bytes)
                     .await?;
                 capture
             }
@@ -3215,7 +3263,7 @@ pub(crate) async fn capture_isolated_multiline_response(
     let pool = crate::pool::BufferPool::new(crate::types::BufferSize::try_new(4096).unwrap(), 1);
     StreamingResponse::isolated_for_test(conn, io_buffer, &pool)
         .map_err(isolated_multiline_error)?
-        .capture_into(capture)
+        .capture_into(capture, crate::constants::buffer::STANDALONE_CAPTURE_MAX)
         .await
 }
 
@@ -3249,8 +3297,9 @@ impl<'a> StreamingResponse<'a> {
         capture: &mut crate::pool::PooledBuffer,
         kind: crate::protocol::RequestKind,
         status_line_end: crate::protocol::StatusLineEnd,
+        max_bytes: usize,
     ) -> anyhow::Result<()> {
-        self.capture_into(capture).await?;
+        self.capture_into(capture, max_bytes).await?;
         // RFC 3977 §§3.1.1 and 9.7. The dot line is framing. The empty
         // line between headers and body belongs to ARTICLE, even when
         // no body lines follow. Keep the client's existing convention of
@@ -3280,9 +3329,10 @@ impl<'a> StreamingResponse<'a> {
     async fn capture_into(
         &mut self,
         capture: &mut crate::pool::PooledBuffer,
+        max_bytes: usize,
     ) -> anyhow::Result<()> {
         self.transfer(
-            Delivery::<tokio::io::Sink>::Contiguous(capture),
+            Delivery::<tokio::io::Sink>::Contiguous { capture, max_bytes },
             &mut Default::default(),
         )
         .await
@@ -3317,7 +3367,10 @@ use crate::session::response_transfer::{ResponseTransferError as TransferError, 
 enum Delivery<'a, W> {
     Forward(&'a mut W),
     Discard,
-    Contiguous(&'a mut crate::pool::PooledBuffer),
+    Contiguous {
+        capture: &'a mut crate::pool::PooledBuffer,
+        max_bytes: usize,
+    },
     Retain {
         response: &'a mut crate::pool::ChunkedResponse,
         limit: usize,
@@ -3661,30 +3714,64 @@ impl<'a> StreamingResponse<'a> {
                 && matches!(self.shape, ResponseShape::Multiline)
                 && capture_would_exceed_limit(response.len(), range.len(), *limit)
             {
-                let mut next = Delivery::Discard;
-                if let Some(writer) = writer.take() {
-                    stats.add_buffered_response(response);
-                    match response.write_all_to_recording_counting(writer).await {
-                        Ok(_) => {
-                            progress.add_client_written(response.len() as u64);
-                            next = Delivery::Forward(writer);
-                        }
-                        Err((written, error)) => {
-                            progress.add_client_written(written as u64);
-                            client_error = Some(error);
-                        }
-                    }
-                }
                 response.clear();
-                delivery = next;
+                delivery = match writer.take() {
+                    Some(writer) => Delivery::Forward(writer),
+                    None => Delivery::Discard,
+                };
             }
 
             let buffer = &mut *self.cursor.io_buffer;
             let mut retain = None;
             match &mut delivery {
                 Delivery::Discard => {}
-                Delivery::Contiguous(capture) => capture.extend_from_slice(&buffer[range]),
-                Delivery::Retain { response, .. } => retain = Some(&mut **response),
+                Delivery::Contiguous { capture, max_bytes } => {
+                    let next_len = capture.initialized().saturating_add(range.len());
+                    if next_len > *max_bytes {
+                        capture.clear();
+                        break Err(TransferError::Io(isolated_multiline_error(
+                            FramingError::CapturedResponseTooLarge {
+                                bytes: next_len,
+                                max: *max_bytes,
+                            },
+                        )));
+                    }
+                    capture.extend_from_slice(&buffer[range]);
+                }
+                Delivery::Retain {
+                    response,
+                    writer: None,
+                    ..
+                } => retain = Some(&mut **response),
+                Delivery::Retain {
+                    response,
+                    writer: Some(writer),
+                    ..
+                } => {
+                    #[cfg(test)]
+                    let started = tokio::time::Instant::now();
+                    let write = crate::session::response_transfer::write_all_counting(
+                        *writer,
+                        &buffer[range],
+                    )
+                    .await;
+                    #[cfg(test)]
+                    {
+                        self.timing.client_write_wait += started.elapsed();
+                    }
+                    match write {
+                        Ok(written) => {
+                            progress.add_client_written(written as u64);
+                            stats.add_chunk(written);
+                            retain = Some(&mut **response);
+                        }
+                        Err((written, error)) => {
+                            progress.add_client_written(written as u64);
+                            response.clear();
+                            client_error = Some(error);
+                        }
+                    }
+                }
                 Delivery::Forward(writer) => {
                     #[cfg(test)]
                     let started = tokio::time::Instant::now();
@@ -3724,6 +3811,13 @@ impl<'a> StreamingResponse<'a> {
                 .as_ref()
                 .is_some_and(crate::stream::write_idle::is_pipeline_stall)
             {
+                if let ResponseWindow::Complete(chunk) = &mut self.cursor.frame {
+                    let cleanup = chunk.finish(buffer, self.cursor.conn, self.pool, None);
+                    return Err(TransferError::from_client_write_after_cleanup(
+                        client_error.unwrap(),
+                        cleanup,
+                    ));
+                }
                 return Err(TransferError::ClientWriteUnpreserved(client_error.unwrap()));
             }
             match &mut self.cursor.frame {
@@ -3756,6 +3850,10 @@ impl<'a> StreamingResponse<'a> {
                 err
             }
         })?;
+        #[cfg(test)]
+        {
+            stats.timing = self.timing;
+        }
         Ok(stats)
     }
 
@@ -3813,7 +3911,7 @@ impl<'a> StreamingResponse<'a> {
         crate::session::response_transfer::ResponseTransferError,
     > {
         response.clear();
-        let mut stats = self
+        let stats = match self
             .transfer(
                 Delivery::Retain {
                     response,
@@ -3822,18 +3920,17 @@ impl<'a> StreamingResponse<'a> {
                 },
                 progress,
             )
-            .await?;
-        let captured = if let Some(end) = self.payload_end(response) {
-            stats.add_buffered_response(response);
-            if let Err((written, error)) = response.write_all_to_recording_counting(writer).await {
-                progress.add_client_written(written as u64);
-                return Err(TransferError::from_client_write(error));
+            .await
+        {
+            Ok(stats) => stats,
+            Err(err) => {
+                response.clear();
+                return Err(err);
             }
-            progress.add_client_written(response.len() as u64);
-            Some(self.captured(response, end))
-        } else {
-            None
         };
+        let captured = self
+            .payload_end(response)
+            .map(|end| self.captured(response, end));
         stats.record();
         Ok((stats.bytes_written_u64(), captured))
     }
@@ -4028,17 +4125,7 @@ fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usiz
 }
 
 fn isolated_multiline_error(err: FramingError) -> anyhow::Error {
-    match err {
-        FramingError::UnexpectedTrailingResponseBytes => {
-            anyhow::anyhow!("Backend sent unexpected trailing bytes after multiline response")
-        }
-        FramingError::InvalidFrameMetadata => {
-            anyhow::anyhow!("Framer received inconsistent response metadata")
-        }
-        FramingError::CapturedResponseTooLarge { bytes, max } => anyhow::anyhow!(
-            "Captured multiline response exceeded retention limit ({bytes} bytes > {max} bytes)"
-        ),
-    }
+    anyhow::Error::new(err)
 }
 
 #[cfg(test)]
@@ -7895,17 +7982,30 @@ mod tests {
             let tail = [&reply.wire[prefix..], &next.wire].concat();
             let request = crate::protocol::RequestContext::parse(reply.command).unwrap();
             let pool = pool(512);
-            // Fail while streaming the prefix, flushing a retained prefix,
-            // or writing a completely captured response with a queued suffix.
-            for (limit, received) in [
-                (0, prefix),
-                (prefix, prefix + 2),
-                (reply.wire.len(), reply.wire.len()),
+            // Fail while streaming an incomplete prefix (under any retention limit),
+            // or while writing a complete response with a queued suffix.
+            for (initial_len, limit, received) in [
+                (prefix, 0, prefix),
+                (prefix, prefix, prefix),
+                (prefix, reply.wire.len(), prefix),
+                (reply.wire.len(), 0, reply.wire.len()),
+                (reply.wire.len(), reply.wire.len(), reply.wire.len()),
             ] {
                 let mut input = pool.acquire();
-                input.copy_from_slice(&reply.wire[..prefix]);
-                let backend = ScriptedBackend::new(&tail, &[2, tail.len()]);
+                let (initial_bytes, remaining_tail) = if initial_len == prefix {
+                    (&reply.wire[..prefix], tail.as_slice())
+                } else {
+                    (&reply.wire[..], next.wire.as_slice())
+                };
+                input.copy_from_slice(initial_bytes);
+                let backend =
+                    ScriptedBackend::new(remaining_tail, &[2, remaining_tail.len().max(1)]);
                 let mut conn = crate::stream::ConnectionStream::for_test(backend);
+                if initial_len == reply.wire.len() {
+                    // Pack the next reply into the same read buffer so the complete
+                    // response has a queued suffix waiting to be preserved.
+                    input.copy_from_slice(&[reply.wire.as_slice(), next.wire.as_slice()].concat());
+                }
                 let mut classified = ClassifiedResponse::read_for_test(&mut conn, &request, input)
                     .await
                     .unwrap();
@@ -7932,6 +8032,7 @@ mod tests {
                 assert_eq!(reader.read_u8().await.unwrap(), reply.wire[0]);
                 assert_eq!(progress.client_bytes_written.as_u64(), 1);
                 assert_eq!(progress.backend_bytes_read.as_u64(), received as u64);
+                assert!(capture.is_empty());
                 if received == reply.wire.len() {
                     assert!(
                         matches!(error, ResponseTransferError::ClientWrite(ref e) if is_pipeline_stall(e))
@@ -8051,18 +8152,18 @@ mod tests {
                     assert!(find_status_line_timeout(&err).is_none());
                 }
             }
-            let mut blocked = b"223 0 <a@example> ".to_vec();
-            blocked.resize(511, b'x');
+            let mut truncated_long = b"223 0 <a@example> ".to_vec();
+            truncated_long.resize(511, b'x');
             let err = ClassifiedResponse::read_for_test(
-                &mut blocked.as_slice(),
+                &mut truncated_long.as_slice(),
                 &request,
                 self::pool(256).acquire(),
             )
             .await
             .err()
-            .expect("configured read capacity exhausted");
-            assert_eq!(status_line_bytes_read(&err), 256);
-            assert!(err.root_cause().to_string().contains("capacity"));
+            .expect("truncated 511-byte status line must report EOF");
+            assert_eq!(status_line_bytes_read(&err), 511);
+            assert!(err.root_cause().to_string().contains("EOF"));
         }
 
         #[tokio::test]
@@ -8122,23 +8223,31 @@ mod tests {
             };
             let id = crate::types::BackendId::from_index(0);
             for completed in [false, true] {
-                for bytes in [
-                    BACKEND_BODY_MIN_PROGRESS_BYTES - 1,
-                    BACKEND_BODY_MIN_PROGRESS_BYTES,
+                for read_bytes in [
+                    0usize,
+                    usize::try_from(BACKEND_BODY_MIN_PROGRESS_BYTES).unwrap(),
                 ] {
                     let mut progress = BodyReadProgress {
                         active_read_wait_in_window: BACKEND_BODY_PROGRESS_WINDOW,
-                        bytes_in_window: bytes - 1,
+                        bytes_in_window: 0,
                     };
-                    let result = progress.record_chunk_progress(1, completed, id, bytes);
+                    let result = progress.record_chunk_progress(
+                        read_bytes,
+                        completed,
+                        id,
+                        read_bytes as u64,
+                    );
                     assert_eq!(
                         result.is_ok(),
-                        completed || bytes == BACKEND_BODY_MIN_PROGRESS_BYTES
+                        completed || (read_bytes as u64) >= BACKEND_BODY_MIN_PROGRESS_BYTES
                     );
-                    assert_eq!(
-                        progress.bytes_in_window,
-                        bytes % BACKEND_BODY_MIN_PROGRESS_BYTES
-                    );
+                    if (read_bytes as u64) >= BACKEND_BODY_MIN_PROGRESS_BYTES {
+                        assert_eq!(progress.bytes_in_window, 0);
+                        assert_eq!(
+                            progress.active_read_wait_in_window,
+                            std::time::Duration::ZERO
+                        );
+                    }
                 }
             }
         }
@@ -8307,8 +8416,11 @@ mod tests {
                                         progress.backend_bytes_read.as_u64(),
                                         record.wire.len() as u64
                                     );
-                                } else {
+                                } else if bytes == b"bad status\r\n" {
                                     assert!(writer.bytes.is_empty());
+                                } else {
+                                    assert_eq!(writer.bytes, bytes);
+                                    assert!(capture.is_empty());
                                 }
                                 result.map(|(n, _)| n).map_err(anyhow::Error::new)
                             }
@@ -8802,9 +8914,17 @@ mod tests {
                     let mut writer = RecordingWriter::default();
                     let mut captured = crate::pool::ChunkedResponse::default();
                     let result = stream.capture_and_write(&mut writer, &mut captured, reply.wire.len()).await;
-                    assert!(matches!(result, Err(ResponseTransferError::BackendEof { bytes_received, .. })
-                        if bytes_received == prefix.len() as u64));
-                    assert!(writer.bytes.is_empty());
+                    assert!(matches!(
+                        result,
+                        Err(ResponseTransferError::DeliveredPrefix(ref inner))
+                            if matches!(
+                                inner.as_ref(),
+                                ResponseTransferError::BackendEof { bytes_received, .. }
+                                    if *bytes_received == prefix.len() as u64
+                            )
+                    ));
+                    assert_eq!(writer.bytes, prefix);
+                    assert!(captured.is_empty());
                     assert!(!conn.has_pending_bytes());
                 });
             }
@@ -8834,11 +8954,11 @@ mod tests {
             ) {
                 runtime().block_on(async {
                     for layout in 0..3 {
-                        let pool = pool(256);
-                        let records = (0..records).map(|index| framing_pipeline_fixture(1, if index == 0 { if layout == 2 { 512 + extra } else { 32 + extra % 32 } } else { 1 + seed % 60 })).collect::<Vec<_>>();
+                        let pool = pool(512);
+                        let records = (0..records).map(|index| framing_pipeline_fixture(1, if index == 0 { if layout == 2 { 768 + extra } else { 32 + extra % 32 } } else { 1 + seed % 60 })).collect::<Vec<_>>();
                         let stream = records.iter().flat_map(|(_, wire)| wire.iter().copied()).collect::<Vec<_>>();
                         let status_len = b"222 0 <test@example.com>\r\n".len();
-                        let initial_len = if layout == 2 { 256 } else { status_len + 1 + seed % 20 };
+                        let initial_len = if layout == 2 { 512 } else { status_len + 1 + seed % 20 };
                         let mut buffer = pool.acquire();
                         let discarded = match layout { 0 => 1 + seed % 40, _ => buffer.capacity() - initial_len };
                         let physical = [vec![b'!'; discarded], stream[..initial_len].to_vec()].concat();
@@ -9878,6 +9998,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_and_write_streams_initial_bytes_before_response_completes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let first = b"220 0 <stream-cache@example>\r\nfirst-chunk\r\n";
+        let second = b"second-chunk\r\n.\r\n";
+        let expected = [first.as_slice(), second.as_slice()].concat();
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = release_rx.await;
+            stream.write_all(second).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = crate::stream::ConnectionStream::plain(tcp);
+        let pool = make_pool();
+        let request = crate::protocol::RequestContext::parse(b"ARTICLE <stream-cache@example>\r\n")
+            .expect("valid request");
+        let mut io_buffer = pool.acquire();
+        io_buffer.copy_from_slice(first);
+        let mut classified = ClassifiedResponse::read_for_test(&mut conn, &request, io_buffer)
+            .await
+            .unwrap();
+
+        let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
+        let transfer_task = tokio::spawn(async move {
+            let mut captured = crate::pool::ChunkedResponse::default();
+            let result = classified
+                .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                .unwrap()
+                .capture_and_write(&mut client_writer, &mut captured, 4 * 1024 * 1024)
+                .await;
+            (result, captured)
+        });
+
+        let mut got_first = vec![0u8; first.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client_reader.read_exact(&mut got_first),
+        )
+        .await
+        .expect("status line and first chunk must stream immediately while caching")
+        .unwrap();
+        assert_eq!(got_first, first);
+
+        release_tx.send(()).unwrap();
+        let mut got_second = vec![0u8; second.len()];
+        client_reader.read_exact(&mut got_second).await.unwrap();
+        assert_eq!(got_second, second);
+
+        let (result, captured) = transfer_task.await.unwrap();
+        let (written, retained) = result.expect("streaming cache transfer must succeed");
+        assert_eq!(written as usize, expected.len());
+        assert!(captured.is_empty());
+        assert_eq!(retained.expect("within limit").bytes().to_vec(), expected);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn capture_and_write_drops_cache_mid_stream_when_exceeding_limit_without_resending() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let first = b"220 0 <drop-mid@example>\r\nchunk-1\r\n";
+        let second = b"chunk-2\r\n";
+        let third = b"chunk-3-pushes-over-limit\r\n.\r\n";
+        let expected = [first.as_slice(), second.as_slice(), third.as_slice()].concat();
+        let limit = first.len() + second.len();
+
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+        let (tx3, rx3) = tokio::sync::oneshot::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = rx2.await;
+            stream.write_all(second).await.unwrap();
+            stream.flush().await.unwrap();
+            let _ = rx3.await;
+            stream.write_all(third).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = crate::stream::ConnectionStream::plain(tcp);
+        let pool = make_pool();
+        let request = crate::protocol::RequestContext::parse(b"ARTICLE <drop-mid@example>\r\n")
+            .expect("valid request");
+        let mut io_buffer = pool.acquire();
+        io_buffer.copy_from_slice(first);
+        let mut classified = ClassifiedResponse::read_for_test(&mut conn, &request, io_buffer)
+            .await
+            .unwrap();
+
+        let (mut client_writer, mut client_reader) = tokio::io::duplex(4096);
+        let transfer_task = tokio::spawn(async move {
+            let mut captured = crate::pool::ChunkedResponse::default();
+            let result = classified
+                .stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0))
+                .unwrap()
+                .capture_and_write(&mut client_writer, &mut captured, limit)
+                .await;
+            (result, captured)
+        });
+
+        let mut got = vec![0u8; first.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client_reader.read_exact(&mut got),
+        )
+        .await
+        .expect("first chunk must stream immediately")
+        .unwrap();
+        assert_eq!(got, first);
+
+        tx2.send(()).unwrap();
+        let mut got2 = vec![0u8; second.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client_reader.read_exact(&mut got2),
+        )
+        .await
+        .expect("second chunk must stream immediately while still retaining")
+        .unwrap();
+        assert_eq!(got2, second);
+
+        tx3.send(()).unwrap();
+        let mut got3 = vec![0u8; third.len()];
+        client_reader.read_exact(&mut got3).await.unwrap();
+        assert_eq!(got3, third);
+
+        let (result, captured) = transfer_task.await.unwrap();
+        let (written, retained) = result.expect("overflowing transfer must stream cleanly");
+        assert_eq!(written as usize, expected.len());
+        assert!(retained.is_none());
+        assert!(captured.is_empty());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_configured_buffer_pool_still_reads_max_512_byte_status_line() {
+        let pool = crate::pool::BufferPool::new(BufferSize::try_new(128).unwrap(), 1);
+        let request = crate::protocol::RequestContext::parse(b"STAT <a@example>\r\n").unwrap();
+        let mut status_line = b"223 0 <a@example> ".to_vec();
+        status_line.resize(crate::constants::buffer::COMMAND - 2, b'x');
+        status_line.extend_from_slice(b"\r\n");
+        assert_eq!(status_line.len(), crate::constants::buffer::COMMAND);
+
+        let classified = ClassifiedResponse::read_for_test(
+            &mut status_line.as_slice(),
+            &request,
+            pool.acquire(),
+        )
+        .await
+        .expect("small configured BufferPool must still accept a 512-byte RFC 3977 status line");
+        assert_eq!(
+            classified.status_code(),
+            Some(crate::protocol::StatusCode::new(223))
+        );
+        assert_eq!(classified.single_line_bytes(), Some(status_line.as_slice()));
+    }
+
+    #[tokio::test]
     async fn capture_and_write_complete_oversized_response_is_not_retained() {
         let response = b"220 Article follows\r\n1234567890\r\n.\r\n";
         let pool = make_pool();
@@ -9964,6 +10250,43 @@ mod tests {
             result.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::TimedOut
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_capture_enforces_max_response_size_cap() {
+        let response = b"220 Article follows\r\n1234567890\r\n.\r\n";
+        let pool = make_pool();
+
+        // Exact limit succeeds.
+        let mut conn = mock_backend_conn(vec![]).await;
+        let mut io_buffer = pool.acquire();
+        io_buffer.copy_from_slice(response);
+        let mut capture = pool.acquire_capture();
+        StreamingResponse::isolated_for_test(&mut conn, &mut io_buffer, &pool)
+            .expect("valid response")
+            .capture_into(&mut capture, response.len())
+            .await
+            .expect("response at exact max_bytes cap must succeed");
+        assert_eq!(&capture[..], response.as_slice());
+
+        // One byte over the limit fails cleanly and clears partial capture bytes.
+        let mut conn = mock_backend_conn(vec![b"rest\r\n.\r\n".to_vec()]).await;
+        let mut io_buffer = pool.acquire();
+        io_buffer.copy_from_slice(b"220 Article follows\r\n1234567890\r\n");
+        let mut capture = pool.acquire_capture();
+        let err = StreamingResponse::isolated_for_test(&mut conn, &mut io_buffer, &pool)
+            .expect("valid initial chunk")
+            .capture_into(&mut capture, response.len() - 1)
+            .await
+            .expect_err("response exceeding max_bytes cap must fail");
+        assert!(
+            matches!(
+                err.downcast_ref::<FramingError>(),
+                Some(FramingError::CapturedResponseTooLarge { .. })
+            ),
+            "expected CapturedResponseTooLarge, got: {err:#}"
+        );
+        assert!(capture.is_empty());
     }
 
     #[tokio::test]
@@ -10124,6 +10447,7 @@ mod tests {
                 &mut capture,
                 crate::protocol::RequestKind::Body,
                 crate::protocol::StatusLineEnd::new(response.len() + 1),
+                crate::constants::buffer::STANDALONE_CAPTURE_MAX,
             )
             .await
             .unwrap_err();
@@ -10149,6 +10473,7 @@ mod tests {
                     &mut capture,
                     kind,
                     crate::protocol::StatusLineEnd::new(status_line_len(response).unwrap()),
+                    crate::constants::buffer::STANDALONE_CAPTURE_MAX,
                 )
                 .await
                 .unwrap();
@@ -10249,15 +10574,18 @@ mod tests {
     #[tokio::test]
     async fn capture_response_moves_scratch_buffers_across_chunks() {
         let header = b"220 Article follows\r\n";
-        let mut body_chunk = vec![b'x'; 94];
+        let mut body_chunk = vec![b'x'; 798];
         body_chunk.extend_from_slice(b"\r\n");
         let mut expected_response = Vec::new();
         expected_response.extend_from_slice(header);
         expected_response.extend_from_slice(&body_chunk);
         expected_response.extend_from_slice(b".\r\n");
 
-        let pool = crate::pool::BufferPool::new(BufferSize::try_new(64).unwrap(), 2)
-            .with_capture_pool(64, 4);
+        let pool = crate::pool::BufferPool::new(
+            BufferSize::try_new(crate::pool::BufferPool::MIN_BUFFER_SIZE).unwrap(),
+            2,
+        )
+        .with_capture_pool(crate::pool::BufferPool::MIN_BUFFER_SIZE, 4);
         let mut io_buffer = pool.acquire();
         io_buffer.copy_from_slice(header);
         let mut captured = crate::pool::ChunkedResponse::default();
@@ -16372,20 +16700,68 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn slow_byte_trickle_below_threshold_fails_at_progress_window() {
+        async fn slow_healthy_link_below_1k_per_window_completes_without_abort() {
             let pool = make_pool();
             let request =
-                crate::protocol::RequestContext::parse(b"BODY <trickle-fail@example>\r\n")
+                crate::protocol::RequestContext::parse(b"BODY <slow-healthy@example>\r\n")
                     .expect("valid request");
-            let initial = b"222 0 <trickle-fail@example>\r\n";
+            let initial = b"222 0 <slow-healthy@example>\r\n";
             let mut io_buffer = pool.acquire();
             io_buffer.copy_from_slice(initial);
 
-            // 35 x 950ms 1-byte trickles complete reads inside the 30s boundary so
-            // cumulative read progress trips the minimum-rate "trickled" threshold
-            // instead of only hitting the final read timeout.
-            let interval = std::time::Duration::from_millis(950);
-            let chunks = (0..35).map(|_| (interval, b"x".to_vec())).collect();
+            // 40 chunks x 16 bytes = 640 bytes over 40s (< 1024 B per 30s window).
+            let interval = std::time::Duration::from_secs(1);
+            let mut chunks: Vec<(std::time::Duration, Vec<u8>)> = (0..40)
+                .map(|_| (interval, b"0123456789abcd\r\n".to_vec()))
+                .collect();
+            chunks.push((interval, b".\r\n".to_vec()));
+
+            let mut expected = initial.to_vec();
+            for (_, data) in &chunks {
+                expected.extend_from_slice(data);
+            }
+
+            let mut conn = spawn_timed_backend(chunks, None).await;
+            let mut writer = DelayedWriter::new(std::time::Duration::ZERO);
+
+            let stats = write_response_with_stats(
+                &request,
+                io_buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .expect("slow healthy link making steady forward progress must not be aborted");
+
+            assert_eq!(writer.written, expected);
+            assert!(
+                stats.timing.upstream_body_read_wait
+                    > crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_healthy_progress_then_zero_byte_stall_times_out_at_window() {
+            let pool = make_pool();
+            let request =
+                crate::protocol::RequestContext::parse(b"BODY <slow-then-stall@example>\r\n")
+                    .expect("valid request");
+            let initial = b"222 0 <slow-then-stall@example>\r\n";
+            let mut io_buffer = pool.acquire();
+            io_buffer.copy_from_slice(initial);
+
+            // 20s of slow forward progress (320 bytes total), then complete 0-byte silence.
+            let interval = std::time::Duration::from_secs(1);
+            let mut chunks: Vec<(std::time::Duration, Vec<u8>)> = (0..20)
+                .map(|_| (interval, b"0123456789abcd\r\n".to_vec()))
+                .collect();
+            chunks.push((
+                crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW * 2,
+                b"too-late\r\n.\r\n".to_vec(),
+            ));
+
             let mut conn = spawn_timed_backend(chunks, None).await;
             let mut writer = DelayedWriter::new(std::time::Duration::ZERO);
 
@@ -16403,18 +16779,51 @@ mod tests {
 
             assert_eq!(
                 started.elapsed(),
-                crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW
-            );
-            assert!(
-                writer.written.len() > initial.len() + 20,
-                "trickled chunks must be delivered yet still fail at the progress window without resetting it (written={})",
-                writer.written.len()
-            );
-            assert!(
-                err.to_string().contains("bytes in window") || err.to_string().contains("trickled"),
-                "unexpected trickle timeout error: {err}"
+                std::time::Duration::from_secs(20)
+                    + crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW,
+                "idle timeout must run a full BACKEND_READ window after the last arriving byte"
             );
             assert!(!err.is_client_write_error());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_one_byte_progress_completes_without_abort() {
+            let pool = make_pool();
+            let request =
+                crate::protocol::RequestContext::parse(b"BODY <slow-one-byte@example>\r\n")
+                    .expect("valid request");
+            let initial = b"222 0 <slow-one-byte@example>\r\n";
+            let mut io_buffer = pool.acquire();
+            io_buffer.copy_from_slice(initial);
+
+            // 35 x 950ms 1-byte chunks span > 30s with steady positive forward progress.
+            let interval = std::time::Duration::from_millis(950);
+            let mut chunks: Vec<(std::time::Duration, Vec<u8>)> =
+                (0..35).map(|_| (interval, b"x".to_vec())).collect();
+            chunks.push((interval, b"\r\n.\r\n".to_vec()));
+            let mut expected = initial.to_vec();
+            for (_, chunk) in &chunks {
+                expected.extend_from_slice(chunk);
+            }
+            let mut conn = spawn_timed_backend(chunks, None).await;
+            let mut writer = DelayedWriter::new(std::time::Duration::ZERO);
+
+            let stats = write_response_with_stats(
+                &request,
+                io_buffer,
+                &mut conn,
+                &mut writer,
+                &pool,
+                crate::types::BackendId::from_index(0),
+            )
+            .await
+            .expect("steady 1-byte forward progress must not be falsely aborted");
+
+            assert_eq!(writer.written, expected);
+            assert!(
+                stats.timing.upstream_body_read_wait
+                    > crate::constants::timeout::BACKEND_BODY_PROGRESS_WINDOW
+            );
         }
 
         #[tokio::test(start_paused = true)]
@@ -16743,9 +17152,13 @@ mod tests {
             }
 
             #[test]
-            fn prop_body_read_progress_window_resets_on_threshold_and_rejects_trickle(
+            fn prop_body_read_progress_window_resets_on_progress_and_rejects_stalls(
                 steps in proptest::collection::vec(
-                    (0u64..=20_000u64, 0usize..=131_072usize, proptest::prelude::any::<bool>()),
+                    (
+                        0u64..=20_000u64,
+                        proptest::prop_oneof![proptest::prelude::Just(0usize), 1usize..=4096usize],
+                        proptest::prelude::any::<bool>(),
+                    ),
                     1..=25,
                 ),
             ) {
