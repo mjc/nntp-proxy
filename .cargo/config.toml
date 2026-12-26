@@ -13,6 +13,9 @@
 #   export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 #   cargo build --target x86_64-unknown-linux-gnu
 
+[alias]
+bench-e2e = "run --package xtask --release --"
+
 [env]
 RUST_MIN_STACK = "16777216"
 
