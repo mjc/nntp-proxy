@@ -5108,6 +5108,106 @@ mod tests {
         const QUIT: &[u8] = b"205 Closing\r\n";
 
         #[tokio::test]
+        async fn every_backend_write_cut_and_flush_failure_retires_the_window() {
+            use super::super::StatefulExitDisposition;
+            struct FailAfter(usize);
+            impl AsyncWrite for FailAfter {
+                fn poll_write(
+                    mut self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                    data: &[u8],
+                ) -> Poll<std::io::Result<usize>> {
+                    let n = self.0.min(data.len());
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+                    }
+                    self.0 -= n;
+                    Poll::Ready(Ok(n))
+                }
+                fn poll_flush(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+                }
+                fn poll_shutdown(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            let session = test_session();
+            let commands = b"DATE\r\nBODY <id@example>\r\n";
+            for cut in 0..=commands.len() {
+                let (writer, _peer) = pair().await;
+                let mut ctx = context(writer);
+                let mut count = 0;
+                let mut backend = FailAfter(cut);
+                session
+                    .flush_pending_backend_writes(&mut ctx, &mut backend, &mut count)
+                    .await
+                    .unwrap();
+                assert!(ctx.is_idle_for_parking());
+                ctx.backend_write_buf.extend_from_slice(commands);
+                assert!(!ctx.is_idle_for_parking());
+                count = 2;
+                let error = session
+                    .flush_pending_backend_writes(&mut ctx, &mut backend, &mut count)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.disposition(), StatefulExitDisposition::RetireBackend);
+                assert_eq!(ctx.state.client_to_backend.as_u64(), cut as u64);
+                assert_eq!(count, 2);
+            }
+        }
+
+        #[tokio::test]
+        async fn local_only_deferred_replies_flush_before_quit_or_client_eof() {
+            let session = test_session();
+            for quit in [QuitState::Active, QuitState::Requested] {
+                let (writer, mut peer) = pair().await;
+                let mut ctx = context(writer);
+                ctx.state.push_deferred_reply(LOCAL);
+                assert!(!ctx.is_idle_for_parking());
+                ctx.quit_state = quit;
+                if quit == QuitState::Requested {
+                    ctx.state.push_deferred_reply(QUIT);
+                }
+                let (_upstream, mut backend) = pair().await;
+                let exit = session
+                    .run_active_burst(
+                        &mut ctx,
+                        IdleParking::Disabled,
+                        None,
+                        &mut backend,
+                        &mut tokio::io::sink(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let expected = if quit == QuitState::Requested {
+                    assert!(matches!(
+                        exit,
+                        ActiveBurstExit::SessionExit(StatefulSessionExit::ClientRequestedQuit)
+                    ));
+                    [LOCAL, QUIT].concat()
+                } else {
+                    assert!(matches!(
+                        exit,
+                        ActiveBurstExit::SessionExit(StatefulSessionExit::ClientDisconnected)
+                    ));
+                    LOCAL.to_vec()
+                };
+                drop(ctx);
+                let mut actual = vec![0; expected.len()];
+                peer.read_exact(&mut actual).await.unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+
+        #[tokio::test]
         async fn every_short_splice_prefix_preserves_deferred_order_on_fallback() {
             let first = framing_pipeline_fixture(1, 5).1;
             let second = framing_pipeline_fixture(2, 0).1;

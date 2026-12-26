@@ -8697,6 +8697,76 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn exhaustive_plain_and_yenc_octets_survive_every_split_and_reject_early_eof() {
+            let following = Reply::single(b"STAT <b@example>\r\n", b"223 0 <b@example>\r\n");
+            let pool = pool(512);
+            let mut tested = 0;
+            for byte in 0..=u8::MAX {
+                // The yEnc transformation applies before NNTP dot-stuffing.
+                // Escape whitespace too because it is the entire encoded line.
+                let shifted = byte.wrapping_add(42);
+                let line = match shifted {
+                    0 | b'\t' | b'\n' | b'\r' | b' ' | b'=' => vec![b'=', shifted.wrapping_add(64)],
+                    _ => vec![shifted],
+                };
+                let encoded = Reply::body(&[
+                    b"=ybegin line=128 size=1 name=x".to_vec(),
+                    line,
+                    b"=yend size=1".to_vec(),
+                ]);
+                let article = crate::protocol::Article::parse_with_yenc(
+                    &encoded.wire[..encoded.content_end],
+                    crate::protocol::YencValidation::Enabled,
+                )
+                .unwrap();
+                assert_eq!(article.decode().unwrap(), [byte]);
+                // RFC 3977 section 3.1.1 permits these other 253 octets
+                // directly in a data line, including bytes above 0x7f.
+                let plain =
+                    (!matches!(byte, 0 | b'\n' | b'\r')).then(|| Reply::body(&[vec![byte]]));
+                for first in std::iter::once(encoded).chain(plain) {
+                    let wire = [first.wire.as_slice(), &following.wire].concat();
+                    for split in 0..=first.wire.len() {
+                        if split < first.wire.len() {
+                            let mut conn = crate::stream::ConnectionStream::for_test(
+                                ScriptedBackend::new(&[], &[1]),
+                            );
+                            let mut input = pool.acquire();
+                            input.copy_from_slice(&wire[..split]);
+                            assert!(
+                                consume(Consumer::Observe, &first, &mut conn, &pool, input)
+                                    .await
+                                    .is_err(),
+                                "byte={byte} EOF={split}"
+                            );
+                        }
+                        for op in CONSUMERS {
+                            let mut conn = crate::stream::ConnectionStream::for_test(
+                                ScriptedBackend::new(&wire[split..], &[wire.len()]),
+                            );
+                            let mut input = pool.acquire();
+                            input.copy_from_slice(&wire[..split]);
+                            consume(op, &first, &mut conn, &pool, input)
+                                .await
+                                .unwrap_or_else(|e| {
+                                    panic!("{op:?} byte={byte} split={split}: {e}")
+                                });
+                            consume_remaining(
+                                std::slice::from_ref(&following),
+                                &mut conn,
+                                &pool,
+                                Consumer::Write,
+                            )
+                            .await;
+                        }
+                    }
+                    tested += 1;
+                }
+            }
+            assert_eq!(tested, 256 + 253);
+        }
+
+        #[tokio::test]
         async fn rfc_minimal_replies_at_every_split() {
             let header = b"Message-ID: <a@example>".to_vec();
             let following = Reply::single(b"STAT <b@example>\r\n", b"223 0 <b@example>\r\n");
@@ -11529,7 +11599,29 @@ mod tests {
     }
 
     #[test]
+    fn response_tally_is_empty_only_when_all_counters_are_zero() {
+        for mask in 0..32u64 {
+            let tally = ResponseTally {
+                articles: mask & 1,
+                article_bytes: mask & 2,
+                article_missing: mask & 4,
+                errors_4xx: mask & 8,
+                errors_5xx: mask & 16,
+            };
+            assert_eq!(tally.is_empty(), mask == 0);
+        }
+    }
+
+    #[test]
     fn spanning_offsets_cover_all_split_points() {
+        for split in 0..=TERMINATOR.len() {
+            let (tail, current) = TERMINATOR.split_at(split);
+            let crosses = !tail.is_empty() && !current.is_empty();
+            assert_eq!(
+                find_spanning_terminator(tail, tail.len(), current, current.len()),
+                crosses.then_some(current.len())
+            );
+        }
         let splits = [
             (b"\r".as_slice(), b"\n.\r\n".as_slice(), 4),
             (b"\r\n".as_slice(), b".\r\n".as_slice(), 3),
@@ -13469,6 +13561,187 @@ mod tests {
 
         pub(super) fn test_pool(size: usize) -> BufferPool {
             BufferPool::new(BufferSize::try_new(size).unwrap(), 8)
+        }
+
+        #[tokio::test]
+        async fn splice_setup_failures_keep_delivery_and_retry_state_distinct() {
+            use crate::stream::{ConnectionStream, PipeOp};
+            use rustix::io::Errno;
+            #[derive(Debug, Clone, Copy)]
+            enum Fault {
+                TwoSources,
+                UnsupportedAtEof,
+                Compressed,
+                CompressedAfterPrefix,
+                ClosedClient,
+                RewriteWrite,
+                RewriteDiscard,
+            }
+            let (command, wire) = framing_pipeline_fixture(1, 8);
+            let request = RequestContext::parse(&command).unwrap();
+            let prefix = &wire[..status_line_len(&wire).unwrap() + 1];
+            for fault in [
+                Fault::TwoSources,
+                Fault::UnsupportedAtEof,
+                Fault::Compressed,
+                Fault::CompressedAfterPrefix,
+                Fault::ClosedClient,
+                Fault::RewriteWrite,
+                Fault::RewriteDiscard,
+            ] {
+                let pool = test_pool(1024);
+                let Some(mut pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                let (port, server) = spawn_packed_test_backend().await;
+                let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                    .max_connections(1)
+                    .build()
+                    .unwrap();
+                let mut parked = None;
+                if matches!(fault, Fault::RewriteWrite | Fault::RewriteDiscard) {
+                    let owner = provider
+                        .checkout_connection_guard()
+                        .await
+                        .unwrap()
+                        .activate();
+                    let mut session = crate::pool::StatefulConnectionSession::new(owner);
+                    session.park();
+                    parked = Some(session);
+                }
+                let mut conn = provider
+                    .checkout_connection_guard_for_request(&request)
+                    .await
+                    .unwrap()
+                    .activate();
+                assert_eq!(conn.is_borrowed_stateful(), parked.is_some());
+                let (mut client, mut peer) = loopback_pair().await;
+                let (tcp, mut backend) = loopback_pair().await;
+                if matches!(fault, Fault::ClosedClient | Fault::RewriteWrite) {
+                    client.shutdown().await.unwrap();
+                }
+                let rewritten = b"222 0 <test@example.com>\r\n";
+                match fault {
+                    Fault::TwoSources => {
+                        backend.write_all(&wire).await.unwrap();
+                        assert!(pipe.splice_from_tcp(&tcp, wire.len()).await.unwrap() > 0);
+                    }
+                    Fault::UnsupportedAtEof => pipe.script(PipeOp::Receive, Err(Errno::PERM)),
+                    Fault::RewriteDiscard | Fault::RewriteWrite => {
+                        backend
+                            .write_all(b"222 123 <test@example.com>\r\nx\r\n.\r\n")
+                            .await
+                            .unwrap();
+                        if matches!(fault, Fault::RewriteDiscard) {
+                            pipe.script(PipeOp::Discard, Err(Errno::IO));
+                        }
+                    }
+                    _ => {}
+                }
+                backend.shutdown().await.unwrap();
+                *conn.stream_mut() =
+                    if matches!(fault, Fault::Compressed | Fault::CompressedAfterPrefix) {
+                        ConnectionStream::compressed_plain(tcp)
+                    } else {
+                        ConnectionStream::plain(tcp)
+                    };
+                if matches!(
+                    fault,
+                    Fault::TwoSources | Fault::ClosedClient | Fault::CompressedAfterPrefix
+                ) {
+                    seed_packed_input(&mut conn, &pool, prefix);
+                }
+                let result = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client,
+                    request: &request,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor: SplicedBackendCursor::new(pipe),
+                    sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
+                })
+                .await;
+                let Err(error) = result else {
+                    panic!("unexpected success for {fault:?}")
+                };
+                let (progress, expected) = match *error {
+                    SplicedForwardError::BeforeClientDelivery { conn, progress, .. } => {
+                        assert!(matches!(
+                            fault,
+                            Fault::TwoSources | Fault::UnsupportedAtEof | Fault::Compressed
+                        ));
+                        conn.unwrap().fail_client();
+                        (progress, &[][..])
+                    }
+                    SplicedForwardError::AfterClientDelivery {
+                        conn,
+                        error,
+                        progress,
+                    } => {
+                        let expected = match fault {
+                            Fault::ClosedClient | Fault::RewriteWrite => {
+                                assert!(error.is_client_write_error());
+                                &[][..]
+                            }
+                            Fault::RewriteDiscard => {
+                                assert!(error.is_local_pipe_error());
+                                rewritten.as_slice()
+                            }
+                            Fault::CompressedAfterPrefix => prefix,
+                            _ => panic!("unexpected delivery for {fault:?}"),
+                        };
+                        conn.fail_client();
+                        (progress, expected)
+                    }
+                };
+                assert_eq!(
+                    progress.client_bytes_written.as_u64(),
+                    expected.len() as u64
+                );
+                drop(client);
+                let mut received = vec![0; expected.len()];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, expected);
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                drop(parked);
+                server.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn splice_cursor_drain_handles_empty_and_zero_progress_without_losing_queued_input() {
+            let pool = test_pool(512);
+            for populated in [false, true] {
+                let Some(mut pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                let (tcp, mut peer) = loopback_pair().await;
+                let next = b"430 Missing\r\n";
+                if populated {
+                    peer.write_all(b"222").await.unwrap();
+                    assert!(pipe.splice_from_tcp(&tcp, 3).await.unwrap() > 0);
+                    pipe.script(crate::stream::PipeOp::Drain, Ok(0));
+                }
+                let mut conn = crate::stream::ConnectionStream::plain(tcp);
+                let mut queued = pool.acquire();
+                queued.copy_from_slice(next);
+                conn.queue_pooled_pending_bytes_first(queued, 0..next.len())
+                    .unwrap();
+                let cursor = SplicedBackendCursor::new(pipe);
+                if populated {
+                    assert!(cursor.drain_into_pending(&mut conn, &pool).is_err());
+                    let mut received = vec![0; next.len()];
+                    conn.read_exact(&mut received).await.unwrap();
+                    assert_eq!(received, next);
+                } else {
+                    let initial = cursor
+                        .drain_into_pending_returning_initial(&mut conn, &pool)
+                        .unwrap();
+                    assert_eq!(&initial[..initial.initialized()], next);
+                }
+                assert!(!conn.has_pending_bytes());
+            }
         }
 
         #[tokio::test]

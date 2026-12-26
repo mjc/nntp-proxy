@@ -282,6 +282,8 @@ enum BurstPath {
     #[cfg(target_os = "linux")]
     Splice,
     #[cfg(target_os = "linux")]
+    CachedSplice,
+    #[cfg(target_os = "linux")]
     NoPipe,
 }
 
@@ -294,9 +296,12 @@ async fn exhaustive_burst_paths_keep_clients_aligned_on_errors_and_cancellation(
         BurstPath::Splice,
         #[cfg(target_os = "linux")]
         BurstPath::NoPipe,
+        #[cfg(target_os = "linux")]
+        BurstPath::CachedSplice,
     ] {
         for case in [
             FrontReply::Delivered,
+            FrontReply::ClosedWriter,
             FrontReply::Missing,
             FrontReply::Refused,
             FrontReply::Malformed,
@@ -318,6 +323,7 @@ async fn exhaustive_burst_paths_keep_clients_aligned_on_errors_and_cancellation(
 #[derive(Debug, Clone, Copy)]
 enum FrontReply {
     Delivered,
+    ClosedWriter,
     Missing,
     Refused,
     Malformed,
@@ -343,6 +349,10 @@ async fn check_burst(path: BurstPath, case: FrontReply, waiter: Waiter) {
             .build()
             .unwrap();
     let (mut ctx, slot) = pipeline_test_ctx(provider);
+    #[cfg(target_os = "linux")]
+    let mut will_splice = false;
+    #[cfg(not(target_os = "linux"))]
+    let will_splice = false;
     let transfer_mode = match path {
         BurstPath::Cached => {
             ctx.cache = Arc::new(UnifiedCache::memory(1024 * 1024, Duration::from_secs(60)));
@@ -350,7 +360,18 @@ async fn check_burst(path: BurstPath, case: FrontReply, waiter: Waiter) {
         }
         BurstPath::Direct => PassthroughTransferMode::Buffered,
         #[cfg(target_os = "linux")]
+        BurstPath::CachedSplice => {
+            ctx.cache = Arc::new(UnifiedCache::memory(1024 * 1024, Duration::from_secs(60)));
+            PassthroughTransferMode::SpliceLargeBodies
+        }
+        #[cfg(target_os = "linux")]
         BurstPath::Splice | BurstPath::NoPipe => {
+            if matches!(path, BurstPath::Splice)
+                && let Some(pipe) = ctx.buffer_pool.acquire_splice_pipe()
+            {
+                ctx.buffer_pool.release_splice_pipe(pipe);
+                will_splice = true;
+            }
             ctx.buffer_pool
                 .set_splice_acquire_denied_for_test(matches!(path, BurstPath::NoPipe));
             PassthroughTransferMode::SpliceLargeBodies
@@ -358,6 +379,11 @@ async fn check_burst(path: BurstPath, case: FrontReply, waiter: Waiter) {
     };
     let queue = Arc::clone(&ctx.queue);
     let (first_writer, mut first_peer) = client().await;
+    if matches!(case, FrontReply::ClosedWriter) {
+        socket2::SockRef::from(first_writer.as_tcp_stream())
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+    }
     let (second_writer, mut second_peer) = client().await;
     let request = |command: &[u8], writer, peer: &TcpStream| {
         let (tx, rx) = oneshot::channel();
@@ -396,6 +422,9 @@ async fn check_burst(path: BurstPath, case: FrontReply, waiter: Waiter) {
         FrontReply::Delivered => {
             build_test_multiline_response("222 0 <first@example.com>\r\n", 16385)
         }
+        FrontReply::ClosedWriter => {
+            build_test_multiline_response("222 0 <first@example.com>\r\n", 5)
+        }
         FrontReply::EofBeforeStatus => Vec::new(),
         FrontReply::EofMidStatus => b"22".to_vec(),
         FrontReply::EofMidBody => crate::session::multiline_framing::interrupted_body_fixture(),
@@ -405,10 +434,19 @@ async fn check_burst(path: BurstPath, case: FrontReply, waiter: Waiter) {
         FrontReply::Continuation => b"340 Send article\r\n".to_vec(),
         FrontReply::Shutdown => b"400 Closing\r\n".to_vec(),
     };
-    let reusable = matches!(
+    let send_sibling = matches!(
         case,
-        FrontReply::Delivered | FrontReply::Missing | FrontReply::Refused
+        FrontReply::Delivered
+            | FrontReply::ClosedWriter
+            | FrontReply::Missing
+            | FrontReply::Refused
     );
+    // A completed buffered reply can be retired independently of its
+    // client write. A failed splice still owns bytes in the pipe.
+    let reusable = send_sibling
+        && !(will_splice
+            && matches!(case, FrontReply::ClosedWriter)
+            && matches!(waiter, Waiter::Listening));
     let server = async {
         let mut server = accept_backend(&listener).await;
         read_body(&mut server, "<first@example.com>").await;
@@ -419,7 +457,7 @@ async fn check_burst(path: BurstPath, case: FrontReply, waiter: Waiter) {
         read_body(&mut server, "<second@example.com>").await;
         // Cancel only after both commands are on the wire.
         let waiting = matches!(waiter, Waiter::Listening).then_some(first_result);
-        if reusable || matches!(case, FrontReply::Continuation) {
+        if send_sibling || matches!(case, FrontReply::Continuation) {
             server
                 .write_all(&[reply.as_slice(), &expected].concat())
                 .await
@@ -453,6 +491,17 @@ async fn check_burst(path: BurstPath, case: FrontReply, waiter: Waiter) {
                 assert!(n == 0 || n == reply.len(), "{path:?}: {n}");
                 assert!(!error.is_client_write_error());
                 partial = Some(n);
+            }
+            (
+                FrontReply::ClosedWriter,
+                PipelineRequestOutcome::TransferError {
+                    error,
+                    client_bytes_written,
+                    ..
+                },
+            ) => {
+                assert!(error.is_client_write_error());
+                assert_eq!(client_bytes_written.as_u64(), 0);
             }
             (FrontReply::Missing, PipelineRequestOutcome::ArticleNotFound { .. })
             | (
