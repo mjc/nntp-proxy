@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.0] - 2026-12-21
+## [0.7.0] - 2026-12-26
 
 ### Added
 
@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Removed `basicNativeBuildInputs` from `devShells.cross` (fixing `cargo-llvm-cov` `0.9.0` build failure against `llvm-22.1.8` in nixpkgs) and fell back to `package.repository` for `meta.homepage` in `nix/package.nix`.
   - Excluded `/docs/profiles/**` from crates.io packages via negated include pattern in `Cargo.toml` (reducing package size from `358.7 MiB` to `6.4 MiB` / `1.1 MiB` compressed) and removed stale `allow-git` / `RUSTSEC-2026-0542` entries from `deny.toml`.
 - Splice passthrough keeps a persistent `64 KiB` L2-resident `p2` scan mirror across pipelined responses (#199), budgets live splice pipes across `48 MiB` (`1 MiB` down to `64 KiB` per pipe, keeping `1 MiB` for up to 17 concurrent pairs), bypasses splice setup for TLS backends, and hands incomplete pooled pending prefixes directly to `splice`.
-- Simplified backend TLS transport back to `tokio_rustls::client::TlsStream<TcpStream>` (keeping the `ring` provider, no `aws-lc-rs`, and restoring the `pub use tokio_rustls::client::TlsStream;` re-export) with a `64 KiB` per-`poll_read` cap in `ConnectionStream::poll_read` (`poll_read_capped`), removing ~3,800 lines of custom `UnbufferedTlsStream` / TLS passthrough framing code while improving throughput and CPU at higher TLS concurrency.
+- Simplified backend TLS transport back to `tokio_rustls::client::TlsStream<RecordTrackedTcp>` (keeping the `ring` provider, no `aws-lc-rs`, restoring the `pub use tokio_rustls::client::TlsStream;` re-export, and tracking 5-byte TLS record boundaries to detect partial deframer ciphertext, #209) with a `64 KiB` per-`poll_read` cap in `ConnectionStream::poll_read` (`poll_read_capped`), removing ~3,800 lines of custom `UnbufferedTlsStream` / TLS passthrough framing code while improving throughput and CPU at higher TLS concurrency.
 - Multiline framing uses a folded AVX2 CR-mask terminator filter on x86-64 and a NEON `find_folded_neon` scanner on AArch64 (`8x16B` `vceqq_u8` OR-fold + `vextq_u8::<3>` + `vmaxvq_u32`, 124-byte step, replacing `find_or::<128, 0, b'\r'>`), and removes `PackedPendingBytesPolicy::AllowIfStatusPrefix` terminator demotion so malformed pipelined replies are never absorbed into the preceding article (#200).
 - Regular `BufferPool` buffers, `>= 4 KiB` capture buffers, and `SplicePipePair::scan_buf` are now 4096-byte pointer-aligned (`split_to`/`split_off` and `#[repr(C, align(4096))]` storage) to avoid glibc `mmap()+0x10` 4K-aliasing penalties on Zen 3 ERMS `rep movsb` paths.
 - Skipped full-tail buffer compaction in `read_packed_window_responses` and `append_to_retained_prefix_if_writable` when the retained prefix exceeds `16 KiB`, flushing directly instead of running large `memmove`s.
@@ -105,9 +105,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Timeouts, refusal classification, and stalls (#206, #207)**:
   - Capped retry `STAT` probe exchanges to the precheck query timeout (bounded by the lookup budget) instead of the 20s article-lookup budget, probed uncached hybrid extension capabilities concurrently with bounded checkout/probe timeouts, registered backpressure waits during tier-slot waits, and avoided blocking in `BatchLeaseReuse::PreferIdlePool` when a healthy held lease is available (#206); filtered already-expired entries (e.g., zero-TTL caches) to `None` in returning cache upserts.
   - Preserved typed `StatusLineTimeout` across direct TLS, spliced passthrough, `CAPABILITIES` probes, and stateful reads; walked full error chains (`anyhow` and nested `io::Error`) so precheck/`STAT` timeouts and `StatusLineTimeout`/`TimedOut`/`ConnectionRefused` skip same-backend retries instead of double-stalling; failed fast on `SetupTimeout`/`ServiceUnavailable`/`SetupRejected`; disarmed `AddrSetupGuard` once TCP+TLS succeed so protocol/auth/capacity refusals do not cool reachable IPs; emitted typed precheck malformed and session-fatal status errors; and stopped counting `PoolExhausted`/`PoolClosed` pipeline-worker checkouts as connection failures (#207).
-- **Authoritative `430` preservation and TLS alert draining**:
+- **Authoritative `430` preservation**:
   - Preserved authoritative `430` availability facts when retiring dirty `STAT` probe connections, on stopped/active pipeline-worker waiters (recording directly into `UnifiedCache`), across same-batch post-`430` TLS passthrough errors, and when merging late sibling `430` bits after a racing precheck fallback.
-  - Stopped re-feeding post-handshake corrupt TLS records into `rustls` during `try_drain_alert_records`, preventing double-sent fatal alerts and debug-assertion panics while keeping handshake deframer ranges intact.
+- **Framing, reuse, timeout, and soundness fixes (#209)**:
+  - Fixed a non-Linux compile error by moving `StatusLineDeadline` to an unconditional import in `pipeline_worker.rs`, and flushed `AUTHINFO USER`/`PASS` writes via `send_to`.
+  - Marked consumed TLS `close_notify`, incomplete ciphertext retained in `rustls`'s deframer buffer (`RecordTrackedTcp` / `TlsRecordScan`), and pending decoded compression output (`DecompressStream::has_pending_output`, ignoring pure flush padding) as non-reusable across connection-reuse and health-check paths.
+  - Guarded pipeline reuse on dirty splice cursors, pending bytes, or buffered transport bytes; preserved the backend guard on status-deadline timeouts so outer-deadline expirations retire for the client without cooling the backend; handled client disconnects during local `430` writes with unanswered-request accounting.
+  - Rejected unexpected `3xx` continuation statuses on direct, packed-window, and pipeline message-ID lookups before delivery without recording them as backend facts, retiring unconsumed exchanges via `fail_backend()` and passing `0` for command bytes on packed-window retries to avoid double-counting.
+  - Wrapped packed-window retained appends and post-status Linux `splice` body reads in `BodyReadProgress` timeouts, and capped stateful upstream pipeline depth at `MAX_UPSTREAM_PIPELINE_DEPTH` while flushing queued backend writes before pausing client reads.
+  - Added token and refusal-generation ownership to `CapacityLimitGate` and `SetupRefusalGate` so late unowned refusals cannot clear active canaries and stale canary successes cannot clear newer refusals.
+  - Treated failed racing precheck joins as `QueryResult::Error` instead of declaring the tier exhausted, and updated `prop_command_grammar_and_framing_oracle` to validate trailing whitespace and argument length on the assembled command body.
+  - Clamped `BufferStorage::read_from` to spare capacity (preserving page alignment) and switched it to `AsyncReadExt::read_buf` on `(&mut self.bytes).limit(read_len)`; changed `SplicePipePair` pipe reads to accept `B: BufMut` and advance next to `rustix::io::read`'s initialized prefix slice (removing all `unsafe` from `src/pool/buffer.rs`); asserted `ReadBuf` backing-slice address and bounds in `poll_read_capped`.
 
 ### Security
 
