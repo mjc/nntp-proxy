@@ -1316,15 +1316,9 @@ impl FramedSingleLineChunk {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackendReplyBytes<'a> {
-    CompletedTrackedReply(&'a [u8]),
-    ForwardUntracked(&'a [u8]),
-}
-
 #[derive(Debug)]
 enum OrderedResponse {
-    Backend,
+    Backend(crate::protocol::RequestKind),
     Local(&'static [u8]),
 }
 
@@ -1359,96 +1353,91 @@ impl AsRef<[u8]> for OrderedClientWrite<'_> {
 pub(crate) type OrderedClientWrites<'a> = SmallVec<[OrderedClientWrite<'a>; 4]>;
 pub(crate) type ReadyDeferredReplies = SmallVec<[&'static [u8]; 2]>;
 
-/// Request-aware ordering layer for pipelined backend bytes and local replies.
-///
-/// It wraps the private reply tracker so stateful session code can enqueue
-/// expected backend replies and local deferred replies without seeing response
-/// boundary details.
+/// One queue defines both the next expected wire response and the order in
+/// which backend bytes and deferred local replies may reach the client.
 #[derive(Default, Debug)]
 pub(crate) struct BackendResponseOrder {
-    inner: BackendReplyTracker,
-    ordered: VecDeque<OrderedResponse>,
+    pending: VecDeque<OrderedResponse>,
+    line: SingleLineFramer,
+    body: Option<ActiveBody>,
+    progress: u64,
+    framing_health: StreamFramingHealth,
+    tally: ResponseTally,
 }
 
 impl BackendResponseOrder {
-    /// Register that the next backend bytes should contain a reply for `kind`.
     pub(crate) fn push_request(&mut self, kind: crate::protocol::RequestKind) {
-        self.inner.push_request(kind);
-        self.ordered.push_back(OrderedResponse::Backend);
+        self.pending.push_back(OrderedResponse::Backend(kind));
     }
 
     /// Whether at least one registered backend reply still needs backend bytes.
     #[inline]
     pub(crate) fn has_pending_backend_replies(&self) -> bool {
-        self.ordered
+        self.pending
             .iter()
-            .any(|reply| matches!(reply, OrderedResponse::Backend))
+            .any(|reply| matches!(reply, OrderedResponse::Backend(_)))
     }
 
     /// Number of registered backend replies still awaiting completion.
     #[inline]
     pub(crate) fn pending_backend_reply_count(&self) -> usize {
-        self.ordered
+        self.pending
             .iter()
-            .filter(|reply| matches!(reply, OrderedResponse::Backend))
+            .filter(|reply| matches!(reply, OrderedResponse::Backend(_)))
             .count()
     }
 
     /// Queue a local reply that must be written only after earlier backend
     /// replies have been framed and forwarded.
     pub(crate) fn push_deferred_reply(&mut self, reply: &'static [u8]) {
-        self.ordered.push_back(OrderedResponse::Local(reply));
+        self.pending.push_back(OrderedResponse::Local(reply));
     }
 
     /// Whether local replies are waiting behind backend replies.
     #[inline]
     pub(crate) fn has_deferred_replies(&self) -> bool {
-        self.ordered
+        self.pending
             .iter()
             .any(|reply| matches!(reply, OrderedResponse::Local(_)))
     }
 
     /// Whether a local reply is blocked behind an earlier backend reply.
     pub(crate) fn should_drain_backend_replies(&self) -> bool {
-        let has_deferred_reply_behind_front = self
-            .ordered
-            .iter()
-            .skip(1)
-            .any(|reply| matches!(reply, OrderedResponse::Local(_)));
-
-        matches!(self.ordered.front(), Some(OrderedResponse::Backend))
-            && has_deferred_reply_behind_front
+        matches!(self.pending.front(), Some(OrderedResponse::Backend(_)))
+            && self.has_deferred_replies()
     }
 
-    /// Remove local replies that are ready before the next backend reply.
+    fn pop_ready_local(&mut self) -> Option<&'static [u8]> {
+        let &OrderedResponse::Local(reply) = self.pending.front()? else {
+            return None;
+        };
+        self.pending.pop_front();
+        Some(reply)
+    }
+
     pub(crate) fn take_ready_deferred_replies(&mut self) -> ReadyDeferredReplies {
-        let mut replies = SmallVec::new();
-        while let Some(&OrderedResponse::Local(reply)) = self.ordered.front() {
-            self.ordered.pop_front();
-            replies.push(reply);
-        }
-        replies
+        std::iter::from_fn(|| self.pop_ready_local()).collect()
     }
 
     /// Unflushed requests have not started waiting for a reply yet.
     pub(crate) fn read_progress(&self, unflushed: usize) -> Option<u64> {
-        (self.inner.pending.len() > unflushed).then_some(self.inner.progress)
+        (self.pending_backend_reply_count() > unflushed).then_some(self.progress)
     }
 
     /// Whether any tracked backend reply completed via malformed/overlong framing.
     #[inline]
     pub(crate) const fn has_malformed_reply(&self) -> bool {
-        self.inner.has_malformed_reply()
+        matches!(self.framing_health, StreamFramingHealth::Malformed)
     }
 
     pub(crate) const fn must_close(&self) -> bool {
-        !matches!(self.inner.framing_health, StreamFramingHealth::Clean)
+        !matches!(self.framing_health, StreamFramingHealth::Clean)
     }
 
     /// Take accumulated classification counts for completed backend replies.
     #[inline]
     pub(crate) fn take_reply_tally(&mut self) -> ResponseTally {
-        self.inner.take_reply_tally()
+        std::mem::take(&mut self.tally)
     }
 
     /// Convert raw backend bytes into ordered client writes.
@@ -1460,43 +1449,90 @@ impl BackendResponseOrder {
         &mut self,
         backend_read: &'a [u8],
     ) -> OrderedClientWrites<'a> {
-        let mut writes: OrderedClientWrites<'a> = SmallVec::new();
-
-        if self.must_close() {
-            return writes;
-        }
-        for reply in self.take_ready_deferred_replies() {
-            writes.push(OrderedClientWrite::Local(reply));
-        }
-        let replies = self.inner.accept_backend_bytes(backend_read);
-        let count = replies.len();
-        for (index, reply) in replies.into_iter().enumerate() {
-            match reply {
-                BackendReplyBytes::CompletedTrackedReply(bytes) => {
+        let mut writes = OrderedClientWrites::new();
+        let mut chunk = backend_read;
+        while !self.must_close() {
+            while let Some(reply) = self.pop_ready_local() {
+                writes.push(OrderedClientWrite::Local(reply));
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            let Some(&OrderedResponse::Backend(kind)) = self.pending.front() else {
+                self.framing_health = StreamFramingHealth::Malformed;
+                break;
+            };
+            let mut consumed = 0;
+            if self.body.is_none() {
+                let (n, line) = self.line.feed(chunk);
+                let Some(line) = line else {
                     writes.push(OrderedClientWrite::Backend {
-                        bytes,
-                        completed: true,
-                    });
-                    if matches!(self.ordered.front(), Some(OrderedResponse::Backend)) {
-                        self.ordered.pop_front();
-                    }
-                    if index + 1 == count && self.must_close() {
-                        self.ordered.clear();
-                        break;
-                    }
-                    for reply in self.take_ready_deferred_replies() {
-                        writes.push(OrderedClientWrite::Local(reply));
-                    }
-                }
-                BackendReplyBytes::ForwardUntracked(bytes) => {
-                    writes.push(OrderedClientWrite::Backend {
-                        bytes,
+                        bytes: chunk,
                         completed: false,
                     });
+                    break;
+                };
+                consumed = n;
+                let Some((status, line, shape)) =
+                    parse_tracked_status(line).and_then(|(status, line)| {
+                        Some((status, line, ResponseShape::for_status(kind, status).ok()?))
+                    })
+                else {
+                    self.framing_health = StreamFramingHealth::Malformed;
+                    writes.push(OrderedClientWrite::Backend {
+                        bytes: &chunk[..n],
+                        completed: true,
+                    });
+                    break;
+                };
+                if let ResponseShape::Multiline = shape {
+                    let mut framer = MultilineFramer::default();
+                    framer.update(line);
+                    self.body = Some(ActiveBody {
+                        status,
+                        framer,
+                        bytes: line.len() as u64,
+                    });
+                } else {
+                    self.tally.record_reply(kind, status, line.len() as u64);
+                    if status.as_u16() == crate::protocol::codes::SERVICE_UNAVAILABLE {
+                        self.framing_health = StreamFramingHealth::Discontinued;
+                    }
                 }
             }
+            // Only complete status lines and actual body reads renew the wait.
+            // A trickle of partial status bytes cannot extend its deadline.
+            self.progress = self.progress.wrapping_add(1);
+            if let Some(body) = &mut self.body {
+                let bytes = &chunk[consumed..];
+                let Some(n) = body.framer.advance_to_next_terminator_end(bytes) else {
+                    body.bytes = body.bytes.saturating_add(bytes.len() as u64);
+                    writes.push(OrderedClientWrite::Backend {
+                        bytes: chunk,
+                        completed: false,
+                    });
+                    break;
+                };
+                self.tally
+                    .record_reply(kind, body.status, body.bytes.saturating_add(n as u64));
+                self.body = None;
+                consumed += n;
+            }
+            let (reply, rest) = chunk.split_at(consumed);
+            writes.push(OrderedClientWrite::Backend {
+                bytes: reply,
+                completed: true,
+            });
+            self.pending.pop_front();
+            if !rest.is_empty() && !self.has_pending_backend_replies() {
+                self.framing_health = StreamFramingHealth::Malformed;
+                break;
+            }
+            chunk = rest;
         }
-
+        if self.must_close() {
+            self.pending.clear();
+        }
         debug_assert!(
             self.must_close()
                 || writes
@@ -1524,7 +1560,7 @@ enum TestReaderHealth {
 #[doc(hidden)]
 #[derive(Default, Debug)]
 pub struct TestResponseReader {
-    tracker: BackendReplyTracker,
+    tracker: BackendResponseOrder,
     completed: VecDeque<Vec<u8>>,
     current: Vec<u8>,
     health: TestReaderHealth,
@@ -1594,15 +1630,16 @@ impl TestResponseReader {
                     String::from_utf8_lossy(&self.current)
                 );
             }
-            for item in self.tracker.accept_backend_bytes(&buf[..n]) {
-                match item {
-                    BackendReplyBytes::ForwardUntracked(bytes) => {
-                        self.current.extend_from_slice(bytes);
+            for item in self.tracker.client_writes_for_backend_read(&buf[..n]) {
+                self.current.extend_from_slice(item.as_bytes());
+                if matches!(
+                    item,
+                    OrderedClientWrite::Backend {
+                        completed: true,
+                        ..
                     }
-                    BackendReplyBytes::CompletedTrackedReply(bytes) => {
-                        self.current.extend_from_slice(bytes);
-                        self.completed.push_back(std::mem::take(&mut self.current));
-                    }
+                ) {
+                    self.completed.push_back(std::mem::take(&mut self.current));
                 }
             }
             if self.tracker.has_malformed_reply() {
@@ -1633,7 +1670,7 @@ enum StreamFramingHealth {
     Malformed,
 }
 
-/// Per-reply classification deltas accumulated by `BackendReplyTracker` for
+/// Per-reply classification deltas accumulated by `BackendResponseOrder` for
 /// completed stateful backend replies.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResponseTally {
@@ -1678,29 +1715,6 @@ impl ResponseTally {
             }
             crate::session::routing::MetricsAction::None => {}
         }
-    }
-}
-
-#[derive(Default, Debug)]
-struct BackendReplyTracker {
-    pending: VecDeque<crate::protocol::RequestKind>,
-    // Only the front request can be receiving bytes.
-    line: SingleLineFramer,
-    body: Option<ActiveBody>,
-    progress: u64,
-    framing_health: StreamFramingHealth,
-    tally: ResponseTally,
-}
-
-impl BackendReplyTracker {
-    #[inline]
-    const fn has_malformed_reply(&self) -> bool {
-        matches!(self.framing_health, StreamFramingHealth::Malformed)
-    }
-
-    #[inline]
-    fn take_reply_tally(&mut self) -> ResponseTally {
-        std::mem::take(&mut self.tally)
     }
 }
 
@@ -3469,78 +3483,6 @@ impl MultilineFramer {
     }
 }
 
-impl BackendReplyTracker {
-    fn push_request(&mut self, kind: crate::protocol::RequestKind) {
-        self.pending.push_back(kind);
-    }
-
-    fn accept_backend_bytes<'a>(
-        &mut self,
-        mut chunk: &'a [u8],
-    ) -> SmallVec<[BackendReplyBytes<'a>; 4]> {
-        let mut output = SmallVec::new();
-        while !chunk.is_empty() && self.framing_health == StreamFramingHealth::Clean {
-            let Some(&kind) = self.pending.front() else {
-                self.framing_health = StreamFramingHealth::Malformed;
-                break;
-            };
-            let mut consumed = 0;
-            if self.body.is_none() {
-                let (n, line) = self.line.feed(chunk);
-                let Some(line) = line else {
-                    output.push(BackendReplyBytes::ForwardUntracked(chunk));
-                    break;
-                };
-                consumed = n;
-                let Some((status, line, shape)) =
-                    parse_tracked_status(line).and_then(|(status, line)| {
-                        Some((status, line, ResponseShape::for_status(kind, status).ok()?))
-                    })
-                else {
-                    self.framing_health = StreamFramingHealth::Malformed;
-                    self.pending.pop_front();
-                    output.push(BackendReplyBytes::CompletedTrackedReply(&chunk[..n]));
-                    break;
-                };
-                if let ResponseShape::Multiline = shape {
-                    let mut framer = MultilineFramer::default();
-                    framer.update(line);
-                    self.body = Some(ActiveBody {
-                        status,
-                        framer,
-                        bytes: line.len() as u64,
-                    });
-                } else {
-                    self.tally.record_reply(kind, status, line.len() as u64);
-                    if status.as_u16() == crate::protocol::codes::SERVICE_UNAVAILABLE {
-                        self.framing_health = StreamFramingHealth::Discontinued;
-                    }
-                }
-            }
-            // Only complete status lines and actual body reads renew the wait.
-            // A trickle of partial status bytes cannot extend its deadline.
-            self.progress = self.progress.wrapping_add(1);
-            if let Some(body) = &mut self.body {
-                let bytes = &chunk[consumed..];
-                let Some(n) = body.framer.advance_to_next_terminator_end(bytes) else {
-                    body.bytes = body.bytes.saturating_add(bytes.len() as u64);
-                    output.push(BackendReplyBytes::ForwardUntracked(chunk));
-                    break;
-                };
-                self.tally
-                    .record_reply(kind, body.status, body.bytes.saturating_add(n as u64));
-                self.body = None;
-                consumed += n;
-            }
-            let (reply, rest) = chunk.split_at(consumed);
-            output.push(BackendReplyBytes::CompletedTrackedReply(reply));
-            self.pending.pop_front();
-            chunk = rest;
-        }
-        output
-    }
-}
-
 fn borrowed_nonzero_article_number_span(status_line: &[u8]) -> Option<Range<usize>> {
     let after_code = status_line.get(3..)?;
     if after_code.first() != Some(&b' ') {
@@ -4174,7 +4116,7 @@ pub(super) mod scanner_experiment {
                 written += bytes.len();
             }
         }
-        let completed = requests.len() - order.inner.pending.len();
+        let completed = requests.len() - order.pending_backend_reply_count();
         assert_eq!(written, input.bytes().len());
         assert_eq!(
             completed,
@@ -5001,14 +4943,14 @@ pub fn benchmark_framed_cache_response(
 /// Pre-allocated drained-response framing harness for zero-allocation tests.
 #[doc(hidden)]
 pub struct DrainedFramingHarness {
-    tracker: BackendReplyTracker,
+    tracker: BackendResponseOrder,
 }
 
 impl DrainedFramingHarness {
     /// Pre-allocate pending request slots before entering a zero-allocation region.
     #[must_use]
     pub fn with_pending_kinds(kinds: &[crate::protocol::RequestKind]) -> Self {
-        let mut tracker = BackendReplyTracker {
+        let mut tracker = BackendResponseOrder {
             pending: VecDeque::with_capacity(kinds.len()),
             ..Default::default()
         };
@@ -5018,23 +4960,22 @@ impl DrainedFramingHarness {
         Self { tracker }
     }
 
-    /// Drain pre-split wire chunks through [`BackendReplyTracker`] and return
+    /// Drain pre-split wire chunks through [`BackendResponseOrder`] and return
     /// `(completed_reply_count, total_forwarded_bytes)`.
     #[must_use]
     pub fn drain_chunks(&mut self, chunks: &[&[u8]]) -> (usize, usize) {
         let mut completed = 0;
         let mut forwarded = 0;
         for chunk in chunks {
-            for item in self.tracker.accept_backend_bytes(chunk) {
-                match item {
-                    BackendReplyBytes::ForwardUntracked(bytes) => {
-                        forwarded += bytes.len();
+            for item in self.tracker.client_writes_for_backend_read(chunk) {
+                forwarded += item.as_bytes().len();
+                completed += usize::from(matches!(
+                    item,
+                    OrderedClientWrite::Backend {
+                        completed: true,
+                        ..
                     }
-                    BackendReplyBytes::CompletedTrackedReply(bytes) => {
-                        completed += 1;
-                        forwarded += bytes.len();
-                    }
-                }
+                ));
             }
         }
         (completed, forwarded)
@@ -5100,7 +5041,7 @@ pub fn benchmark_mixed_stream_response(
     (stream, kinds)
 }
 
-/// Drain a packed/mixed stream across fixed chunk sizes through [`BackendReplyTracker`].
+/// Drain a packed/mixed stream across fixed chunk sizes through [`BackendResponseOrder`].
 #[cfg(feature = "framing-bench")]
 #[must_use]
 pub fn benchmark_drain_stream_chunks(
@@ -5108,7 +5049,7 @@ pub fn benchmark_drain_stream_chunks(
     stream: &[u8],
     chunk_size: usize,
 ) -> usize {
-    let mut tracker = BackendReplyTracker {
+    let mut tracker = BackendResponseOrder {
         pending: VecDeque::with_capacity(kinds.len()),
         ..Default::default()
     };
@@ -5118,8 +5059,14 @@ pub fn benchmark_drain_stream_chunks(
     let chunk_size = chunk_size.max(1);
     let mut completed = 0;
     for chunk in stream.chunks(chunk_size) {
-        for item in tracker.accept_backend_bytes(chunk) {
-            if matches!(item, BackendReplyBytes::CompletedTrackedReply(_)) {
+        for item in tracker.client_writes_for_backend_read(chunk) {
+            if matches!(
+                item,
+                OrderedClientWrite::Backend {
+                    completed: true,
+                    ..
+                }
+            ) {
                 completed += 1;
             }
         }
@@ -6601,10 +6548,10 @@ mod tests {
                     "{input:?}"
                 );
                 for split in 0..=input.len() {
-                    let mut tracker = BackendReplyTracker::default();
+                    let mut tracker = BackendResponseOrder::default();
                     tracker.push_request(request.kind());
                     for fragment in [&input[..split], &input[split..]] {
-                        for _ in tracker.accept_backend_bytes(fragment) {}
+                        for _ in tracker.client_writes_for_backend_read(fragment) {}
                     }
                     assert_eq!(
                         tracker.has_malformed_reply(),
@@ -6716,22 +6663,25 @@ mod tests {
         #[test]
         fn overlong_status_discards_without_growing_or_completing_early() {
             let cap = crate::constants::buffer::COMMAND;
-            let mut tracker = BackendReplyTracker::default();
+            let mut tracker = BackendResponseOrder::default();
             tracker.push_request(crate::protocol::RequestKind::Date);
             let prefix = vec![b'x'; cap - 1];
-            tracker.accept_backend_bytes(&prefix);
+            tracker.client_writes_for_backend_read(&prefix);
             assert!(tracker.line.has_pending_input());
             for _ in 0..32 {
                 let chunk = vec![b'x'; cap + 1];
-                let writes = tracker.accept_backend_bytes(&chunk);
-                assert!(writes.iter().all(|write| matches!(write, BackendReplyBytes::ForwardUntracked(bytes) if *bytes == chunk)));
+                let writes = tracker.client_writes_for_backend_read(&chunk);
+                assert!(writes.iter().all(|write| matches!(write, OrderedClientWrite::Backend { bytes, completed: false } if *bytes == chunk)));
                 assert_eq!(tracker.pending.len(), 1);
                 assert!(tracker.line.has_pending_input());
                 assert_eq!(tracker.progress, 0);
             }
             assert!(matches!(
-                tracker.accept_backend_bytes(b"\r\n").as_slice(),
-                [BackendReplyBytes::CompletedTrackedReply(b"\r\n")]
+                tracker.client_writes_for_backend_read(b"\r\n").as_slice(),
+                [OrderedClientWrite::Backend {
+                    bytes: b"\r\n",
+                    completed: true
+                }]
             ));
             assert!(tracker.pending.is_empty());
         }
@@ -6935,7 +6885,7 @@ mod tests {
                 }).collect::<Vec<_>>();
                 let byte_cuts = (0..=stream.len()).collect::<Vec<_>>();
                 for schedule in [cuts.as_slice(), byte_cuts.as_slice(), &[]] {
-                    let mut tracker = BackendReplyTracker::default();
+                    let mut tracker = BackendResponseOrder::default();
                     for record in &records {
                         let request = crate::protocol::RequestContext::parse(record.command).expect("fixture command");
                         tracker.push_request(request.kind());
@@ -6946,11 +6896,8 @@ mod tests {
                     for chunk in fragments(&stream, schedule) {
                         let before = delivered;
                         let mut consumed = 0;
-                        for output in tracker.accept_backend_bytes(chunk) {
-                            let (bytes, complete) = match output {
-                                BackendReplyBytes::CompletedTrackedReply(bytes) => (bytes, true),
-                                BackendReplyBytes::ForwardUntracked(bytes) => (bytes, false),
-                            };
+                        for output in tracker.client_writes_for_backend_read(chunk) {
+                            let OrderedClientWrite::Backend { bytes, completed: complete } = output else { panic!("unexpected local reply") };
                             prop_assert_eq!(bytes, &chunk[consumed..consumed + bytes.len()]);
                             consumed += bytes.len();
                             forwarded.extend_from_slice(bytes);
@@ -8677,23 +8624,24 @@ mod tests {
                 let wire = records.iter().flat_map(|r| r.wire.iter().copied()).collect::<Vec<_>>();
                 let every_byte = (0..=wire.len()).collect::<Vec<_>>();
                 for cuts in [&[][..], &every_byte, &split_points] {
-                    let mut tracker = BackendReplyTracker::default();
+                    let mut tracker = BackendResponseOrder::default();
                     for record in &records {
                         tracker.push_request(crate::protocol::RequestContext::parse(record.command).unwrap().kind());
                     }
                     let mut completed = 0;
                     let mut current = Vec::new();
                     for chunk in super::transcript::fragments(&wire, cuts) {
-                        for piece in tracker.accept_backend_bytes(chunk) {
+                        for piece in tracker.client_writes_for_backend_read(chunk) {
                             match piece {
-                                BackendReplyBytes::CompletedTrackedReply(bytes) => {
+                                OrderedClientWrite::Local(_) => panic!("unexpected local reply"),
+                                OrderedClientWrite::Backend { bytes, completed: true } => {
                                     current.extend_from_slice(bytes);
                                     prop_assert!(completed <= stop);
                                     prop_assert_eq!(&current, &records[completed].wire);
                                     current.clear();
                                     completed += 1;
                                 }
-                                BackendReplyBytes::ForwardUntracked(bytes) => current.extend_from_slice(bytes),
+                                OrderedClientWrite::Backend { bytes, completed: false } => current.extend_from_slice(bytes),
                             }
                         }
                     }
@@ -9021,7 +8969,7 @@ mod tests {
             packed.extend_from_slice(case.suffix);
 
             for chunk_bytes in 1..=packed.len() {
-                let mut tracker = BackendReplyTracker::default();
+                let mut tracker = BackendResponseOrder::default();
                 tracker.push_request(request_kind(case.request));
                 if let Some(next_request) = case.suffix_request {
                     tracker.push_request(request_kind(next_request));
@@ -9030,13 +8978,20 @@ mod tests {
                 let mut forwarded = Vec::new();
                 let mut completed_count = 0;
                 for chunk in packed.chunks(chunk_bytes) {
-                    for output in tracker.accept_backend_bytes(chunk) {
+                    for output in tracker.client_writes_for_backend_read(chunk) {
                         match output {
-                            BackendReplyBytes::CompletedTrackedReply(bytes) => {
+                            OrderedClientWrite::Local(_) => panic!("unexpected local reply"),
+                            OrderedClientWrite::Backend {
+                                bytes,
+                                completed: true,
+                            } => {
                                 completed_count += 1;
                                 forwarded.extend_from_slice(bytes);
                             }
-                            BackendReplyBytes::ForwardUntracked(bytes) => {
+                            OrderedClientWrite::Backend {
+                                bytes,
+                                completed: false,
+                            } => {
                                 forwarded.extend_from_slice(bytes);
                             }
                         }
@@ -11018,7 +10973,7 @@ mod tests {
             proptest::prop_assert_eq!(run_reject(&one_byte_cuts), expected_end);
             proptest::prop_assert_eq!(run_reject(&random_cuts), expected_end);
 
-            // 2. BackendReplyTracker / SessionLoopState matches whole-stream reply boundary across all cuts.
+            // 2. BackendResponseOrder / SessionLoopState matches whole-stream reply boundary across all cuts.
             let run_tracker = |cuts: &[usize]| -> Vec<u8> {
                 let mut state = crate::session::state::SessionLoopState::new(false);
                 state.mark_backend_request_sent(crate::protocol::RequestKind::Article);
@@ -11498,16 +11453,17 @@ mod tests {
 
     #[test]
     fn backend_reply_tracker_consumes_invalid_status_line() {
-        let mut tracker = BackendReplyTracker::default();
+        let mut tracker = BackendResponseOrder::default();
         tracker.push_request(crate::protocol::RequestKind::Article);
 
-        let output = tracker.accept_backend_bytes(b"not-a-status\r\n");
+        let output = tracker.client_writes_for_backend_read(b"not-a-status\r\n");
 
         assert_eq!(
             output.as_slice(),
-            &[BackendReplyBytes::CompletedTrackedReply(
-                b"not-a-status\r\n"
-            )]
+            &[OrderedClientWrite::Backend {
+                bytes: b"not-a-status\r\n",
+                completed: true
+            }]
         );
         assert!(tracker.pending.is_empty());
     }
