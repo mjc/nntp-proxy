@@ -638,7 +638,12 @@ enum PipelineInput<'a> {
 impl PipelineInput<'_> {
     async fn wait(&mut self, conn: &mut ConnectionGuard) -> Result<(), PipelineReadFailure> {
         match self {
-            Self::Buffered(buffer) => match buffer.read_from(conn.stream_mut()).await {
+            Self::Buffered(buffer) => match crate::session::multiline_framing::read_backend_packet(
+                conn.stream_mut(),
+                buffer,
+            )
+            .await
+            {
                 Ok(0) => Err(PipelineReadFailure::Backend(
                     "backend closed connection unexpectedly",
                 )),

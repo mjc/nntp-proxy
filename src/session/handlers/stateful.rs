@@ -800,7 +800,9 @@ impl ClientSession {
         BR: tokio::io::AsyncRead + Unpin,
     {
         let mut buffer = self.buffer_pool.acquire();
-        match buffer.read_from(backend_read).await {
+        match crate::session::multiline_framing::read_backend_packet(backend_read, &mut buffer)
+            .await
+        {
             Ok(0) => Ok(None),
             Ok(n) => Ok(Some((buffer, n))),
             Err(e) => Err(e.into()),

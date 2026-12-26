@@ -222,70 +222,76 @@ where
     let mut acc: Vec<u8> = Vec::new();
     let mut framer: Option<MultilineFramer> = None;
 
-    loop {
-        let n = await_with_deadline(deadline, read_buf.read_from(backend_read))
-            .await
-            .map_err(|_| {
-                anyhow::Error::new(StatusLineTimeout {
-                    buffered_bytes: acc.len(),
-                    timeout: crate::constants::timeout::BACKEND_READ,
-                })
-                .context("backend timed out replying to CAPABILITIES probe")
-            })?
-            .context("failed reading backend CAPABILITIES reply")?;
-        if n == 0 {
-            anyhow::bail!("backend closed connection during CAPABILITIES probe");
-        }
-        *bytes_read = bytes_read.saturating_add(n as u64);
-        if acc.len().saturating_add(n) > MAX_BACKEND_CAPABILITIES_REPLY_BYTES {
-            anyhow::bail!(
-                "backend CAPABILITIES reply exceeded {MAX_BACKEND_CAPABILITIES_REPLY_BYTES} bytes"
-            );
-        }
-        let chunk = &read_buf[..n];
+    let read = read_backend(
+        backend_read,
+        BackendInput::Packet(&mut read_buf),
+        |chunk, _| {
+            let n = chunk.len();
+            *bytes_read = bytes_read.saturating_add(n as u64);
+            if acc.len().saturating_add(n) > MAX_BACKEND_CAPABILITIES_REPLY_BYTES {
+                anyhow::bail!(
+                    "backend CAPABILITIES reply exceeded {MAX_BACKEND_CAPABILITIES_REPLY_BYTES} bytes"
+                );
+            }
 
-        let scanned = acc.len();
-        let buf = if acc.is_empty() {
-            chunk
-        } else {
-            acc.extend_from_slice(chunk);
-            acc.as_slice()
-        };
+            let scanned = acc.len();
+            let buf = if acc.is_empty() {
+                chunk
+            } else {
+                acc.extend_from_slice(chunk);
+                acc.as_slice()
+            };
 
-        let progress = if let Some(active) = &mut framer {
-            active.split_chunk(chunk, PackedPendingBytesPolicy::Reject)
-        } else {
-            match scan_status_line_from(buf, scanned) {
-                StatusLineScan::Invalid => anyhow::bail!("invalid CAPABILITIES status line"),
-                StatusLineScan::Incomplete => Ok(ChunkProgress::Incomplete),
-                StatusLineScan::Complete(end) => {
-                    let status = crate::protocol::StatusCode::parse(buf).ok_or_else(|| {
-                        anyhow::anyhow!("invalid status code in backend CAPABILITIES reply")
-                    })?;
-                    if status.as_u16() != crate::protocol::codes::CAPABILITY_LIST {
-                        return classify_capabilities_status_line(status, end, buf.len());
+            let progress = if let Some(active) = &mut framer {
+                active.split_chunk(chunk, PackedPendingBytesPolicy::Reject)
+            } else {
+                match scan_status_line_from(buf, scanned) {
+                    StatusLineScan::Invalid => anyhow::bail!("invalid CAPABILITIES status line"),
+                    StatusLineScan::Incomplete => Ok(ChunkProgress::Incomplete),
+                    StatusLineScan::Complete(end) => {
+                        let status = crate::protocol::StatusCode::parse(buf).ok_or_else(|| {
+                            anyhow::anyhow!("invalid status code in backend CAPABILITIES reply")
+                        })?;
+                        if status.as_u16() != crate::protocol::codes::CAPABILITY_LIST {
+                            return classify_capabilities_status_line(status, end, buf.len())
+                                .map(Some);
+                        }
+                        framer
+                            .insert(MultilineFramer::default())
+                            .split_chunk(buf, PackedPendingBytesPolicy::Reject)
                     }
-                    framer
-                        .insert(MultilineFramer::default())
-                        .split_chunk(buf, PackedPendingBytesPolicy::Reject)
                 }
-            }
-        };
-        match progress {
-            Ok(ChunkProgress::Complete(_)) => {
-                let (over, hdr) = parse_backend_capabilities_extensions(buf)
-                    .ok_or_else(|| anyhow::anyhow!("malformed 101 CAPABILITIES body"))?;
-                return Ok(BackendCapabilitiesProbeOutcome::Definitive { over, hdr });
-            }
-            Ok(ChunkProgress::Incomplete) => {
-                if acc.is_empty() {
-                    acc.reserve(chunk.len().max(1024));
-                    acc.extend_from_slice(chunk);
+            };
+            match progress {
+                Ok(ChunkProgress::Complete(_)) => {
+                    let (over, hdr) = parse_backend_capabilities_extensions(buf)
+                        .ok_or_else(|| anyhow::anyhow!("malformed 101 CAPABILITIES body"))?;
+                    return Ok(Some(BackendCapabilitiesProbeOutcome::Definitive {
+                        over,
+                        hdr,
+                    }));
                 }
+                Ok(ChunkProgress::Incomplete) => {
+                    if acc.is_empty() {
+                        acc.reserve(chunk.len().max(1024));
+                        acc.extend_from_slice(chunk);
+                    }
+                }
+                Err(err) => anyhow::bail!("invalid trailing bytes in CAPABILITIES reply: {err:?}"),
             }
-            Err(err) => anyhow::bail!("invalid trailing bytes in CAPABILITIES reply: {err:?}"),
-        }
-    }
+            Ok(None)
+        },
+    );
+    await_with_deadline(deadline, read)
+        .await
+        .map_err(|_| {
+            anyhow::Error::new(StatusLineTimeout {
+                buffered_bytes: acc.len(),
+                timeout: crate::constants::timeout::BACKEND_READ,
+            })
+            .context("backend timed out replying to CAPABILITIES probe")
+        })??
+        .context("backend closed connection during CAPABILITIES probe")
 }
 
 #[cfg(test)]
@@ -666,6 +672,117 @@ impl StatusLineDeadline {
     }
 }
 
+/// Setup borrows caller scratch. A fragmented status retains its prefix, whereas
+/// a streaming consumer has already disposed of the preceding packet.
+enum BackendInput<'a> {
+    Scratch(&'a mut [u8]),
+    Prefix(&'a mut crate::pool::PooledBuffer),
+    Packet(&'a mut crate::pool::PooledBuffer),
+}
+
+/// Consume each window before fetching another. None from the consumer asks for
+/// more input, while None from the reader means EOF or exhausted scratch space.
+async fn read_backend<T, E: From<std::io::Error>>(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    mut input: BackendInput<'_>,
+    mut consume: impl FnMut(&[u8], usize) -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    use tokio::io::AsyncReadExt;
+    let mut scanned = if let BackendInput::Prefix(buffer) = &input
+        && !buffer.is_empty()
+    {
+        if let Some(result) = consume(buffer, 0)? {
+            return Ok(Some(result));
+        }
+        buffer.initialized()
+    } else {
+        0
+    };
+    loop {
+        let (window, n): (&[u8], usize) = match &mut input {
+            BackendInput::Scratch(bytes) => {
+                if scanned == bytes.len() {
+                    return Ok(None);
+                }
+                let n = reader.read(&mut bytes[scanned..]).await?;
+                (&bytes[..scanned + n], n)
+            }
+            BackendInput::Prefix(buffer) => {
+                let n = buffer.read_more(reader).await?;
+                (buffer, n)
+            }
+            BackendInput::Packet(buffer) => {
+                let n = buffer.read_from(reader).await?;
+                (buffer, n)
+            }
+        };
+        if n == 0 {
+            return Ok(None);
+        }
+        if let Some(result) = consume(window, scanned)? {
+            return Ok(Some(result));
+        }
+        if !matches!(input, BackendInput::Packet(_)) {
+            scanned += n;
+        }
+    }
+}
+
+pub(crate) async fn read_backend_packet(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    buffer: &mut crate::pool::PooledBuffer,
+) -> std::io::Result<usize> {
+    read_backend(reader, BackendInput::Packet(buffer), |bytes, _| {
+        Ok(Some(bytes.len()))
+    })
+    .await
+    .map(Option::unwrap_or_default)
+}
+
+/// Failure while reading a complete single-line backend reply into caller-owned
+/// scratch storage.
+#[derive(Debug)]
+pub(crate) enum SingleLineReplyReadError {
+    /// The scratch buffer filled before the framer accepted a complete reply.
+    Full { bytes_read: usize },
+    /// The underlying connection returned an I/O error.
+    Io(std::io::Error),
+    /// The backend closed before a complete reply was accepted.
+    Closed,
+    /// The bytes read so far cannot be a valid reply for the request.
+    Invalid { bytes_read: usize },
+}
+
+/// Setup and health probes expect one isolated reply. Only search newly
+/// arrived bytes and never swallow the beginning of a second reply.
+pub(crate) async fn read_single_line_reply(
+    conn: &mut (impl tokio::io::AsyncRead + Unpin),
+    request: &crate::protocol::RequestContext,
+    scratch: &mut [u8],
+) -> Result<String, SingleLineReplyReadError> {
+    use SingleLineReplyReadError::{Closed, Full, Invalid, Io};
+    let mut total = 0;
+    let scan = read_backend(conn, BackendInput::Scratch(scratch), |bytes, scanned| {
+        total = bytes.len();
+        let status = scan_status_line_from(bytes, scanned);
+        Ok((status != StatusLineScan::Incomplete).then_some(status))
+    })
+    .await
+    .map_err(Io)?;
+    match scan {
+        Some(StatusLineScan::Complete(end))
+            if end == total
+                && crate::protocol::StatusCode::parse(&scratch[..end])
+                    .is_some_and(|status| !request.has_response_body(status)) =>
+        {
+            Ok(String::from_utf8_lossy(&scratch[..end]).into_owned())
+        }
+        Some(_) => Err(Invalid { bytes_read: total }),
+        None if total == scratch.len() => Err(Full { bytes_read: total }),
+        None => Err(Closed),
+    }
+}
+
 /// Append to the current status prefix. A ready read never arms the timer,
 /// and all fragments share the deadline of the first blocking read.
 async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
@@ -673,20 +790,32 @@ async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
     buffer: &mut crate::pool::PooledBuffer,
     deadline: &mut StatusLineDeadline,
 ) -> anyhow::Result<usize> {
-    let buffered_bytes = buffer.initialized();
-    let read = buffer.read_more(conn);
+    let initial = buffer.initialized();
+    let read = read_backend(conn, BackendInput::Prefix(buffer), |bytes, _| {
+        Ok::<_, std::io::Error>((bytes.len() > initial).then_some(bytes.len() - initial))
+    });
+    Ok(with_status_deadline(deadline, read)
+        .await
+        .map_err(|timeout| StatusLineTimeout {
+            buffered_bytes: initial,
+            timeout,
+        })??
+        .unwrap_or_default())
+}
+
+async fn with_status_deadline<F: std::future::Future>(
+    deadline: &mut StatusLineDeadline,
+    read: F,
+) -> Result<F::Output, std::time::Duration> {
     tokio::pin!(read);
     if let std::task::Poll::Ready(result) = futures::poll!(&mut read) {
-        return Ok(result?);
+        return Ok(result);
     }
     let started = tokio::time::Instant::now();
     let resolved = deadline.resolve();
-    Ok(tokio::time::timeout_at(resolved, read)
+    tokio::time::timeout_at(resolved, read)
         .await
-        .map_err(|_| StatusLineTimeout {
-            buffered_bytes,
-            timeout: resolved.saturating_duration_since(started),
-        })??)
+        .map_err(|_| resolved.saturating_duration_since(started))
 }
 
 /// Find a typed [`StatusLineTimeout`] anywhere in an `anyhow::Error` chain,
@@ -2051,71 +2180,45 @@ impl ClassifiedResponse {
         mut buffer: crate::pool::PooledBuffer,
         deadline: &mut StatusLineDeadline,
     ) -> anyhow::Result<Self> {
-        let mut scanned = 0;
-        loop {
-            let frame = if buffer.initialized() == 0 {
-                Err(ResponseReadError::Incomplete)
-            } else {
-                ResponseFrame::parse(request, &buffer[..buffer.initialized()], scanned)
-            };
-            match frame {
-                Err(ResponseReadError::UnexpectedSuccess(status)) => {
-                    return Err(crate::session::response_transfer::StatusLineReadError::new(
-                        anyhow::anyhow!(
-                            "Unexpected {:?} response status: {}",
-                            request.kind(),
-                            status.as_u16()
-                        ),
-                        buffer.initialized() as u64,
-                    )
-                    .into());
-                }
-                Err(ResponseReadError::Incomplete) => {
-                    scanned = buffer.initialized();
-                    let more = match read_with_status_deadline(conn, &mut buffer, deadline).await {
-                        Ok(more) => more,
-                        Err(err) => {
-                            if err.is::<StatusLineTimeout>() {
-                                return Err(err);
-                            }
-                            return Err(anyhow::Error::new(
-                                crate::session::response_transfer::StatusLineReadError::new(
-                                    err,
-                                    buffer.initialized() as u64,
-                                ),
-                            ));
-                        }
-                    };
-                    if more == 0 {
-                        let err = if buffer.available_read_capacity() == 0 {
-                            anyhow::anyhow!(
-                                "Backend response exceeded the read buffer capacity ({} bytes)",
-                                buffer.initialized()
-                            )
-                        } else {
-                            anyhow::anyhow!(
-                                "Backend EOF before complete backend response ({} bytes)",
-                                buffer.initialized()
-                            )
-                        };
-                        return Err(anyhow::Error::new(
-                            crate::session::response_transfer::StatusLineReadError::new(
-                                err,
-                                buffer.initialized() as u64,
-                            ),
-                        ));
-                    }
-                }
-                frame => {
-                    return Ok(Self {
-                        buffer,
-                        frame,
-                        kind: request.kind(),
-                        rewritten_removed_bytes: RewrittenStatusBytesRemoved::zero(),
-                    });
-                }
+        use crate::session::response_transfer::StatusLineReadError;
+        let read = read_backend(conn, BackendInput::Prefix(&mut buffer), |bytes, scanned| {
+            match ResponseFrame::parse(request, bytes, scanned) {
+                Err(ResponseReadError::Incomplete) => Ok(None),
+                Err(ResponseReadError::UnexpectedSuccess(status)) => anyhow::bail!(
+                    "Unexpected {:?} response status: {}",
+                    request.kind(),
+                    status.as_u16()
+                ),
+                frame => Ok(Some(frame)),
             }
-        }
+        });
+        let frame = with_status_deadline(deadline, read)
+            .await
+            .map_err(|timeout| StatusLineTimeout {
+                buffered_bytes: buffer.initialized(),
+                timeout,
+            })?
+            .and_then(|frame| {
+                frame.ok_or_else(|| {
+                    let len = buffer.initialized();
+                    if buffer.available_read_capacity() == 0 {
+                        anyhow::anyhow!(
+                            "Backend response exceeded the read buffer capacity ({len} bytes)"
+                        )
+                    } else {
+                        anyhow::anyhow!(
+                            "Backend EOF before complete backend response ({len} bytes)"
+                        )
+                    }
+                })
+            })
+            .map_err(|err| StatusLineReadError::new(err, buffer.initialized() as u64))?;
+        Ok(Self {
+            buffer,
+            frame,
+            kind: request.kind(),
+            rewritten_removed_bytes: RewrittenStatusBytesRemoved::zero(),
+        })
     }
 
     #[cfg(any(test, response_contract))]
@@ -2890,7 +2993,7 @@ impl<'a> StreamingResponse<'a> {
             .read_with_timeout(
                 #[cfg(test)]
                 &mut self.timing,
-                self.cursor.io_buffer.read_from(self.cursor.conn),
+                read_backend_packet(self.cursor.conn, self.cursor.io_buffer),
                 self.backend_id,
                 self.bytes_received,
             )
@@ -5969,13 +6072,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                         0,
                     ));
                 }
-                Ok(n) => {
-                    if let Err(error) =
-                        body_progress.record_chunk_progress(n, false, backend_id, bytes_received)
-                    {
-                        return Err(failed(conn, error, cursor.pipe.buffered()));
-                    }
-                }
+                Ok(_) => {}
                 Err(error) => return Err(failed(conn, error, cursor.pipe.buffered())),
             }
         }
@@ -6001,6 +6098,16 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 return Err(failed(conn, error, cursor.pipe.buffered()));
             }
         };
+        // Only the scanned prefix belongs to this reply. A tiny final read
+        // completes it even at the progress deadline.
+        if let Err(error) = body_progress.record_chunk_progress(
+            pending_send.0,
+            pending_send.1,
+            backend_id,
+            bytes_received,
+        ) {
+            return Err(failed(conn, error, cursor.pipe.buffered()));
+        }
     }
 }
 

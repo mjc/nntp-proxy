@@ -80,7 +80,9 @@ impl ExtensionCaps {
     }
 }
 
-pub(crate) use crate::protocol::single_line::{SingleLineReplyReadError, read_single_line_reply};
+pub(crate) use crate::session::multiline_framing::{
+    SingleLineReplyReadError, read_single_line_reply,
+};
 
 /// Capabilities response for the local proxy capability command using
 /// lazily probed upstream extension capabilities.

@@ -247,54 +247,6 @@ pub(crate) fn parse_tracked_status(line: Line<'_>) -> Option<(StatusCode, &[u8])
     Some((StatusCode::parse(bytes)?, bytes))
 }
 
-/// Failure while reading a complete single-line backend reply into caller-owned
-/// scratch storage.
-#[derive(Debug)]
-pub(crate) enum SingleLineReplyReadError {
-    /// The scratch buffer filled before the framer accepted a complete reply.
-    Full { bytes_read: usize },
-    /// The underlying connection returned an I/O error.
-    Io(std::io::Error),
-    /// The backend closed before a complete reply was accepted.
-    Closed,
-    /// The bytes read so far cannot be a valid reply for the request.
-    Invalid { bytes_read: usize },
-}
-
-/// Setup and health probes expect one isolated reply. Only search newly
-/// arrived bytes and never swallow the beginning of a second reply.
-pub(crate) async fn read_single_line_reply(
-    conn: &mut (impl tokio::io::AsyncRead + Unpin),
-    request: &super::RequestContext,
-    scratch: &mut [u8],
-) -> Result<String, SingleLineReplyReadError> {
-    use SingleLineReplyReadError::{Closed, Full, Invalid, Io};
-    use tokio::io::AsyncReadExt;
-    let mut total = 0;
-    while total < scratch.len() {
-        let n = conn.read(&mut scratch[total..]).await.map_err(Io)?;
-        if n == 0 {
-            return Err(Closed);
-        }
-        let scanned = total;
-        total += n;
-        let line = &scratch[..total];
-        match scan_status_line_from(line, scanned) {
-            StatusLineScan::Incomplete => continue,
-            StatusLineScan::Complete(end)
-                if end == total
-                    && StatusCode::parse(line)
-                        .is_some_and(|status| !request.has_response_body(status)) =>
-            {
-                return Ok(String::from_utf8_lossy(line).into_owned());
-            }
-            _ => {}
-        }
-        return Err(Invalid { bytes_read: total });
-    }
-    Err(Full { bytes_read: total })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
