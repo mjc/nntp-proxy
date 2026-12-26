@@ -1456,6 +1456,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compressed_tls_probes_preserve_each_decoded_byte_and_detect_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = crate::session::multiline_framing::test_tls_acceptor();
+        let manager = crate::tls::TlsManager::new(
+            crate::tls::TlsConfig::builder()
+                .enabled(true)
+                .verify_cert(false)
+                .build(),
+        )
+        .unwrap();
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let mut sender = crate::compression::DecompressStream::new(tls);
+            sender.write_all(b"abcdefgh").await.unwrap();
+            sender.flush().await.unwrap();
+            sender
+        };
+        let client = async {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            ConnectionStream::compressed_tls(
+                manager.handshake(tcp, "localhost", "test").await.unwrap(),
+            )
+        };
+        let (mut sender, mut conn) = tokio::join!(server, client);
+        for (index, byte) in b"abcdefgh".iter().enumerate() {
+            assert_eq!(conn.read_u8().await.unwrap(), *byte);
+            for _ in 0..2 {
+                assert_eq!(conn.has_buffered_transport_bytes(), index != 7);
+            }
+        }
+        sender.get_mut().shutdown().await.unwrap();
+        assert_eq!(conn.read(&mut [0]).await.unwrap(), 0);
+        assert!(conn.has_buffered_transport_bytes());
+    }
+
+    #[tokio::test]
     async fn tls_has_buffered_plaintext_reports_consumed_close_notify() {
         let acceptor = crate::session::multiline_framing::test_tls_acceptor();
         let manager = crate::tls::TlsManager::new(

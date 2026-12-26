@@ -2327,7 +2327,7 @@ impl ClientSession {
 
     fn handle_response_transfer_error_with_policy(
         &self,
-        mut conn: crate::pool::ConnectionGuard,
+        conn: crate::pool::ConnectionGuard,
         backend_id: BackendId,
         request: &RequestContext,
         error: ResponseTransferError,
@@ -2409,14 +2409,9 @@ impl ClientSession {
                     conn.fail_client();
                 }
                 PipelineReusePolicy::SingleInFlight => {
-                    debug!(
-                        client = %self.client_addr,
-                        backend = backend_id.as_index(),
-                        command_verb = ?request.verb(),
-                        "Response write error left backend connection reusable; releasing it back to pool"
-                    );
-                    conn.mark_response_complete();
-                    conn.complete_success();
+                    // A fully received reply can still leave unread transport
+                    // data, even when the framer has no queued input.
+                    self.release_or_reuse_connection(conn, backend_id, request, None);
                 }
             },
         }
@@ -6762,6 +6757,47 @@ mod tests {
                 2,
                 "cleanly completed packed connection with no leftovers must be reused"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_read_ahead_must_retire_after_probe_delivery_or_client_failure() {
+        use crate::session::multiline_framing::test_buffered_tls_exchange;
+        use crate::session::response_transfer::ResponseTransferError;
+
+        let session = test_session();
+        let request = request_context(b"STAT <a@example>\r\n");
+        let pool = BufferPool::new(BufferSize::try_new(512).unwrap(), 1);
+        let id = BackendId::from_index(0);
+        let status = StatusCode::new(223);
+        let (exchange, provider, _server) = test_buffered_tls_exchange(&pool, status).await;
+        assert!(matches!(super::complete_stat_probe(exchange).await,
+            super::StatProbeCompletion::Retired {status_code: Some(code), ..} if code == status));
+        assert_eq!(provider.status_counts().available, 0);
+        for disconnect in [false, true] {
+            let (exchange, provider, _server) = test_buffered_tls_exchange(&pool, status).await;
+            let mut observed = exchange.observe_and_reuse().await.unwrap();
+            assert!(observed.conn.response_is_complete());
+            assert!(!observed.conn.has_pending_bytes());
+            assert!(observed.conn.has_tls_buffered_plaintext());
+            if disconnect {
+                let err = session.handle_response_transfer_error_with_policy(
+                    observed.conn,
+                    id,
+                    &request,
+                    ResponseTransferError::ClientDisconnect(std::io::ErrorKind::BrokenPipe.into()),
+                    super::PipelineReusePolicy::SingleInFlight,
+                );
+                assert!(matches!(err, SessionError::ClientDisconnect(_)));
+            } else {
+                session.release_or_reuse_connection(observed.conn, id, &request, None);
+            }
+            assert_eq!(
+                provider.status_counts().available,
+                0,
+                "disconnect={disconnect}"
+            );
+            assert_eq!(provider.slot_accounting().cooling, 0);
         }
     }
 

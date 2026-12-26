@@ -2325,8 +2325,14 @@ impl<'pool> BackendResponseExchange<'pool> {
     /// unfinished connection.
     pub(crate) async fn capture_isolated_and_reuse(mut self) -> anyhow::Result<CapturedResponse> {
         let captured = self.receiving()?.capture_isolated().await?;
-        let connection = self.into_connection();
-        connection.complete_success();
+        let mut connection = self.into_connection();
+        // TLS or DEFLATE may have decoded bytes beyond this isolated read.
+        // Keep the captured reply, but never lend the socket to another request.
+        if connection.has_tls_buffered_plaintext() {
+            connection.fail_client();
+        } else {
+            connection.complete_success();
+        }
         Ok(captured)
     }
 
@@ -6982,6 +6988,37 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             }
         };
     }
+}
+
+/// The first line fills a single read buffer exactly. The following reply
+/// remains inside rustls, invisible to the ordinary pending-input queue.
+#[cfg(test)]
+pub(crate) async fn test_buffered_tls_exchange<'a>(
+    pool: &'a crate::pool::BufferPool,
+    status: crate::protocol::StatusCode,
+) -> (
+    BackendResponseExchange<'a>,
+    crate::pool::DeadpoolConnectionProvider,
+    tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+) {
+    let (conn, mut server) = tests::tls_passthrough_tests::tls_connection_pair().await;
+    let provider = conn.provider().clone();
+    let request = crate::protocol::RequestContext::parse(b"STAT <a@example>\r\n").unwrap();
+    let mut record = format!("{} 0 <a@example> ", status.as_u16()).into_bytes();
+    record.resize(pool.buffer_size_bytes() - 2, b'x');
+    record.extend_from_slice(b"\r\n430 Missing\r\n");
+    server.write_all(&record).await.unwrap();
+    server.flush().await.unwrap();
+    let exchange = read_exchange_for_already_sent_request(
+        conn,
+        &request,
+        pool,
+        crate::types::BackendId::from_index(0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exchange.status_code(), Some(status));
+    (exchange, provider, server)
 }
 
 #[cfg(test)]
@@ -15628,7 +15665,7 @@ mod tests {
             TlsAcceptor::from(Arc::new(config))
         }
 
-        async fn tls_connection_pair() -> (
+        pub(crate) async fn tls_connection_pair() -> (
             crate::pool::ConnectionGuard,
             tokio_rustls::server::TlsStream<TcpStream>,
         ) {

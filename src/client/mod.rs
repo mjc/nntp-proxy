@@ -743,6 +743,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn captured_stat_survives_retiring_tls_with_an_unclaimed_reply() {
+        let pool = BufferPool::new(crate::types::BufferSize::try_new(512).unwrap(), 1);
+        let status = StatusCode::new(223);
+        let (exchange, provider, _server) =
+            crate::session::multiline_framing::test_buffered_tls_exchange(&pool, status).await;
+        let captured = exchange.capture_isolated_and_reuse().await.unwrap();
+        assert_eq!(FramedArticle::from_framed(captured).status(), status);
+        assert_eq!(provider.status_counts().available, 0);
+        assert_eq!(provider.slot_accounting().cooling, 0);
+    }
+
+    #[tokio::test]
+    async fn rejected_stat_retires_tls_with_an_unclaimed_reply() {
+        let pool = BufferPool::new(crate::types::BufferSize::try_new(512).unwrap(), 1);
+        let refusal = StatusCode::new(403);
+        let (exchange, provider, _server) =
+            crate::session::multiline_framing::test_buffered_tls_exchange(&pool, refusal).await;
+        NntpClient::finish_rejected_exchange(exchange, refusal).await;
+        assert_eq!(provider.status_counts().available, 0);
+        assert_eq!(provider.slot_accounting().cooling, 0);
+    }
+
+    #[tokio::test]
     async fn empty_article_body_still_validates_after_fragmented_capture() {
         let (_, reply) = crate::session::multiline_framing::framing_pipeline_fixture(0, 0);
         let id = crate::types::MessageId::new("<test@example.com>".to_string()).unwrap();
