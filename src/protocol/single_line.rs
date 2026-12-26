@@ -68,7 +68,7 @@ impl SingleLineFramer {
     }
 
     /// Leave an incomplete command untouched when a batch would block.
-    pub(crate) fn buffered(bytes: &[u8]) -> Option<(usize, Line<'_>)> {
+    fn buffered(bytes: &[u8]) -> Option<(usize, Line<'_>)> {
         let n = end(bytes)?;
         Some((
             n,
@@ -109,27 +109,93 @@ impl SingleLineFramer {
     pub(crate) async fn read_command<T>(
         &mut self,
         reader: &mut (impl AsyncBufRead + Unpin),
-        accept: impl FnOnce(RequestLine<'_>) -> T,
+        mut accept: impl FnMut(RequestLine<'_>) -> T,
     ) -> std::io::Result<Command<T>> {
-        loop {
-            let bytes = reader.fill_buf().await?;
-            if bytes.is_empty() {
-                let wire_len = std::mem::take(&mut self.len);
-                return Ok(if wire_len > LIMIT {
-                    Command::Oversized { wire_len }
-                } else {
-                    Command::Eof
-                });
+        let command = read_client(reader, |bytes| {
+            let (n, line) = self.feed(bytes);
+            (n, line.map(|line| line.command(&mut accept)))
+        })
+        .await?;
+        Ok(command.unwrap_or_else(|| {
+            let wire_len = std::mem::take(&mut self.len);
+            if wire_len > LIMIT {
+                Command::Oversized { wire_len }
+            } else {
+                Command::Eof
             }
-            let (consumed, line) = self.feed(bytes);
-            if let Some(line) = line {
-                let command = line.command(accept);
-                reader.consume(consumed);
-                return Ok(command);
-            }
-            reader.consume(consumed);
+        }))
+    }
+
+    /// Batching can only consume complete lines. A partial one belongs to
+    /// the next blocking read, even if this batch changes routing mode.
+    pub(crate) fn try_command<T, R: tokio::io::AsyncRead + Unpin>(
+        reader: &mut tokio::io::BufReader<R>,
+        accept: impl FnOnce(RequestLine<'_>) -> T,
+    ) -> std::io::Result<Option<Command<T>>> {
+        Self::refill(reader)?;
+        let Some((n, line)) = Self::buffered(reader.buffer()) else {
+            return Ok(None);
+        };
+        let command = line.command(accept);
+        reader.consume(n);
+        Ok(Some(command))
+    }
+
+    pub(crate) fn refill<R: tokio::io::AsyncRead + Unpin>(
+        reader: &mut tokio::io::BufReader<R>,
+    ) -> std::io::Result<bool> {
+        use futures::FutureExt;
+        if !reader.buffer().is_empty() {
+            return Ok(false);
+        }
+        Ok(reader
+            .fill_buf()
+            .now_or_never()
+            .transpose()?
+            .is_some_and(|bytes| !bytes.is_empty()))
+    }
+}
+
+/// The callback commits the consumed prefix before any further await. This
+/// also allows a parked stateful client to queue input without parsing it.
+async fn read_client<T>(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    mut consume: impl FnMut(&[u8]) -> (usize, Option<T>),
+) -> std::io::Result<Option<T>> {
+    loop {
+        let bytes = reader.fill_buf().await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let (n, result) = consume(bytes);
+        reader.consume(n);
+        if result.is_some() {
+            return Ok(result);
         }
     }
+}
+
+pub(crate) async fn wait_for_disconnect(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    queued: &mut std::io::Cursor<Vec<u8>>,
+) -> std::io::Result<()> {
+    use crate::constants::buffer::READER_CAPACITY;
+    let consumed = queued.position() as usize;
+    queued.get_mut().drain(..consumed);
+    queued.set_position(0);
+    let queued = queued.get_mut();
+    if queued.len() < READER_CAPACITY
+        && read_client(reader, |bytes| {
+            let n = bytes.len().min(READER_CAPACITY - queued.len());
+            queued.extend_from_slice(&bytes[..n]);
+            (n, (queued.len() == READER_CAPACITY).then_some(()))
+        })
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
+    std::future::pending().await
 }
 
 pub(crate) fn line_content(line: &[u8]) -> Option<&[u8]> {
@@ -281,31 +347,6 @@ mod tests {
                     assert_eq!(first, StatusLineScan::Incomplete);
                     assert_eq!(scan_status_line_from(&wire, split), expected);
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn session_readers_leave_line_scanning_to_the_framer() {
-        for source in [
-            include_str!("../session/handlers/pipeline.rs"),
-            include_str!("../session/handlers/stateful.rs"),
-            include_str!("../session/handlers/per_command.rs"),
-            include_str!("../session/handlers/pipeline_worker.rs"),
-            include_str!("../session/backend.rs"),
-            include_str!("../session/multiline_framing.rs"),
-        ] {
-            let production = source.split("\nmod tests").next().unwrap();
-            for scanner in [
-                r"memchr(b'\n'",
-                r"contains(&b'\n')",
-                r"read_until(b'\n'",
-                ".read_line(",
-            ] {
-                assert!(
-                    !production.contains(scanner),
-                    "duplicate line reader using {scanner}"
-                );
             }
         }
     }

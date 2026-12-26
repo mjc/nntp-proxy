@@ -9,8 +9,6 @@ use crate::protocol::single_line::{Command, SingleLineFramer};
 use crate::protocol::{RequestContext, RequestLine};
 use crate::session::ClientSession;
 use anyhow::Result;
-use futures::FutureExt;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 /// Maximum pipeline depth (number of commands read from client buffer at once)
 const MAX_PIPELINE_DEPTH: usize = 32;
@@ -230,19 +228,7 @@ impl ClientSession {
     where
         R: tokio::io::AsyncRead + Unpin,
     {
-        if !reader.buffer().is_empty() {
-            return Ok(false);
-        }
-
-        std::future::poll_fn(
-            |cx| match std::pin::Pin::new(&mut *reader).poll_fill_buf(cx) {
-                std::task::Poll::Ready(Ok(buf)) => std::task::Poll::Ready(Ok(!buf.is_empty())),
-                std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
-                std::task::Poll::Pending => std::task::Poll::Pending,
-            },
-        )
-        .now_or_never()
-        .unwrap_or(Ok(false))
+        SingleLineFramer::refill(reader)
     }
 
     /// Read a batch of commands from the client's buffered reader.
@@ -268,14 +254,10 @@ impl ClientSession {
             let outcome = if batch.is_empty() {
                 framer.read_command(reader, |line| batch.push(line)).await?
             } else {
-                if reader.buffer().is_empty() && !Self::refill_available_client_bytes(reader)? {
-                    break;
-                }
-                let Some((n, line)) = SingleLineFramer::buffered(reader.buffer()) else {
+                let Some(command) = SingleLineFramer::try_command(reader, |line| batch.push(line))?
+                else {
                     break;
                 };
-                let command = line.command(|line| batch.push(line));
-                reader.consume(n);
                 command
             };
             let rejection = match outcome {

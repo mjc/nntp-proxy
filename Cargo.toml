@@ -95,6 +95,8 @@ pin-project-lite = "0.2"  # Safe pin projection (already in dep tree via tokio)
 hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }  # DNS lookups with TTL-aware caching from system resolver config
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+quote = "1"
 tokio = { version = "1.54", features = ["test-util"] }  # Paused time for deterministic async tests
 tempfile = "3.27"
 divan = "0.1"  # Modern benchmarking framework

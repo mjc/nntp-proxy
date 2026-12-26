@@ -11,9 +11,9 @@ use crate::session::state::StatefulReadMode;
 use crate::session::{ClientSession, common};
 use crate::types::TransferMetrics;
 use anyhow::Result;
+use bytes::Buf;
 use smallvec::SmallVec;
-use std::collections::VecDeque;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tracing::{debug, error, warn};
 
@@ -214,51 +214,37 @@ type StatefulClientLine = Command<RequestContext>;
 /// Client read buffer paired with any pipelined bytes drained while waiting on reclaim.
 struct BufferedClientStream<R> {
     reader: BufReader<R>,
-    reclaim_readahead: VecDeque<u8>,
+    reclaim_readahead: std::io::Cursor<Vec<u8>>,
 }
 
 impl<R: tokio::io::AsyncRead> BufferedClientStream<R> {
     const fn new(reader: BufReader<R>) -> Self {
         Self {
             reader,
-            reclaim_readahead: VecDeque::new(),
+            reclaim_readahead: std::io::Cursor::new(Vec::new()),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.reclaim_readahead.is_empty() && self.reader.buffer().is_empty()
+        !self.reclaim_readahead.has_remaining() && self.reader.buffer().is_empty()
     }
 
     fn has_buffered_command(&self) -> bool {
-        let (a, b) = self.reclaim_readahead.as_slices();
-        SingleLineFramer::has_line(a)
-            || SingleLineFramer::has_line(b)
+        SingleLineFramer::has_line(self.reclaim_readahead.chunk())
             || SingleLineFramer::has_line(self.reader.buffer())
     }
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> BufferedClientStream<R> {
-    fn flush_reader_into_readahead(&mut self) {
-        let buffered = self.reader.buffer();
-        if !buffered.is_empty() {
-            self.reclaim_readahead.extend(buffered);
-            let consumed = buffered.len();
-            self.reader.consume(consumed);
-        }
-    }
-
     async fn read_command(
         &mut self,
         framer: &mut SingleLineFramer,
     ) -> std::io::Result<StatefulClientLine> {
-        while !self.reclaim_readahead.is_empty() {
-            let (first, second) = self.reclaim_readahead.as_slices();
-            let (n, line) = framer.feed(if first.is_empty() { second } else { first });
-            let command = line.map(|line| line.command(RequestContext::from_request_line));
-            self.reclaim_readahead.drain(..n);
-            if let Some(command) = command {
-                return Ok(command);
-            }
+        if self.reclaim_readahead.has_remaining() {
+            let mut reader = AsyncReadExt::chain(&mut self.reclaim_readahead, &mut self.reader);
+            return framer
+                .read_command(&mut reader, RequestContext::from_request_line)
+                .await;
         }
         framer
             .read_command(&mut self.reader, RequestContext::from_request_line)
@@ -992,27 +978,18 @@ impl ClientSession {
     where
         R: tokio::io::AsyncRead + Unpin,
     {
-        // Drain pipelined bytes into bounded readahead so EOF is still observed
-        // immediately while reclaim() is blocked on a borrower.
-        client_stream.flush_reader_into_readahead();
-        while client_stream.reclaim_readahead.len() < READER_CAPACITY {
-            let mut tmp = [0u8; 4096];
-            let max_read = (READER_CAPACITY - client_stream.reclaim_readahead.len()).min(tmp.len());
-            match client_stream
-                .reader
-                .get_mut()
-                .read(&mut tmp[..max_read])
-                .await
-            {
-                Ok(0) => return StatefulSessionExit::ClientDisconnected,
-                Ok(n) => client_stream.reclaim_readahead.extend(&tmp[..n]),
-                Err(e) => {
-                    warn!(client = %self.client_addr, error = %e, "Client read error");
-                    return StatefulSessionExit::ClientReadError;
-                }
+        match crate::protocol::single_line::wait_for_disconnect(
+            &mut client_stream.reader,
+            &mut client_stream.reclaim_readahead,
+        )
+        .await
+        {
+            Ok(()) => StatefulSessionExit::ClientDisconnected,
+            Err(e) => {
+                warn!(client = %self.client_addr, error = %e, "Client read error");
+                StatefulSessionExit::ClientReadError
             }
         }
-        std::future::pending::<StatefulSessionExit>().await
     }
 
     async fn run_parked_wait<R, W>(
@@ -3000,7 +2977,7 @@ mod tests {
                     .unwrap();
                 let mut input =
                     BufferedClientStream::new(BufReader::with_capacity(split, &wire[split..]));
-                input.reclaim_readahead.extend(&wire[..split]);
+                input.reclaim_readahead.get_mut().extend(&wire[..split]);
                 let mut stateful = SingleLineFramer::default();
                 let first = input.read_command(&mut stateful).await.unwrap();
                 if len <= 512 {

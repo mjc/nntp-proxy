@@ -710,7 +710,7 @@ pub(crate) fn parse_payload(status_code: StatusCode, buffer: &[u8]) -> CachedPay
     if status_code == StatusCode::new(430) {
         return CachedPayload::Missing;
     }
-    let Some(status_end) = memchr::memmem::find(buffer, b"\r\n").map(|pos| pos + 2) else {
+    let Some(status_end) = crate::protocol::single_line::status_line_len(buffer) else {
         return CachedPayload::AvailabilityOnly;
     };
     let Some(payload) = captured_payload_body_for_status(code, &buffer[status_end..]) else {
