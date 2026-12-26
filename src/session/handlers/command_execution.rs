@@ -1018,10 +1018,7 @@ impl ClientSession {
                 request.request_wire_len().as_u64(),
                 received_len,
             );
-            attempt
-                .exchange
-                .into_connection_after_failure()
-                .fail_backend();
+            attempt.exchange.fail_backend();
             return Ok(BackendAttemptResult::BackendUnavailable);
         }
 
@@ -3298,15 +3295,17 @@ impl ClientSession {
             && status_code.is_continuation()
         {
             let received_len = exchange.received_len() as u64;
+            // Request bytes are charged by the read-error caller when retrying
+            // this window index via `charge_sent_unanswered_requests`.
             super::record_backend_response_metrics(
                 &self.metrics,
                 backend_id,
                 request,
                 status_code,
-                request.request_wire_len().as_u64(),
+                0,
                 received_len,
             );
-            exchange.into_connection_after_failure().fail_backend();
+            exchange.fail_backend();
             return Err(AlreadySentResponseError::Read(anyhow::anyhow!(
                 "backend returned unexpected continuation status {} for message-ID lookup",
                 status_code.as_u16()

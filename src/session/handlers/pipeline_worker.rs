@@ -1206,7 +1206,7 @@ async fn complete_in_flight_response(
             front.sent_wire_len,
             initial_bytes,
         );
-        exchange.into_connection_after_failure().fail_backend();
+        exchange.fail_backend();
         state.in_flight_counter.resolve(1);
         front.queued.fail_backend_retryable(
             front.sent_wire_len,
@@ -1239,7 +1239,7 @@ async fn complete_in_flight_response(
                 front.sent_wire_len,
                 initial_bytes,
             );
-            exchange.into_connection_after_failure().fail_backend();
+            exchange.fail_backend();
             state.in_flight_counter.resolve(1);
             front.queued.fail_backend_retryable(
                 front.sent_wire_len,
