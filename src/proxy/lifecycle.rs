@@ -7,6 +7,7 @@ use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+#[cfg(test)]
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
@@ -14,7 +15,7 @@ use crate::cache::UnifiedCache;
 use crate::config::RoutingMode;
 use crate::pool::ConnectionProvider;
 use crate::router;
-use crate::session::ClientSession;
+use crate::session::{ClientSession, ClientSocket};
 use crate::types::{self, ClientAddress, TransferMetrics};
 
 use crate::session::SessionError;
@@ -225,7 +226,7 @@ impl NntpProxy {
     /// Retries eligible backends across tiers before giving up and replying 400.
     pub(super) async fn acquire_stateful_connection(
         &self,
-        client_stream: &mut TcpStream,
+        client_stream: &mut ClientSocket,
         client_addr: ClientAddress,
     ) -> Result<
         (
@@ -235,8 +236,6 @@ impl NntpProxy {
         ),
         SessionError,
     > {
-        use tokio::io::AsyncWriteExt;
-
         let client_id = types::ClientId::new();
         let mut unavailable = crate::router::SuppressedBackends::empty();
         let mut last_error = None;
@@ -246,10 +245,7 @@ impl NntpProxy {
             ) {
                 Ok(id) => id,
                 Err(error) => {
-                    client_stream
-                        .write_all(crate::protocol::BACKEND_UNAVAILABLE)
-                        .await
-                        .map_err(SessionError::from_client_io)?;
+                    client_stream.unavailable().await?;
                     return Err(SessionError::Backend(last_error.unwrap_or(error)));
                 }
             };
@@ -292,10 +288,10 @@ impl NntpProxy {
     /// Prepare per-command connection - record, greet, optimize
     pub(super) async fn prepare_per_command_connection(
         &self,
-        client_stream: &mut TcpStream,
+        client_stream: &mut ClientSocket,
         client_addr: ClientAddress,
     ) -> Result<()> {
-        crate::protocol::send_proxy_greeting(client_stream, client_addr).await?;
+        client_stream.greet(client_addr).await?;
         self.apply_tcp_optimizations(client_stream);
         Ok(())
     }
@@ -318,14 +314,14 @@ impl NntpProxy {
 
     /// Apply TCP optimizations to client socket
     #[inline]
-    pub(super) fn apply_tcp_optimizations(&self, client_stream: &TcpStream) {
-        crate::network::optimize_tcp_stream(
-            client_stream,
-            self.memory.socket_recv_buffer_size,
-            self.memory.socket_send_buffer_size,
-        )
-        .map_err(|e| debug!("Failed to optimize client socket: {}", e))
-        .ok();
+    pub(super) fn apply_tcp_optimizations(&self, client_stream: &ClientSocket) {
+        client_stream
+            .optimize(
+                self.memory.socket_recv_buffer_size,
+                self.memory.socket_send_buffer_size,
+            )
+            .map_err(|e| debug!("Failed to optimize client socket: {}", e))
+            .ok();
     }
 
     /// Get display name for current routing mode
@@ -454,9 +450,10 @@ impl NntpProxy {
 
     pub async fn handle_client(
         &self,
-        mut client_stream: TcpStream,
+        client_stream: impl Into<ClientSocket>,
         client_addr: ClientAddress,
     ) -> Result<(), SessionError> {
+        let mut client_stream = client_stream.into();
         debug!("New client connection from {}", client_addr);
 
         // Check for stale pools before handling (lazy recreation after idle)
@@ -499,9 +496,10 @@ impl NntpProxy {
     /// the complete session state machine into their own generated future types.
     pub fn handle_client_per_command_routing(
         &self,
-        client_stream: TcpStream,
+        client_stream: impl Into<ClientSocket>,
         client_addr: ClientAddress,
     ) -> futures::future::BoxFuture<'_, Result<(), SessionError>> {
+        let client_stream = client_stream.into();
         Box::pin(async move {
             // Check for stale pools before handling (lazy recreation after idle)
             self.check_and_clear_stale_pools();
@@ -515,7 +513,7 @@ impl NntpProxy {
     /// Handle a per-command routing session
     async fn handle_per_command_client(
         &self,
-        mut client_stream: TcpStream,
+        mut client_stream: ClientSocket,
         client_addr: ClientAddress,
     ) -> Result<(), SessionError> {
         let mode_label = self.routing_mode_display_name();
@@ -842,11 +840,11 @@ mod tests {
             let _ = stream.try_read(&mut buf); // Read greeting
         });
 
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let client_addr = ClientAddress::from(stream.peer_addr().unwrap());
 
         let result = proxy
-            .prepare_per_command_connection(&mut stream, client_addr)
+            .prepare_per_command_connection(&mut stream.into(), client_addr)
             .await;
         assert!(result.is_ok());
     }
@@ -899,7 +897,7 @@ mod tests {
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
 
         // Should not panic
-        proxy.apply_tcp_optimizations(&stream);
+        proxy.apply_tcp_optimizations(&stream.into());
     }
 
     #[test]
@@ -1643,10 +1641,10 @@ mod tests {
         let client_fut = TcpStream::connect(listener.local_addr().unwrap());
         let (client_stream, accept_res) = tokio::join!(client_fut, listener.accept());
         let _client_stream = client_stream.unwrap();
-        let (mut server_stream, client_addr) = accept_res.unwrap();
+        let (server_stream, client_addr) = accept_res.unwrap();
 
         let (backend_id, _reservation, conn_guard) = proxy
-            .acquire_stateful_connection(&mut server_stream, client_addr.into())
+            .acquire_stateful_connection(&mut server_stream.into(), client_addr.into())
             .await
             .expect("should fall back to live tier-1 backend");
         assert_eq!(backend_id, crate::types::BackendId::from_index(1));

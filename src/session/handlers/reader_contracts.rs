@@ -80,3 +80,10 @@ fn splice(mut pipe: crate::session::multiline_framing::StatefulSplice, output: C
     let _ = pipe.pipe; //~linux E0616
     let _ = pipe.splice_to_tcp(output.splice_target(), 1); //~linux E0599
 }
+
+#[cfg(response_contract = "reader_access")]
+fn accepted(client: crate::session::ClientSocket) {
+    let _ = client.0; //~ E0616
+    socket(&client); //~ E0277
+    readable(client); //~ E0277
+}

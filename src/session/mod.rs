@@ -174,6 +174,7 @@ pub(crate) mod connection;
 mod core;
 mod handlers;
 mod ingress;
+pub use ingress::ClientSocket;
 mod metrics_ext;
 mod mode_state;
 pub(crate) mod multiline_framing;

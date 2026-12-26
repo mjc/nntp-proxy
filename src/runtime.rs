@@ -1180,7 +1180,7 @@ pub(crate) enum ConnectionIngress {
 }
 
 type IngressConnection = (
-    tokio::net::TcpStream,
+    crate::session::ClientSocket,
     std::net::SocketAddr,
     Option<sharded::WorkerConnectionGuard>,
 );
@@ -1197,7 +1197,7 @@ async fn accept_listener_step<L: TcpAcceptSource>(
     accept_monitor: &mut crate::network::AcceptErrorMonitor,
 ) -> Result<IngressStep> {
     match listener.accept().await {
-        Ok((stream, addr)) => Ok(IngressStep::Connection((stream, addr, None))),
+        Ok((stream, addr)) => Ok(IngressStep::Connection((stream.into(), addr, None))),
         Err(err) => match accept_monitor.on_error("client listener", &err) {
             crate::network::AcceptErrorAction::RetryImmediately => Ok(IngressStep::TransientError),
             crate::network::AcceptErrorAction::Backoff(delay) => {
@@ -1227,7 +1227,7 @@ impl ConnectionIngress {
                     match tokio::net::TcpStream::from_std(dispatched.stream) {
                         Ok(stream) => {
                             return Ok(IngressStep::Connection((
-                                stream,
+                                stream.into(),
                                 dispatched.addr,
                                 Some(dispatched._guard),
                             )));
@@ -2153,7 +2153,7 @@ pub(crate) mod tests {
         drop(listener);
 
         ingress_tx
-            .send(Ok(Some((server_stream, peer_addr, None))))
+            .send(Ok(Some((server_stream.into(), peer_addr, None))))
             .unwrap();
 
         let mut greeting = String::new();
