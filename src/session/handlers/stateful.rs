@@ -4963,6 +4963,251 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    mod splice_delivery {
+        use super::super::{
+            ActiveBurstExit, BufferedClientStream, IdleParking, QuitState, StatefulCommandReader,
+            StatefulLoopContext, StatefulSessionExit,
+        };
+        use super::*;
+        use crate::protocol::RequestKind;
+        use crate::session::multiline_framing::framing_pipeline_fixture;
+        use crate::stream::PipeOp;
+        use rustix::io::Errno;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (a, b) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            (a.unwrap(), b.unwrap().0)
+        }
+
+        fn context(writer: TcpStream) -> StatefulLoopContext<tokio::io::Empty, TcpStream> {
+            StatefulLoopContext {
+                client_stream: BufferedClientStream::new(BufReader::new(tokio::io::empty())),
+                client_write: writer,
+                command_reader: StatefulCommandReader::new(),
+                backend_write_buf: Vec::new(),
+                state: SessionLoopState::new(false),
+                backend_id: BackendId::from_index(0),
+                quit_state: QuitState::Active,
+                transfer_mode: super::super::super::PassthroughTransferMode::SpliceLargeBodies,
+                current_reply_bytes: 0,
+            }
+        }
+
+        const LOCAL: &[u8] = b"500 Local rejection\r\n";
+        const QUIT: &[u8] = b"205 Closing\r\n";
+
+        #[tokio::test]
+        async fn every_short_splice_prefix_preserves_deferred_order_on_fallback() {
+            let first = framing_pipeline_fixture(1, 5).1;
+            let second = framing_pipeline_fixture(2, 0).1;
+            let input = [first.as_slice(), &second].concat();
+            let expected = [first.as_slice(), LOCAL, &second, QUIT].concat();
+            let mut scripts = vec![
+                vec![],
+                vec![(PipeOp::Receive, Err(Errno::PERM))],
+                vec![(PipeOp::Tee, Err(Errno::PERM))],
+                vec![
+                    (PipeOp::Tee, Ok(first.len())),
+                    (PipeOp::Tee, Err(Errno::PERM)),
+                ],
+            ];
+            for prefix in 0..first.len() {
+                let mut script = Vec::new();
+                if prefix != 0 {
+                    script.push((PipeOp::Send, Ok(prefix)));
+                }
+                script.push((PipeOp::Send, Err(Errno::PERM)));
+                scripts.push(script);
+            }
+            for script in scripts {
+                let session = test_session();
+                let Some(mut pipe) = session.buffer_pool.acquire_splice_pipe() else {
+                    return;
+                };
+                for &(op, result) in &script {
+                    pipe.script(op, result);
+                }
+                session.buffer_pool.release_splice_pipe(pipe);
+                let (mut upstream, mut backend) = pair().await;
+                let (writer, mut peer) = pair().await;
+                let mut ctx = context(writer);
+                ctx.state.mark_backend_request_sent(RequestKind::Body);
+                ctx.state.push_deferred_reply(LOCAL);
+                ctx.state.mark_backend_request_sent(RequestKind::Head);
+                ctx.state.push_deferred_reply(QUIT);
+                ctx.quit_state = QuitState::Requested;
+                upstream.write_all(&input).await.unwrap();
+                upstream.shutdown().await.unwrap();
+                let exit = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    session.run_active_burst(
+                        &mut ctx,
+                        IdleParking::Disabled,
+                        None,
+                        &mut backend,
+                        &mut tokio::io::sink(),
+                        None,
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(
+                    matches!(
+                        exit,
+                        ActiveBurstExit::SessionExit(StatefulSessionExit::ClientRequestedQuit)
+                    ),
+                    "{script:?}"
+                );
+                assert!(ctx.is_quit_drained());
+                assert_eq!(ctx.state.backend_to_client.as_u64(), input.len() as u64);
+                assert_eq!(
+                    session.buffer_pool.is_splice_unsupported(),
+                    !script.is_empty(),
+                    "{script:?}"
+                );
+                ctx.client_write.shutdown().await.unwrap();
+                let mut actual = vec![0; expected.len()];
+                peer.read_exact(&mut actual).await.unwrap();
+                assert_eq!(actual, expected, "{script:?}");
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn splice_errors_separate_backend_retirement_from_client_delivery() {
+            use PipeOp::{Discard, Drain, Receive, Send, Tee};
+            for (script, expected, delivered) in [
+                (
+                    vec![(Receive, Err(Errno::IO))],
+                    StatefulExitDisposition::RetireBackend,
+                    0,
+                ),
+                (
+                    vec![(Tee, Ok(0))],
+                    StatefulExitDisposition::RetireBackend,
+                    0,
+                ),
+                (
+                    vec![(Tee, Err(Errno::IO))],
+                    StatefulExitDisposition::RetireBackend,
+                    0,
+                ),
+                (
+                    vec![(Tee, Err(Errno::PERM)), (Drain, Ok(0))],
+                    StatefulExitDisposition::RetireBackend,
+                    0,
+                ),
+                (
+                    vec![(Tee, Err(Errno::PERM)), (Drain, Err(Errno::IO))],
+                    StatefulExitDisposition::RetireBackend,
+                    0,
+                ),
+                (
+                    vec![(Send, Ok(4)), (Send, Err(Errno::PIPE))],
+                    StatefulExitDisposition::RetireClient,
+                    4,
+                ),
+                (
+                    vec![(Send, Err(Errno::PERM)), (Discard, Err(Errno::IO))],
+                    StatefulExitDisposition::RetireClient,
+                    5,
+                ),
+            ] {
+                let session = test_session();
+                let Some(mut pipe) = session.buffer_pool.acquire_splice_pipe() else {
+                    return;
+                };
+                for &(op, result) in &script {
+                    pipe.script(op, result);
+                }
+                session.buffer_pool.release_splice_pipe(pipe);
+                let (mut upstream, mut backend) = pair().await;
+                let (writer, mut peer) = pair().await;
+                let mut ctx = context(writer);
+                ctx.state.mark_backend_request_sent(RequestKind::Body);
+                upstream.write_all(b"430\r\n").await.unwrap();
+                backend.readable().await.unwrap();
+                let result = session
+                    .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, Ok(()))
+                    .await;
+                let disposition = match result {
+                    Ok(Some(exit)) => exit.disposition(),
+                    Err(error) => error.disposition(),
+                    Ok(None) => panic!("did not retire after {script:?}"),
+                };
+                assert_eq!(disposition, expected, "{script:?}");
+                assert_eq!(ctx.state.backend_to_client.as_u64(), delivered);
+                ctx.client_write.shutdown().await.unwrap();
+                let mut actual = vec![0; delivered as usize];
+                peer.read_exact(&mut actual).await.unwrap();
+                assert_eq!(actual, &b"430\r\n"[..delivered as usize]);
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn splice_readiness_and_unsolicited_input_require_distinct_exits() {
+            let session = test_session();
+            let (mut upstream, mut backend) = pair().await;
+            let (writer, _peer) = pair().await;
+            let mut ctx = context(writer);
+            assert!(
+                session
+                    .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, Ok(()))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let failure = Err(std::io::ErrorKind::ConnectionReset.into());
+            assert!(matches!(
+                session
+                    .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, failure)
+                    .await,
+                Ok(Some(StatefulSessionExit::BackendReadError))
+            ));
+            upstream.shutdown().await.unwrap();
+            backend.readable().await.unwrap();
+            assert!(matches!(
+                session
+                    .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, Ok(()))
+                    .await,
+                Ok(Some(StatefulSessionExit::BackendDisconnected))
+            ));
+            for denied in [false, true] {
+                let session = test_session();
+                let Some(mut pipe) = session.buffer_pool.acquire_splice_pipe() else {
+                    return;
+                };
+                if denied {
+                    pipe.script(PipeOp::Tee, Err(Errno::PERM));
+                }
+                session.buffer_pool.release_splice_pipe(pipe);
+                let (mut upstream, mut backend) = pair().await;
+                let (writer, _peer) = pair().await;
+                let mut ctx = context(writer);
+                ctx.state.mark_backend_request_sent(RequestKind::Body);
+                upstream.write_all(b"invalid status\r\n").await.unwrap();
+                backend.readable().await.unwrap();
+                assert!(matches!(
+                    session
+                        .handle_spliced_stateful_backend_readable(&mut backend, &mut ctx, Ok(()))
+                        .await,
+                    Ok(Some(StatefulSessionExit::BackendDisconnected))
+                ));
+                assert!(ctx.state.backend_requires_close());
+                assert!(!ctx.is_idle_for_parking());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spliced_stateful_fallback_returns_to_select_and_observes_client_eof() {
         let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

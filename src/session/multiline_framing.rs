@@ -13334,6 +13334,190 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn splice_faults_report_the_exact_irreversible_prefix() {
+            use crate::stream::PipeOp::{Drain, Receive, Scan, Send};
+            use SplicedForwardError::{AfterClientDelivery, BeforeClientDelivery};
+            use rustix::io::Errno;
+
+            let (port, server) = spawn_packed_test_backend().await;
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let (command, wire) = framing_pipeline_fixture(1, 17);
+            let request = RequestContext::parse(&command).unwrap();
+            let split = status_line_len(&wire).unwrap() + 1;
+            // Seeding the pooled prefix forces a second read after delivery.
+            // A failure before that prefix is sent can still be retried.
+            for (prefix, script, delivered) in [
+                (0, vec![(Receive, Err(Errno::IO))], 0),
+                (0, vec![(Scan, Err(Errno::IO))], 0),
+                (0, vec![(Scan, Err(Errno::PERM)), (Drain, Ok(0))], 0),
+                (0, vec![(Send, Ok(4)), (Send, Err(Errno::PERM))], 4),
+                (split, vec![(Receive, Err(Errno::IO))], split),
+                (split, vec![(Scan, Err(Errno::IO))], split),
+                (split, vec![(Send, Err(Errno::PERM)), (Drain, Ok(0))], split),
+                (
+                    split,
+                    vec![(Send, Err(Errno::PERM)), (Drain, Err(Errno::IO))],
+                    split,
+                ),
+                (
+                    split,
+                    vec![
+                        (Send, Err(Errno::PERM)),
+                        (Drain, Ok(3)),
+                        (Drain, Err(Errno::IO)),
+                    ],
+                    split + 3,
+                ),
+            ] {
+                let pool = test_pool(1024);
+                let Some(mut pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                for &(op, result) in &script {
+                    pipe.script(op, result);
+                }
+                let mut conn = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let (tcp, mut backend) = loopback_pair().await;
+                backend.write_all(&wire[prefix..]).await.unwrap();
+                backend.shutdown().await.unwrap();
+                *conn.stream_mut() = crate::stream::ConnectionStream::plain(tcp);
+                if prefix != 0 {
+                    seed_packed_input(&mut conn, &pool, &wire[..prefix]);
+                }
+                let (mut client, mut peer) = loopback_pair().await;
+                let result = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client,
+                    request: &request,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor: SplicedBackendCursor::new(pipe),
+                    sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
+                })
+                .await;
+                let Err(error) = result else {
+                    panic!("unexpected success for {script:?}")
+                };
+                let progress = match *error {
+                    BeforeClientDelivery { conn, progress, .. } => {
+                        assert_eq!(delivered, 0, "{script:?}");
+                        if let Some(conn) = conn {
+                            conn.fail_client();
+                        }
+                        progress
+                    }
+                    AfterClientDelivery {
+                        conn,
+                        progress,
+                        error,
+                    } => {
+                        assert!(delivered > 0, "{script:?}");
+                        assert!(
+                            error.is_client_write_error()
+                                || matches!(error, ResponseTransferError::DeliveredPrefix(_)),
+                            "{script:?} {error:?}"
+                        );
+                        conn.fail_client();
+                        progress
+                    }
+                };
+                assert_eq!(
+                    progress.client_bytes_written.as_u64(),
+                    delivered as u64,
+                    "{script:?}"
+                );
+                assert!(
+                    (delivered as u64..=wire.len() as u64)
+                        .contains(&progress.backend_bytes_read.as_u64()),
+                    "{script:?} {progress:?}"
+                );
+                client.shutdown().await.unwrap();
+                let mut actual = vec![0; delivered];
+                peer.read_exact(&mut actual).await.unwrap();
+                assert_eq!(actual, wire[..delivered]);
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn splice_fallback_preserves_copied_input_and_single_lines() {
+            use crate::stream::PipeOp;
+            use rustix::io::Errno;
+            let (port, server) = spawn_packed_test_backend().await;
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let (command, wire) = framing_pipeline_fixture(1, 11);
+            let request = RequestContext::parse(&command).unwrap();
+            let stat = RequestContext::parse(b"STAT <test@example.com>\r\n").unwrap();
+            for (req, input, copied, denied) in [
+                (&request, wire.as_slice(), true, false),
+                (&request, wire.as_slice(), false, true),
+                (&stat, b"223 0 <test@example.com>\r\n", false, false),
+            ] {
+                let pool = test_pool(1024);
+                let Some(mut pipe) = pool.acquire_splice_pipe() else {
+                    return;
+                };
+                if denied {
+                    pipe.script(PipeOp::Scan, Err(Errno::PERM));
+                }
+                let mut conn = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let (tcp, mut backend) = loopback_pair().await;
+                *conn.stream_mut() = crate::stream::ConnectionStream::plain(tcp);
+                if copied {
+                    conn.stream_mut().queue_pending_bytes(input).unwrap();
+                } else {
+                    backend.write_all(input).await.unwrap();
+                }
+                backend.shutdown().await.unwrap();
+                let (mut client, mut peer) = loopback_pair().await;
+                let outcome = forward_spliced_passthrough_response(SplicedForwardRequest {
+                    conn,
+                    client_tcp: &client,
+                    request: req,
+                    pool: &pool,
+                    backend_id: BackendId::from_index(0),
+                    cursor: SplicedBackendCursor::new(pipe),
+                    sample_timing: false,
+                    status_deadline: StatusLineDeadline::default_backend_read(),
+                })
+                .await
+                .unwrap();
+                let SplicedForwardOutcome::FallbackExchange(mut exchange) = outcome else {
+                    panic!("expected buffered replay")
+                };
+                assert_eq!(pool.is_splice_unsupported(), denied);
+                let mut actual = Vec::new();
+                exchange
+                    .receiving()
+                    .unwrap()
+                    .write(&mut actual)
+                    .await
+                    .unwrap();
+                assert_eq!(actual, input);
+                assert!(exchange.into_connection().response_is_complete());
+                client.shutdown().await.unwrap();
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
+            server.abort();
+        }
+
+        #[tokio::test]
         async fn splice_drain_keeps_only_unmirrored_bytes_ahead_of_queued_input() {
             let pool = test_pool(512);
             let Some(pipe) = pool.acquire_splice_pipe() else {

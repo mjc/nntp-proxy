@@ -6,6 +6,8 @@
 mod connection_stream;
 #[cfg(target_os = "linux")]
 mod splice;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use splice::PipeOp;
 pub(crate) mod write_idle;
 
 pub use connection_stream::{AsyncStream, ConnectionStream};

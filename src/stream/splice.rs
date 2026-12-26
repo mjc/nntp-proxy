@@ -236,6 +236,19 @@ impl std::ops::DerefMut for AlignedScanBuf {
     }
 }
 
+// Per-pair scripts leave concurrent tests alone. A short transfer still
+// uses the real kernel pipes so the next operation sees the exact remainder.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipeOp {
+    Receive,
+    Tee,
+    Scan,
+    Send,
+    Drain,
+    Discard,
+}
+
 /// Paired kernel pipes (`p1` for zero-copy socket transfer, `p2` for `tee` inspection).
 ///
 /// `p1` holds unread backend bytes waiting to be spliced to the client.
@@ -255,10 +268,26 @@ pub(crate) struct SplicePipePair {
     scan_pos: usize,
     scan_end: usize,
     scanned_in_p1: usize,
+    #[cfg(test)]
+    script: std::collections::VecDeque<(PipeOp, Result<usize, Errno>)>,
     _live_slot: LivePipePairSlot,
 }
 
 impl SplicePipePair {
+    #[cfg(test)]
+    pub(crate) fn script(&mut self, op: PipeOp, result: Result<usize, Errno>) {
+        self.script.push_back((op, result));
+    }
+
+    #[cfg(test)]
+    fn test_limit(&mut self, op: PipeOp, limit: usize) -> io::Result<usize> {
+        if self.script.front().is_some_and(|(next, _)| *next == op) {
+            let (_, result) = self.script.pop_front().unwrap();
+            return Ok(limit.min(result?));
+        }
+        Ok(limit)
+    }
+
     /// Allocate a non-blocking `CLOEXEC` pipe pair sized from remaining process pipe budget.
     pub(crate) fn new() -> io::Result<Self> {
         let (live_slot, target_pipe_size) = LivePipePairSlot::try_acquire().ok_or_else(|| {
@@ -318,6 +347,8 @@ impl SplicePipePair {
             scan_pos: 0,
             scan_end: 0,
             scanned_in_p1: 0,
+            #[cfg(test)]
+            script: Default::default(),
             _live_slot: live_slot,
         })
     }
@@ -367,6 +398,8 @@ impl SplicePipePair {
         debug_assert_eq!(self.p2_buffered, 0);
         debug_assert_eq!(self.scan_pos, self.scan_end);
         debug_assert_eq!(self.scanned_in_p1, 0);
+        #[cfg(test)]
+        let max_len = self.test_limit(PipeOp::Receive, max_len)?;
         let want = max_len.min(self.capacity);
         if want == 0 {
             return Ok(0);
@@ -451,6 +484,8 @@ impl SplicePipePair {
     /// Ensure at least `min_bytes` (or all remaining mirrored bytes) are available
     /// in the L2-resident scan buffer without re-copying bytes already read from `p2`.
     pub(crate) fn fill_scan_buf_if_short(&mut self, min_bytes: usize) -> io::Result<&[u8]> {
+        #[cfg(test)]
+        self.test_limit(PipeOp::Scan, min_bytes)?;
         let unread = self.scan_end - self.scan_pos;
         if unread >= min_bytes {
             return Ok(&self.scan_buf[self.scan_pos..self.scan_end]);
@@ -542,6 +577,8 @@ impl SplicePipePair {
         dst: &mut B,
     ) -> io::Result<usize> {
         let max_len = dst.remaining_mut();
+        #[cfg(test)]
+        let max_len = self.test_limit(PipeOp::Tee, max_len)?;
         if max_len == 0 {
             return Ok(0);
         }
@@ -607,6 +644,10 @@ impl SplicePipePair {
         );
         let mut total = 0;
         while len > 0 {
+            #[cfg(test)]
+            let chunk_len = self.test_limit(PipeOp::Send, len)?;
+            #[cfg(not(test))]
+            let chunk_len = len;
             let write = tcp.async_io(Interest::WRITABLE, || {
                 loop {
                     match splice(
@@ -614,7 +655,7 @@ impl SplicePipePair {
                         None,
                         tcp,
                         None,
-                        len,
+                        chunk_len,
                         SpliceFlags::NONBLOCK | SpliceFlags::MOVE,
                     ) {
                         Ok(n) => return Ok(n),
@@ -648,6 +689,8 @@ impl SplicePipePair {
             "discard_from_p1 length ({len}) exceeds buffered bytes ({})",
             self.p1_buffered
         );
+        #[cfg(test)]
+        self.test_limit(PipeOp::Discard, len)?;
         let mut scratch = [0u8; 4096];
         while len > 0 {
             let want = len.min(scratch.len());
@@ -684,6 +727,8 @@ impl SplicePipePair {
         dst: &mut B,
     ) -> io::Result<usize> {
         let want = self.p1_buffered.min(dst.remaining_mut());
+        #[cfg(test)]
+        let want = self.test_limit(PipeOp::Drain, want)?;
         if want == 0 {
             return Ok(0);
         }
