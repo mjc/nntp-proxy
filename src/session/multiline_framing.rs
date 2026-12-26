@@ -36,34 +36,54 @@ pub(crate) fn empty_multiline_response_fixture(status: u16) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) fn framing_pipeline_fixture(case: usize, body_len: usize) -> (Vec<u8>, Vec<u8>) {
-    let (request, status, multiline): (&[u8], &[u8], bool) = match case {
+    let (request, status): (&[u8], &[u8]) = match case {
         0 => (
             b"ARTICLE <test@example.com>\r\n",
             b"220 0 <test@example.com>\r\n",
-            true,
         ),
         1 => (
             b"BODY <test@example.com>\r\n",
             b"222 0 <test@example.com>\r\n",
-            true,
         ),
         2 => (
             b"HEAD <test@example.com>\r\n",
             b"221 0 <test@example.com>\r\n",
-            true,
         ),
-        3 => (b"GROUP example\r\n", b"211 1 1 1 example\r\n", false),
-        4 => (b"LISTGROUP example\r\n", b"211 1 1 1 example\r\n", true),
+        3 => {
+            return (
+                b"GROUP example\r\n".to_vec(),
+                b"211 1 1 1 example\r\n".to_vec(),
+            );
+        }
+        4 => {
+            let count = (body_len / 4).max(1);
+            let mut response = format!("211 {count} 1 {count} example\r\n").into_bytes();
+            for number in 1..=count {
+                response.extend_from_slice(format!("{number}\r\n").as_bytes());
+            }
+            response.extend_from_slice(b".\r\n");
+            return (b"LISTGROUP example\r\n".to_vec(), response);
+        }
         _ => panic!("unknown pipeline fixture"),
     };
     let mut response = status.to_vec();
-    if multiline {
-        if body_len > 0 {
-            response.extend(std::iter::repeat_n(b'x', body_len));
-            response.extend_from_slice(b"\r\n");
-        }
-        response.extend_from_slice(b".\r\n");
+    if case == 0 || case == 2 {
+        response.extend_from_slice(b"Message-ID: <test@example.com>\r\n");
     }
+    if case == 0 {
+        response.extend_from_slice(b"\r\n");
+    }
+    if case == 2 && body_len > 0 {
+        response.extend_from_slice(b"Subject: test\r\n");
+    }
+    for start in (0..body_len).step_by(128) {
+        if case == 2 {
+            response.push(b' ');
+        }
+        response.extend(std::iter::repeat_n(b'x', (body_len - start).min(128)));
+        response.extend_from_slice(b"\r\n");
+    }
+    response.extend_from_slice(b".\r\n");
     (request.to_vec(), response)
 }
 
@@ -497,7 +517,7 @@ struct CompleteResponseWindow {
 
 impl CompleteResponseWindow {
     async fn write_from<W>(
-        &self,
+        &mut self,
         writer: &mut W,
         io_buffer: &mut crate::pool::PooledBuffer,
         conn: &mut crate::stream::ConnectionStream,
@@ -507,10 +527,24 @@ impl CompleteResponseWindow {
     where
         W: AsyncWrite + Unpin,
     {
-        write_response_chunk_preserving_suffix_on_error(
-            writer, io_buffer, conn, pool, self, progress,
-        )
-        .await
+        let chunk = &io_buffer[self.response.clone()];
+        let result = crate::session::response_transfer::write_all_counting(writer, chunk).await;
+        let written = match &result {
+            Ok(written) | Err((written, _)) => *written,
+        };
+        progress.add_client_written(written as u64);
+        let cleanup = self.finish(io_buffer, conn, pool, None);
+        if let Err((_, error)) = result {
+            return Err(
+                crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
+                    error, cleanup,
+                ),
+            );
+        }
+        cleanup?;
+        let mut stats = ResponseWriteStats::default();
+        stats.add_chunk(written);
+        Ok(stats)
     }
 
     fn extend_capture_from(&self, source: &[u8], capture: &mut crate::pool::PooledBuffer) {
@@ -526,58 +560,27 @@ impl CompleteResponseWindow {
         push_response_slice_or_move_buffer(self.response.clone(), buffer, response, pool);
     }
 
-    fn queue_next_response_input(
-        &self,
-        buffer: &[u8],
-        conn: &mut crate::stream::ConnectionStream,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-        if self.next_response_input.start < buffer.len() {
-            conn.queue_pending_bytes_first(&buffer[self.next_response_input.clone()])
-                .map_err(crate::session::response_transfer::ResponseTransferError::Io)?;
-        }
-        Ok(())
-    }
-
-    fn queue_pooled_next_response_input(
-        &self,
-        io_buffer: &mut crate::pool::PooledBuffer,
+    /// The next reply owns a shared read buffer, even on a failed client
+    /// write. Only an explicit capture needs a copy of the current reply.
+    fn finish(
+        &mut self,
+        buffer: &mut crate::pool::PooledBuffer,
         conn: &mut crate::stream::ConnectionStream,
         pool: &crate::pool::BufferPool,
+        capture: Option<&mut crate::pool::ChunkedResponse>,
     ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-        let total_len = io_buffer.initialized();
-        if self.next_response_input.start < total_len {
-            let old = std::mem::replace(io_buffer, pool.acquire());
-            conn.queue_pooled_pending_bytes_first(old, self.next_response_input.clone())
-                .map_err(crate::session::response_transfer::ResponseTransferError::Io)?;
+        if self.next_response_input.is_empty() {
+            if let Some(response) = capture {
+                self.push_isolated_buffer_to(response, pool, buffer);
+            }
+            return Ok(());
         }
-        Ok(())
-    }
-
-    fn push_from_buffer(
-        &self,
-        io_buffer: &mut crate::pool::PooledBuffer,
-        conn: &mut crate::stream::ConnectionStream,
-        response: &mut crate::pool::ChunkedResponse,
-        pool: &crate::pool::BufferPool,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-        self.queue_next_response_input(io_buffer, conn)?;
-        push_response_slice_or_move_buffer(self.response.clone(), io_buffer, response, pool);
-        Ok(())
-    }
-
-    fn observe_from_buffer(
-        &self,
-        io_buffer: &mut crate::pool::PooledBuffer,
-        conn: &mut crate::stream::ConnectionStream,
-        pool: &crate::pool::BufferPool,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-        let total_len = io_buffer.initialized();
-        if self.next_response_input.start < total_len {
-            let old = std::mem::replace(io_buffer, pool.acquire());
-            conn.queue_pooled_pending_bytes_first(old, self.next_response_input.clone())
-                .map_err(crate::session::response_transfer::ResponseTransferError::Io)?;
+        if let Some(response) = capture {
+            response.extend_from_slice(pool, &buffer[self.response.clone()]);
         }
-        Ok(())
+        let input = std::mem::replace(buffer, pool.acquire());
+        conn.queue_pooled_pending_bytes_first(input, std::mem::take(&mut self.next_response_input))
+            .map_err(crate::session::response_transfer::ResponseTransferError::Io)
     }
 }
 
@@ -1209,37 +1212,6 @@ where
         )
         .await?,
     ))
-}
-
-async fn write_response_chunk_preserving_suffix_on_error<W>(
-    writer: &mut W,
-    io_buffer: &mut crate::pool::PooledBuffer,
-    conn: &mut crate::stream::ConnectionStream,
-    pool: &crate::pool::BufferPool,
-    window: &CompleteResponseWindow,
-    progress: &mut crate::session::response_transfer::TransferProgress,
-) -> Result<ResponseWriteStats, crate::session::response_transfer::ResponseTransferError>
-where
-    W: AsyncWrite + Unpin,
-{
-    let total_len = io_buffer.initialized();
-    let chunk = &io_buffer[..total_len][window.response.clone()];
-    if let Err((written, err)) =
-        crate::session::response_transfer::write_all_counting(writer, chunk).await
-    {
-        progress.add_client_written(written as u64);
-        let cleanup = window.queue_pooled_next_response_input(io_buffer, conn, pool);
-        return Err(
-            crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
-                err, cleanup,
-            ),
-        );
-    }
-    progress.add_client_written(chunk.len() as u64);
-    let mut stats = ResponseWriteStats::default();
-    stats.add_chunk(chunk.len());
-    window.queue_pooled_next_response_input(io_buffer, conn, pool)?;
-    Ok(stats)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3434,47 +3406,16 @@ impl<'a> StreamingResponse<'a> {
         Ok(())
     }
 
-    async fn drain(
-        &mut self,
-    ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
-        loop {
-            match &self.cursor.frame {
-                ResponseWindow::Complete(chunk) => {
-                    return chunk
-                        .queue_next_response_input(self.cursor.io_buffer, self.cursor.conn);
-                }
-                ResponseWindow::Incomplete(_) => self.read_next_chunk().await?,
-            }
-        }
-    }
-
     async fn observe(
         &mut self,
     ) -> Result<u64, crate::session::response_transfer::ResponseTransferError> {
-        match &self.cursor.frame {
-            ResponseWindow::Complete(chunk) => {
-                let wire_len = chunk.response.len() as u64;
-                chunk.observe_from_buffer(self.cursor.io_buffer, self.cursor.conn, self.pool)?;
-                Ok(wire_len)
-            }
-            ResponseWindow::Incomplete(_) => {
-                let mut total_bytes = 0u64;
-                loop {
-                    match &self.cursor.frame {
-                        ResponseWindow::Complete(chunk) => {
-                            total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
-                            chunk.queue_next_response_input(
-                                self.cursor.io_buffer,
-                                self.cursor.conn,
-                            )?;
-                            return Ok(total_bytes);
-                        }
-                        ResponseWindow::Incomplete(chunk) => {
-                            total_bytes = total_bytes.saturating_add(chunk.response.len() as u64);
-                            self.read_next_chunk().await?;
-                        }
-                    }
+        loop {
+            match &mut self.cursor.frame {
+                ResponseWindow::Complete(chunk) => {
+                    chunk.finish(self.cursor.io_buffer, self.cursor.conn, self.pool, None)?;
+                    return Ok(self.bytes_received);
                 }
+                ResponseWindow::Incomplete(_) => self.read_next_chunk().await?,
             }
         }
     }
@@ -3508,7 +3449,7 @@ impl<'a> StreamingResponse<'a> {
         let mut stats = ResponseWriteStats::default();
         loop {
             progress.set_backend_read(self.bytes_received);
-            match &self.cursor.frame {
+            match &mut self.cursor.frame {
                 ResponseWindow::Complete(chunk) => {
                     #[cfg(test)]
                     let write_started = tokio::time::Instant::now();
@@ -3547,7 +3488,7 @@ impl<'a> StreamingResponse<'a> {
                         if crate::stream::write_idle::is_pipeline_stall(&error) {
                             return Err(crate::session::response_transfer::ResponseTransferError::ClientWriteUnpreserved(error));
                         }
-                        let cleanup = self.drain().await;
+                        let cleanup = self.observe().await.map(|_| ());
                         progress.set_backend_read(self.bytes_received);
                         return Err(
                             crate::session::response_transfer::ResponseTransferError::from_client_write_after_cleanup(
@@ -3636,13 +3577,13 @@ impl<'a> StreamingResponse<'a> {
                 return Ok((stats.bytes_written_u64(), None));
             }
 
-            match &self.cursor.frame {
+            match &mut self.cursor.frame {
                 ResponseWindow::Complete(chunk) => {
-                    chunk.push_from_buffer(
+                    chunk.finish(
                         self.cursor.io_buffer,
                         self.cursor.conn,
-                        response,
                         self.pool,
+                        Some(response),
                     )?;
                     let mut stats = ResponseWriteStats::default();
                     stats.add_buffered_response(response);
@@ -3694,13 +3635,13 @@ impl<'a> StreamingResponse<'a> {
     ) -> Result<(), crate::session::response_transfer::ResponseTransferError> {
         response.clear();
         loop {
-            let complete = match &self.cursor.frame {
+            let complete = match &mut self.cursor.frame {
                 ResponseWindow::Complete(chunk) => {
-                    chunk.push_from_buffer(
+                    chunk.finish(
                         self.cursor.io_buffer,
                         self.cursor.conn,
-                        response,
                         self.pool,
+                        Some(response),
                     )?;
                     true
                 }
@@ -7068,134 +7009,72 @@ mod tests {
 
     const EXHAUSTIVE_BYTES: [u8; 4] = *b"\r\n.x";
 
-    fn multiline_response_sequences() -> impl proptest::strategy::Strategy<Value = Vec<Vec<u8>>> {
-        use proptest::prelude::*;
-
-        prop::collection::vec(
-            (
-                prop::sample::select(vec![100, 101, 211, 215, 220, 221, 222, 224, 225, 230, 231]),
-                any::<bool>(),
-                prop::collection::vec(prop::collection::vec(0x20_u8..=0x7e, 0..24), 0..7),
-            ),
-            1..7,
-        )
-        .prop_map(|responses| {
-            let mut generated = responses
-                .into_iter()
-                .enumerate()
-                .map(|(index, (status, include_dot_lines, mut lines))| {
-                    let mut response = format!("{status:03} generated {index}\r\n").into_bytes();
-                    if include_dot_lines || index == 0 {
-                        lines.push(b".".to_vec());
-                        lines.push(b".leading dot".to_vec());
-                    }
-                    for line in lines {
-                        if line.first() == Some(&b'.') {
-                            response.push(b'.');
-                        }
-                        response.extend_from_slice(&line);
-                        response.extend_from_slice(b"\r\n");
-                    }
-                    response.extend_from_slice(b".\r\n");
-                    response
-                })
-                .collect::<Vec<_>>();
-            let mut responses = [100, 215]
-                .into_iter()
-                .enumerate()
-                .map(|(index, status)| {
-                    let mut response = format!("{status:03} empty {index}\r\n").into_bytes();
-                    response.extend_from_slice(b".\r\n");
-                    response
-                })
-                .collect::<Vec<_>>();
-            responses.append(&mut generated);
-            responses
-        })
-    }
-
-    mod adversarial_properties {
-        use super::*;
+    // RFC 3977 §§3.1.1, 6.1, 6.2, 9.4 and 9.7. Build the complete
+    // transcript from logical lines before choosing any read boundaries.
+    // Neither classification nor expected offsets come from the parser.
+    mod transcript {
         use proptest::prelude::*;
 
         #[derive(Clone, Debug)]
-        struct Reply {
-            command: &'static [u8],
-            wire: Vec<u8>,
+        pub(super) struct Reply {
+            pub command: &'static [u8],
+            pub wire: Vec<u8>,
+            pub content_end: usize,
         }
 
-        fn body_lines() -> impl Strategy<Value = Vec<Vec<u8>>> {
+        pub(super) fn body(lines: &[Vec<u8>]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for line in lines {
+                if line.first() == Some(&b'.') {
+                    bytes.push(b'.');
+                }
+                bytes.extend_from_slice(line);
+                bytes.extend_from_slice(b"\r\n");
+            }
+            bytes
+        }
+
+        impl Reply {
+            pub fn single(command: &'static [u8], status: &[u8]) -> Self {
+                Self {
+                    command,
+                    wire: status.to_vec(),
+                    content_end: status.len(),
+                }
+            }
+
+            pub fn block(command: &'static [u8], status: &[u8], lines: &[Vec<u8>]) -> Self {
+                let mut wire = status.to_vec();
+                wire.extend(body(lines));
+                let content_end = wire.len();
+                wire.extend_from_slice(b".\r\n");
+                Self {
+                    command,
+                    wire,
+                    content_end,
+                }
+            }
+
+            pub fn body(lines: &[Vec<u8>]) -> Self {
+                Self::block(b"BODY <a@example>\r\n", b"222 0 <a@example>\r\n", lines)
+            }
+        }
+
+        pub(super) fn body_lines() -> impl Strategy<Value = Vec<Vec<u8>>> {
+            let octet = prop_oneof![1u8..=9, 11u8..=12, 14u8..=255];
             prop::collection::vec(
-                prop::collection::vec(
-                    any::<u8>()
-                        .prop_filter("body line octet", |byte| !matches!(byte, b'\r' | b'\n')),
-                    0..48,
-                ),
-                0..5,
+                prop_oneof![
+                    1 => Just(vec![]),
+                    1 => Just(b".".to_vec()),
+                    1 => Just(b"..".to_vec()),
+                    1 => Just(b".leading".to_vec()),
+                    5 => prop::collection::vec(octet, 1..48),
+                ],
+                0..6,
             )
         }
 
-        fn reply(case: usize, lines: Vec<Vec<u8>>) -> Reply {
-            // Protocol facts are independent of the production body classifier.
-            let (command, status, multiline): (&[u8], &[u8], bool) = match case {
-                0 => (b"GROUP example\r\n", b"211 selected\r\n", false),
-                1 => (b"LISTGROUP example\r\n", b"211 selected\r\n", true),
-                2 => (b"ARTICLE <missing@example>\r\n", b"430 missing\r\n", false),
-                3 => (b"BODY <a@example>\r\n", b"222 body\r\n", true),
-                4 => (b"STAT <a@example>\r\n", b"223 present\r\n", false),
-                5 => (b"XHDR subject 1-2\r\n", b"221 headers\r\n", true),
-                6 => (b"ARTICLE <a@example>\r\n", b"220 article\r\n", true),
-                7 => (b"HEAD <a@example>\r\n", b"221 head\r\n", true),
-                8 => (b"LIST\r\n", b"215 list\r\n", true),
-                9 => (b"CAPABILITIES\r\n", b"101 capabilities\r\n", true),
-                10 => (b"HELP\r\n", b"100 help\r\n", true),
-                11 => (b"OVER 1-2\r\n", b"224 overview\r\n", true),
-                12 => (b"XOVER 1-2\r\n", b"224 overview\r\n", true),
-                13 => (b"HDR subject 1-2\r\n", b"225 headers\r\n", true),
-                14 => (b"NEWNEWS * 20260101 000000\r\n", b"230 news\r\n", true),
-                15 => (b"NEWGROUPS 20260101 000000\r\n", b"231 groups\r\n", true),
-                16 => (b"BODY <a@example>\r\n", b"500 rejected\r\n", false),
-                17 => (b"BODY <a@example>\r\n", b"220 mismatched status\r\n", false),
-                18 => (b"XEXT\r\n", b"282 extension list\r\n", true),
-                19 => (b"GROUP missing\r\n", b"411 missing\r\n", false),
-                20 => (b"ARTICLE <a@example>\r\n", b"malformed status\r\n", false),
-                21 => (b"BODY <a@example>\r\n", b"\xff\0invalid status\r\n", false),
-                _ => unreachable!("generated reply case"),
-            };
-            let mut wire = status.to_vec();
-            if multiline {
-                for line in lines {
-                    if line.first() == Some(&b'.') {
-                        wire.push(b'.');
-                    }
-                    wire.extend_from_slice(&line);
-                    wire.extend_from_slice(b"\r\n");
-                }
-                wire.extend_from_slice(b".\r\n");
-            }
-            Reply { command, wire }
-        }
-
-        fn replies() -> impl Strategy<Value = Vec<Reply>> {
-            prop::collection::vec((0usize..20, body_lines()), 0..7).prop_map(|generated| {
-                let mut records = vec![
-                    reply(0, vec![]),
-                    reply(1, vec![]),
-                    reply(2, vec![]),
-                    reply(5, vec![b".".to_vec(), b".leading".to_vec()]),
-                    reply(19, vec![]),
-                ];
-                records.extend(
-                    generated
-                        .into_iter()
-                        .map(|(case, lines)| reply(case, lines)),
-                );
-                records.push(reply(3, vec![b".".to_vec(), vec![0, 255]]));
-                records
-            })
-        }
-
-        fn fragments<'a>(bytes: &'a [u8], seeds: &[usize]) -> Vec<&'a [u8]> {
+        pub(super) fn fragments<'a>(bytes: &'a [u8], seeds: &[usize]) -> Vec<&'a [u8]> {
             let mut cuts = vec![0, 0, bytes.len(), bytes.len()];
             cuts.extend(seeds.iter().map(|seed| seed % (bytes.len() + 1)));
             cuts.sort_unstable();
@@ -7203,6 +7082,107 @@ mod tests {
                 .map(|pair| &bytes[pair[0]..pair[1]])
                 .collect()
         }
+
+        pub(super) fn multiline() -> impl Strategy<Value = Reply> {
+            prop_oneof![
+                body_lines().prop_map(|lines| Reply::body(&lines)),
+                body_lines().prop_map(|mut lines| {
+                    lines.insert(0, vec![]);
+                    lines.insert(0, b"Message-ID: <a@example>".to_vec());
+                    Reply::block(b"ARTICLE <a@example>\r\n", b"220 0 <a@example>\r\n", &lines)
+                }),
+                prop::sample::select(vec![
+                    Reply::block(
+                        b"HEAD <a@example>\r\n",
+                        b"221 0 <a@example>\r\n",
+                        &[
+                            b"Message-ID: <a@example>".to_vec(),
+                            b"Subject: test".to_vec(),
+                            b" folded".to_vec()
+                        ]
+                    ),
+                    Reply::block(
+                        b"LISTGROUP example\r\n",
+                        b"211 1 1 1 example\r\n",
+                        &[b"1".to_vec()]
+                    ),
+                    Reply::block(b"LIST\r\n", b"215 list\r\n", &[b"example 1 1 y".to_vec()]),
+                    Reply::block(
+                        b"CAPABILITIES\r\n",
+                        b"101 capabilities\r\n",
+                        &[
+                            b"VERSION 2".to_vec(),
+                            b"READER".to_vec(),
+                            b"LIST ACTIVE NEWSGROUPS HEADERS OVERVIEW.FMT".to_vec(),
+                            b"OVER MSGID".to_vec(),
+                            b"HDR".to_vec(),
+                            b"NEWNEWS".to_vec()
+                        ]
+                    ),
+                    Reply::block(b"HELP\r\n", b"100 help\r\n", &[b"Try LIST".to_vec()]),
+                    Reply::block(
+                        b"OVER <a@example>\r\n",
+                        b"224 overview\r\n",
+                        &[
+                            b"0\ttest\ta@example\t1 Jan 2026 00:00:00 +0000\t<a@example>\t\t123\t1"
+                                .to_vec()
+                        ]
+                    ),
+                    Reply::block(
+                        b"HDR Subject <a@example>\r\n",
+                        b"225 headers\r\n",
+                        &[b"0 test".to_vec()]
+                    ),
+                    Reply::block(
+                        b"NEWNEWS * 20260101 000000 GMT\r\n",
+                        b"230 news\r\n",
+                        &[b"<a@example>".to_vec()]
+                    ),
+                    Reply::block(b"NEWGROUPS 20260101 000000 GMT\r\n", b"231 groups\r\n", &[]),
+                ]),
+            ]
+        }
+
+        pub(super) fn replies() -> impl Strategy<Value = Vec<Reply>> {
+            let single = prop::sample::select(vec![
+                Reply::single(b"STAT <a@example>\r\n", b"223 0 <a@example>\r\n"),
+                Reply::single(b"GROUP missing\r\n", b"411 missing\r\n"),
+                Reply::single(b"DATE\r\n", b"111 20260101000000\r\n"),
+            ]);
+            prop::collection::vec(prop_oneof![single, multiline()], 0..7).prop_map(|generated| {
+                let mut records = vec![
+                    Reply::single(b"GROUP example\r\n", b"211 1 1 1 example\r\n"),
+                    Reply::block(
+                        b"LISTGROUP example\r\n",
+                        b"211 1 1 1 example\r\n",
+                        &[b"1".to_vec()],
+                    ),
+                    Reply::single(b"ARTICLE <missing@example>\r\n", b"430 missing\r\n"),
+                    Reply::body(&[]),
+                ];
+                records.extend(generated);
+                records.push(Reply::body(&[b".".to_vec(), vec![1, 255]]));
+                records
+            })
+        }
+    }
+
+    fn multiline_response_sequences() -> impl proptest::strategy::Strategy<Value = Vec<Vec<u8>>> {
+        use proptest::prelude::*;
+        prop::collection::vec(transcript::multiline(), 1..7).prop_map(|generated| {
+            let mut responses = vec![
+                transcript::Reply::body(&[]).wire,
+                transcript::Reply::body(&[b".".to_vec(), b".leading".to_vec()]).wire,
+            ];
+            responses.extend(generated.into_iter().map(|record| record.wire));
+            responses
+        })
+    }
+
+    mod adversarial_properties {
+        use super::transcript::{Reply, body_lines, fragments, replies};
+        use super::*;
+        use proptest::prelude::*;
 
         fn expected_client_prefix(
             records: &[Reply],
@@ -7335,14 +7315,14 @@ mod tests {
             #[test]
             fn overlong_status_completion_is_partition_independent(extra in 0usize..64) {
                 const LOCAL: &[u8] = b"500 local\r\n";
-                let cap = crate::constants::buffer::COMMAND;
+                let cap = 512; // RFC 3977 §3.1, including CRLF
                 for length in [cap - 1, cap, cap + 1, cap + 4 + extra] {
-                    let mut line = b"223 ".to_vec();
+                    let mut line = b"223 0 <a@example> ".to_vec();
                     line.resize(length - 2, b'x');
                     line.extend_from_slice(b"\r\n");
                     let records = vec![
-                        Reply { command: b"STAT <a>\r\n", wire: line },
-                        reply(3, vec![b"second".to_vec()]),
+                        Reply::single(b"STAT <a@example>\r\n", &line),
+                        Reply::body(&[b"second".to_vec()]),
                     ];
                     let stream = records.iter().flat_map(|r| r.wire.iter().copied()).collect::<Vec<_>>();
                     let byte_cuts = (0..=stream.len()).collect::<Vec<_>>();
@@ -7485,7 +7465,7 @@ mod tests {
                 lines in body_lines(),
                 cuts in prop::collection::vec(0usize..4096, 0..48),
             ) {
-                let response = reply(3, lines).wire;
+                let response = Reply::body(&lines).wire;
                 for missing in 1..=5 {
                     let split = response.len() - missing;
                     let mut framer = MultilineFramer::default();
@@ -7503,7 +7483,7 @@ mod tests {
                 lines in body_lines(),
                 suffix in prop::collection::vec(any::<u8>(), 0..128),
             ) {
-                let response = reply(3, lines).wire;
+                let response = Reply::body(&lines).wire;
                 for split in [0, response.len() - 1, response.len() - 2, response.len() - 3, response.len() - 4] {
                     let tail = [&response[split..], suffix.as_slice()].concat();
                     for policy in [PackedPendingBytesPolicy::Reject, PackedPendingBytesPolicy::Allow] {
@@ -7780,17 +7760,7 @@ mod tests {
             crate::pool::BufferPool::new(BufferSize::try_new(size).unwrap(), 8)
         }
 
-        fn body(lines: &[Vec<u8>]) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            for line in lines {
-                if line.first() == Some(&b'.') {
-                    bytes.push(b'.');
-                }
-                bytes.extend_from_slice(line);
-                bytes.extend_from_slice(b"\r\n");
-            }
-            bytes
-        }
+        use super::transcript::{Reply, body, body_lines, replies};
 
         async fn read_following_response(
             conn: &mut crate::stream::ConnectionStream,
@@ -7817,15 +7787,320 @@ mod tests {
             assert_eq!(conn.read(&mut [0; 1]).await.unwrap(), 0);
         }
 
-        fn lines() -> impl Strategy<Value = Vec<Vec<u8>>> {
-            prop::collection::vec(
-                prop::collection::vec(prop_oneof![Just(b'.'), b'a'..=b'z'], 0..32),
-                0..8,
+        #[derive(Clone, Copy, Debug)]
+        enum Consumer {
+            Write,
+            Capture,
+            CaptureAndWrite,
+            Observe,
+            Disconnect,
+        }
+
+        const CONSUMERS: [Consumer; 5] = [
+            Consumer::Write,
+            Consumer::Capture,
+            Consumer::CaptureAndWrite,
+            Consumer::Observe,
+            Consumer::Disconnect,
+        ];
+
+        async fn consume(
+            operation: Consumer,
+            record: &Reply,
+            conn: &mut crate::stream::ConnectionStream,
+            pool: &crate::pool::BufferPool,
+            input: crate::pool::PooledBuffer,
+        ) -> anyhow::Result<()> {
+            let request = crate::protocol::RequestContext::parse(record.command).unwrap();
+            let mut classified = ClassifiedResponse::read_for_test(conn, &request, input).await?;
+            let mut stream =
+                classified.stream_for_test(conn, pool, crate::types::BackendId::from_index(0))?;
+            let expected = &record.wire;
+            let mut captured = crate::pool::ChunkedResponse::default();
+            let mut writer = RecordingWriter::default();
+            match operation {
+                Consumer::Write => {
+                    let stats = stream.write(&mut writer).await?;
+                    assert_eq!(stats.bytes_written_u64(), expected.len() as u64);
+                    assert_eq!(&writer.bytes, expected);
+                }
+                Consumer::Capture => {
+                    stream.capture(&mut captured).await?;
+                    assert_eq!(&captured.to_vec(), expected);
+                }
+                Consumer::CaptureAndWrite => {
+                    let (n, retained) = stream
+                        .capture_and_write(&mut writer, &mut captured, expected.len())
+                        .await?;
+                    assert_eq!(n, expected.len() as u64);
+                    assert_eq!(&writer.bytes, expected);
+                    let retained = retained.expect("fits exactly");
+                    assert_eq!(retained.content_end().get(), record.content_end);
+                    assert_eq!(&retained.bytes().to_vec(), expected);
+                }
+                Consumer::Observe => assert_eq!(stream.observe().await?, expected.len() as u64),
+                Consumer::Disconnect => {
+                    let mut writer = QuotaWriter::new(vec![1], Some((1, WriteFailure::BrokenPipe)));
+                    match stream.write(&mut writer).await {
+                        Err(ResponseTransferError::ClientDisconnect(_)) => {}
+                        other => anyhow::bail!("failed to drain after disconnect: {other:?}"),
+                    }
+                    assert_eq!(writer.bytes, expected[..1]);
+                    assert_eq!(writer.writes_after_failure, 0);
+                }
+            }
+            Ok(())
+        }
+
+        async fn consume_remaining(
+            records: &[Reply],
+            conn: &mut crate::stream::ConnectionStream,
+            pool: &crate::pool::BufferPool,
+            operation: Consumer,
+        ) {
+            for reply in records {
+                let input = take_queued_input_or_acquire_empty(conn, pool);
+                consume(operation, reply, conn, pool, input).await.unwrap();
+            }
+            assert_backend_eof(conn).await;
+            assert_eq!(pool.buffers_in_use(), 0);
+            assert_eq!(pool.capture_buffers_in_use(), 0);
+        }
+
+        #[tokio::test]
+        async fn nonconforming_nul_in_body_does_not_hide_the_next_reply() {
+            // A transparent proxy still needs to preserve synchronization
+            // when a peer violates RFC 3977 §3.1.1.
+            let records = [
+                Reply::body(&[b"before\0after".to_vec(), b".\0".to_vec()]),
+                Reply::single(b"STAT <b@example>\r\n", b"223 0 <b@example>\r\n"),
+            ];
+            let wire = [records[0].wire.as_slice(), &records[1].wire].concat();
+            for size in [1, wire.len()] {
+                let mut conn =
+                    crate::stream::ConnectionStream::for_test(ScriptedBackend::new(&wire, &[size]));
+                consume_remaining(&records, &mut conn, &pool(512), Consumer::Write).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn rfc_minimal_replies_at_every_split() {
+            let header = b"Message-ID: <a@example>".to_vec();
+            let following = Reply::single(b"STAT <b@example>\r\n", b"223 0 <b@example>\r\n");
+            // Logical yEnc ".*" encodes [4, 0]. Dot-stuffing adds one dot
+            // in transit and the article decoder removes it exactly once.
+            let encoded = Reply::body(&[
+                b"=ybegin line=128 size=2 name=x".to_vec(),
+                b".*".to_vec(),
+                b"=yend size=2".to_vec(),
+            ]);
+            let article = crate::protocol::Article::parse_with_yenc(
+                &encoded.wire[..encoded.content_end],
+                crate::protocol::YencValidation::Enabled,
             )
+            .unwrap();
+            assert_eq!(article.decode().unwrap(), [4, 0]);
+            let pool = pool(512);
+            for first in [
+                Reply::single(b"GROUP example\r\n", b"211 1 1 1 example\r\n"),
+                Reply::block(
+                    b"LISTGROUP example\r\n",
+                    b"211 1 1 1 example\r\n",
+                    &[b"1".to_vec()],
+                ),
+                Reply::single(b"BODY <missing@example>\r\n", b"430 missing\r\n"),
+                Reply::block(
+                    b"ARTICLE <a@example>\r\n",
+                    b"220 0 <a@example>\r\n",
+                    &[header.clone(), vec![]],
+                ),
+                Reply::block(b"HEAD <a@example>\r\n", b"221 0 <a@example>\r\n", &[header]),
+                Reply::body(&[]),
+                Reply::body(&[vec![], b".".to_vec(), b"..".to_vec(), vec![0xff]]),
+                encoded,
+            ] {
+                let wire = [first.wire.as_slice(), &following.wire].concat();
+                for split in 0..=wire.len() {
+                    for op in CONSUMERS {
+                        let mut conn = crate::stream::ConnectionStream::for_test(
+                            ScriptedBackend::new(&wire[split..], &[wire.len()]),
+                        );
+                        let mut input = pool.acquire();
+                        input.copy_from_slice(&wire[..split]);
+                        consume(op, &first, &mut conn, &pool, input)
+                            .await
+                            .unwrap_or_else(|e| panic!("{op:?} {first:?} split={split}: {e}"));
+                        consume_remaining(
+                            std::slice::from_ref(&following),
+                            &mut conn,
+                            &pool,
+                            Consumer::Write,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
+        fn large_body() -> Reply {
+            // More than 128 KiB, with a stuffed octet on every line.
+            Reply::block(
+                b"BODY <b@example>\r\n",
+                b"222 0 <b@example>\r\n",
+                &vec![vec![b'.'; 125]; 1025],
+            )
+        }
+
+        #[tokio::test]
+        async fn packed_body_prefix_over_tcp_and_deflate() {
+            use crate::stream::ConnectionStream;
+            let first = Reply::body(&[b"first".to_vec()]);
+            let second = large_body();
+            let third = Reply::single(b"STAT <c@example>\r\n", b"223 0 <c@example>\r\n");
+            let pool = pool(256 * 1024);
+            for transport in [ConnectionStream::plain, ConnectionStream::compressed_plain] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let mut conn = transport(client);
+                let mut backend = transport(listener.accept().await.unwrap().0);
+                let send = async {
+                    for reply in [&first, &second, &third] {
+                        backend.write_all(&reply.wire).await.unwrap();
+                    }
+                    backend.shutdown().await.unwrap();
+                };
+                let receive = async {
+                    // Force the same partial second reply regardless of TCP segmentation.
+                    let packed = first.wire.len() + 131_073;
+                    let mut input = pool.acquire();
+                    let mut prefix = (&mut conn).take(packed as u64);
+                    while input.initialized() < packed {
+                        assert_ne!(input.read_more(&mut prefix).await.unwrap(), 0);
+                    }
+                    consume(Consumer::CaptureAndWrite, &first, &mut conn, &pool, input)
+                        .await
+                        .unwrap();
+                    let next = take_queued_input_or_acquire_empty(&mut conn, &pool);
+                    consume(Consumer::Write, &second, &mut conn, &pool, next)
+                        .await
+                        .unwrap();
+                    consume_remaining(
+                        std::slice::from_ref(&third),
+                        &mut conn,
+                        &pool,
+                        Consumer::Write,
+                    )
+                    .await;
+                };
+                tokio::join!(send, receive);
+            }
+        }
+
+        #[tokio::test]
+        async fn packed_body_survives_the_copied_input_limit() {
+            // This is a local storage threshold. RFC 3977 places no such
+            // restriction on the amount of a pipelined reply in a read.
+            let limit = crate::constants::buffer::MAX_PENDING_BACKEND_BYTES;
+            let pool = pool(2 * limit);
+            let first = Reply::body(&[b".".to_vec()]);
+            let third = Reply::single(b"STAT <c@example>\r\n", b"223 0 <c@example>\r\n");
+            for size in [limit - 1, limit, limit + 1] {
+                let status = b"222 0 <b@example>\r\n";
+                let data = size - status.len() - b".\r\n".len();
+                let mut lines = vec![vec![b'x'; 126]; (data - 2) / 128];
+                lines.push(vec![b'y'; (data - 2) % 128]);
+                let second = Reply::block(b"BODY <b@example>\r\n", status, &lines);
+                assert_eq!(second.wire.len(), size);
+                let combined = [first.wire.as_slice(), &second.wire].concat();
+                for split in [combined.len(), first.wire.len() - 1] {
+                    for op in CONSUMERS {
+                        for queued in [false, true] {
+                            let mut conn = crate::stream::ConnectionStream::for_test(
+                                ScriptedBackend::new(&[], &[]),
+                            );
+                            if queued {
+                                conn.queue_pending_bytes(&third.wire).unwrap();
+                            }
+                            if split < combined.len() {
+                                let mut next = pool.acquire();
+                                next.copy_from_slice(&combined[split..]);
+                                conn.queue_pooled_pending_bytes_first(
+                                    next,
+                                    0..combined.len() - split,
+                                )
+                                .unwrap();
+                            }
+                            let mut input = pool.acquire();
+                            input.copy_from_slice(&combined[..split]);
+                            consume(op, &first, &mut conn, &pool, input)
+                                .await
+                                .unwrap_or_else(|error| {
+                                    panic!(
+                                        "{op:?} size={size} split={split} queued={queued}: {error}"
+                                    )
+                                });
+                            assert_eq!(
+                                conn.pending_bytes_len(),
+                                size + if queued { third.wire.len() } else { 0 }
+                            );
+                            let input = take_queued_input_or_acquire_empty(&mut conn, &pool);
+                            consume(Consumer::Write, &second, &mut conn, &pool, input)
+                                .await
+                                .unwrap();
+                            let remaining = if queued {
+                                std::slice::from_ref(&third)
+                            } else {
+                                &[]
+                            };
+                            consume_remaining(remaining, &mut conn, &pool, Consumer::Write).await;
+                        }
+                    }
+                }
+            }
         }
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(64))]
+            #[test]
+            fn large_body_eof_never_completes_a_partial_capture(
+                sizes in prop::collection::vec(512usize..65536, 1..8),
+                missing in prop_oneof![1usize..=3, 4usize..131072],
+            ) {
+                runtime().block_on(async {
+                    let reply = large_body();
+                    let pool = pool(65536);
+                    let prefix = &reply.wire[..reply.wire.len() - missing];
+                    let request = crate::protocol::RequestContext::parse(reply.command).unwrap();
+                    let mut conn = crate::stream::ConnectionStream::for_test(ScriptedBackend::new(prefix, &sizes));
+                    let mut classified = ClassifiedResponse::read_for_test(&mut conn, &request, pool.acquire()).await.unwrap();
+                    let mut stream = classified.stream_for_test(&mut conn, &pool, crate::types::BackendId::from_index(0)).unwrap();
+                    let mut writer = RecordingWriter::default();
+                    let mut captured = crate::pool::ChunkedResponse::default();
+                    let result = stream.capture_and_write(&mut writer, &mut captured, reply.wire.len()).await;
+                    assert!(matches!(result, Err(ResponseTransferError::BackendEof { bytes_received, .. })
+                        if bytes_received == prefix.len() as u64));
+                    assert!(writer.bytes.is_empty());
+                    assert!(!conn.has_pending_bytes());
+                });
+            }
+
+            #[test]
+            fn rfc_transcript_survives_all_consumers(
+                records in replies(),
+                sizes in prop::collection::vec(1usize..1024, 1..12),
+            ) {
+                runtime().block_on(async {
+                    let pool = pool(512);
+                    let wire = records.iter().flat_map(|r| r.wire.iter().copied()).collect::<Vec<_>>();
+                    for op in CONSUMERS {
+                        let mut conn = crate::stream::ConnectionStream::for_test(ScriptedBackend::new(&wire, &sizes));
+                        consume_remaining(&records, &mut conn, &pool, op).await;
+                    }
+                });
+            }
+
             #[test]
             fn retained_append_and_packed_reuse_compose_coordinates(
                 seed in 0usize..256,
@@ -8008,14 +8283,15 @@ mod tests {
             #[test]
             fn captured_semantic_sections_round_trip_through_cache(
                 subject in "[a-zA-Z0-9 ]{0,32}",
-                empty_headers in any::<bool>(),
-                lines in lines(),
+                include_subject in any::<bool>(),
+                lines in body_lines(),
                 sizes in prop::collection::vec(1usize..48, 1..8),
                 quotas in prop::collection::vec(1usize..20, 1..8),
             ) {
                 runtime().block_on(async {
                     use crate::protocol::RequestKind;
-                    let headers = if empty_headers { Vec::new() } else { format!("Subject: {subject}\r\n").into_bytes() };
+                    let mut headers = b"Message-ID: <test@example.com>\r\n".to_vec();
+                    if include_subject { headers.extend_from_slice(format!("Subject: {subject}\r\n").as_bytes()); }
                     let body = body(&lines);
                     for (kind, code, verb) in [(RequestKind::Article, 220, "ARTICLE"), (RequestKind::Head, 221, "HEAD"), (RequestKind::Body, 222, "BODY")] {
                         let status = format!("{code} 0 <test@example.com>\r\n").into_bytes();
@@ -8231,145 +8507,69 @@ mod tests {
                 });
             }
 
+            // Legacy and server-defined extension replies are deliberately
+            // separate from the RFC 3977 core transcript.
             #[test]
-            fn backend_reply_tracker_matches_whole_stream_across_mixed_pipelines(
-                steps in prop::collection::vec((0u8..8, 0u8..5, prop::collection::vec(prop_oneof![Just(b'\r'), Just(b'\n'), Just(b'.'), b'a'..=b'z'], 0..36)), 1..10),
+            fn extension_blocks_preserve_the_following_core_reply(
+                sizes in prop::collection::vec(1usize..512, 1..8),
+                lines in body_lines(),
+            ) {
+                runtime().block_on(async {
+                    let records = [
+                        Reply::single(b"GROUP example\r\n", b"211 1 1 1 example\r\n"),
+                        Reply::block(b"XHDR Subject 1-1\r\n", b"221 headers\r\n", &[b"1 test".to_vec()]),
+                        Reply::block(b"XOVER 1-1\r\n", b"224 overview\r\n",
+                            &[b"1\ttest\ta@example\t1 Jan 2026 00:00:00 +0000\t<a@example>\t\t123\t1".to_vec()]),
+                        Reply::block(b"XEXT\r\n", b"282 extension list\r\n", &lines),
+                        Reply::single(b"STAT <a@example>\r\n", b"223 0 <a@example>\r\n"),
+                    ];
+                    let wire = records.iter().flat_map(|r| r.wire.iter().copied()).collect::<Vec<_>>();
+                    let mut conn = crate::stream::ConnectionStream::for_test(ScriptedBackend::new(&wire, &sizes));
+                    consume_remaining(&records, &mut conn, &pool(512), Consumer::Write).await;
+                });
+            }
+
+            #[test]
+            fn malformed_status_stops_at_the_expected_record(
+                mut records in replies(),
+                index in any::<usize>(),
+                invalid in prop_oneof![
+                    Just(b"99Xbadline\r\n".to_vec()),
+                    Just(b"222 0 <a@example> bad\0comment\r\n".to_vec()),
+                    Just([vec![b'X'; 513], b"\r\n".to_vec()].concat()),
+                ],
                 split_points in prop::collection::vec(any::<usize>(), 1..32),
             ) {
-                use crate::protocol::RequestKind;
-
-                let mut kinds = Vec::with_capacity(steps.len());
-                let mut stream = Vec::new();
-                let mut malformed_end = None;
-                for (kind_idx, reply_kind, raw_body) in &steps {
-                    let kind = match kind_idx % 8 {
-                        0 => RequestKind::Article,
-                        1 => RequestKind::Head,
-                        2 => RequestKind::Body,
-                        3 => RequestKind::Stat,
-                        4 => RequestKind::Group,
-                        5 => RequestKind::ListGroup,
-                        6 => RequestKind::Date,
-                        _ => RequestKind::Over,
-                    };
-                    kinds.push(kind);
-                    let multiline = matches!(
-                        kind,
-                        RequestKind::Article
-                            | RequestKind::Head
-                            | RequestKind::Body
-                            | RequestKind::ListGroup
-                            | RequestKind::Over
-                    );
-                    let sanitized: Vec<u8> = raw_body
-                        .iter()
-                        .copied()
-                        .filter(|b| *b != b'\r' && *b != b'\n')
-                        .collect();
-                    match reply_kind % 5 {
-                        0 => stream.extend_from_slice(b"430 No article\r\n"),
-                        1 => stream.extend_from_slice(b"451 Temporary failure\r\n"),
-                        2 => {
-                            // Valid status line matching request kind
-                            if matches!(kind, RequestKind::Date) {
-                                stream.extend_from_slice(b"111 20260520120000\r\n");
-                            } else if matches!(kind, RequestKind::Group) {
-                                stream.extend_from_slice(b"211 10 1 10 alt.test\r\n");
-                            } else if matches!(kind, RequestKind::ListGroup) {
-                                stream.extend_from_slice(b"211 2 1 2 alt.test\r\n1\r\n2\r\n.\r\n");
-                            } else if multiline {
-                                stream.extend_from_slice(match kind {
-                                    RequestKind::Article => b"220 0 <pipe@test>\r\n",
-                                    RequestKind::Head => b"221 0 <pipe@test>\r\n",
-                                    RequestKind::Body => b"222 0 <pipe@test>\r\n",
-                                    RequestKind::Over => b"224 Overview follows\r\n",
-                                    _ => unreachable!(),
-                                });
-                                if !sanitized.is_empty() {
-                                    if sanitized.first() == Some(&b'.') {
-                                        stream.push(b'.');
-                                    }
-                                    stream.extend_from_slice(&sanitized);
-                                    stream.extend_from_slice(b"\r\n");
-                                }
-                                stream.extend_from_slice(b".\r\n");
-                            } else {
-                                stream.extend_from_slice(b"223 0 <pipe@test>\r\n");
-                            }
-                        }
-                        3 => {
-                            // Short malformed status line (no space or non-numeric)
-                            stream.extend_from_slice(b"99Xbadline\r\n");
-                        }
-                        _ => {
-                            // Overlong malformed status line exceeding command buffer limit
-                            stream.extend(std::iter::repeat_n(
-                                b'X',
-                                crate::constants::buffer::COMMAND + 16,
-                            ));
-                            stream.extend_from_slice(b"\r\n");
-                        }
-                    }
-                    if reply_kind % 5 >= 3 {
-                        malformed_end.get_or_insert(stream.len());
-                    }
-                }
-
-                let run_partition = |cuts: &[usize]| -> (Vec<Vec<u8>>, usize, bool, bool) {
+                // Containment policy for a broken peer, separate from valid transcripts.
+                let stop = index % records.len();
+                records.insert(stop, Reply::single(b"BODY <a@example>\r\n", &invalid));
+                let wire = records.iter().flat_map(|r| r.wire.iter().copied()).collect::<Vec<_>>();
+                let every_byte = (0..=wire.len()).collect::<Vec<_>>();
+                for cuts in [&[][..], &every_byte, &split_points] {
                     let mut tracker = BackendReplyTracker::default();
-                    for &kind in &kinds {
-                        tracker.push_request(kind);
+                    for record in &records {
+                        tracker.push_request(crate::protocol::RequestContext::parse(record.command).unwrap().kind());
                     }
-                    let mut segments = Vec::new();
+                    let mut completed = 0;
                     let mut current = Vec::new();
-                    let mut completed_count = 0usize;
-                    let mut start = 0usize;
-                    for &end in cuts {
-                        let end = end.min(stream.len());
-                        if end <= start {
-                            continue;
-                        }
-                        for piece in tracker.accept_backend_bytes(&stream[start..end]) {
+                    for chunk in super::transcript::fragments(&wire, cuts) {
+                        for piece in tracker.accept_backend_bytes(chunk) {
                             match piece {
                                 BackendReplyBytes::CompletedTrackedReply(bytes) => {
                                     current.extend_from_slice(bytes);
-                                    segments.push(std::mem::take(&mut current));
-                                    completed_count += 1;
+                                    prop_assert!(completed <= stop);
+                                    prop_assert_eq!(&current, &records[completed].wire);
+                                    current.clear();
+                                    completed += 1;
                                 }
-                                BackendReplyBytes::ForwardUntracked(bytes) => {
-                                    current.extend_from_slice(bytes);
-                                }
+                                BackendReplyBytes::ForwardUntracked(bytes) => current.extend_from_slice(bytes),
                             }
                         }
-                        start = end;
                     }
-                    if !current.is_empty() {
-                        segments.push(current);
-                    }
-                    (
-                        segments,
-                        completed_count,
-                        tracker.has_malformed_reply(),
-                        tracker.pending.is_empty(),
-                    )
-                };
-
-                let whole = run_partition(&[stream.len()]);
-                let one_byte: Vec<usize> = (1..=stream.len()).collect();
-                let mut random_cuts: Vec<usize> = split_points
-                    .iter()
-                    .map(|p| *p % stream.len().max(1))
-                    .filter(|&p| p > 0)
-                    .collect();
-                random_cuts.sort_unstable();
-                random_cuts.dedup();
-                random_cuts.push(stream.len());
-
-                let flattened: Vec<u8> = whole.0.iter().flatten().copied().collect();
-                prop_assert_eq!(whole.2, malformed_end.is_some());
-                prop_assert_eq!(flattened.as_slice(), &stream[..malformed_end.unwrap_or(stream.len())]);
-                prop_assert_eq!(&run_partition(&one_byte), &whole);
-                prop_assert_eq!(&run_partition(&random_cuts), &whole);
+                    prop_assert!(tracker.has_malformed_reply());
+                    prop_assert_eq!(completed, stop + 1);
+                    prop_assert!(current.is_empty());
+                }
             }
 
             #[test]
@@ -9415,7 +9615,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_response_keeps_single_line_queued_reply_out_of_pool_buffers() {
+    async fn capture_response_retains_only_the_queued_input_buffer_until_disconnect() {
         let pool = crate::pool::BufferPool::new(crate::types::BufferSize::try_new(64).unwrap(), 2);
         assert_eq!(pool.stats(), (0, 0, 2));
 
@@ -9431,10 +9631,10 @@ mod tests {
             assert_eq!(captured.to_vec(), b"223 0 <test@example>\r\n");
             drop(captured);
             assert!(conn.has_pending_bytes());
-            assert_eq!(pool.stats(), (1, 0, 2));
+            assert_eq!(pool.stats(), (1, 1, 2));
         }
 
-        assert_eq!(pool.stats(), (1, 0, 2));
+        assert_eq!(pool.stats(), (2, 0, 2));
     }
 
     #[tokio::test]
@@ -9461,7 +9661,7 @@ mod tests {
         crate::pool::buffer::reset_hot_path_allocation_metrics();
         let chunk = b"220 article\r\nbody\r\n.\r\n223 0 <next>\r\n";
         let response_len = b"220 article\r\nbody\r\n.\r\n".len();
-        let framed = CompleteResponseWindow {
+        let mut framed = CompleteResponseWindow {
             response: 0..response_len,
             next_response_input: response_len..chunk.len(),
         };
@@ -9520,7 +9720,7 @@ mod tests {
     async fn complete_multiline_write_client_error_preserves_packed_suffix() {
         let chunk = b"220 article\r\nbody\r\n.\r\n223 0 <next>\r\n";
         let response_len = b"220 article\r\nbody\r\n.\r\n".len();
-        let framed = CompleteResponseWindow {
+        let mut framed = CompleteResponseWindow {
             response: 0..response_len,
             next_response_input: response_len..chunk.len(),
         };
@@ -9586,7 +9786,7 @@ mod tests {
                 ResponseWindow::Incomplete(_) => {}
                 ResponseWindow::Complete(_) => panic!("split={split} unexpectedly complete"),
             };
-            let complete = match framer.frame_multiline_chunk(&continuation) {
+            let mut complete = match framer.frame_multiline_chunk(&continuation) {
                 ResponseWindow::Complete(complete) => complete,
                 ResponseWindow::Incomplete(_) => {
                     panic!("split={split} did not complete on continuation")
@@ -15099,7 +15299,7 @@ mod tests {
                         ),
                         5 => (
                             RequestKind::ListGroup,
-                            format!("211 2 1 2 alt.test\r\n1\r\n2\r\n{body}\r\n.\r\n"),
+                            "211 2 1 2 alt.test\r\n1\r\n2\r\n.\r\n".to_string(),
                             4u8,
                         ),
                         6 => (
