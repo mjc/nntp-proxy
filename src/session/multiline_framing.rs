@@ -35,6 +35,22 @@ pub(crate) fn empty_multiline_response_fixture(status: u16) -> Vec<u8> {
 }
 
 #[cfg(test)]
+pub(crate) fn interrupted_body_fixture() -> Vec<u8> {
+    b"222 0 <first@example.com>\r\n..stuffed\r\n.\r".to_vec()
+}
+
+#[cfg(test)]
+pub(crate) async fn assert_interrupted_delivery(
+    reader: &mut tokio::net::TcpStream,
+    written: usize,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut delivered = vec![0; written];
+    reader.read_exact(&mut delivered).await.unwrap();
+    assert_eq!(delivered, interrupted_body_fixture()[..written]);
+}
+
+#[cfg(test)]
 pub(crate) fn framing_pipeline_fixture(case: usize, body_len: usize) -> (Vec<u8>, Vec<u8>) {
     let (request, status): (&[u8], &[u8]) = match case {
         0 => (

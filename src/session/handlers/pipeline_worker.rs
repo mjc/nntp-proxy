@@ -793,13 +793,20 @@ async fn complete_spliced_in_flight_response(
 ) -> Option<ConnectionGuard> {
     let mut status_deadline =
         StatusLineDeadline::from_now_within(Some(front.queued.lookup.deadline));
-    if cursor.is_empty()
-        && let Err(failure) =
+    if cursor.is_empty() {
+        if let Err(failure) =
             wait_readable_or_refill_tcp(state, &mut conn, &mut status_deadline).await
-    {
-        cursor.release_or_drop(&state.ctx.buffer_pool);
-        state.fail_before_response(conn, front, failure);
-        return None;
+        {
+            cursor.release_or_drop(&state.ctx.buffer_pool);
+            state.fail_before_response(conn, front, failure);
+            return None;
+        }
+        // The receiver can disappear while we wait for the first byte or refill
+        // the window. Let the buffered path drain its reply without sending it.
+        if !front.queued.is_client_waiting() {
+            cursor.release_or_drop(&state.ctx.buffer_pool);
+            return Box::pin(complete_buffered_in_flight_response(state, conn, front)).await;
+        }
     }
 
     let backend_id = state.ctx.backend_id;
@@ -1111,6 +1118,26 @@ async fn complete_in_flight_response(
         return None;
     };
 
+    // A continuation changes the backend dialogue even when the original
+    // client left. No sibling may consume another reply on this connection.
+    let article_request = CommandHandler::article_lookup_request(&front.queued.lookup.request);
+
+    if article_request.is_some() && status_code.is_continuation() {
+        let initial_bytes = exchange.received_len() as u64;
+        state.ctx.metrics.record_backend_transfer_bytes(
+            backend_id,
+            front.sent_wire_len,
+            initial_bytes,
+        );
+        exchange.fail_backend();
+        state.in_flight_counter.resolve(1);
+        front.queued.fail_backend_retryable(
+            front.sent_wire_len,
+            "backend returned unexpected continuation status",
+        );
+        return None;
+    }
+
     // If the client disconnected while its command was already in flight, drain
     // the response off the backend stream so subsequent pipelined requests stay aligned.
     if !front.queued.is_client_waiting() {
@@ -1195,24 +1222,6 @@ async fn complete_in_flight_response(
             .queued
             .complete_article_not_found(status_code, front.sent_wire_len);
         return retire_if_session_fatal(next_conn, status_code);
-    }
-
-    let article_request = CommandHandler::article_lookup_request(&front.queued.lookup.request);
-
-    if article_request.is_some() && status_code.is_continuation() {
-        let initial_bytes = exchange.received_len() as u64;
-        state.ctx.metrics.record_backend_transfer_bytes(
-            backend_id,
-            front.sent_wire_len,
-            initial_bytes,
-        );
-        exchange.fail_backend();
-        state.in_flight_counter.resolve(1);
-        front.queued.fail_backend_retryable(
-            front.sent_wire_len,
-            "backend returned unexpected continuation status",
-        );
-        return None;
     }
 
     // Well-formed non-430 4xx/5xx refusal on a message-ID lookup: consume from

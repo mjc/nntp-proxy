@@ -275,35 +275,66 @@ fn pipeline_test_ctx(
     (ctx, slot)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BurstPath {
+    Cached,
+    Direct,
+    #[cfg(target_os = "linux")]
+    Splice,
+    #[cfg(target_os = "linux")]
+    NoPipe,
+}
+
 #[tokio::test]
-async fn buffered_burst_keeps_clients_aligned_across_errors_and_cancellation() {
-    for case in [
-        FrontReply::Delivered,
-        FrontReply::Cancelled,
-        FrontReply::Missing,
-        FrontReply::Refused,
-        FrontReply::Malformed,
-        FrontReply::Continuation,
-        FrontReply::Shutdown,
+async fn exhaustive_burst_paths_keep_clients_aligned_on_errors_and_cancellation() {
+    for path in [
+        BurstPath::Cached,
+        BurstPath::Direct,
+        #[cfg(target_os = "linux")]
+        BurstPath::Splice,
+        #[cfg(target_os = "linux")]
+        BurstPath::NoPipe,
     ] {
-        timeout(Duration::from_secs(5), check_buffered_burst(case))
-            .await
-            .unwrap_or_else(|_| panic!("stalled burst for {case:?}"));
+        for case in [
+            FrontReply::Delivered,
+            FrontReply::Missing,
+            FrontReply::Refused,
+            FrontReply::Malformed,
+            FrontReply::Continuation,
+            FrontReply::Shutdown,
+            FrontReply::EofBeforeStatus,
+            FrontReply::EofMidStatus,
+            FrontReply::EofMidBody,
+        ] {
+            for waiter in [Waiter::Listening, Waiter::Cancelled] {
+                timeout(Duration::from_secs(5), check_burst(path, case, waiter))
+                    .await
+                    .unwrap_or_else(|_| panic!("stalled burst for {path:?} {case:?} {waiter:?}"));
+            }
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum FrontReply {
     Delivered,
-    Cancelled,
     Missing,
     Refused,
     Malformed,
     Continuation,
     Shutdown,
+    EofBeforeStatus,
+    EofMidStatus,
+    EofMidBody,
 }
 
-async fn check_buffered_burst(case: FrontReply) {
+#[derive(Debug, Clone, Copy)]
+enum Waiter {
+    Listening,
+    Cancelled,
+}
+
+async fn check_burst(path: BurstPath, case: FrontReply, waiter: Waiter) {
     use tokio::io::AsyncReadExt;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider =
@@ -312,7 +343,19 @@ async fn check_buffered_burst(case: FrontReply) {
             .build()
             .unwrap();
     let (mut ctx, slot) = pipeline_test_ctx(provider);
-    ctx.cache = Arc::new(UnifiedCache::memory(1024 * 1024, Duration::from_secs(60)));
+    let transfer_mode = match path {
+        BurstPath::Cached => {
+            ctx.cache = Arc::new(UnifiedCache::memory(1024 * 1024, Duration::from_secs(60)));
+            PassthroughTransferMode::Buffered
+        }
+        BurstPath::Direct => PassthroughTransferMode::Buffered,
+        #[cfg(target_os = "linux")]
+        BurstPath::Splice | BurstPath::NoPipe => {
+            ctx.buffer_pool
+                .set_splice_acquire_denied_for_test(matches!(path, BurstPath::NoPipe));
+            PassthroughTransferMode::SpliceLargeBodies
+        }
+    };
     let queue = Arc::clone(&ctx.queue);
     let (first_writer, mut first_peer) = client().await;
     let (second_writer, mut second_peer) = client().await;
@@ -337,7 +380,7 @@ async fn check_buffered_burst(case: FrontReply) {
         let mut scratch = WorkerScratch {
             in_flight: VecDeque::new(),
             write_buf: SmallVec::new(),
-            transfer_mode: PassthroughTransferMode::Buffered,
+            transfer_mode,
         };
         let conn = ctx
             .provider
@@ -350,18 +393,21 @@ async fn check_buffered_burst(case: FrontReply) {
     };
     let expected = build_test_multiline_response("222 0 <second@example.com>\r\n", 257);
     let reply = match case {
-        FrontReply::Delivered | FrontReply::Cancelled => {
+        FrontReply::Delivered => {
             build_test_multiline_response("222 0 <first@example.com>\r\n", 16385)
         }
+        FrontReply::EofBeforeStatus => Vec::new(),
+        FrontReply::EofMidStatus => b"22".to_vec(),
+        FrontReply::EofMidBody => crate::session::multiline_framing::interrupted_body_fixture(),
         FrontReply::Missing => b"430 Missing\r\n".to_vec(),
         FrontReply::Refused => b"403 Temporary failure\r\n".to_vec(),
         FrontReply::Malformed => b"invalid status\r\n".to_vec(),
         FrontReply::Continuation => b"340 Send article\r\n".to_vec(),
         FrontReply::Shutdown => b"400 Closing\r\n".to_vec(),
     };
-    let reusable = !matches!(
+    let reusable = matches!(
         case,
-        FrontReply::Malformed | FrontReply::Continuation | FrontReply::Shutdown
+        FrontReply::Delivered | FrontReply::Missing | FrontReply::Refused
     );
     let server = async {
         let mut server = accept_backend(&listener).await;
@@ -372,30 +418,48 @@ async fn check_buffered_burst(case: FrontReply) {
         ));
         read_body(&mut server, "<second@example.com>").await;
         // Cancel only after both commands are on the wire.
-        let waiting = (!matches!(case, FrontReply::Cancelled)).then_some(first_result);
-        if reusable {
+        let waiting = matches!(waiter, Waiter::Listening).then_some(first_result);
+        if reusable || matches!(case, FrontReply::Continuation) {
             server
                 .write_all(&[reply.as_slice(), &expected].concat())
                 .await
                 .unwrap();
         } else {
             server.write_all(&reply).await.unwrap();
+            server.shutdown().await.unwrap();
         }
         (waiting, server)
     };
     let (conn, (first_result, _server)) = tokio::join!(worker, server);
-    assert_eq!(conn.is_some(), reusable, "{case:?}");
+    assert_eq!(conn.is_some(), reusable, "{path:?} {case:?} {waiter:?}");
     if let Some(conn) = conn {
         conn.complete_success();
     }
+    let mut partial = None;
     if let Some(result) = first_result {
         match (case, result.await.unwrap()) {
             (FrontReply::Delivered, PipelineRequestOutcome::Completed { wire_len, .. }) => {
                 assert_eq!(wire_len, reply.len())
             }
+            (
+                FrontReply::EofMidBody,
+                PipelineRequestOutcome::TransferError {
+                    client_bytes_written,
+                    error,
+                    ..
+                },
+            ) => {
+                let n = client_bytes_written.as_u64() as usize;
+                assert!(n == 0 || n == reply.len(), "{path:?}: {n}");
+                assert!(!error.is_client_write_error());
+                partial = Some(n);
+            }
             (FrontReply::Missing, PipelineRequestOutcome::ArticleNotFound { .. })
             | (
-                FrontReply::Malformed | FrontReply::Continuation,
+                FrontReply::Malformed
+                | FrontReply::Continuation
+                | FrontReply::EofBeforeStatus
+                | FrontReply::EofMidStatus,
                 PipelineRequestOutcome::BackendRetryable { .. },
             ) => {}
             (
@@ -404,7 +468,7 @@ async fn check_buffered_burst(case: FrontReply) {
             ) => {
                 assert_eq!(status_code.as_u16(), if reusable { 403 } else { 400 });
             }
-            _ => panic!("unexpected front outcome for {case:?}"),
+            _ => panic!("unexpected front outcome for {path:?} {case:?}"),
         }
     }
     match second_result.await.unwrap() {
@@ -412,12 +476,16 @@ async fn check_buffered_burst(case: FrontReply) {
             assert_eq!(wire_len, expected.len())
         }
         PipelineRequestOutcome::BackendRetryable { .. } if !reusable => {}
-        _ => panic!("unexpected sibling outcome for {case:?}"),
+        _ => panic!("unexpected sibling outcome for {path:?} {case:?}"),
+    }
+    if let Some(n) = partial {
+        crate::session::multiline_framing::assert_interrupted_delivery(&mut first_peer, n).await;
     }
     for (peer, delivered) in [
         (
             &mut first_peer,
-            matches!(case, FrontReply::Delivered).then_some(&reply),
+            (matches!(case, FrontReply::Delivered) && matches!(waiter, Waiter::Listening))
+                .then_some(&reply),
         ),
         (&mut second_peer, reusable.then_some(&expected)),
     ] {
@@ -431,7 +499,7 @@ async fn check_buffered_burst(case: FrontReply) {
         assert_eq!(
             peer.read(&mut [0]).await.unwrap(),
             0,
-            "extra client data for {case:?}"
+            "extra client data for {path:?} {case:?}"
         );
     }
     let missing = ctx

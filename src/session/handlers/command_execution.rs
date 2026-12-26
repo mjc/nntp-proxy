@@ -6761,7 +6761,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tls_read_ahead_must_retire_after_probe_delivery_or_client_failure() {
+    async fn tls_buffered_plaintext_must_retire_after_probe_delivery_or_client_failure() {
         use crate::session::multiline_framing::test_buffered_tls_exchange;
         use crate::session::response_transfer::ResponseTransferError;
 

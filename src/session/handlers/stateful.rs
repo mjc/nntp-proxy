@@ -3109,6 +3109,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exhaustive_command_partitions_and_eof_agree_across_both_readers() {
+        use super::super::pipeline::RequestBatch;
+        use super::{BufferedClientStream, StatefulClientLine, StatefulCommandReader};
+
+        // Each set bit ends a transport read. No command parsing in the reader.
+        #[derive(Clone, Copy)]
+        struct Partition<'a> {
+            input: &'a [u8],
+            cuts: u32,
+        }
+        impl AsyncRead for Partition<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let count = (self.cuts.trailing_zeros() as usize + 1)
+                    .min(self.input.len())
+                    .min(buf.remaining());
+                let (part, rest) = self.input.split_at(count);
+                buf.put_slice(part);
+                self.input = rest;
+                self.cuts >>= count;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let session = test_session();
+        let mut batch = RequestBatch::new();
+        let mut scratch = [0; 512];
+        let mut checked = 0;
+        // RFC 3977 section 3.1 defines a command line. Rejecting one
+        // must preserve the next command. A partial last line is EOF.
+        for (first, verb) in [
+            (b"DATE\r\n".as_slice(), Some(b"DATE".as_slice())),
+            (b"BODY\r\n", Some(b"BODY")),
+            (b"\r\n", None),
+            (b"DATE\n", None),
+            (b"D\rE\r\n", None),
+            (b"D\0E\r\n", None),
+        ] {
+            let wire = [first, b"QUIT\r\n"].concat();
+            for end in 0..=wire.len() {
+                for cuts in 0..1u32 << end.saturating_sub(1) {
+                    let source = Partition {
+                        input: &wire[..end],
+                        cuts,
+                    };
+                    let mut buffered = BufReader::new(source);
+                    let mut input = BufferedClientStream::new(BufReader::new(source));
+                    let mut stateful = StatefulCommandReader::new();
+                    let expected = [(first.len(), verb), (wire.len(), Some(b"QUIT".as_slice()))]
+                        .into_iter()
+                        .filter(|(len, _)| *len <= end)
+                        .map(|(_, verb)| verb)
+                        .collect::<Vec<_>>();
+                    let mut got = Vec::new();
+                    for _ in 0..=expected.len() {
+                        session
+                            .read_command_batch(&mut buffered, &mut scratch, &mut batch)
+                            .await
+                            .unwrap();
+                        assert!(!batch.is_first_oversized() && !batch.is_trailing_oversized());
+                        if batch.is_empty() {
+                            break;
+                        }
+                        for i in 0..batch.len() {
+                            got.push(Some(batch.context(i).request().verb().to_vec()));
+                        }
+                        if let Some(request) = batch.trailing_context() {
+                            got.push(Some(request.verb().to_vec()));
+                        }
+                        if batch.is_first_invalid() || batch.is_trailing_invalid() {
+                            got.push(None);
+                        }
+                    }
+                    assert_eq!(
+                        got.iter().map(Option::as_deref).collect::<Vec<_>>(),
+                        expected,
+                        "first={first:?} end={end} cuts={cuts}"
+                    );
+                    for want in expected {
+                        let line = stateful.read_next(&mut input).await.unwrap();
+                        match (line, want) {
+                            (StatefulClientLine::Ready(request), Some(verb)) => {
+                                assert_eq!(request.verb(), verb)
+                            }
+                            (StatefulClientLine::Invalid { wire_len }, None) => {
+                                assert_eq!(wire_len, first.len())
+                            }
+                            _ => panic!("first={first:?} end={end} cuts={cuts}"),
+                        }
+                    }
+                    assert!(matches!(
+                        stateful.read_next(&mut input).await.unwrap(),
+                        StatefulClientLine::Eof
+                    ));
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 2 * 4096 + 256 + 3 * 2048);
+    }
+
+    #[tokio::test]
     async fn both_command_readers_preserve_the_next_request_at_the_wire_limit() {
         use super::super::pipeline::RequestBatch;
         use super::{BufferedClientStream, StatefulClientLine, StatefulCommandReader};
