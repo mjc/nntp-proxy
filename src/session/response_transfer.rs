@@ -111,30 +111,34 @@ pub(crate) async fn write_all_counting<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     mut buf: &[u8],
 ) -> Result<usize, (usize, std::io::Error)> {
+    let total = buf.len();
+    write_all_advancing(writer, &mut buf)
+        .await
+        .map(|()| total)
+        .map_err(|error| (total - buf.len(), error))
+}
+
+/// Keep the unsent slice in the caller so cancellation cannot erase progress.
+pub(super) async fn write_all_advancing<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    remaining: &mut &[u8],
+) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
-    let total = buf.len();
-    let mut written = 0usize;
-    while !buf.is_empty() {
-        match writer.write(buf).await {
+    while !remaining.is_empty() {
+        match writer.write(remaining).await {
             Ok(0) => {
-                return Err((
-                    written,
-                    std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "failed to write whole buffer",
-                    ),
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
                 ));
             }
-            Ok(n) => {
-                written += n;
-                buf = &buf[n..];
-            }
+            Ok(n) => *remaining = &remaining[n..],
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err((written, err)),
+            Err(err) => return Err(err),
         }
     }
-    Ok(total)
+    Ok(())
 }
 
 /// Outcome of transferring a backend response.

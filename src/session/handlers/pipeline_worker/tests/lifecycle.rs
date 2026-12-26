@@ -368,3 +368,134 @@ async fn silent_and_fragmented_status_respect_the_earlier_deadline() {
         }
     }
 }
+
+fn burst<'a>(
+    ctx: &'a PipelineWorkerContext,
+    scratch: &'a mut WorkerScratch,
+) -> ActiveBurstState<'a> {
+    ActiveBurstState {
+        ctx,
+        effective_max_window: 2,
+        disposition: BurstDisposition::Continue,
+        refill_until: Instant::now() + PIPELINE_SILENCE_GRACE,
+        in_flight: &mut scratch.in_flight,
+        write_buf: &mut scratch.write_buf,
+        transfer_mode: &mut scratch.transfer_mode,
+        #[cfg(target_os = "linux")]
+        splice_cursor: None,
+        in_flight_counter: InFlightCounterGuard::new(&ctx.queue),
+        burst_pipelined_responses: 0,
+        saw_multi_in_flight: false,
+        last_activity_at: std::time::Instant::now(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Interruption {
+    BrokenPipe,
+    LookupDeadline,
+    BackendDeadline,
+}
+
+#[tokio::test]
+async fn every_partial_command_write_charges_only_accepted_bytes_and_preserves_both_writers() {
+    use crate::stream::ConnectionStream;
+    let wire = [FIRST, SECOND].concat();
+    let (ctx, mut conn, _backend) = connected().await;
+    let mut scratch = scratch(PassthroughTransferMode::Buffered);
+    let mut total = 0;
+    for fault in [
+        Interruption::BrokenPipe,
+        Interruption::BackendDeadline,
+        Interruption::LookupDeadline,
+    ] {
+        for cut in 1..wire.len() {
+            let (first, rx1, _peer1) = request(FIRST, Duration::from_secs(10)).await;
+            let (second, rx2, _peer2) = request(SECOND, Duration::from_secs(10)).await;
+            let mut pending = smallvec::smallvec![first, second];
+            let mut state = burst(&ctx, &mut scratch);
+            // A bounded socket accepts exactly this prefix before blocking.
+            let (writer, mut reader) = tokio::io::duplex(cut);
+            let original = std::mem::replace(conn.stream_mut(), ConnectionStream::for_test(writer));
+            tokio::time::pause();
+            let limit = Instant::now() + Duration::from_secs(1);
+            let deadline = match fault {
+                Interruption::LookupDeadline => PipelineWriteDeadline::Lookup(limit),
+                _ => PipelineWriteDeadline::BackendRead(limit),
+            };
+            let send =
+                write_coalesced_requests(&mut state, &mut conn, &mut pending, Some(deadline));
+            let receive = async move {
+                if !matches!(fault, Interruption::BrokenPipe) {
+                    tokio::time::sleep_until(limit + Duration::from_millis(10)).await;
+                }
+                let mut bytes = vec![0; cut];
+                reader.read_exact(&mut bytes).await.unwrap();
+                drop(reader);
+                bytes
+            };
+            let (outcome, accepted) = tokio::join!(send, receive);
+            tokio::time::resume();
+            *conn.stream_mut() = original;
+            assert_eq!(accepted, wire[..cut]);
+            assert!(pending.is_empty());
+            assert!(state.in_flight.is_empty());
+            assert_eq!(state.in_flight_counter.current(), 0);
+            let expired = matches!(fault, Interruption::LookupDeadline);
+            assert_eq!(matches!(outcome, WriteRequestsOutcome::Deadline), expired);
+            assert_eq!(matches!(outcome, WriteRequestsOutcome::Failed), !expired);
+            for rx in [rx1, rx2] {
+                assert_eq!(
+                    matches!(retry(rx, 0).await, PipelineInterruption::OtherClient),
+                    expired
+                );
+            }
+            total += cut as u64;
+            let metrics = ctx.metrics.snapshot(None);
+            assert_eq!(metrics.backend_stats[0].total_commands.get(), 0);
+            assert_eq!(
+                metrics.backend_stats[0].bytes_sent.as_u64(),
+                total,
+                "{fault:?} cut={cut}"
+            );
+        }
+    }
+    conn.fail_client();
+}
+
+#[tokio::test]
+async fn cancelled_queue_entries_are_skipped_at_each_refill_point() {
+    let (ctx, mut conn, mut server) = connected().await;
+    let _busy = ctx.queue.enter_busy();
+    let mut scratch = scratch(PassthroughTransferMode::Buffered);
+    let mut state = burst(&ctx, &mut scratch);
+    let deadline = PipelineWriteDeadline::Lookup(Instant::now() + Duration::from_secs(1));
+    for directly in [true, false] {
+        let (cancelled, rx, _peer) = request(FIRST, Duration::from_secs(5)).await;
+        drop(rx);
+        if directly {
+            assert!(matches!(
+                write_queued_request(&mut state, &mut conn, cancelled, deadline).await,
+                WriteRequestsOutcome::Sent
+            ));
+        } else {
+            enqueue(&ctx.queue, cancelled);
+        }
+    }
+    let (live, rx, _peer) = request(SECOND, Duration::from_secs(5)).await;
+    enqueue(&ctx.queue, live);
+    let next = pop_next_live_request(&ctx.queue).unwrap();
+    assert!(matches!(
+        write_queued_request(&mut state, &mut conn, next, deadline).await,
+        WriteRequestsOutcome::Sent
+    ));
+    read_body(&mut server, "<b@example>").await;
+    assert_eq!(ctx.queue.depth(), 0);
+    assert_eq!(state.in_flight_counter.current(), 1);
+    state.fail_all_in_flight("test backend closed");
+    assert!(matches!(
+        retry(rx, SECOND.len()).await,
+        PipelineInterruption::Backend(_)
+    ));
+    conn.fail_backend();
+}

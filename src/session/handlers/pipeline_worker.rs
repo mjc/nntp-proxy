@@ -1025,24 +1025,17 @@ async fn write_coalesced_requests(
 
     // A refill shares the front request's status budget. A partial upstream
     // write makes the connection unusable, just like any other write error.
+    let mut remaining = state.write_buf.as_slice();
     let write_result = tokio::time::timeout_at(deadline_at, async {
-        match crate::session::response_transfer::write_all_counting(
-            conn.stream_mut(),
-            state.write_buf.as_slice(),
-        )
-        .await
-        {
-            Ok(written) => match conn.stream_mut().flush().await {
-                Ok(()) => Ok(written),
-                Err(err) => Err((written, err)),
-            },
-            Err(err) => Err(err),
-        }
+        crate::session::response_transfer::write_all_advancing(conn.stream_mut(), &mut remaining)
+            .await?;
+        conn.stream_mut().flush().await
     })
     .await
-    .unwrap_or_else(|_| Err((0, std::io::ErrorKind::TimedOut.into())));
+    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
 
-    if let Err((written, error)) = write_result {
+    if let Err(error) = write_result {
+        let written = state.write_buf.len() - remaining.len();
         if written > 0 {
             state.ctx.metrics.record_backend_transfer_bytes(
                 state.ctx.backend_id,
