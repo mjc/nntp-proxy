@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a3a9a5255e1426cd02a76169b7e040820f581b625fc7a779f2a301696343a0c3 # shrinks to initial_max = 2, ops = [CompleteSuccess(7979689672714389357), GrowTarget(5), AcquireBlocking, ReleaseStalledSetup, ShrinkTarget(4), CompleteSuccess(7644946576596200977), FailClient(2175779714587836561), FailBackend(1672865104923552563), FailClient(11775153848590667951), AcquireZeroWait, FailBackend(11085778141760537204), GrowTarget(7)]

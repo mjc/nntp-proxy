@@ -4273,7 +4273,18 @@ mod tests {
                         guard.mark_response_complete();
                         guard.complete_success();
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    // The cooldown clock starts when Tokio first polls the task.
+                    // Subscribe before checking so the final restoration can't be missed.
+                    let drained = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        loop {
+                            let changed = provider.resize_state.slot_tracker.notified();
+                            if provider.slot_accounting().cooling == 0 {
+                                break;
+                            }
+                            changed.await;
+                        }
+                    }).await;
+                    prop_assert!(drained.is_ok(), "timed out draining cooldowns");
                     provider.clear_idle_connections();
 
                     let final_acct = provider.slot_accounting();
