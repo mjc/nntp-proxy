@@ -7009,6 +7009,9 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
 /// The first line fills a single read buffer exactly. The following reply
 /// remains inside rustls, invisible to the ordinary pending-input queue.
 #[cfg(test)]
+pub(crate) use tests::tls_passthrough_tests::tls_connection_pair;
+
+#[cfg(test)]
 pub(crate) async fn test_buffered_tls_exchange<'a>(
     pool: &'a crate::pool::BufferPool,
     status: crate::protocol::StatusCode,
@@ -8484,6 +8487,88 @@ mod tests {
                             ResponseConnectionReuse::Incomplete
                         ));
                         conn.fail_client();
+                    }
+                }
+            }
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn packed_windows_obey_request_count_and_retained_buffer_thresholds() {
+            let (port, server) = spawn_packed_test_backend().await;
+            let provider = crate::pool::DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(1)
+                .build()
+                .unwrap();
+            let id = crate::types::BackendId::from_index(0);
+            let capacity = 32 * 1024;
+            let pool = pool(capacity);
+            let (command, wire) = framing_pipeline_fixture(1, capacity + 1);
+            let request = crate::protocol::RequestContext::parse(&command).unwrap();
+            let (_, second) = framing_pipeline_fixture(1, 5);
+            let following = [second.as_slice(), second.as_slice()].concat();
+            for count in 1..=3 {
+                for retained in [
+                    16 * 1024 - 1,
+                    16 * 1024,
+                    16 * 1024 + 1,
+                    capacity - 1,
+                    capacity,
+                ] {
+                    let remaining = [&wire[retained..], &following].concat();
+                    let mut conn = guarded(&provider, &remaining).await;
+                    let mut buf = pool.acquire();
+                    let start = capacity - retained;
+                    let mut full = vec![0; start];
+                    full.extend_from_slice(&wire[..retained]);
+                    buf.copy_from_slice(&full);
+                    conn.stream_mut()
+                        .queue_pooled_pending_bytes_first(buf, start..capacity)
+                        .unwrap();
+                    let result = read_packed_window_responses(conn, count, |_| &request, &pool, id)
+                        .await
+                        .unwrap();
+                    let PackedWindowReadOutcome::SingleExchange(mut exchange) = result else {
+                        panic!("the first reply alone exceeds capacity");
+                    };
+                    let mut delivered = Vec::new();
+                    exchange
+                        .receiving()
+                        .unwrap()
+                        .write(&mut delivered)
+                        .await
+                        .unwrap();
+                    assert_eq!(delivered, wire);
+                    let conn = exchange.into_connection();
+                    let result = read_packed_window_responses(conn, count, |_| &request, &pool, id)
+                        .await
+                        .unwrap();
+                    match result {
+                        PackedWindowReadOutcome::SingleExchange(mut exchange) => {
+                            assert_eq!(count, 1);
+                            let mut delivered = Vec::new();
+                            exchange
+                                .receiving()
+                                .unwrap()
+                                .write(&mut delivered)
+                                .await
+                                .unwrap();
+                            assert_eq!(delivered, second);
+                            let mut conn = exchange.into_connection();
+                            let mut last = vec![0; second.len()];
+                            tokio::io::AsyncReadExt::read_exact(conn.stream_mut(), &mut last)
+                                .await
+                                .unwrap();
+                            assert_eq!(last, second);
+                            conn.fail_client();
+                        }
+                        PackedWindowReadOutcome::PackedBatch(batch) => {
+                            assert!(count >= 2);
+                            assert_eq!(batch.len(), 2);
+                            assert_eq!(batch.write_bytes(), following);
+                            assert!(batch.leftover_bytes().is_empty());
+                            batch.fail_client();
+                        }
                     }
                 }
             }

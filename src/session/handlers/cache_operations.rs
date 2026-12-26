@@ -634,6 +634,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn availability_only_hits_never_emit_payload_or_complete_the_request() {
+        let router = Arc::new(BackendSelector::new());
+        let slot = crate::cache::AvailabilitySlot::new(0).unwrap();
+        let id = MessageId::from_borrowed("<partial@example>").unwrap();
+        for adaptive in [false, true] {
+            let mut session = test_session();
+            session.cache = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
+            session.adaptive_precheck = adaptive;
+            session
+                .cache
+                .record_availability_missing(id.to_owned(), slot)
+                .await;
+            for verb in ["ARTICLE", "BODY", "HEAD", "STAT"] {
+                let mut request =
+                    request_context(format!("{verb} <partial@example>\r\n").as_bytes());
+                let mut client = Vec::new();
+                let mut metrics = BackendToClientBytes::zero();
+                let outcome = session
+                    .try_serve_from_cache(&mut request, &router, &mut client, &mut metrics)
+                    .await
+                    .unwrap();
+                assert!(matches!(outcome, CacheLookupResult::PartialHit));
+                assert_eq!(request.cache_status(), Some(RequestCacheStatus::PartialHit));
+                assert!(request.response_metadata().is_none());
+                assert_eq!(metrics.as_u64(), 0);
+                assert!(client.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_update_queue_drops_stat_without_fabricating_a_cache_entry() {
+        let cache = Arc::new(UnifiedCache::memory(1024, Duration::from_secs(60)));
+        let id = MessageId::from_borrowed("<overloaded@example>").unwrap();
+        let backend = BackendId::from_index(0);
+        let tier = CacheTier::new(0);
+        let permits = std::iter::from_fn(|| cache.try_acquire_update()).collect::<Vec<_>>();
+        assert!(!permits.is_empty());
+        spawn_cache_record_stat_on(&cache, &id, backend, tier);
+        drop(permits);
+        cache.close().await.unwrap();
+        assert!(cache.get(&id).await.is_none());
+        spawn_cache_record_stat_on(&cache, &id, backend, tier);
+        cache.close().await.unwrap();
+        assert!(cache.get(&id).await.is_some());
+        let availability = Arc::new(UnifiedCache::availability(Duration::from_secs(60)));
+        spawn_cache_record_stat_on(&availability, &id, backend, tier);
+        availability.close().await.unwrap();
+        assert!(availability.get(&id).await.is_none());
+    }
+
+    #[tokio::test]
     async fn partial_cache_hit_records_availability_on_request_context() {
         let session = test_session();
         let msg_id = MessageId::new("<partial@example>".to_string()).expect("valid message id");

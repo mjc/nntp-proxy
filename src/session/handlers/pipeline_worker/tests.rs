@@ -696,85 +696,62 @@ async fn buffered_430_records_cache_availability_directly_when_receiver_dropped_
 }
 
 #[tokio::test]
-async fn tls_430_records_cache_availability_directly() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let acceptor = crate::session::multiline_framing::test_tls_acceptor();
-
-    let server_task = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.unwrap();
-        tcp.set_nodelay(true).unwrap();
-        let mut tls = acceptor.accept(tcp).await.unwrap();
-        tls.write_all(b"200 Ready\r\n").await.unwrap();
-        tls.flush().await.unwrap();
-        let mut reader = BufReader::new(&mut tls);
-        for (command, reply) in [
-            ("MODE READER", "200 Posting allowed\r\n"),
-            ("COMPRESS DEFLATE", "500 Not supported\r\n"),
-        ] {
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            assert_eq!(line.trim_end(), command);
-            reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
-            reader.get_mut().flush().await.unwrap();
+async fn tls_430_records_availability_and_only_clean_bursts_can_be_reused() {
+    use tokio::io::AsyncReadExt;
+    // A record shorter than the buffer exposes the second reply in the
+    // connection queue. An exact fill leaves it inside the TLS transport.
+    for buffer_size in [512, 1024] {
+        for surplus in [false, true] {
+            let (conn, mut tls) = crate::session::multiline_framing::tls_connection_pair().await;
+            let (mut ctx, slot) = pipeline_test_ctx(conn.provider().clone());
+            ctx.buffer_pool = BufferPool::new(BufferSize::try_new(buffer_size).unwrap(), 4);
+            let (writer, mut peer) = client().await;
+            let (tx, rx) = oneshot::channel();
+            let req = QueuedPipelineRequest::with_deadline(
+                RequestContext::parse(b"BODY <active-tls-430@example.com>\r\n").unwrap(),
+                writer,
+                ClientAddress::new(peer.peer_addr().unwrap()),
+                tx,
+                Instant::now() + Duration::from_secs(5),
+            );
+            let mut scratch = WorkerScratch {
+                in_flight: VecDeque::new(),
+                write_buf: SmallVec::new(),
+                transfer_mode: PassthroughTransferMode::Buffered,
+            };
+            let _busy = ctx.queue.enter_busy();
+            let server = async {
+                let mut command = String::new();
+                BufReader::new(&mut tls)
+                    .read_line(&mut command)
+                    .await
+                    .unwrap();
+                assert_eq!(command, "BODY <active-tls-430@example.com>\r\n");
+                let mut record = b"430 ".to_vec();
+                record.resize(510, b'x');
+                record.extend_from_slice(b"\r\n");
+                if surplus {
+                    record.extend_from_slice(b"403 Unexpected\r\n");
+                }
+                tls.write_all(&record).await.unwrap();
+                tls.flush().await.unwrap();
+            };
+            let (result, ()) =
+                tokio::join!(run_active_burst(&ctx, conn, req, 1, &mut scratch), server);
+            assert_eq!(result.is_some(), !surplus, "buffer_size={buffer_size}");
+            if let Some(conn) = result {
+                conn.complete_success();
+            }
+            assert!(matches!(
+                rx.await.unwrap(),
+                PipelineRequestOutcome::ArticleNotFound { .. }
+            ));
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            let avail = ctx
+                .cache
+                .availability_for_request_message_id("<active-tls-430@example.com>")
+                .expect("active TLS 430 must be recorded in cache directly");
+            assert!(avail.is_missing_slot(slot));
         }
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        assert_eq!(line.trim_end(), "BODY <active-tls-430@example.com>");
-        reader
-            .get_mut()
-            .write_all(b"430 No such article\r\n")
-            .await
-            .unwrap();
-        reader.get_mut().flush().await.unwrap();
-    });
-
-    let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
-        .max_connections(1)
-        .tls_config(
-            crate::tls::TlsConfig::builder()
-                .enabled(true)
-                .verify_cert(false)
-                .build(),
-        )
-        .build()
-        .unwrap();
-    let (ctx, slot) = pipeline_test_ctx(provider);
-    let msg_id = crate::types::MessageId::new("<active-tls-430@example.com>".to_string()).unwrap();
-
-    let (writer, peer) = client().await;
-    let addr = ClientAddress::new(peer.peer_addr().unwrap());
-    let (tx, rx) = oneshot::channel();
-    let req = QueuedPipelineRequest::with_deadline(
-        RequestContext::parse(b"BODY <active-tls-430@example.com>\r\n").unwrap(),
-        writer,
-        addr,
-        tx,
-        Instant::now() + Duration::from_secs(5),
-    );
-
-    let mut scratch = WorkerScratch {
-        in_flight: VecDeque::new(),
-        write_buf: SmallVec::new(),
-        transfer_mode: PassthroughTransferMode::Buffered,
-    };
-    let conn = ctx
-        .provider
-        .checkout_connection_guard()
-        .await
-        .unwrap()
-        .activate();
-    let _busy = ctx.queue.enter_busy();
-    let maybe_conn = run_active_burst(&ctx, conn, req, 1, &mut scratch).await;
-    if let Some(conn) = maybe_conn {
-        conn.complete_success();
     }
-    drop(rx);
-    server_task.await.unwrap();
-
-    let avail = ctx
-        .cache
-        .availability_for_request_message_id(msg_id.as_str())
-        .expect("active TLS 430 must be recorded in cache directly");
-    assert!(avail.is_missing_slot(slot));
 }

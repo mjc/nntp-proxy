@@ -1044,6 +1044,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_short_mirror_and_drain_limit_preserves_the_pipe_contents() {
+        let pool = SplicePipePool::new(0);
+        let Some(mut pipe) = pool.acquire() else {
+            return;
+        };
+        let (mut writer, reader) = loopback_tcp_pair().await;
+        let input = b"abc123";
+        for mirror in 0..=input.len() + 1 {
+            for drain in 0..=input.len() + 1 {
+                assert!(pipe.is_empty());
+                assert_eq!(pipe.try_splice_from_tcp(&reader, 0).unwrap(), 0);
+                assert_eq!(pipe.splice_from_tcp(&reader, 0).await.unwrap(), 0);
+                let mut dst = [0; 7];
+                assert_eq!(
+                    pipe.tee_and_read_into_buf(&mut dst.as_mut_slice()).unwrap(),
+                    0
+                );
+                writer.write_all(input).await.unwrap();
+                let n = pipe.splice_from_tcp(&reader, input.len()).await.unwrap();
+                assert_eq!(n, input.len());
+                let copied = pipe.tee_and_read_into_buf(&mut &mut dst[..mirror]).unwrap();
+                assert_eq!(copied, mirror.min(n));
+                assert_eq!(&dst[..copied], &input[..copied]);
+                assert_eq!(pipe.buffered(), n);
+                dst.fill(0);
+                let consumed = pipe.read_from_p1_into_buf(&mut &mut dst[..drain]).unwrap();
+                assert_eq!(consumed, drain.min(n));
+                assert_eq!(pipe.buffered(), n - consumed);
+                let rest = pipe
+                    .read_from_p1_into_buf(&mut &mut dst[consumed..])
+                    .unwrap();
+                assert_eq!(rest, n - consumed);
+                assert_eq!(&dst[..n], input);
+            }
+        }
+        pool.release(pipe);
+        assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[tokio::test]
     async fn splice_pipe_pool_recycles_only_empty_pairs_and_respects_cap() {
         let pool = SplicePipePool::new(2);
         let (Some(p1), Some(p2), Some(p3)) = (pool.acquire(), pool.acquire(), pool.acquire())

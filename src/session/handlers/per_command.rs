@@ -3464,6 +3464,129 @@ mod tests {
         assert_eq!(router.backend_load(backend_id).unwrap().get(), 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exhaustive_short_windows_preserve_order_and_retire_surplus_replies() {
+        use crate::session::handlers::pipeline::RequestBatch;
+        use crate::session::multiline_framing::framing_pipeline_fixture;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpStream;
+
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            (client, listener.accept().await.unwrap().0)
+        }
+
+        let (port, _) = spawn_greeting_server().await;
+        let provider = make_provider(port);
+        let mut router = crate::router::BackendSelector::new();
+        let backend_id = router.add_backend(
+            crate::types::ServerName::try_new("primary").unwrap(),
+            provider.clone(),
+            0,
+        );
+        let router = Arc::new(router);
+        let session = crate::session::ClientSession::builder(
+            crate::types::ClientAddress::from(
+                "127.0.0.1:9999".parse::<std::net::SocketAddr>().unwrap(),
+            ),
+            crate::pool::BufferPool::new(crate::types::BufferSize::try_new(8192).unwrap(), 4),
+            Arc::new(crate::auth::AuthHandler::new(None, None).unwrap()),
+            crate::metrics::MetricsCollector::new(1),
+        )
+        .build();
+        assert!(!session.cache.stores_payload_responses());
+        // Enumerate each three-slot window containing an upstream request.
+        // 0 = ARTICLE, 1 = BODY, 2 = HEAD, 3 = a local known miss.
+        for pattern in 0..63 {
+            for surplus in [false, true] {
+                let mut batch = RequestBatch::new();
+                let mut requests = smallvec::SmallVec::new();
+                let mut upstream = Vec::new();
+                let mut expected = Vec::new();
+                let mut in_flight = 0;
+                for index in 0..3 {
+                    let kind = (pattern >> (2 * index)) & 3usize;
+                    let (command, wire) = framing_pipeline_fixture(kind.min(2), 1 + index);
+                    batch.push_for_test(RequestContext::parse(&command).unwrap());
+                    if kind == 3 {
+                        requests.push(super::ArticleWindowRequest::KnownMissing);
+                        expected.extend_from_slice(crate::protocol::NO_SUCH_ARTICLE);
+                    } else {
+                        let mut route = send_upstream_route();
+                        route.mark_sent(Some(super::WindowGuardTarget {
+                            router: &router,
+                            backend_id,
+                        }));
+                        requests.push(route);
+                        in_flight += 1;
+                        upstream.extend_from_slice(&wire);
+                        expected.extend_from_slice(&wire);
+                    }
+                }
+                if surplus {
+                    upstream.extend_from_slice(b"430 Unexpected\r\n");
+                }
+                let mut conn = provider
+                    .checkout_connection_guard()
+                    .await
+                    .unwrap()
+                    .activate();
+                let (tcp, mut backend) = pair().await;
+                *conn.stream_mut() = crate::stream::ConnectionStream::plain(tcp);
+                backend.write_all(&upstream).await.unwrap();
+                let (socket, mut peer) = pair().await;
+                let mut client_writer = crate::session::ClientWriter::new(socket.into_split().1);
+                let mut state = super::PerCommandLoopState::new(
+                    super::AuthenticationAccess::from_auth_enabled(false),
+                );
+                state.transfer_mode =
+                    crate::session::handlers::PassthroughTransferMode::SpliceLargeBodies;
+                let mut lease = super::BatchBackendConnection::default();
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session.forward_sent_article_window_responses(
+                        super::SentArticleWindow {
+                            backend_id,
+                            requests,
+                            in_flight,
+                            conn,
+                        },
+                        super::PipelineCommandParams {
+                            router: &router,
+                            client_writer: &mut client_writer,
+                            state: &mut state,
+                            batch: &mut batch,
+                            backend_connection: &mut lease,
+                        },
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                lease.complete_success();
+                drop(client_writer);
+                let mut delivered = vec![0; expected.len()];
+                peer.read_exact(&mut delivered).await.unwrap();
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(delivered, expected, "pattern={pattern} surplus={surplus}");
+                assert_eq!(
+                    state.backend_to_client_bytes.as_u64(),
+                    expected.len() as u64
+                );
+                assert_eq!(
+                    provider.status_counts().available,
+                    usize::from(!surplus),
+                    "pattern={pattern} surplus={surplus}"
+                );
+                assert_eq!(router.backend_load(backend_id).unwrap().get(), 0);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn batched_window_ending_with_known_missing_retires_session_fatal_connection() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
