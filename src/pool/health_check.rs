@@ -118,18 +118,9 @@ impl HealthCheckMetrics {
     }
 }
 
-/// Fast TCP-level check for obviously dead connections
-///
-/// Uses non-blocking peek to detect closed connections without consuming data.
-/// Only applicable to plain TCP connections; TLS connections skip this check.
-///
-/// # How it works
-/// - `try_read()` attempts a non-blocking read of 1 byte
-/// - `Ok(0)` means the connection is closed (EOF)
-/// - `Ok(n)` means data is available (unexpected - should be idle)
-/// - `Err(WouldBlock)` means no data available - this is **expected** for an idle,
-///   healthy connection, as there should be no data to read between commands
-/// - Other errors indicate TCP-level problems
+/// An idle connection must have neither buffered bytes nor readable input.
+/// Peek at the underlying socket so a failed check can never consume part
+/// of an NNTP reply or a TLS record.
 ///
 /// # Errors
 /// Returns a recycle error when the connection is closed, has queued backend bytes,
@@ -141,26 +132,16 @@ pub fn check_tcp_alive(
         return Err(HealthCheckError::UnexpectedData.into());
     }
 
-    let mut peek_buf = [0u8; TCP_PEEK_BUFFER_SIZE];
-
-    // Check the underlying TCP stream regardless of TLS/compression layers
-    let tcp_stream = conn.underlying_tcp_stream();
-    match tcp_stream.try_read(&mut peek_buf) {
-        Ok(0) => return Err(HealthCheckError::TcpClosed.into()),
-        Ok(_) => {
-            // Data available on TCP socket that we haven't consumed — reject it
-            return Err(HealthCheckError::UnexpectedData.into());
-        }
-        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {
-            return Err(
-                HealthCheckError::TcpError(std::io::Error::new(e.kind(), e.to_string())).into(),
-            );
-        }
-        // WouldBlock is the expected case - no data available on idle connection
-        Err(_) => {}
+    let tcp = conn.underlying_tcp_stream();
+    let mut buf = [std::mem::MaybeUninit::uninit(); TCP_PEEK_BUFFER_SIZE];
+    match tcp.try_io(tokio::io::Interest::READABLE, || {
+        socket2::SockRef::from(tcp).peek(&mut buf)
+    }) {
+        Ok(0) => Err(HealthCheckError::TcpClosed.into()),
+        Ok(_) => Err(HealthCheckError::UnexpectedData.into()),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        Err(err) => Err(HealthCheckError::TcpError(err).into()),
     }
-
-    Ok(())
 }
 
 /// Require the DATE status and its mandatory text separator.
@@ -377,6 +358,27 @@ mod tests {
         }
         assert!(result.is_ok(), "compressed health check failed: {result:?}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_probe_rejects_socket_data_without_consuming_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, accepted) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut peer = peer.unwrap();
+        let mut conn = ConnectionStream::plain(accepted.unwrap().0);
+        peer.write_all(b"xyz").await.unwrap();
+        peer.shutdown().await.unwrap();
+        conn.underlying_tcp_stream().peek(&mut [0]).await.unwrap();
+
+        assert!(check_tcp_alive(&mut conn).is_err());
+        let mut remaining = Vec::new();
+        conn.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, b"xyz");
     }
 
     #[tokio::test]

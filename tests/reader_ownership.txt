@@ -13,7 +13,6 @@
 1 pool/buffer.rs read_from read_buf
 1 pool/buffer.rs read_into_spare read_from
 1 pool/deadpool_connection.rs poll_read poll_read
-1 pool/health_check.rs check_tcp_alive try_read
 2 protocol/article/headers.rs find_line_end b'\n'
 2 protocol/article/headers.rs find_line_end b'\r'
 1 protocol/article/headers.rs unfold_continuations b'\n'

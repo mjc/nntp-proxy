@@ -322,8 +322,8 @@ impl ConnectionGuard {
     pub(crate) fn check_tcp_alive(
         &mut self,
     ) -> deadpool::managed::RecycleResult<crate::connection_error::ConnectionError> {
-        // The idle probe may consume unexpected TCP bytes. It must never
-        // run while the response framer still owns an outstanding reply.
+        // Readable input is expected while a reply is outstanding. Only
+        // idle connections can be judged by this probe.
         if matches!(self.phase, ConnectionPhase::InFlight) {
             return Err(crate::pool::health_check::HealthCheckError::UnexpectedData.into());
         }
