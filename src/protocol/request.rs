@@ -410,7 +410,7 @@ impl<'a> RequestLine<'a> {
 
     #[must_use]
     pub(crate) fn parse(line: &'a [u8]) -> Self {
-        let bytes = trim_line_end(line);
+        let bytes = super::single_line::line_content(line).unwrap_or(line);
         if bytes.len() > MAX_COMMAND_LINE_OCTETS - 2 {
             return Self::empty();
         }
@@ -1064,13 +1064,6 @@ pub(crate) fn request_kind_has_response_body(kind: RequestKind, status: StatusCo
             | (RequestKind::NewNews, 230)
             | (RequestKind::NewGroups, 231)
     ) || matches!(kind, RequestKind::Unknown) && status_implies_response_body(code)
-}
-
-fn trim_line_end(line: &[u8]) -> &[u8] {
-    match line {
-        [body @ .., b'\r', b'\n'] => body,
-        _ => line,
-    }
 }
 
 const fn is_nntp_ws(byte: u8) -> bool {

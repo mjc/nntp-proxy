@@ -7,6 +7,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{Duration, timeout};
 
 use nntp_proxy::config::{ClientAuth, HealthCheck, Proxy, Server};
+use nntp_proxy::protocol::StatusCode;
 use nntp_proxy::{Config, NntpProxy, RoutingMode, load_config};
 
 mod test_helpers;
@@ -323,27 +324,17 @@ async fn test_auth_and_reject_response_flushing() -> Result<()> {
     Ok(())
 }
 
-/// Test multiple sequential requests without delays to catch buffering issues
-///
-/// This test validates proper handling of single-line NNTP responses (like "200 Command OK")
-/// in per-command routing mode with connection pooling. Single-line responses have status
-/// codes where the second digit is 0, 4, or 8 (e.g., 200, 205, 400, 480).
-///
-/// Per RFC 3977 Section 3.2 (<https://tools.ietf.org/html/rfc3977#section-3.2)>:
-/// "Multi-line responses have the second digit as 1, 2, or 3 (e.g., 215, 220, 231).
-///  All other responses are single-line."
-///
-/// Previously, the proxy incorrectly treated 200 responses as multiline, causing it to
-/// wait indefinitely for a terminator that would never come, exhausting the connection
-/// pool and causing subsequent commands to hang.
+/// A STAT success is complete on its own. Waiting for a body stalls the next request.
 #[tokio::test]
 async fn test_sequential_requests_no_delay() -> Result<()> {
-    // Start mock server using builder
-    let (mock_port, _mock) = MockNntpServer::new()
-        .with_name("Ready")
-        .on_command("STAT", "200 Command OK\r\n")
-        .spawn_on_random_port()
-        .await?;
+    let mut backend = MockNntpServer::new().with_name("Ready");
+    for i in 1..=5 {
+        backend = backend.on_command(
+            format!("STAT <msg{i}@test.com>"),
+            format!("223 0 <msg{i}@test.com>\r\n"),
+        );
+    }
+    let (mock_port, _mock) = backend.spawn_on_random_port().await?;
 
     let config = create_test_config(vec![(mock_port, "TestServer")]);
     let proxy = NntpProxy::new(config, RoutingMode::Stateful).await?;
@@ -387,13 +378,8 @@ async fn test_sequential_requests_no_delay() -> Result<()> {
 
         assert!(n > 0, "Empty response on command {i}");
 
-        // Verify we got a proper response
-        let response = String::from_utf8_lossy(&buffer[..n]);
-        println!("Response {}: {}", i, response.trim());
-        assert!(
-            response.contains("200"),
-            "Expected '200' in response #{i}, got: {response}"
-        );
+        assert_eq!(StatusCode::parse(&buffer[..n]), Some(StatusCode::new(223)));
+        assert!(String::from_utf8_lossy(&buffer[..n]).contains(&format!("<msg{i}@test.com>")));
     }
 
     client.write_all(b"QUIT\r\n").await?;
@@ -659,16 +645,10 @@ fn create_smart_mock_builder(server_name: &str) -> MockNntpServer {
         .on_command("LAST", "223 1 <prev@example.com>\r\n")
 }
 
-/// Test that backends can return 223 for ARTICLE commands with message-IDs
-///
-/// In practice, some backends return "223 0 <msgid>" for article-by-message-ID
-/// requests when the article is not found, even though RFC 3977 specifies 223
-/// is for "no such article number" (numeric requests). This is a real-world
-/// backend behavior that the proxy should handle gracefully without warnings.
+/// Some backends return a STAT success to ARTICLE. Retire that exchange
+/// without reporting a missing article or poisoning the next request.
 #[tokio::test]
-async fn test_backend_223_response_for_message_id() -> Result<()> {
-    // Start mock backend that returns 223 for missing articles by message-ID
-    // This simulates real-world backend behavior observed in production
+async fn article_rejects_stat_success_and_recovers() -> Result<()> {
     let (mock_port, _mock) = MockNntpServer::new()
         .with_name("Backend That Returns 223")
         .on_command("ARTICLE <missing@", "223 0 <missing@example.com>\r\n")
@@ -716,17 +696,7 @@ async fn test_backend_223_response_for_message_id() -> Result<()> {
 
     buffer = [0; 1024];
     let n = timeout(Duration::from_secs(2), client.read(&mut buffer)).await??;
-    let response = String::from_utf8_lossy(&buffer[..n]);
-
-    // Verify we get the 223 response from backend
-    assert!(
-        response.starts_with("223"),
-        "Expected 223 response, got: {response}"
-    );
-    assert!(
-        response.contains("<missing@example.com>"),
-        "Response should contain message-ID"
-    );
+    assert_eq!(StatusCode::parse(&buffer[..n]), Some(StatusCode::new(403)));
 
     // Now request an existing article - should work normally
     client

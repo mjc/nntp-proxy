@@ -132,7 +132,7 @@ impl SingleLineFramer {
     }
 }
 
-pub(super) fn line_content(line: &[u8]) -> Option<&[u8]> {
+pub(crate) fn line_content(line: &[u8]) -> Option<&[u8]> {
     match line {
         [content @ .., b'\r', b'\n'] if line.len() <= LIMIT => Some(content),
         _ => None,
@@ -151,7 +151,12 @@ pub(crate) fn valid_status_line(line: &[u8]) -> bool {
 }
 
 pub(crate) fn scan_status_line(bytes: &[u8]) -> StatusLineScan {
-    match end(&bytes[..bytes.len().min(LIMIT)]) {
+    scan_status_line_from(bytes, 0)
+}
+
+/// The caller has already scanned the retained prefix for a line ending.
+pub(crate) fn scan_status_line_from(bytes: &[u8], scanned: usize) -> StatusLineScan {
+    match end(&bytes[scanned..bytes.len().min(LIMIT)]).map(|n| scanned + n) {
         Some(n) if valid_status_line(&bytes[..n]) => StatusLineScan::Complete(n),
         Some(_) => StatusLineScan::Invalid,
         None if bytes.len() >= LIMIT => StatusLineScan::Invalid,
@@ -205,17 +210,19 @@ pub(crate) async fn read_single_line_reply(
         if n == 0 {
             return Err(Closed);
         }
-        let boundary = end(&scratch[total..total + n]);
+        let scanned = total;
         total += n;
-        if boundary.is_none() && total < LIMIT {
-            continue;
-        }
         let line = &scratch[..total];
-        if boundary == Some(n)
-            && valid_status_line(line)
-            && StatusCode::parse(line).is_some_and(|status| !request.has_response_body(status))
-        {
-            return Ok(String::from_utf8_lossy(line).into_owned());
+        match scan_status_line_from(line, scanned) {
+            StatusLineScan::Incomplete => continue,
+            StatusLineScan::Complete(end)
+                if end == total
+                    && StatusCode::parse(line)
+                        .is_some_and(|status| !request.has_response_body(status)) =>
+            {
+                return Ok(String::from_utf8_lossy(line).into_owned());
+            }
+            _ => {}
         }
         return Err(Invalid { bytes_read: total });
     }
@@ -251,6 +258,29 @@ mod tests {
                 assert!(!framer.has_pending_input());
                 let (_, next) = framer.feed(&wire[split + n..]);
                 assert!(matches!(next, Some(Line::Complete(b"DATE\r\n"))));
+            }
+        }
+    }
+
+    #[test]
+    fn retained_status_prefixes_at_every_length_and_split() {
+        for size in 5..=LIMIT + 1 {
+            let mut wire = b"223 ".to_vec();
+            wire.resize(size - 2, b'x');
+            wire.extend_from_slice(b"\r\n430 next\r\n");
+            let expected = if size <= LIMIT {
+                StatusLineScan::Complete(size)
+            } else {
+                StatusLineScan::Invalid
+            };
+            for split in 0..size {
+                let first = scan_status_line(&wire[..split]);
+                if split == LIMIT {
+                    assert_eq!(first, StatusLineScan::Invalid);
+                } else {
+                    assert_eq!(first, StatusLineScan::Incomplete);
+                    assert_eq!(scan_status_line_from(&wire, split), expected);
+                }
             }
         }
     }

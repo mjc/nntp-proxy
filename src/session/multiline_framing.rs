@@ -11,7 +11,8 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use crate::protocol::single_line::{
-    SingleLineFramer, StatusLineScan, parse_tracked_status, scan_status_line, status_line_len,
+    SingleLineFramer, StatusLineScan, parse_tracked_status, scan_status_line,
+    scan_status_line_from, status_line_len,
 };
 use anyhow::Context;
 use smallvec::SmallVec;
@@ -156,26 +157,16 @@ pub(crate) fn parse_backend_capabilities_extensions(response: &[u8]) -> Option<(
         return None;
     }
     let body_start = status_line_len(response)?;
-    let mut rest = &response[body_start..];
+    let mut rest = complete_multiline_payload_body(&response[body_start..])?;
     let mut over = false;
     let mut hdr = false;
-    let mut saw_terminator = false;
-    while let Some(line_end) = status_line_len(rest) {
-        let line = &rest[..line_end - 2];
+    while !rest.is_empty() {
+        let line_end = status_line_len(rest)?;
+        let line = crate::protocol::single_line::line_content(&rest[..line_end])?;
         rest = &rest[line_end..];
-        if line == b"." {
-            saw_terminator = true;
-            break;
-        }
         let label = line.split(u8::is_ascii_whitespace).next()?;
-        if label.eq_ignore_ascii_case(b"OVER") {
-            over = true;
-        } else if label.eq_ignore_ascii_case(b"HDR") {
-            hdr = true;
-        }
-    }
-    if !saw_terminator {
-        return None;
+        over |= label.eq_ignore_ascii_case(b"OVER");
+        hdr |= label.eq_ignore_ascii_case(b"HDR");
     }
     Some((over, hdr))
 }
@@ -253,21 +244,7 @@ where
         }
         let chunk = &read_buf[..n];
 
-        if let Some(active_framer) = framer.as_mut() {
-            acc.extend_from_slice(chunk);
-            match active_framer.split_chunk(chunk, PackedPendingBytesPolicy::Reject) {
-                Ok(ChunkProgress::Complete(_)) => {
-                    let (over, hdr) = parse_backend_capabilities_extensions(&acc)
-                        .ok_or_else(|| anyhow::anyhow!("malformed 101 CAPABILITIES body"))?;
-                    return Ok(BackendCapabilitiesProbeOutcome::Definitive { over, hdr });
-                }
-                Ok(ChunkProgress::Incomplete) => continue,
-                Err(err) => {
-                    anyhow::bail!("invalid trailing bytes in CAPABILITIES reply: {err:?}");
-                }
-            }
-        }
-
+        let scanned = acc.len();
         let buf = if acc.is_empty() {
             chunk
         } else {
@@ -275,43 +252,39 @@ where
             acc.as_slice()
         };
 
-        let status_line_end = match scan_status_line(buf) {
-            StatusLineScan::Invalid => anyhow::bail!("invalid CAPABILITIES status line"),
-            StatusLineScan::Complete(end) => end,
-            StatusLineScan::Incomplete => {
+        let progress = if let Some(active) = &mut framer {
+            active.split_chunk(chunk, PackedPendingBytesPolicy::Reject)
+        } else {
+            match scan_status_line_from(buf, scanned) {
+                StatusLineScan::Invalid => anyhow::bail!("invalid CAPABILITIES status line"),
+                StatusLineScan::Incomplete => Ok(ChunkProgress::Incomplete),
+                StatusLineScan::Complete(end) => {
+                    let status = crate::protocol::StatusCode::parse(buf).ok_or_else(|| {
+                        anyhow::anyhow!("invalid status code in backend CAPABILITIES reply")
+                    })?;
+                    if status.as_u16() != crate::protocol::codes::CAPABILITY_LIST {
+                        return classify_capabilities_status_line(status, end, buf.len());
+                    }
+                    framer
+                        .insert(MultilineFramer::default())
+                        .split_chunk(buf, PackedPendingBytesPolicy::Reject)
+                }
+            }
+        };
+        match progress {
+            Ok(ChunkProgress::Complete(_)) => {
+                let (over, hdr) = parse_backend_capabilities_extensions(buf)
+                    .ok_or_else(|| anyhow::anyhow!("malformed 101 CAPABILITIES body"))?;
+                return Ok(BackendCapabilitiesProbeOutcome::Definitive { over, hdr });
+            }
+            Ok(ChunkProgress::Incomplete) => {
                 if acc.is_empty() {
                     acc.reserve(chunk.len().max(1024));
                     acc.extend_from_slice(chunk);
                 }
-                continue;
             }
-        };
-        let status = crate::protocol::StatusCode::parse(buf)
-            .ok_or_else(|| anyhow::anyhow!("invalid status code in backend CAPABILITIES reply"))?;
-
-        if status == crate::protocol::StatusCode::new(101) {
-            let mut active_framer = MultilineFramer::default();
-            match active_framer.split_chunk(buf, PackedPendingBytesPolicy::Reject) {
-                Ok(ChunkProgress::Complete(_)) => {
-                    let (over, hdr) = parse_backend_capabilities_extensions(buf)
-                        .ok_or_else(|| anyhow::anyhow!("malformed 101 CAPABILITIES body"))?;
-                    return Ok(BackendCapabilitiesProbeOutcome::Definitive { over, hdr });
-                }
-                Ok(ChunkProgress::Incomplete) => {
-                    if acc.is_empty() {
-                        acc.reserve(chunk.len().max(1024));
-                        acc.extend_from_slice(chunk);
-                    }
-                    framer = Some(active_framer);
-                    continue;
-                }
-                Err(err) => {
-                    anyhow::bail!("invalid trailing bytes in CAPABILITIES reply: {err:?}");
-                }
-            }
+            Err(err) => anyhow::bail!("invalid trailing bytes in CAPABILITIES reply: {err:?}"),
         }
-
-        return classify_capabilities_status_line(status, status_line_end, buf.len());
     }
 }
 
@@ -692,64 +665,32 @@ impl StatusLineDeadline {
             .unwrap_or(crate::constants::timeout::BACKEND_READ)
     }
 
-    pub(crate) const fn as_mut_option(&mut self) -> &mut Option<tokio::time::Instant> {
-        &mut self.deadline
-    }
-
     pub(crate) const fn is_limited_by_outer_deadline(&self) -> bool {
         self.outer_deadline_is_limit
     }
 }
 
-/// Read mode for status-line deadline reads.
-enum StatusReadMode {
-    Initial,
-    Append,
-}
-
-/// Single status-line deadline across initial reads and partial fragments so
-/// stalled backends fail once without resetting on partial bytes.
+/// Append to the current status prefix. A ready read never arms the timer,
+/// and all fragments share the deadline of the first blocking read.
 async fn read_with_status_deadline<C: tokio::io::AsyncRead + Unpin>(
     conn: &mut C,
     buffer: &mut crate::pool::PooledBuffer,
-    deadline: &mut Option<tokio::time::Instant>,
-    mode: StatusReadMode,
+    deadline: &mut StatusLineDeadline,
 ) -> anyhow::Result<usize> {
-    let timed = match mode {
-        StatusReadMode::Initial => {
-            let fut = buffer.read_from(conn);
-            tokio::pin!(fut);
-            if let std::task::Poll::Ready(result) = futures::poll!(&mut fut) {
-                return Ok(result?);
-            }
-            let started = tokio::time::Instant::now();
-            let resolved =
-                *deadline.get_or_insert_with(|| started + crate::constants::timeout::BACKEND_READ);
-            tokio::time::timeout_at(resolved, fut)
-                .await
-                .map_err(|_| resolved.saturating_duration_since(started))
-        }
-        StatusReadMode::Append => {
-            let fut = buffer.read_more(conn);
-            tokio::pin!(fut);
-            if let std::task::Poll::Ready(result) = futures::poll!(&mut fut) {
-                return Ok(result?);
-            }
-            let started = tokio::time::Instant::now();
-            let resolved =
-                *deadline.get_or_insert_with(|| started + crate::constants::timeout::BACKEND_READ);
-            tokio::time::timeout_at(resolved, fut)
-                .await
-                .map_err(|_| resolved.saturating_duration_since(started))
-        }
-    };
-    match timed {
-        Ok(result) => Ok(result?),
-        Err(timeout) => Err(anyhow::Error::new(StatusLineTimeout {
-            buffered_bytes: buffer.initialized(),
-            timeout,
-        })),
+    let buffered_bytes = buffer.initialized();
+    let read = buffer.read_more(conn);
+    tokio::pin!(read);
+    if let std::task::Poll::Ready(result) = futures::poll!(&mut read) {
+        return Ok(result?);
     }
+    let started = tokio::time::Instant::now();
+    let resolved = deadline.resolve();
+    Ok(tokio::time::timeout_at(resolved, read)
+        .await
+        .map_err(|_| StatusLineTimeout {
+            buffered_bytes,
+            timeout: resolved.saturating_duration_since(started),
+        })??)
 }
 
 /// Find a typed [`StatusLineTimeout`] anywhere in an `anyhow::Error` chain,
@@ -794,27 +735,17 @@ pub(crate) async fn read_exchange_for_already_sent_request<'pool>(
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
 ) -> anyhow::Result<BackendResponseExchange<'pool>> {
-    let mut deadline = None;
-    let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
-    if buffer.initialized() == 0 {
-        let n = read_with_status_deadline(
-            conn.stream_mut(),
-            &mut buffer,
-            &mut deadline,
-            StatusReadMode::Initial,
-        )
-        .await?;
-        if n == 0 {
-            anyhow::bail!("Backend connection closed unexpectedly");
-        }
-    }
-
-    let response =
-        ClassifiedResponse::read_for_guard_with_deadline(&mut conn, request, buffer, &mut deadline)
-            .await?;
-    Ok(BackendResponseExchange::new(
-        conn, response, pool, backend_id,
-    ))
+    let buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
+    BackendResponseExchange::read(
+        conn,
+        request,
+        buffer,
+        pool,
+        backend_id,
+        StatusLineDeadline::default_backend_read(),
+    )
+    .await
+    .map_err(|failure| failure.1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1002,16 +933,10 @@ pub(crate) async fn read_packed_window_responses<'pool, 'req, F>(
 where
     F: Fn(usize) -> &'req crate::protocol::RequestContext,
 {
-    let mut deadline = None;
+    let mut deadline = StatusLineDeadline::default_backend_read();
     let mut buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
     let mut did_socket_read = if buffer.initialized() == 0 {
-        let n = read_with_status_deadline(
-            conn.stream_mut(),
-            &mut buffer,
-            &mut deadline,
-            StatusReadMode::Initial,
-        )
-        .await?;
+        let n = read_with_status_deadline(conn.stream_mut(), &mut buffer, &mut deadline).await?;
         if n == 0 {
             anyhow::bail!("Backend connection closed unexpectedly");
         }
@@ -1025,13 +950,8 @@ where
         if !did_socket_read && buffer.initialized() < buffer.read_limit() {
             let scan = scan_status_line(&buffer[..buffer.initialized()]);
             if scan == StatusLineScan::Incomplete {
-                let n = read_with_status_deadline(
-                    conn.stream_mut(),
-                    &mut buffer,
-                    &mut deadline,
-                    StatusReadMode::Append,
-                )
-                .await?;
+                let n = read_with_status_deadline(conn.stream_mut(), &mut buffer, &mut deadline)
+                    .await?;
                 did_socket_read = true;
                 if n == 0 {
                     anyhow::bail!("Backend connection closed unexpectedly");
@@ -1151,19 +1071,11 @@ where
                         break;
                     }
                     let tail = &slice[offset..];
-                    let Some(next_status_line_end) = status_line_len(tail) else {
-                        break;
-                    };
-                    let Some(next_status_code) =
-                        crate::protocol::StatusCode::parse(&tail[..next_status_line_end])
+                    let Some((next_status_code, next_status_line_end)) =
+                        successful_multiline_status(request_at(responses.len()), tail)
                     else {
                         break;
                     };
-                    if !next_status_code.is_success()
-                        || !request_at(responses.len()).has_response_body(next_status_code)
-                    {
-                        break;
-                    }
                     let mut next_framer = MultilineFramer::default();
                     next_framer.update(&tail[..next_status_line_end]);
                     match next_framer.split_chunk(
@@ -1216,15 +1128,9 @@ where
     }
 
     Ok(PackedWindowReadOutcome::SingleExchange(
-        BackendResponseExchange::read_with_deadline(
-            conn,
-            request_at(0),
-            buffer,
-            pool,
-            backend_id,
-            &mut deadline,
-        )
-        .await?,
+        BackendResponseExchange::read(conn, request_at(0), buffer, pool, backend_id, deadline)
+            .await
+            .map_err(|failure| failure.1)?,
     ))
 }
 
@@ -1866,19 +1772,30 @@ enum ResponseFrame {
     },
 }
 
-impl ResponseFrame {
-    fn parse(
-        request: &crate::protocol::RequestContext,
-        buffer: &crate::pool::PooledBuffer,
-    ) -> Result<Self, ResponseReadError> {
-        Self::parse_bytes(request, &buffer[..buffer.initialized()])
-    }
+fn successful_multiline_status(
+    request: &crate::protocol::RequestContext,
+    bytes: &[u8],
+) -> Option<(crate::protocol::StatusCode, usize)> {
+    let end = status_line_len(bytes)?;
+    let status = crate::protocol::StatusCode::parse(&bytes[..end])?;
+    (status.is_success() && request.has_response_body(status)).then_some((status, end))
+}
 
+impl ResponseFrame {
+    #[cfg(test)]
     fn parse_bytes(
         request: &crate::protocol::RequestContext,
         chunk: &[u8],
     ) -> Result<Self, ResponseReadError> {
-        let status_line_end = match scan_status_line(chunk) {
+        Self::parse(request, chunk, 0)
+    }
+
+    fn parse(
+        request: &crate::protocol::RequestContext,
+        chunk: &[u8],
+        scanned: usize,
+    ) -> Result<Self, ResponseReadError> {
+        let status_line_end = match scan_status_line_from(chunk, scanned) {
             StatusLineScan::Complete(end) => end,
             StatusLineScan::Invalid => return Err(ResponseReadError::Invalid),
             StatusLineScan::Incomplete => return Err(ResponseReadError::Incomplete),
@@ -1989,95 +1906,32 @@ pub(crate) struct ObservedExchange {
 }
 
 impl<'pool> BackendResponseExchange<'pool> {
-    /// Read initial bytes from `conn` under `status_deadline` and bind the
-    /// resulting response exchange to the same guard and pool.
-    pub(crate) async fn read_from_stream_with_status_deadline(
-        mut conn: crate::pool::ConnectionGuard,
-        request: &crate::protocol::RequestContext,
-        mut buffer: crate::pool::PooledBuffer,
-        pool: &'pool crate::pool::BufferPool,
-        backend_id: crate::types::BackendId,
-        mut status_deadline: StatusLineDeadline,
-    ) -> anyhow::Result<Self> {
-        let n = read_with_status_deadline(
-            conn.stream_mut(),
-            &mut buffer,
-            status_deadline.as_mut_option(),
-            StatusReadMode::Initial,
-        )
-        .await?;
-        if n == 0 {
-            anyhow::bail!("Backend connection closed unexpectedly");
-        }
-        Self::read_with_status_deadline(
-            conn,
-            request,
-            buffer,
-            pool,
-            backend_id,
-            &mut status_deadline,
-        )
-        .await
-    }
-
-    /// Read one response using a shared status-line deadline and bind it to
-    /// the connection, pool, and backend identity that supplied its bytes.
-    pub(crate) async fn read_with_status_deadline(
-        conn: crate::pool::ConnectionGuard,
-        request: &crate::protocol::RequestContext,
-        buffer: crate::pool::PooledBuffer,
-        pool: &'pool crate::pool::BufferPool,
-        backend_id: crate::types::BackendId,
-        status_deadline: &mut StatusLineDeadline,
-    ) -> anyhow::Result<Self> {
-        Self::read_with_status_deadline_preserving_guard(
-            conn,
-            request,
-            buffer,
-            pool,
-            backend_id,
-            status_deadline,
-        )
-        .await
-        .map_err(|boxed| boxed.1)
-    }
-
-    /// Receive a pipelined response while returning ownership of `conn` on
-    /// framing or deadline errors so callers can choose backend cooldown vs
-    /// client-side retirement.
-    pub(crate) async fn read_with_status_deadline_preserving_guard(
+    /// Consume queued bytes first and return the guard on any failure so the
+    /// caller can apply its backend retirement policy.
+    pub(crate) async fn read(
         mut conn: crate::pool::ConnectionGuard,
         request: &crate::protocol::RequestContext,
         buffer: crate::pool::PooledBuffer,
         pool: &'pool crate::pool::BufferPool,
         backend_id: crate::types::BackendId,
-        status_deadline: &mut StatusLineDeadline,
+        mut deadline: StatusLineDeadline,
     ) -> Result<Self, Box<(crate::pool::ConnectionGuard, anyhow::Error)>> {
-        match ClassifiedResponse::read_for_guard_with_deadline(
-            &mut conn,
+        match ClassifiedResponse::read_unbound_with_deadline(
+            conn.stream_mut(),
             request,
             buffer,
-            status_deadline.as_mut_option(),
+            &mut deadline,
         )
         .await
         {
-            Ok(response) => Ok(Self::new(conn, response, pool, backend_id)),
+            Ok(mut response) => {
+                if conn.is_borrowed_stateful() {
+                    response.finalize_borrowed_stateful(request);
+                }
+                Ok(Self::new(conn, response, pool, backend_id))
+            }
             Err(err) => Err(Box::new((conn, err))),
         }
-    }
-
-    async fn read_with_deadline(
-        mut conn: crate::pool::ConnectionGuard,
-        request: &crate::protocol::RequestContext,
-        buffer: crate::pool::PooledBuffer,
-        pool: &'pool crate::pool::BufferPool,
-        backend_id: crate::types::BackendId,
-        deadline: &mut Option<tokio::time::Instant>,
-    ) -> anyhow::Result<Self> {
-        let response =
-            ClassifiedResponse::read_for_guard_with_deadline(&mut conn, request, buffer, deadline)
-                .await?;
-        Ok(Self::new(conn, response, pool, backend_id))
     }
 
     fn new(
@@ -2217,10 +2071,15 @@ impl ClassifiedResponse {
         conn: &mut C,
         request: &crate::protocol::RequestContext,
         mut buffer: crate::pool::PooledBuffer,
-        deadline: &mut Option<tokio::time::Instant>,
+        deadline: &mut StatusLineDeadline,
     ) -> anyhow::Result<Self> {
+        let mut scanned = 0;
         loop {
-            let frame = ResponseFrame::parse(request, &buffer);
+            let frame = if buffer.initialized() == 0 {
+                Err(ResponseReadError::Incomplete)
+            } else {
+                ResponseFrame::parse(request, &buffer[..buffer.initialized()], scanned)
+            };
             match frame {
                 Err(ResponseReadError::UnexpectedSuccess(status)) => {
                     return Err(crate::session::response_transfer::StatusLineReadError::new(
@@ -2234,14 +2093,8 @@ impl ClassifiedResponse {
                     .into());
                 }
                 Err(ResponseReadError::Incomplete) => {
-                    let more = match read_with_status_deadline(
-                        conn,
-                        &mut buffer,
-                        deadline,
-                        StatusReadMode::Append,
-                    )
-                    .await
-                    {
+                    scanned = buffer.initialized();
+                    let more = match read_with_status_deadline(conn, &mut buffer, deadline).await {
                         Ok(more) => more,
                         Err(err) => {
                             if err.is::<StatusLineTimeout>() {
@@ -2293,7 +2146,7 @@ impl ClassifiedResponse {
         request: &crate::protocol::RequestContext,
         buffer: crate::pool::PooledBuffer,
     ) -> anyhow::Result<Self> {
-        let mut deadline = None;
+        let mut deadline = StatusLineDeadline::default_backend_read();
         Self::read_unbound_with_deadline(conn, request, buffer, &mut deadline).await
     }
 
@@ -2465,21 +2318,6 @@ impl ClassifiedResponse {
         };
         conn.mark_response_complete();
         Ok(wire_len)
-    }
-
-    async fn read_for_guard_with_deadline(
-        conn: &mut crate::pool::ConnectionGuard,
-        request: &crate::protocol::RequestContext,
-        buffer: crate::pool::PooledBuffer,
-        deadline: &mut Option<tokio::time::Instant>,
-    ) -> anyhow::Result<Self> {
-        let borrowed_stateful = conn.is_borrowed_stateful();
-        let mut response =
-            Self::read_unbound_with_deadline(conn.stream_mut(), request, buffer, deadline).await?;
-        if borrowed_stateful {
-            response.finalize_borrowed_stateful(request);
-        }
-        Ok(response)
     }
 
     fn finalize_borrowed_stateful(&mut self, request: &crate::protocol::RequestContext) {
@@ -5589,7 +5427,7 @@ pub(crate) enum SplicedForwardOutcome<'pool> {
 #[cfg(target_os = "linux")]
 pub(crate) enum SplicedForwardError {
     BeforeClientDelivery {
-        conn: Option<crate::pool::ConnectionGuard>,
+        conn: crate::pool::ConnectionGuard,
         error: anyhow::Error,
         progress: crate::session::response_transfer::TransferProgress,
     },
@@ -5685,34 +5523,44 @@ struct SplicedFallbackTarget<'a, 'pool> {
 async fn fallback_from_spliced_cursor<'pool>(
     cursor: SplicedBackendCursor,
     mut conn: crate::pool::ConnectionGuard,
-    mut target: SplicedFallbackTarget<'_, 'pool>,
+    target: SplicedFallbackTarget<'_, 'pool>,
 ) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
     let initial_buf =
         match cursor.drain_into_pending_returning_initial(conn.stream_mut(), target.pool) {
             Ok(buf) => buf,
             Err(error) => {
                 return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                    conn: Some(conn),
+                    conn,
                     error,
                     progress: crate::session::response_transfer::TransferProgress::default(),
                 }));
             }
         };
-    match BackendResponseExchange::read_with_status_deadline(
+    fallback_to_buffer(conn, initial_buf, target).await
+}
+
+#[cfg(target_os = "linux")]
+async fn fallback_to_buffer<'pool>(
+    conn: crate::pool::ConnectionGuard,
+    buffer: crate::pool::PooledBuffer,
+    target: SplicedFallbackTarget<'_, 'pool>,
+) -> Result<SplicedForwardOutcome<'pool>, Box<SplicedForwardError>> {
+    match BackendResponseExchange::read(
         conn,
         target.request,
-        initial_buf,
+        buffer,
         target.pool,
         target.backend_id,
-        &mut target.status_deadline,
+        target.status_deadline,
     )
     .await
     {
         Ok(exchange) => Ok(SplicedForwardOutcome::FallbackExchange(exchange)),
-        Err(error) => {
+        Err(failure) => {
+            let (conn, error) = *failure;
             let bytes_read = status_line_bytes_read(&error);
             Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                conn: None,
+                conn,
                 error,
                 progress: crate::session::response_transfer::TransferProgress::new(
                     crate::session::response_transfer::BackendBytesRead::new(bytes_read),
@@ -5994,14 +5842,7 @@ fn take_incomplete_pending_prefix_for_splice(
         return PendingSplicePrefix::Fallback;
     }
     let prefix = &buffer[range.clone()];
-    let parsed = status_line_len(prefix).and_then(|status_line_end| {
-        let status_code = crate::protocol::StatusCode::parse(prefix)?;
-        if !status_code.is_success() || !request.has_response_body(status_code) {
-            return None;
-        }
-        Some((status_code, status_line_end))
-    });
-    let Some((status_code, status_line_end)) = parsed else {
+    let Some((status_code, status_line_end)) = successful_multiline_status(request, prefix) else {
         let _ = conn
             .stream_mut()
             .queue_pooled_pending_bytes_first(buffer, range);
@@ -6062,7 +5903,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
         if !cursor.is_empty() {
             cursor.release_or_drop(pool);
             return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                conn: Some(conn),
+                conn,
                 error: anyhow::anyhow!(
                     "spliced passthrough received both pending bytes and non-empty splice cursor"
                 ),
@@ -6105,65 +5946,18 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             }
             PendingSplicePrefix::Fallback => {
                 cursor.release_or_drop(pool);
-                let mut scan_buf = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
-                if scan_buf.initialized() == 0 {
-                    let n = match read_with_status_deadline(
-                        conn.stream_mut(),
-                        &mut scan_buf,
-                        status_deadline.as_mut_option(),
-                        StatusReadMode::Initial,
-                    )
-                    .await
-                    {
-                        Ok(n) => n,
-                        Err(read_err) => {
-                            let bytes_read = status_line_bytes_read(&read_err);
-                            return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                                conn: Some(conn),
-                                error: read_err,
-                                progress: crate::session::response_transfer::TransferProgress::new(
-                                    crate::session::response_transfer::BackendBytesRead::new(
-                                        bytes_read,
-                                    ),
-                                    crate::session::response_transfer::ClientBytesWritten::new(0),
-                                ),
-                            }));
-                        }
-                    };
-                    if n == 0 {
-                        return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                            conn: Some(conn),
-                            error: anyhow::anyhow!("Backend connection closed unexpectedly"),
-                            progress: crate::session::response_transfer::TransferProgress::default(
-                            ),
-                        }));
-                    }
-                }
-                return match BackendResponseExchange::read_with_status_deadline(
+                let buffer = take_queued_input_or_acquire_empty(conn.stream_mut(), pool);
+                return fallback_to_buffer(
                     conn,
-                    request,
-                    scan_buf,
-                    pool,
-                    backend_id,
-                    &mut status_deadline,
+                    buffer,
+                    SplicedFallbackTarget {
+                        request,
+                        pool,
+                        backend_id,
+                        status_deadline,
+                    },
                 )
-                .await
-                {
-                    Ok(exchange) => Ok(SplicedForwardOutcome::FallbackExchange(exchange)),
-                    Err(read_err) => {
-                        let bytes_read = status_line_bytes_read(&read_err);
-                        Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                            conn: None,
-                            error: read_err,
-                            progress: crate::session::response_transfer::TransferProgress::new(
-                                crate::session::response_transfer::BackendBytesRead::new(
-                                    bytes_read,
-                                ),
-                                crate::session::response_transfer::ClientBytesWritten::new(0),
-                            ),
-                        }))
-                    }
-                };
+                .await;
             }
         }
     } else {
@@ -6171,7 +5965,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             let Some(backend_tcp) = conn.stream_mut().as_tcp_stream() else {
                 cursor.release_or_drop(pool);
                 return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                    conn: Some(conn),
+                    conn,
                     error: anyhow::anyhow!("spliced passthrough requires plain TCP backend stream"),
                     progress: crate::session::response_transfer::TransferProgress::default(),
                 }));
@@ -6190,68 +5984,17 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                         pool.mark_splice_unsupported();
                         if cursor.pipe.is_empty() {
                             pool.release_splice_pipe(cursor.pipe);
-                            let mut scan_buf = pool.acquire();
-                            let n = match read_with_status_deadline(
-                                conn.stream_mut(),
-                                &mut scan_buf,
-                                status_deadline.as_mut_option(),
-                                StatusReadMode::Initial,
-                            )
-                            .await
-                            {
-                                Ok(n) => n,
-                                Err(read_err) => {
-                                    let bytes_read = status_line_bytes_read(&read_err);
-                                    return Err(Box::new(
-                                        SplicedForwardError::BeforeClientDelivery {
-                                            conn: Some(conn),
-                                            error: read_err,
-                                            progress:
-                                                crate::session::response_transfer::TransferProgress::new(
-                                                    crate::session::response_transfer::BackendBytesRead::new(bytes_read),
-                                                    crate::session::response_transfer::ClientBytesWritten::new(0),
-                                                ),
-                                        },
-                                    ));
-                                }
-                            };
-                            if n == 0 {
-                                return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                                    conn: Some(conn),
-                                    error: anyhow::anyhow!(
-                                        "Backend connection closed unexpectedly"
-                                    ),
-                                    progress:
-                                        crate::session::response_transfer::TransferProgress::default(
-                                        ),
-                                }));
-                            }
-                            return match BackendResponseExchange::read_with_status_deadline(
+                            return fallback_to_buffer(
                                 conn,
-                                request,
-                                scan_buf,
-                                pool,
-                                backend_id,
-                                &mut status_deadline,
+                                pool.acquire(),
+                                SplicedFallbackTarget {
+                                    request,
+                                    pool,
+                                    backend_id,
+                                    status_deadline,
+                                },
                             )
-                            .await
-                            {
-                                Ok(exchange) => {
-                                    Ok(SplicedForwardOutcome::FallbackExchange(exchange))
-                                }
-                                Err(read_err) => {
-                                    let bytes_read = status_line_bytes_read(&read_err);
-                                    Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                                        conn: None,
-                                        error: read_err,
-                                        progress:
-                                            crate::session::response_transfer::TransferProgress::new(
-                                                crate::session::response_transfer::BackendBytesRead::new(bytes_read),
-                                                crate::session::response_transfer::ClientBytesWritten::new(0),
-                                            ),
-                                    }))
-                                }
-                            };
+                            .await;
                         }
                         return fallback_from_spliced_cursor(
                             cursor,
@@ -6277,7 +6020,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                         anyhow::Error::from(error).context("failed to splice initial backend bytes")
                     };
                     return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                        conn: Some(conn),
+                        conn,
                         error: err,
                         progress: crate::session::response_transfer::TransferProgress::new(
                             crate::session::response_transfer::BackendBytesRead::new(buffered),
@@ -6290,7 +6033,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
         if read == 0 {
             cursor.release_or_drop(pool);
             return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                conn: Some(conn),
+                conn,
                 error: anyhow::anyhow!("Backend connection closed unexpectedly"),
                 progress: crate::session::response_transfer::TransferProgress::default(),
             }));
@@ -6314,15 +6057,9 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
             }
             Err(err) => InitialSpliceScan::IoError(err),
             Ok(initial_slice) => {
-                let parsed_header = status_line_len(initial_slice).and_then(|status_line_end| {
-                    let status_code = crate::protocol::StatusCode::parse(initial_slice)?;
-                    if !status_code.is_success() || !request.has_response_body(status_code) {
-                        return None;
-                    }
-                    Some((status_code, status_line_end))
-                });
-
-                if let Some((status_code, status_line_end)) = parsed_header {
+                if let Some((status_code, status_line_end)) =
+                    successful_multiline_status(request, initial_slice)
+                {
                     let rewritten_status = if borrowed_stateful
                         && request.route_class()
                             == crate::protocol::RequestRouteClass::ArticleByMessageId
@@ -6409,7 +6146,7 @@ pub(crate) async fn forward_spliced_with_policy<'a, 'pool>(
                 let buffered = cursor.pipe.buffered() as u64;
                 cursor.release_or_drop(pool);
                 return Err(Box::new(SplicedForwardError::BeforeClientDelivery {
-                    conn: Some(conn),
+                    conn,
                     error: anyhow::Error::from(error)
                         .context("failed to tee initial spliced backend bytes"),
                     progress: crate::session::response_transfer::TransferProgress::new(
@@ -13390,7 +13127,7 @@ mod tests {
                             fault,
                             Fault::TwoSources | Fault::UnsupportedAtEof | Fault::Compressed
                         ));
-                        conn.unwrap().fail_client();
+                        conn.fail_client();
                         (progress, &[][..])
                     }
                     SplicedForwardError::AfterClientDelivery {
@@ -13539,9 +13276,7 @@ mod tests {
                 let progress = match *error {
                     BeforeClientDelivery { conn, progress, .. } => {
                         assert_eq!(delivered, 0, "{script:?}");
-                        if let Some(conn) = conn {
-                            conn.fail_client();
-                        }
+                        conn.fail_client();
                         progress
                     }
                     AfterClientDelivery {
@@ -15453,7 +15188,7 @@ mod tests {
                 ),
                 "timed-out splice status wait must leave client unwritten"
             );
-            conn.expect("guard returned for retirement").fail_backend();
+            conn.fail_backend();
             server_task.abort();
         }
 
@@ -16255,19 +15990,14 @@ mod tests {
             client.write_all(b"222 0 <fast@example>\r\n").await.unwrap();
 
             let mut status_deadline = StatusLineDeadline::from_now_within(None);
-            assert!(status_deadline.as_mut_option().is_none());
+            assert!(status_deadline.deadline.is_none());
 
-            let n = read_with_status_deadline(
-                &mut backend,
-                &mut buffer,
-                status_deadline.as_mut_option(),
-                StatusReadMode::Initial,
-            )
-            .await
-            .expect("ready read must succeed immediately");
+            let n = read_with_status_deadline(&mut backend, &mut buffer, &mut status_deadline)
+                .await
+                .expect("ready read must succeed immediately");
             assert_eq!(n, b"222 0 <fast@example>\r\n".len());
             assert!(
-                status_deadline.as_mut_option().is_none(),
+                status_deadline.deadline.is_none(),
                 "synchronous first-poll read should not arm the lazy deadline"
             );
         }
@@ -16924,7 +16654,8 @@ mod contracts {
         let mut streaming = response
             .stream_for_test(conn, pool, crate::types::BackendId::from_index(0))
             .expect("classified response should stream");
-        let transfer = streaming.write(writer);
+        let mut progress = crate::session::response_transfer::TransferProgress::default();
+        let transfer = streaming.write_with_progress(writer, &mut progress);
         #[cfg(response_contract = "response_twice")]
         let _conflicting = response.status_code();
         drop(transfer);

@@ -15,6 +15,7 @@ use anyhow::Result;
 #[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(test)]
 use crate::pool::PooledBuffer;
 use crate::protocol::RequestContext;
 
@@ -328,17 +329,12 @@ pub fn format_hex_preview(data: &[u8], max_bytes: usize) -> String {
 async fn execute_request_classified<C>(
     conn: &mut C,
     request: &RequestContext,
-    mut buffer: PooledBuffer,
+    buffer: PooledBuffer,
 ) -> Result<ClassifiedResponse>
 where
     C: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     request.send_to(conn).await?;
-
-    let n = buffer.read_from(conn).await?;
-    if n == 0 {
-        anyhow::bail!("Backend connection closed unexpectedly");
-    }
 
     ClassifiedResponse::read_for_test(conn, request, buffer).await
 }
@@ -347,77 +343,32 @@ where
 /// that supplied it.  The exchange owns both values until a consuming
 /// forwarding, capture, or observation operation is selected.
 pub(crate) async fn execute_request_exchange<'pool>(
-    conn: crate::pool::ConnectionGuard,
-    request: &RequestContext,
-    buffer: PooledBuffer,
-    pool: &'pool crate::pool::BufferPool,
-    backend_id: crate::types::BackendId,
-) -> Result<BackendResponseExchange<'pool>> {
-    execute_request_exchange_with_deadline(
-        conn,
-        request,
-        buffer,
-        pool,
-        backend_id,
-        crate::session::multiline_framing::StatusLineDeadline::default_backend_read(),
-    )
-    .await
-}
-
-/// Variant of [`execute_request_exchange`] bounding the status-line read by
-/// `status_deadline`.
-pub(crate) async fn execute_request_exchange_with_deadline<'pool>(
     mut conn: crate::pool::ConnectionGuard,
     request: &RequestContext,
-    buffer: PooledBuffer,
     pool: &'pool crate::pool::BufferPool,
     backend_id: crate::types::BackendId,
     status_deadline: crate::session::multiline_framing::StatusLineDeadline,
-) -> Result<BackendResponseExchange<'pool>> {
-    request.send_to(conn.stream_mut()).await?;
-
-    BackendResponseExchange::read_from_stream_with_status_deadline(
-        conn,
-        request,
-        buffer,
-        pool,
-        backend_id,
-        status_deadline,
-    )
-    .await
-}
-
-/// Timed variant of [`execute_request_exchange_with_deadline`].
-pub(crate) async fn execute_request_exchange_timed_with_deadline<'pool>(
-    mut conn: crate::pool::ConnectionGuard,
-    request: &RequestContext,
-    buffer: PooledBuffer,
-    pool: &'pool crate::pool::BufferPool,
-    backend_id: crate::types::BackendId,
-    status_deadline: crate::session::multiline_framing::StatusLineDeadline,
-) -> Result<(BackendResponseExchange<'pool>, u64, u64, u64)> {
+    sample_timing: bool,
+) -> Result<(BackendResponseExchange<'pool>, Option<(u64, u64, u64)>)> {
     use std::time::Instant;
 
-    let start = Instant::now();
+    let buffer = pool.acquire();
+    let start = sample_timing.then(Instant::now);
     request.send_to(conn.stream_mut()).await?;
-    let after_send = Instant::now();
-
-    let exchange = BackendResponseExchange::read_from_stream_with_status_deadline(
-        conn,
-        request,
-        buffer,
-        pool,
-        backend_id,
-        status_deadline,
-    )
-    .await?;
-    let after_recv = Instant::now();
-    Ok((
-        exchange,
-        duration_micros_u64(after_recv.duration_since(start)),
-        duration_micros_u64(after_send.duration_since(start)),
-        duration_micros_u64(after_recv.duration_since(after_send)),
-    ))
+    let sent = start.map(|start| (start, Instant::now()));
+    let exchange =
+        BackendResponseExchange::read(conn, request, buffer, pool, backend_id, status_deadline)
+            .await
+            .map_err(|failure| failure.1)?;
+    let timings = sent.map(|(start, after_send)| {
+        let after_recv = Instant::now();
+        (
+            duration_micros_u64(after_recv.duration_since(start)),
+            duration_micros_u64(after_send.duration_since(start)),
+            duration_micros_u64(after_recv.duration_since(after_send)),
+        )
+    });
+    Ok((exchange, timings))
 }
 
 #[cfg(response_contract = "exchange_constructor")]

@@ -155,14 +155,13 @@ impl NntpClient {
             .await
             .context("Failed to get connection from pool")?
             .activate();
-        let buffer = self.buffer_pool.acquire();
-
-        let exchange = execute_request_exchange(
+        let (exchange, _) = execute_request_exchange(
             conn,
             &request,
-            buffer,
             &self.buffer_pool,
             crate::types::BackendId::from_index(0),
+            Default::default(),
+            false,
         )
         .await?;
         let Some(status_code) = exchange.status_code() else {
@@ -201,14 +200,13 @@ impl NntpClient {
             .await
             .context("Failed to get connection from pool")?
             .activate();
-        let io_buffer = self.buffer_pool.acquire();
-
-        let exchange = execute_request_exchange(
+        let (exchange, _) = execute_request_exchange(
             conn,
             &request,
-            io_buffer,
             &self.buffer_pool,
             crate::types::BackendId::from_index(0),
+            Default::default(),
+            false,
         )
         .await?;
         let Some(status_code) = exchange.status_code() else {

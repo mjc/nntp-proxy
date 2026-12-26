@@ -1340,18 +1340,18 @@ impl ClientSession {
                     ));
                 let exchange = match tokio::time::timeout_at(
                     exchange_deadline,
-                    backend::execute_request_exchange_with_deadline(
+                    backend::execute_request_exchange(
                         conn,
                         &stat,
-                        buffer_pool.acquire(),
                         &buffer_pool,
                         id,
                         status_deadline,
+                        false,
                     ),
                 )
                 .await
                 {
-                    Ok(Ok(exchange)) => exchange,
+                    Ok(Ok((exchange, _))) => exchange,
                     Ok(Err(err)) => {
                         let bytes_read =
                             crate::session::multiline_framing::status_line_bytes_read(&err);
@@ -1674,9 +1674,7 @@ impl ClientSession {
                         request.request_wire_len().as_u64(),
                         progress.backend_bytes_read.as_u64(),
                     );
-                    if let Some(conn) = conn {
-                        conn.fail_backend();
-                    }
+                    conn.fail_backend();
                     Err(error)
                 }
                 SplicedForwardError::AfterClientDelivery {
@@ -2900,66 +2898,28 @@ impl ClientSession {
         let backend_id = backend.backend_id();
         let service_start = std::time::Instant::now();
 
-        let buffer = self.buffer_pool.acquire();
-        let result = if should_sample_backend_timing() {
-            match backend::execute_request_exchange_timed_with_deadline(
-                conn,
-                request,
-                buffer,
-                &self.buffer_pool,
-                backend_id,
-                status_deadline,
-            )
-            .await
-            {
-                Ok((exchange, ttfb, send, recv)) => {
-                    self.metrics.record_command(backend_id);
-                    (exchange, Some((ttfb, send, recv)))
-                }
-                Err(err) => {
-                    let bytes_read =
-                        crate::session::multiline_framing::status_line_bytes_read(&err);
-                    if bytes_read > 0 {
-                        self.metrics.record_command(backend_id);
-                        self.metrics.record_backend_transfer_bytes(
-                            backend_id,
-                            request.request_wire_len().as_u64(),
-                            bytes_read,
-                        );
-                    }
-                    return Err(BackendReadAttemptError::Backend(err));
-                }
+        let (exchange, timings) = backend::execute_request_exchange(
+            conn,
+            request,
+            &self.buffer_pool,
+            backend_id,
+            status_deadline,
+            should_sample_backend_timing(),
+        )
+        .await
+        .map_err(|err| {
+            let bytes_read = crate::session::multiline_framing::status_line_bytes_read(&err);
+            if bytes_read > 0 {
+                self.metrics.record_command(backend_id);
+                self.metrics.record_backend_transfer_bytes(
+                    backend_id,
+                    request.request_wire_len().as_u64(),
+                    bytes_read,
+                );
             }
-        } else {
-            match backend::execute_request_exchange_with_deadline(
-                conn,
-                request,
-                buffer,
-                &self.buffer_pool,
-                backend_id,
-                status_deadline,
-            )
-            .await
-            {
-                Ok(exchange) => {
-                    self.metrics.record_command(backend_id);
-                    (exchange, None)
-                }
-                Err(err) => {
-                    let bytes_read =
-                        crate::session::multiline_framing::status_line_bytes_read(&err);
-                    if bytes_read > 0 {
-                        self.metrics.record_command(backend_id);
-                        self.metrics.record_backend_transfer_bytes(
-                            backend_id,
-                            request.request_wire_len().as_u64(),
-                            bytes_read,
-                        );
-                    }
-                    return Err(BackendReadAttemptError::Backend(err));
-                }
-            }
-        };
+            BackendReadAttemptError::Backend(err)
+        })?;
+        self.metrics.record_command(backend_id);
         debug!(
             client = %self.client_addr,
             backend = backend_id.as_index(),
@@ -2968,7 +2928,6 @@ impl ClientSession {
             "Backend response classification completed for direct attempt"
         );
 
-        let (exchange, timings) = result;
         Ok(PreparedBackendAttempt {
             exchange,
             timings,
@@ -3047,9 +3006,7 @@ impl ClientSession {
                             progress.backend_bytes_read.as_u64(),
                         );
                     }
-                    if let Some(conn) = conn {
-                        conn.fail_backend();
-                    }
+                    conn.fail_backend();
                     Err(AlreadySentResponseError::Read(error))
                 }
                 SplicedForwardError::AfterClientDelivery {

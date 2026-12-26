@@ -345,33 +345,15 @@ async fn execute_checked_out_backend_query(
     status_deadline: crate::session::multiline_framing::StatusLineDeadline,
 ) -> Result<QueryAttemptResult, crate::session::SessionError> {
     let backend_id = backend.backend_id();
-    let buffer = deps.buffer_pool.acquire();
-
-    let response = if should_sample_backend_timing() {
-        backend::execute_request_exchange_timed_with_deadline(
-            conn,
-            request,
-            buffer,
-            &deps.buffer_pool,
-            backend_id,
-            status_deadline,
-        )
-        .await
-        .map(|(response, ttfb, send, recv)| (response, Some((ttfb, send, recv))))
-    } else {
-        backend::execute_request_exchange_with_deadline(
-            conn,
-            request,
-            buffer,
-            &deps.buffer_pool,
-            backend_id,
-            status_deadline,
-        )
-        .await
-        .map(|response| (response, None))
-    };
-
-    // Use shared backend request execution with sampled timing
+    let response = backend::execute_request_exchange(
+        conn,
+        request,
+        &deps.buffer_pool,
+        backend_id,
+        status_deadline,
+        should_sample_backend_timing(),
+    )
+    .await;
     let (exchange, timings) = match response {
         Ok(pair) => pair,
         Err(err) => {

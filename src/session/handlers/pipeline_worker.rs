@@ -578,13 +578,13 @@ async fn complete_buffered_in_flight_response(
         return None;
     }
 
-    let exchange = match BackendResponseExchange::read_with_status_deadline_preserving_guard(
+    let exchange = match BackendResponseExchange::read(
         conn,
         &front.queued.lookup.request,
         buffer,
         &state.ctx.buffer_pool,
         state.ctx.backend_id,
-        &mut status_deadline,
+        status_deadline,
     )
     .await
     {
@@ -849,9 +849,7 @@ async fn complete_spliced_in_flight_response(
                     front.sent_wire_len,
                     progress.backend_bytes_read.as_u64(),
                 );
-                if let Some(conn) = conn {
-                    conn.fail_backend();
-                }
+                conn.fail_backend();
                 state.in_flight_counter.resolve(1);
                 front.queued.fail_backend_retryable(
                     front.sent_wire_len,
