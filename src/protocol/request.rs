@@ -1547,15 +1547,26 @@ mod tests {
             let parsed = RequestLine::parse(&wire);
             prop_assert_eq!(parsed_wire, parsed);
 
-            let full_args = if !body_arg.is_empty() || !trailing.is_empty() {
-                [body_arg.as_slice(), trailing.as_slice()].concat()
+            let split = body
+                .iter()
+                .position(|&b| matches!(b, b' ' | b'\t'))
+                .unwrap_or(body.len());
+            let raw_args = if split < body.len() {
+                &body[split + 1..]
             } else {
-                Vec::new()
+                &[]
             };
+            let effective_args = match raw_args.iter().position(|&b| !matches!(b, b' ' | b'\t')) {
+                Some(start) => &raw_args[start..],
+                None => &[],
+            };
+            let has_trailing_ws = body.last().is_some_and(|&b| matches!(b, b' ' | b'\t'));
             let expected_valid = wire.len() <= MAX_COMMAND_LINE_OCTETS
-                && full_args.len() <= MAX_COMMAND_ARG_OCTETS
-                && trailing.is_empty()
-                && !full_args.iter().any(|&b| matches!(b, 0x00..=0x08 | 0x0a..=0x1f | 0x7f));
+                && effective_args.len() <= MAX_COMMAND_ARG_OCTETS
+                && !has_trailing_ws
+                && !effective_args
+                    .iter()
+                    .any(|&b| matches!(b, 0x00..=0x08 | 0x0a..=0x1f | 0x7f));
             prop_assert_eq!(!parsed_wire.verb().is_empty(), expected_valid, "wire={:?}", wire);
 
             if expected_valid {

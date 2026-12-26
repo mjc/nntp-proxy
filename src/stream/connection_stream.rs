@@ -37,14 +37,19 @@ fn poll_read_capped<S: AsyncRead>(
     }
 
     let mut limited = buf.take(max_bytes);
+    let orig_addr = limited.initialized().as_ptr().addr();
+    let max_len = limited.capacity();
     let poll = stream.poll_read(cx, &mut limited);
     let filled = limited.filled().len();
     let init = limited.initialized().len();
+    assert!(
+        limited.initialized().as_ptr().addr() == orig_addr && init <= max_len && filled <= init,
+        "AsyncRead::poll_read replaced or overflowed the capped ReadBuf backing slice"
+    );
     // SAFETY: `ReadBuf::take` wraps `buf.unfilled_mut()[..max]`, starting at
     // `buf.filled().len()`. `ReadBuf::assume_init(n)` is relative to `self.filled`
-    // (taking `max(self.initialized, self.filled + n)`), so passing `init` marks
-    // exactly the bytes initialized through `limited`, and `filled <= init` new
-    // bytes were written into that prefix.
+    // (taking `max(self.initialized, self.filled + n)`), and the assert above
+    // guarantees `limited` still points to `orig_addr` with `filled <= init <= max_len`.
     unsafe {
         buf.assume_init(init);
     }

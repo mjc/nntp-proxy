@@ -372,10 +372,18 @@ impl BufferStorage {
             return Ok(0);
         }
 
+        let orig_addr = spare.as_ptr().addr();
         let mut read_buf = ReadBuf::uninit(&mut spare[..read_len]);
         poll_fn(|cx| Pin::new(&mut *reader).poll_read(cx, &mut read_buf)).await?;
-        let read = read_buf.filled().len();
-        // SAFETY: `poll_read` initialized exactly `read` bytes in the spare slice.
+        let filled = read_buf.filled();
+        let read = filled.len();
+        assert!(
+            filled.as_ptr().addr() == orig_addr && read <= read_len,
+            "AsyncRead::poll_read replaced or overflowed the provided ReadBuf backing slice"
+        );
+        // SAFETY: `orig_addr` and `read_len` came from `self.bytes.spare_capacity_mut()`,
+        // the assert above guarantees `filled` still points to that slice within
+        // `read_len`, and `ReadBuf::filled()` contains only initialized bytes.
         unsafe {
             self.bytes.advance_mut(read);
         }
