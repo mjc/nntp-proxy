@@ -10,6 +10,7 @@ mod splice;
 pub(crate) use splice::PipeOp;
 pub(crate) mod write_idle;
 
+pub(crate) use connection_stream::ActiveTlsLease;
 pub use connection_stream::{AsyncStream, ConnectionStream};
 #[cfg(target_os = "linux")]
 pub(crate) use splice::{

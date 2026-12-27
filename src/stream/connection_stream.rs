@@ -10,13 +10,79 @@ use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-/// Cap each TLS `poll_read` so large pooled buffers do not stall pipelined
-/// client delivery or thrash L2/L3 cache across concurrent TLS connections.
-const TLS_MAX_READ_BYTES: usize = 64 * 1024;
+/// Floor for per-read TLS cap under high connection concurrency so concurrent
+/// workers stay resident in L2/L3 cache instead of thrashing.
+const TLS_MIN_READ_BYTES: usize = 64 * 1024;
+/// Ceiling for per-read TLS cap when a single TLS connection owns the cache.
+const TLS_MAX_READ_BYTES: usize = 1024 * 1024;
+/// Total per-process TLS read working-set budget split across active leases.
+const TLS_READ_CACHE_BUDGET_BYTES: usize = 1024 * 1024;
+
+/// Number of currently checked-out uncompressed TLS backend leases.
+///
+/// Updated only on lease checkout/drop so `poll_read` performs a read-only
+/// relaxed load without cache-line ping-pong during steady-state streaming.
+static ACTIVE_TLS_LEASES: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII lease token tracking an active uncompressed TLS backend checkout.
+#[derive(Debug)]
+pub(crate) struct ActiveTlsLease {
+    _private: (),
+}
+
+impl ActiveTlsLease {
+    /// Acquire a lease token if `stream` is an uncompressed TLS stream.
+    #[inline]
+    pub(crate) fn acquire_if_tls(stream: &ConnectionStream) -> Option<Self> {
+        if matches!(stream.transport, ConnectionTransport::Tls(_)) {
+            ACTIVE_TLS_LEASES.fetch_add(1, Ordering::Relaxed);
+            Some(Self { _private: () })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ActiveTlsLease {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_TLS_LEASES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Choose the per-`poll_read` TLS byte cap for `active` concurrent TLS leases.
+///
+/// Splits [`TLS_READ_CACHE_BUDGET_BYTES`] evenly across active leases, rounded
+/// down to a [`TLS_MIN_READ_BYTES`] multiple and clamped to
+/// `[TLS_MIN_READ_BYTES, TLS_MAX_READ_BYTES]`:
+/// - `1` lease → `1024 KiB` (minimizes syscalls for single-stream TLS)
+/// - `2` leases → `512 KiB`
+/// - `4` leases → `256 KiB`
+/// - `6..=8` leases → `128 KiB`
+/// - `>= 9` leases → `64 KiB` (prevents L2/L3 thrashing at 16–32+ connections)
+#[inline]
+pub(crate) const fn tls_read_cap_for_active_leases(active: usize) -> usize {
+    let active = if active == 0 { 1 } else { active };
+    let per_lease = TLS_READ_CACHE_BUDGET_BYTES / active;
+    let aligned = (per_lease / TLS_MIN_READ_BYTES) * TLS_MIN_READ_BYTES;
+    if aligned < TLS_MIN_READ_BYTES {
+        TLS_MIN_READ_BYTES
+    } else if aligned > TLS_MAX_READ_BYTES {
+        TLS_MAX_READ_BYTES
+    } else {
+        aligned
+    }
+}
+
+#[inline]
+fn current_tls_read_cap() -> usize {
+    tls_read_cap_for_active_leases(ACTIVE_TLS_LEASES.load(Ordering::Relaxed))
+}
 
 #[inline]
 fn tls_has_buffered_input(tls: &mut TlsStream<RecordTrackedTcp>) -> bool {
@@ -584,7 +650,7 @@ impl AsyncRead for ConnectionStream {
         match &mut self.transport {
             ConnectionTransport::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
             ConnectionTransport::Tls(stream) => {
-                poll_read_capped(Pin::new(stream.as_mut()), cx, buf, TLS_MAX_READ_BYTES)
+                poll_read_capped(Pin::new(stream.as_mut()), cx, buf, current_tls_read_cap())
             }
             ConnectionTransport::CompressedPlain(stream) => {
                 Pin::new(stream.as_mut()).poll_read(cx, buf)
@@ -1425,34 +1491,88 @@ mod tests {
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let mut backing = [std::mem::MaybeUninit::uninit(); TLS_MAX_READ_BYTES + 1024];
+        let mut backing = [std::mem::MaybeUninit::uninit(); TLS_MIN_READ_BYTES + 1024];
         let mut buf = ReadBuf::uninit(&mut backing);
         buf.put_slice(b"prefix:");
         let prefix_len = buf.filled().len();
 
         let mut stream = FillStream {
-            remaining: TLS_MAX_READ_BYTES + 500,
+            remaining: TLS_MIN_READ_BYTES + 500,
             byte: b'x',
             seen_remaining: Vec::new(),
         };
 
-        let poll = poll_read_capped(Pin::new(&mut stream), &mut cx, &mut buf, TLS_MAX_READ_BYTES);
+        let poll = poll_read_capped(Pin::new(&mut stream), &mut cx, &mut buf, TLS_MIN_READ_BYTES);
         assert!(matches!(poll, Poll::Ready(Ok(()))));
-        assert_eq!(stream.seen_remaining, vec![TLS_MAX_READ_BYTES]);
-        assert_eq!(buf.filled().len(), prefix_len + TLS_MAX_READ_BYTES);
-        assert_eq!(buf.initialized().len(), prefix_len + TLS_MAX_READ_BYTES);
+        assert_eq!(stream.seen_remaining, vec![TLS_MIN_READ_BYTES]);
+        assert_eq!(buf.filled().len(), prefix_len + TLS_MIN_READ_BYTES);
+        assert_eq!(buf.initialized().len(), prefix_len + TLS_MIN_READ_BYTES);
         assert_eq!(&buf.filled()[..prefix_len], b"prefix:");
         assert!(buf.filled()[prefix_len..].iter().all(|&b| b == b'x'));
 
-        // Remaining space is now <= TLS_MAX_READ_BYTES, so the next call passes through directly.
+        // Remaining space is now <= TLS_MIN_READ_BYTES, so the next call passes through directly.
         let expected_rem = buf.remaining();
-        let poll = poll_read_capped(Pin::new(&mut stream), &mut cx, &mut buf, TLS_MAX_READ_BYTES);
+        let poll = poll_read_capped(Pin::new(&mut stream), &mut cx, &mut buf, TLS_MIN_READ_BYTES);
         assert!(matches!(poll, Poll::Ready(Ok(()))));
         assert_eq!(
             stream.seen_remaining,
-            vec![TLS_MAX_READ_BYTES, expected_rem]
+            vec![TLS_MIN_READ_BYTES, expected_rem]
         );
-        assert_eq!(buf.filled().len(), prefix_len + TLS_MAX_READ_BYTES + 500);
+        assert_eq!(buf.filled().len(), prefix_len + TLS_MIN_READ_BYTES + 500);
+    }
+
+    #[test]
+    fn tls_read_cap_adapts_across_active_lease_counts() {
+        assert_eq!(tls_read_cap_for_active_leases(0), 1024 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(1), 1024 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(2), 512 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(3), 320 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(4), 256 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(8), 128 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(9), 64 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(16), 64 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(32), 64 * 1024);
+        assert_eq!(tls_read_cap_for_active_leases(1024), 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn active_tls_lease_tracks_tls_and_ignores_plain_streams() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let _server = accept.await.unwrap();
+
+        let plain = ConnectionStream::plain(client);
+        assert!(ActiveTlsLease::acquire_if_tls(&plain).is_none());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = crate::session::multiline_framing::test_tls_acceptor();
+        let manager = crate::tls::TlsManager::new(
+            crate::tls::TlsConfig::builder()
+                .enabled(true)
+                .verify_cert(false)
+                .build(),
+        )
+        .unwrap();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _tls = acceptor.accept(tcp).await.unwrap();
+        });
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let client_tls = manager
+            .handshake(client_tcp, "localhost", "test")
+            .await
+            .unwrap();
+        let tls_stream = ConnectionStream::tls(client_tls);
+
+        let before = ACTIVE_TLS_LEASES.load(Ordering::Relaxed);
+        let lease = ActiveTlsLease::acquire_if_tls(&tls_stream);
+        assert!(lease.is_some());
+        assert!(ACTIVE_TLS_LEASES.load(Ordering::Relaxed) > before);
+        drop(lease);
+        let _ = server_task.await;
     }
 
     #[tokio::test]

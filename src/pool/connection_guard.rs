@@ -102,6 +102,7 @@ pub struct ConnectionGuard {
     state: Option<GuardedConnection>,
     provider: DeadpoolConnectionProvider,
     phase: ConnectionPhase,
+    _tls_lease: Option<crate::stream::ActiveTlsLease>,
 }
 
 /// A checked-out connection that has not started protocol I/O.
@@ -248,10 +249,12 @@ impl ConnectionGuard {
         conn: PooledConnection,
         provider: DeadpoolConnectionProvider,
     ) -> Self {
+        let tls_lease = crate::stream::ActiveTlsLease::acquire_if_tls(&conn);
         Self {
             state: Some(GuardedConnection::Pool(conn)),
             provider,
             phase: ConnectionPhase::Idle,
+            _tls_lease: tls_lease,
         }
     }
 
@@ -417,27 +420,31 @@ impl ConnectionGuard {
 
 impl IdleConnection {
     /// Create a new idle checkout (removes it from the pool on drop unless released).
-    pub(crate) const fn new(conn: PooledConnection, provider: DeadpoolConnectionProvider) -> Self {
+    pub(crate) fn new(conn: PooledConnection, provider: DeadpoolConnectionProvider) -> Self {
+        let tls_lease = crate::stream::ActiveTlsLease::acquire_if_tls(&conn);
         Self {
             guard: ConnectionGuard {
                 state: Some(GuardedConnection::Pool(conn)),
                 provider,
                 phase: ConnectionPhase::Idle,
+                _tls_lease: tls_lease,
             },
         }
     }
 
     /// Create an idle checkout backed by a borrowed idle stateful socket.
-    pub(crate) const fn new_borrowed_stateful(
+    pub(crate) fn new_borrowed_stateful(
         conn: PooledConnection,
         provider: DeadpoolConnectionProvider,
         borrowed: BorrowedStatefulGuard,
     ) -> Self {
+        let tls_lease = crate::stream::ActiveTlsLease::acquire_if_tls(&conn);
         Self {
             guard: ConnectionGuard {
                 state: Some(GuardedConnection::BorrowedStateful { conn, borrowed }),
                 provider,
                 phase: ConnectionPhase::Idle,
+                _tls_lease: tls_lease,
             },
         }
     }
