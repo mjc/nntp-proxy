@@ -220,6 +220,11 @@ hotlap analyze hotlap-runs/before summary --json
 
 Compare matched captures with `hotlap analyze hotlap-runs/before diff hotlap-runs/after --self --json` (deltas are percentage-point share shifts, not speedups; verify wall-time changes with unprofiled runs). Use `cargo hotlap memory`, `latency`, `offcpu`, or `async` for follow-up measurements, and `hotlap plumbing fold` / `flamegraph` / `parse perf summary` to replay existing `perf.data` files.
 
+#### Tokio instrumentation (`hotlap-tokio`)
+
+- **Stable runtime metrics (no `RUSTFLAGS`):** build with `--features hotlap-tokio` and set `HOTLAP_RUNTIME_METRICS_LOG=/path/to/runtime-metrics.jsonl` to sample Tokio runtime and worker metrics (`num_workers`, `num_alive_tasks`, `global_queue_depth`, per-worker busy time and park counts) every 250 ms and flush on exit.
+- **Runtime-wide poll hooks:** build with `RUSTFLAGS="--cfg tokio_unstable"` and `--features hotlap-tokio,hotlap-tokio/runtime-hooks`, and set `HOTLAP_STITCH_LOG=/path/to/stitch.hstl` to record `(os_tid, start_ticks, end_ticks, task_id, label)` poll intervals in HSTL v2 format across the proxy, sharded worker, control, and foyer disk I/O runtimes. Set `HOTLAP_STITCH_MODE=summary` for zero-disk per-task duration sketches flushed on exit.
+
 Do not treat old README benchmark values as current project guarantees.
 
 ## Manual smoke test

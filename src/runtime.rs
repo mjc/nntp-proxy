@@ -22,6 +22,78 @@ use std::time::Duration;
 
 pub(super) const TOKIO_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+#[cfg(feature = "hotlap-tokio")]
+const HOTLAP_RUNTIME_METRICS_INTERVAL: Duration = Duration::from_millis(250);
+
+#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+static HOTLAP_TOKIO_RECORDER: std::sync::OnceLock<Option<hotlap_tokio::TaskStitchRecorder>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "hotlap-tokio")]
+static HOTLAP_RUNTIME_METRICS_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "hotlap-tokio")]
+static HOTLAP_RUNTIME_METRICS: std::sync::Mutex<Option<hotlap_tokio::RuntimeMetricsGuard>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+pub(crate) fn install_hotlap_tokio(builder: &mut tokio::runtime::Builder) {
+    if let Some(recorder) =
+        HOTLAP_TOKIO_RECORDER.get_or_init(|| match hotlap_tokio::TaskStitchRecorder::from_env() {
+            Ok(recorder) => recorder,
+            Err(error) => {
+                tracing::warn!(error = %error, "Failed to initialize hotlap-tokio recorder");
+                None
+            }
+        })
+    {
+        recorder.install(builder);
+    }
+}
+
+#[cfg(feature = "hotlap-tokio")]
+pub(crate) fn start_hotlap_runtime_metrics(handle: tokio::runtime::Handle) {
+    if HOTLAP_RUNTIME_METRICS_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let recorder = match hotlap_tokio::RuntimeMetricsRecorder::from_env() {
+        Ok(Some(recorder)) => recorder,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "Failed to initialize hotlap-tokio runtime metrics recorder"
+            );
+            return;
+        }
+    };
+    let guard = recorder.spawn_sampler(handle, HOTLAP_RUNTIME_METRICS_INTERVAL);
+    if let Ok(mut slot) = HOTLAP_RUNTIME_METRICS.lock() {
+        *slot = Some(guard);
+    }
+}
+
+/// Flush any buffered `hotlap-tokio` runtime metrics and stitch log entries before process exit.
+pub fn flush_hotlap_tokio() {
+    #[cfg(feature = "hotlap-tokio")]
+    if let Ok(mut slot) = HOTLAP_RUNTIME_METRICS.lock()
+        && let Some(guard) = slot.take()
+        && let Err(error) = guard.finish()
+    {
+        tracing::warn!(
+            error = %error,
+            "Failed to flush hotlap-tokio runtime metrics log"
+        );
+    }
+    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+    if let Some(Some(recorder)) = HOTLAP_TOKIO_RECORDER.get()
+        && let Err(error) = recorder.flush()
+    {
+        tracing::warn!(error = %error, "Failed to flush hotlap-tokio stitch log");
+    }
+}
+
 /// Runtime configuration
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -113,6 +185,8 @@ impl RuntimeConfig {
             tracing::info!("Starting NNTP proxy with single-threaded runtime");
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();
+            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+            install_hotlap_tokio(&mut builder);
             if let Some(blocking_affinity) = single_thread_blocking_affinity {
                 // Blocking-pool threads spawned after pinning in `block_on` inherit the
                 // single-CPU mask on Linux clone(); restore a mask that excludes the
@@ -135,6 +209,8 @@ impl RuntimeConfig {
                 .worker_threads(self.worker_threads)
                 .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
                 .enable_all();
+            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+            install_hotlap_tokio(&mut builder);
 
             if self.cpu_pinning.is_enabled() {
                 configure_worker_cpu_pinning(&mut builder, self.worker_threads);
@@ -142,6 +218,9 @@ impl RuntimeConfig {
 
             builder.build()?
         };
+
+        #[cfg(feature = "hotlap-tokio")]
+        start_hotlap_runtime_metrics(rt.handle().clone());
 
         Ok(rt)
     }
@@ -155,6 +234,8 @@ impl RuntimeConfig {
             }
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();
+            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+            install_hotlap_tokio(&mut builder);
             builder.build()?
         } else {
             let num_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -169,6 +250,8 @@ impl RuntimeConfig {
                 .worker_threads(self.worker_threads)
                 .thread_stack_size(TOKIO_WORKER_THREAD_STACK_SIZE)
                 .enable_all();
+            #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+            install_hotlap_tokio(&mut builder);
 
             if self.cpu_pinning.is_enabled() {
                 configure_worker_cpu_pinning(&mut builder, self.worker_threads);
@@ -176,6 +259,9 @@ impl RuntimeConfig {
 
             builder.build()?
         };
+
+        #[cfg(feature = "hotlap-tokio")]
+        start_hotlap_runtime_metrics(rt.handle().clone());
 
         Ok(rt)
     }
@@ -2766,5 +2852,10 @@ pub(crate) mod tests {
         assert_eq!(debug_entries.len(), 2);
         assert!(debug_entries[0].contains("core=3"), "{}", debug_entries[0]);
         assert!(debug_entries[1].contains("core=4"), "{}", debug_entries[1]);
+    }
+
+    #[test]
+    fn flush_hotlap_tokio_is_callable_without_recorder() {
+        flush_hotlap_tokio();
     }
 }

@@ -18,7 +18,16 @@ struct Args {
     common: CommonArgs,
 }
 
+struct HotlapFlushGuard;
+
+impl Drop for HotlapFlushGuard {
+    fn drop(&mut self) {
+        runtime::flush_hotlap_tokio();
+    }
+}
+
 fn main() -> Result<()> {
+    let _hotlap_flush_guard = HotlapFlushGuard;
     let args = Args::parse();
     args.common.validate_runtime_mode()?;
     let ui_mode = args.common.effective_ui_mode();

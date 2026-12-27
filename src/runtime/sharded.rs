@@ -317,9 +317,14 @@ pub fn build_sharded_control_runtime(worker_threads: usize) -> Result<tokio::run
     builder
         .thread_stack_size(crate::runtime::TOKIO_WORKER_THREAD_STACK_SIZE)
         .enable_all();
-    builder
+    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+    crate::runtime::install_hotlap_tokio(&mut builder);
+    let rt = builder
         .build()
-        .context("Failed to build sharded control Tokio runtime")
+        .context("Failed to build sharded control Tokio runtime")?;
+    #[cfg(feature = "hotlap-tokio")]
+    crate::runtime::start_hotlap_runtime_metrics(rt.handle().clone());
+    Ok(rt)
 }
 
 /// Join handles for spawned sharded worker OS threads.
@@ -451,6 +456,8 @@ fn run_worker_thread(params: WorkerLaunchParams) {
     builder
         .thread_stack_size(crate::runtime::TOKIO_WORKER_THREAD_STACK_SIZE)
         .enable_all();
+    #[cfg(all(feature = "hotlap-tokio", tokio_unstable))]
+    crate::runtime::install_hotlap_tokio(&mut builder);
     #[cfg(target_os = "linux")]
     if let Some(affinity) = blocking_affinity {
         builder.on_thread_start(move || {
